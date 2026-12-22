@@ -1413,11 +1413,16 @@ fn frame_activation_script(token: &str) -> String {
     include_str!("../assets/browser_frame_activation.js").replace("_TOKEN", &format!("_{token}"))
 }
 
+/// A frame's session and its isolated world there.
+type FrameWorld = (String, i64);
+
+#[derive(Clone, Copy)]
 struct FrameActivation<'a> {
     frame: &'a str,
     world: i64,
+    between: &'a [FrameWorld],
     token: &'a str,
-    parent_safe: String,
+    parent_safe: &'a str,
     keyboard: bool,
 }
 
@@ -1425,6 +1430,41 @@ struct PointerControl {
     info: Value,
     session: String,
     ctx: i64,
+    frame: String,
+    /// The frames between the page and this one.
+    between: Vec<FrameWorld>,
+}
+
+/// The frames between the page and `leaf`, a frame inside another one. `sessions`: every target crossed to reach it.
+async fn frames_between(cdp: &mut crate::card_fill::Cdp, sessions: &[&str], leaf: &str) -> Option<Vec<FrameWorld>> {
+    let mut parents = std::collections::HashMap::new();
+    for session in sessions {
+        let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).await.ok()?;
+        let mut left = vec![&tree["frameTree"]];
+        while let Some(node) = left.pop() {
+            let parent = node["frame"]["parentId"].as_str().map(str::to_owned);
+            parents.insert(node["frame"]["id"].as_str()?.to_owned(), (parent, *session));
+            left.extend(node["childFrames"].as_array().into_iter().flatten());
+        }
+    }
+    let mut frames = Vec::new();
+    let mut at = parents.get(leaf)?.0.as_ref()?;
+    while let (Some(parent), session) = parents.get(at)? {
+        frames.push((session.to_string(), isolated_world(cdp, session, at, "bipagents-guard").await?));
+        at = parent;
+    }
+    Some(frames)
+}
+
+/// Whether one of these frames shows a checkout, or can't be read.
+async fn checkout_in(cdp: &mut crate::card_fill::Cdp, frames: &[FrameWorld]) -> bool {
+    for (session, ctx) in frames {
+        let state = cdp.evaluate(session, *ctx, &screen_script(json!({"frameParent":true}))).await;
+        if state.map_or(true, |s| s["checkout"] != false) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A closed shadow root is invisible to elementFromPoint. Ask Chrome for the innermost node
@@ -1467,7 +1507,7 @@ async fn pointer_control(
     let _ = cdp.call("Runtime.releaseObject", json!({"objectId": obj}), Some(session)).await;
     let info = result.ok()?.pointer("/result/value")?.clone();
     if info["frame"] != true {
-        return Some(PointerControl { info, session: session.to_owned(), ctx });
+        return Some(PointerControl { info, session: session.to_owned(), ctx, frame: frame.to_owned(), between: Vec::new() });
     }
 
     // An out-of-process frame is a separate CDP target. Its content quad (without borders
@@ -1529,13 +1569,14 @@ async fn ax_payment(
     result
 }
 
-/// Keep the innermost focus in its own world until dispatch finishes.
+/// Keep the innermost focus in its own world until dispatch finishes. Last, the frames between the page and it.
 async fn focused_control(
     cdp: &mut crate::card_fill::Cdp,
     mut ctx: i64,
     sessions: &mut Vec<String>,
-) -> Option<(String, i64, String)> {
+) -> Option<(String, i64, String, Vec<FrameWorld>)> {
     let mut root: Option<i64> = None;
+    let mut frames = Vec::new();
     for _ in 0..32 {
         let session = sessions.last()?.as_str();
         let previous_root = root.take();
@@ -1566,6 +1607,7 @@ async fn focused_control(
                 sessions.push(attached["sessionId"].as_str()?.to_string());
                 ctx = isolated_world(cdp, sessions.last()?, frame, "bipagents-guard").await?;
             }
+            frames.push((sessions.last()?.clone(), ctx));
             continue;
         }
         if let Some(shadow) = node["shadowRoots"].as_array().and_then(|roots| {
@@ -1577,7 +1619,8 @@ async fn focused_control(
                 continue;
             }
         }
-        return Some((session.to_owned(), ctx, obj.to_owned()));
+        frames.pop(); // its own
+        return Some((session.to_owned(), ctx, obj.to_owned(), frames));
     }
     None
 }
@@ -5291,7 +5334,7 @@ impl Proxy {
             .await.map_err(|_| KEY_CHANGED.to_string())?;
         let mut sessions = vec![session.to_string()];
         let result = async {
-            let (frame, world, obj) = Box::pin(focused_control(cdp, ctx, &mut sessions))
+            let (frame, world, obj, between) = Box::pin(focused_control(cdp, ctx, &mut sessions))
                 .await.ok_or_else(|| FOCUS_UNAVAILABLE.to_string())?;
             let result = async {
                 let binding = json!({"name":"__bipClickReceipt", "executionContextName":"bipagents-guard"});
@@ -5332,10 +5375,11 @@ impl Proxy {
                 let parent = screen_script(json!({"frameParent":true}));
                 if embedded {
                     let state = cdp.evaluate(session, ctx, &parent).await.map_err(|_| KEY_CHANGED.to_string())?;
-                    if info["frameEdit"] == true && state["cart"] == true {
+                    let checkout = checkout_in(cdp, &between).await;
+                    if info["frameEdit"] == true && (checkout || state["cart"] == true) {
                         return Err(FRAME_EDIT_REFUSED.into());
                     }
-                    if state["checkout"] != false || state["contactStep"] != false {
+                    if checkout || state["checkout"] != false || state["contactStep"] != false {
                         return Err(PAYMENT_REFUSED.into());
                     }
                 }
@@ -5350,14 +5394,14 @@ impl Proxy {
                 }
                 self.spend_booking(&info[if enter { "enterBooking" } else { "booking" }], KEY_CHANGED)?;
                 let guarded = embedded && info["parentGuard"] == true;
-                let key_guard = || {
-                    let edit = info["frameEdit"] == true;
-                    let parent_safe = format!("(() => {{ const now = {parent}; return now.checkout === false && \
-                        now.contactStep === false && (!{edit} || now.cart === false); }})()");
-                    FrameActivation { frame: &frame, world, token: &token, parent_safe, keyboard: true }
+                let edit = info["frameEdit"] == true;
+                let parent_safe = format!("(() => {{ const now = {parent}; return now.checkout === false && \
+                    now.contactStep === false && (!{edit} || now.cart === false); }})()");
+                let guard = FrameActivation {
+                    frame: &frame, world, between: &between, token: &token, parent_safe: &parent_safe, keyboard: true,
                 };
                 if guarded && enter {
-                    Box::pin(Self::dispatch_frame_activation(cdp, session, ctx, key_guard(), down)).await?;
+                    Box::pin(Self::dispatch_frame_activation(cdp, session, ctx, guard, down)).await?;
                 } else {
                     cdp.call("Input.dispatchKeyEvent", down, Some(session)).await.map_err(|_| KEY_CHANGED.to_string())?;
                 }
@@ -5377,7 +5421,7 @@ impl Proxy {
                         }
                     }
                     if guarded && !enter {
-                        Box::pin(Self::dispatch_frame_activation(cdp, session, ctx, key_guard(), up)).await?;
+                        Box::pin(Self::dispatch_frame_activation(cdp, session, ctx, guard, up)).await?;
                     } else {
                         cdp.call("Input.dispatchKeyEvent", up, Some(session)).await.map_err(|_| KEY_CHANGED.to_string())?;
                     }
@@ -5651,13 +5695,18 @@ impl Proxy {
              const info = clickInfo(el); \
              globalThis.__bipHit = {{node:new WeakRef(el), button:paymentButton(el) || paymentButton(sendControl(el)) || null, \
                 stamp:clickStamp(el), info:JSON.stringify(info)}}; \
-             return info; }}"
+             return {{...info, nested:parent !== top}}; }}"
         );
         let mut attached = Vec::new();
         let result = async {
-            let control = Box::pin(pointer_control(cdp, session, x, y, &check, 0, None, &mut attached))
+            let mut control = Box::pin(pointer_control(cdp, session, x, y, &check, 0, None, &mut attached))
                 .await.ok_or_else(|| CLICK_CHANGED.to_string())?;
             self.check_click(&control.info)?;
+            if control.info["nested"] == true {
+                let sessions: Vec<&str> = std::iter::once(session).chain(attached.iter().map(String::as_str)).collect();
+                control.between = Box::pin(frames_between(cdp, &sessions, &control.frame))
+                    .await.ok_or_else(|| CLICK_CHANGED.to_string())?;
+            }
             if Box::pin(ax_payment(cdp, &control.session, control.ctx, "globalThis.__bipHit?.button")).await? {
                 return Err(PAYMENT_REFUSED.into());
             }
@@ -5731,7 +5780,7 @@ impl Proxy {
         input: Value,
     ) -> Result<(), String> {
         use crate::card_fill::{PARENT_AGREES_MS, PARENT_HOLD_MS};
-        let FrameActivation { frame, world, token, parent_safe, keyboard } = guard;
+        let FrameActivation { frame, world, between, token, parent_safe, keyboard } = guard;
         let (method, listener, changed) = if keyboard {
             ("Input.dispatchKeyEvent", "__bipKey", KEY_CHANGED)
         } else {
@@ -5770,6 +5819,9 @@ impl Proxy {
                 // guard still checks key delivery. A mouse needs a click.
                 return if keyboard { Ok(()) } else { Err(changed.to_string()) };
             }
+            if checkout_in(cdp, between).await {
+                return Err(changed.into());
+            }
             let until = if remote {
                 let binding = json!({"name":"__bipParentReady", "executionContextId":ctx});
                 cdp.call("Runtime.addBinding", binding, Some(session)).await.map_err(|_| changed.to_string())?;
@@ -5785,7 +5837,7 @@ impl Proxy {
                 cdp.parent_click_deadline(session, ctx, script, token).await.ok().flatten()
                     .ok_or_else(|| changed.to_string())?
             } else {
-                if cdp.evaluate(session, ctx, &parent_safe).await.ok() != Some(Value::Bool(true)) {
+                if cdp.evaluate(session, ctx, parent_safe).await.ok() != Some(Value::Bool(true)) {
                     return Err(changed.into());
                 }
                 f64::MAX
@@ -5829,7 +5881,8 @@ impl Proxy {
         let frame = control.session.as_str();
         let main = frame == session && control.ctx == ctx;
         let point = if main { json!([x,y]) } else { Value::Null };
-        let parent_checkout = !main && state["checkout"] == true;
+        let checkout_between = checkout_in(cdp, &control.between).await;
+        let parent_checkout = !main && (checkout_between || state["checkout"] == true);
         let token = crate::py::uuid4_hex();
         let on_navigation = include_str!("../assets/browser_click_navigation.js");
         let navigation = json!({"worldName":"bipagents-guard", "source":format!("({on_navigation})({x},{y})")});
@@ -5856,7 +5909,7 @@ impl Proxy {
                 if armed["orderChange"] == true {
                     return Err(CHECKOUT_LOCKED.into());
                 }
-                if armed["frameEdit"] == true && state["cart"] == true {
+                if armed["frameEdit"] == true && (checkout_between || state["cart"] == true) {
                     return Err(FRAME_EDIT_REFUSED.into());
                 }
                 let probe = screen_script(json!({"indexed":indexed, "point":[x,y], "frameParent":true}));
@@ -5872,8 +5925,19 @@ impl Proxy {
             }
             self.spend_booking(&control.info["booking"], CLICK_CHANGED)?;
             cdp.reset_loading();
-            let pressed = cdp.call("Input.dispatchMouseEvent",
-                json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}), Some(session)).await.is_ok();
+            let press = json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1});
+            let parent_safe = parent_check.as_ref().filter(|_| armed["parentGuard"] == true).map(|check| format!(
+                "(() => {{ const now = {check}, expected = {state}; \
+                    return !!now && Object.keys(expected).every(k => JSON.stringify(now[k]) === JSON.stringify(expected[k])); }})()"));
+            // The page agrees to the press, then to the click: a button can act on either.
+            let guard = parent_safe.as_deref().map(|parent_safe| FrameActivation {
+                frame, world: control.ctx, between: &control.between, token: &token, parent_safe, keyboard: false,
+            });
+            let pressed = if let Some(guard) = guard {
+                Box::pin(Self::dispatch_frame_activation(cdp, session, ctx, guard, press)).await.is_ok()
+            } else {
+                cdp.call("Input.dispatchMouseEvent", press, Some(session)).await.is_ok()
+            };
             if pressed {
                 human_pause(HUMAN_CLICK_MIN_MS, HUMAN_CLICK_MAX_MS).await;
             }
@@ -5886,10 +5950,7 @@ impl Proxy {
             }
             let (rx, ry, count) = if ready { (x, y, 1) } else { (-1.0, -1.0, 0) };
             let release = json!({"type":"mouseReleased","x":rx,"y":ry,"button":"left","clickCount":count});
-            if let Some(check) = parent_check.filter(|_| ready && armed["parentGuard"] == true) {
-                let parent_safe = format!("(() => {{ const now = {check}, expected = {state}; \
-                    return !!now && Object.keys(expected).every(k => JSON.stringify(now[k]) === JSON.stringify(expected[k])); }})()");
-                let guard = FrameActivation { frame, world: control.ctx, token: &token, parent_safe, keyboard: false };
+            if let Some(guard) = guard.filter(|_| ready) {
                 Box::pin(Self::dispatch_frame_activation(cdp, session, ctx, guard, release)).await?;
             } else {
                 cdp.call("Input.dispatchMouseEvent", release, Some(session)).await.map_err(|_| CLICK_CHANGED.to_string())?;

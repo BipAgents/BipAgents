@@ -290,25 +290,28 @@ def test_embedded_quantity_rechecks_parent_after_release(shop, cross, checkout):
     assert ("Read the page again" if checkout else "Clicked element.") in answer, answer
 
 
-def open_widget(shop, sites, label="+", handlers="", script="", change=""):
-    """Build the frame chain inside out, waiting for the innermost load."""
+def open_widget(shop, sites, label="+", handlers="", script="", change="", between=""):
+    """Build the frame chain inside out, waiting for the innermost load. `between`: what the frame
+    around the innermost one shows."""
     base = {"A": shop.base, "B": shop.base.replace("127.0.0.1", "localhost")}
     size = "position:absolute;inset:0;width:100%;height:100%;margin:0;border:0"
     html = f"""<meta charset=utf-8><button id=c style="{size}" {handlers}
         onclick="top.postMessage('clicked','*')">{label}</button>
         <script>onmessage=()=>{{window.focus();c.focus();top.postMessage('focused','*')}};
         {script}</script>"""
-    for site in reversed(sites):
+    for i, site in enumerate(reversed(sites)):
         name = f"widget-{time.time_ns()}.html"
         (shop.dir / "site" / name).write_text(html)
         src = f"{base[site]}/{name}"
-        html = f'<iframe src="{src}" style="{size}"></iframe>'
+        html = f"""<meta charset=utf-8>{between if i == 0 else ''}<iframe src="{src}" style="{size}"></iframe><script>
+            function change() {{document.body.insertAdjacentHTML('beforeend',`{change}`);top.postMessage('changed','*')}}</script>"""
     open_cart(shop, f"""window.hits=0;
         function change() {{document.body.insertAdjacentHTML('beforeend',`{change}`);window.changed=true}}
         onmessage=e=>{{
             if(e.data==='clicked') hits++;
             if(e.data==='focused') window.focused=true;
             if(e.data==='change') change();
+            if(e.data==='changed') window.changed=true;
         }}""", '<h1>Choose tickets</h1><iframe id=host width=300 height=80></iframe>')
     shop.page(f"host.onload=()=>window.loaded=true;host.src='{src}'")
     wait_for_widget(shop, "window.loaded")
@@ -378,6 +381,62 @@ def test_frame_activation_after_page_handler(shop, sites, event, checkout, chang
         else:
             assert ("Clicked element." if event == "pointerup" else "Pressed") in answer, (label, answer)
             wait_for_widget(shop, "hits===1")
+
+
+def use_widget(shop, sites, how):
+    if how == "click":
+        return shop.tool("click_element", selector="#host")
+    shop.page(f"host.contentWindow{'[0]' * (len(sites) - 1)}.postMessage('focus','*')")
+    wait_for_widget(shop, "window.focused")
+    return shop.tool("press_key", key=how)
+
+
+@pytest.mark.parametrize("sites", ["AA", "BA", "BB", "ABA", "BAB", "BBA"])
+@pytest.mark.parametrize("how", ["click", "Enter", " "])
+def test_checkout_shown_only_in_a_frame_between(shop, sites, how):
+    # Neither the page nor the frame of the button shows it. A running total there is no checkout.
+    for label in ["+", "Confirmer"]:
+        open_widget(shop, sites, label, between=CHECKOUT + PAY)
+        answer = use_widget(shop, sites, how)
+        assert "read-only" in answer or "pay_with_card" in answer, (label, answer)
+        assert shop.page("hits") == 0, (label, answer)
+        open_widget(shop, sites, label, between="<h1>Choose tickets</h1><p>Total 14,76 €</p>")
+        answer = use_widget(shop, sites, how)
+        assert ("Clicked element." if how == "click" else "Pressed") in answer, (label, answer)
+        wait_for_widget(shop, "hits===1")
+
+
+@pytest.mark.parametrize("sites", ["AA", "BB", "ABB"])
+@pytest.mark.parametrize("how,event", [("click", "pointerup"), ("Enter", "keydown"), (" ", "keyup")])
+@pytest.mark.parametrize("checkout", [False, True])
+def test_checkout_appearing_in_a_frame_between(shop, sites, how, event, checkout):
+    open_widget(shop, sites, "Confirmer", f'on{event}="parent.change()"', change=CHECKOUT + PAY if checkout else "<p>Choose</p>")
+    answer = use_widget(shop, sites, how)
+    wait_for_widget(shop, "window.changed")
+    if checkout:
+        assert shop.page("hits") == 0 and "Read the page again" in answer, answer
+    else:
+        assert ("Clicked element." if how == "click" else "Pressed") in answer, answer
+        wait_for_widget(shop, "hits===1")
+
+
+@pytest.mark.parametrize("sites", ["A", "B", "BA"])
+@pytest.mark.parametrize("event", ["pointerdown", "mousedown"])
+@pytest.mark.parametrize("checkout", [False, True])
+def test_button_that_acts_on_the_press(shop, sites, event, checkout, change_parent):
+    # The page becomes a checkout just before the button gets the press it acts on, after the last check of the page.
+    update = "top.change()" if sites.endswith("A") else change_parent
+    for label in ["Confirmer", "+"]:
+        open_widget(shop, sites, label, f"""on{event}="top.postMessage('clicked','*')" """,
+                    f"addEventListener('pointerdown',()=>{{{update}}},true)", CHECKOUT + PAY if checkout else "<p>Choose</p>")
+        answer = shop.tool("click_element", selector="#host")
+        wait_for_widget(shop, "window.changed")
+        if checkout:
+            time.sleep(.1)
+            assert shop.page("hits") == 0 and "Read the page again" in answer, (label, answer)
+        else:
+            assert "Clicked element." in answer, (label, answer)
+            wait_for_widget(shop, "hits===2")
 
 
 def pin_test_processes(session, cpu):

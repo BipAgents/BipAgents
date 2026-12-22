@@ -5,6 +5,7 @@
   return {
     check: function bipFrameGuard_TOKEN() {
       pending = true;
+      approvedUntil = 0;  // never on an earlier event's approval
       debugger;
       pending = false;
       // The two pages compare times: only the wall clock is common to them. Each of Chrome's processes ties timeOrigin
