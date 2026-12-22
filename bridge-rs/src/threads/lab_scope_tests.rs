@@ -25,8 +25,10 @@ async fn get(state: &AppState, path: &str, status: u16) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
 async fn unmanaged_native_profiles_keep_the_ordinary_timeline() {
+    if crate::test_process::lab() {
+        return;
+    }
     for case in ["coexist", "existing", "project"] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -56,8 +58,10 @@ async fn unmanaged_native_profiles_keep_the_ordinary_timeline() {
 }
 
 #[tokio::test]
-#[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
 async fn rejected_main_alias_never_adopts_a_thread() {
+    if crate::test_process::lab() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut config = place(dir.path());
     config.hermes.coexist_hermes = true;
@@ -73,8 +77,10 @@ async fn rejected_main_alias_never_adopts_a_thread() {
 }
 
 #[tokio::test]
-#[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process without engine override"]
 async fn private_cursor_never_overrides_current_scope() {
+    if crate::test_process::lab() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let state = AppState(Arc::new(Services::new(place(root)).unwrap()));
@@ -117,8 +123,10 @@ async fn private_cursor_never_overrides_current_scope() {
 }
 
 #[tokio::test]
-#[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
 async fn configured_engine_without_attached_runtime_stays_out() {
+    if crate::test_process::lab() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let config = place(dir.path());
     let agent = config.agent(Some("bip")).unwrap().clone();

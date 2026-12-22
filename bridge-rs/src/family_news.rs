@@ -92,6 +92,12 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("family-news.json")
 }
 
+/// A deleted agent's news, proposed and received, go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&path(config), gone, &["proposals", "received", "history"], &["notes"])
+}
+
 fn households(config: &Config) -> Households {
     Households::new(&path_for(config))
 }

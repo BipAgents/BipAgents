@@ -60,7 +60,7 @@ use self::prompt::{
     build_prompt, newest_note_in_history, INSTRUCTIONS_NOTE_END, INSTRUCTIONS_NOTE_PREFIX,
     MEMORY_NOTE_END, MEMORY_NOTE_PREFIX,
 };
-use self::state_db::{now_unix, RoutineResult, StateDb};
+use self::state_db::{now_unix, CutTurn, RoutineResult, StateDb};
 use self::tools::{
     parse_args_map, parse_guest_turn, run_tool_describe_multi, run_tool_search_multi, scrub_json_value,
     scrub_vault_secrets, wrap_untrusted_tool_result, ClosedTools, ToolSource,
@@ -143,7 +143,7 @@ struct RunState {
     // Private evidence from the synchronous writer, never from model text or SSE.
     reserved_write_failed: bool,
     error: Option<String>,
-    model_notice: Option<&'static str>,
+    model_notice: Option<String>,
     events: Vec<SSEEvent>,
     terminal: bool,
     pending_prompt: Option<PromptWaiter>,
@@ -341,6 +341,17 @@ fn failure_reason(error: &str) -> (&str, Option<u16>) {
     (reason, None)
 }
 
+/// A message whose turn stopped with the program (a restart, a crash): it is never replayed, its person sends it again.
+fn cut_notice(lang: &str) -> &'static str {
+    match lang {
+        "fr" => "J’ai été interrompu. Renvoie ton message.",
+        "de" => "Ich wurde unterbrochen. Sende deine Nachricht noch einmal.",
+        "es" => "Me han interrumpido. Vuelve a enviar tu mensaje.",
+        "nl" => "Ik werd onderbroken. Stuur je bericht opnieuw.",
+        _ => "I was interrupted. Send your message again.",
+    }
+}
+
 fn model_notice(error: &str, lang: &str) -> &'static str {
     let (reason, status) = failure_reason(error);
     if matches!(reason, "first_byte_timeout" | "stream_idle_timeout") {
@@ -517,7 +528,7 @@ impl RunHandle {
                 d.insert("disposition".into(), json!(disposition));
             }
             d.insert("status".into(), json!(status));
-            if let Some(line) = st.model_notice {
+            if let Some(line) = &st.model_notice {
                 // Keep the machine-readable error in the run snapshot for jobs.
                 d.insert("error".into(), json!(line));
                 d.insert("bip_model_failure".into(), json!(true));
@@ -1190,6 +1201,48 @@ impl RustAgentRuntime {
         .await?
     }
 
+    /// What a turn that vanished with the program left in its conversation (`at`: its start).
+    pub(crate) async fn cut_turn(&self, agent: &AgentConfig, session: &str, at: f64) -> anyhow::Result<CutTurn> {
+        let (profile, _) = resolve_profile_dir(&self.config.get(), agent);
+        let session = session.to_owned();
+        Ok(tokio::task::spawn_blocking(move || StateDb::cut_turn(&profile, &session, at)).await??)
+    }
+
+    /// The line of a message whose turn the program's stop cut, kept in its conversation once: its id and words.
+    /// None: that turn had ended there (its answer, a failed turn's line). Never the message again: its tools may have
+    /// acted.
+    pub(crate) async fn cut_line(
+        &self,
+        agent: &AgentConfig,
+        session: &str,
+        run: &str,
+        at: f64,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        // one line per run: found again when the program stopped before its alert
+        let line_of = format!("cut:{run}");
+        if let Some(kept) = self.stored_reply(agent, session, &line_of).await? {
+            return Ok(Some(kept));
+        }
+        let cut = self.cut_turn(agent, session, at).await?;
+        if cut.answered {
+            return Ok(None);
+        }
+        let config = self.config.get();
+        // the person's words alone: the bridge's notes around them are in English
+        let words = crate::live_brief::visible(cut.words.as_deref().unwrap_or_default());
+        let lang = crate::handback::language_for_text(&config, agent, &words);
+        let line = cut_notice(&lang);
+        let (profile, _) = resolve_profile_dir(&config, agent);
+        let (owner, session) = (agent.clone(), session.to_owned());
+        let uid = tokio::task::spawn_blocking(move || {
+            let uid = StateDb::reply_uid(&owner.name, &session, &line_of);
+            StateDb::open_for_agent(&profile, &config, &owner)?
+                .append_reply(&session, uid, line, None, None, Some("failed_turn"))
+        })
+        .await??;
+        Ok(Some((uid, line.into())))
+    }
+
     pub fn list_sessions(
         &self,
         agent: &AgentConfig,
@@ -1290,6 +1343,27 @@ impl RustAgentRuntime {
             .map_err(|e| HermesError::Decode(e.to_string()))
     }
 
+    /// The conversation's last 500 rows (state_db.rs).
+    pub fn session_messages_latest(
+        &self,
+        agent: &AgentConfig,
+        session_id: &str,
+    ) -> Result<Vec<Map<String, Value>>, HermesError> {
+        let db = self.db_for(agent)?;
+        db.session_messages_latest(session_id, 500).map_err(|e| HermesError::Decode(e.to_string()))
+    }
+
+    /// What was said in it after `since` (state_db.rs).
+    pub fn session_messages_since(
+        &self,
+        agent: &AgentConfig,
+        session_id: &str,
+        since: f64,
+    ) -> Result<Vec<Map<String, Value>>, HermesError> {
+        let db = self.db_for(agent)?;
+        db.session_messages_since(session_id, since).map_err(|e| HermesError::Decode(e.to_string()))
+    }
+
     pub fn get_run(&self, run_id: &str) -> Result<Map<String, Value>, HermesError> {
         let handle = {
             self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run_id).cloned()
@@ -1321,6 +1395,14 @@ impl RustAgentRuntime {
         let handle = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run).cloned()?;
         let state = handle.state.lock().unwrap_or_else(|e| e.into_inner());
         state.routine_model.clone()
+    }
+
+    /// The run is over without its answer and had started no tool: it can start again without doing anything twice.
+    /// None while it still goes on, or once forgotten.
+    pub(crate) fn ended_before_tools(&self, run: &str) -> Option<bool> {
+        let handle = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run).cloned()?;
+        let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.terminal.then(|| st.status != "completed" && !st.events.iter().any(|e| e.r#type == "tool.started"))
     }
 
     // Keep the scheduled retry only if we can rule out a previous tool effect.
@@ -1546,42 +1628,55 @@ impl RustAgentRuntime {
         let sid = session_id.to_string();
         let inst = instructions.map(str::to_string);
         let rid = run_id.clone();
+        let at = now_unix();
 
         tokio::spawn(async move {
-            struct PanicGuard {
-                rt: Arc<RustAgentRuntime>,
-                agent_name: String,
-                armed: bool,
-            }
-            impl Drop for PanicGuard {
-                fn drop(&mut self) {
-                    if self.armed {
-                        self.rt.record_engine_failure(&self.agent_name);
-                    }
-                }
-            }
-            let _lease = lease; // held until execute_run finishes or panics
-            let mut panic_guard =
-                PanicGuard { rt: Arc::clone(&rt), agent_name: agent_cloned.name.clone(), armed: true };
+            let _lease = lease; // held until the run is over, crashed or not
             // A spawned but never polled task is still only reserved. No profile write,
             // model request or tool may precede the durable, generation-checked fence.
             if let Some((launch, started)) = request {
                 if let Err(error) = launch.begin().await {
                     tracing::warn!(run_id=%rid, status=%error.status, "request did not cross the start fence");
                     rt.runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
-                    panic_guard.armed = false;
                     return;
                 }
                 let _ = started.send(());
             }
-            ACTIVE_RUN.scope(handle.clone(), rt.clone().execute_run(
-                handle, agent_cloned, input, sid, inst, model_options, guest_allow, input_uid, routine, report, live_notes, automation,
-            )).await;
-            panic_guard.armed = false;
+            let task = model_options.as_ref().is_some_and(|o| o["bip_task"] == true);
+            let run = ACTIVE_RUN.scope(handle.clone(), rt.clone().execute_run(
+                handle.clone(), agent_cloned.clone(), input, sid.clone(), inst, model_options, guest_allow, input_uid,
+                routine, report, live_notes, automation,
+            ));
+            if futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(run)).await.is_err() {
+                rt.crashed(&handle, &agent_cloned, &sid, at, task || routine || live_notes).await;
+            }
             rt.prune_finished(rid);
         });
 
         Ok(run_id)
+    }
+
+    /// A bug of ours stopped the run (a panic, its trace already logged): over at once as failed, whoever follows it
+    /// reads its end now and the next message goes on. `apart`: its starter tells its end in its own words.
+    async fn crashed(&self, handle: &Arc<RunHandle>, agent: &AgentConfig, session: &str, at: f64, apart: bool) {
+        self.record_engine_failure(&agent.name);
+        let (run, over) = {
+            let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.run_id.clone(), st.terminal)
+        };
+        if over {
+            return;
+        }
+        if !apart {
+            match self.cut_line(agent, session, &run, at).await {
+                Ok(line) => {
+                    let line = line.map(|(_, words)| words);
+                    handle.state.lock().unwrap_or_else(|e| e.into_inner()).model_notice = line;
+                }
+                Err(err) => tracing::warn!(agent = %agent.name, error = %err, "could not store the crashed turn's line"),
+            }
+        }
+        handle.set_terminal("failed", String::new(), Some("engine_crashed".into()));
     }
 
     fn prune_finished(&self, finished_id: String) {
@@ -1910,14 +2005,18 @@ impl RustAgentRuntime {
         } else {
             0
         };
-        let mut history = compact_history_if_needed(
-            &db,
-            &session_id,
-            history,
-            profile.compression_threshold_bytes.saturating_sub(reasoning_chars),
-            profile.compression_protect_last_n,
-        );
-        // (a task's conversation is its own work: read whole)
+        // a task's own conversation is never shortened: what it did (a mail sent) would leave it, and be done again
+        let mut history = if task {
+            history
+        } else {
+            compact_history_if_needed(
+                &db,
+                &session_id,
+                history,
+                profile.compression_threshold_bytes.saturating_sub(reasoning_chars),
+                profile.compression_protect_last_n,
+            )
+        };
         let warm_pages = if two_caches && !task { navigation::shorten_pages(&mut history, crate::py::time_time()) } else { vec![] };
         if rescue {
             // A scheduled run has its own session. If its prompt reached this history anyway,
@@ -2046,6 +2145,9 @@ impl RustAgentRuntime {
                 return;
             }
         }
+
+        #[cfg(test)]
+        assert!(!display_user_text.contains(tests::CRASH), "a bug in the engine");
 
         // Assemble tool definitions: built-ins + in-process bridge MCP + cached stealth browser + external MCP.
         let mut all_tools = Vec::new();
@@ -2419,7 +2521,7 @@ impl RustAgentRuntime {
                             || e.starts_with("model stream ")
                             || stream_read_error(&e).is_some()
                         {
-                            handle.state.lock().unwrap_or_else(|e| e.into_inner()).model_notice = Some(line);
+                            handle.state.lock().unwrap_or_else(|e| e.into_inner()).model_notice = Some(line.into());
                         }
                     }
                     handle.set_terminal("failed", final_output, Some(e));
@@ -3732,6 +3834,10 @@ pub(crate) fn is_engine_http_error(err: &str) -> bool {
     }
     true
 }
+
+/// How the summary of a conversation's older messages opens (compaction.rs): a row of the engine's, never the person's
+/// words (hermes_rows.rs).
+pub(crate) const SUMMARY_OPENING: &str = "[Résumé automatique des ";
 
 // Keep at most eight deferred or child reads in flight. Refill each slot as
 // soon as it finishes, then restore the caller's order. Writes stay sequential.

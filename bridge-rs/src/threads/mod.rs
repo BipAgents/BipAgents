@@ -576,23 +576,36 @@ impl Threads {
     pub async fn forget_agent(&self, agent: &str) -> anyhow::Result<()> {
         let _guard = self.registry.lock().await;
         let rows = self.store.run("SELECT * FROM threads WHERE agent = ?", vec![text(agent)]).await?;
-        self.store.forget_agent_turn_times(agent).await?;
         let config = self.config.get();
         if let Some(a) = config.agents.get(agent) {
             long_texts::forget(&self.store, &config, a, None).await?; // their long texts' files with them
         }
         for thread in rows.iter().map(Thread::of) {
-            self.store.run("DELETE FROM thread_segments WHERE thread_id = ?", vec![text(&thread.id)]).await?;
-            self.store.run("DELETE FROM notifications WHERE thread_id = ?", vec![text(&thread.id)]).await?;
-            self.store.run("DELETE FROM thread_sends WHERE thread_id = ?", vec![text(&thread.id)]).await?;
-            self.store.run("DELETE FROM thread_instant WHERE thread_id = ?", vec![text(&thread.id)]).await?;
-            if thread.kind != "main" {
-                self.store.run("DELETE FROM threads WHERE id = ?", vec![text(&thread.id)]).await?;
-            }
+            let sessions = self.segments(&thread.id).await?.into_iter().map(|s| s.session_id).collect();
+            let of = crate::erase::Conversation { thread: thread.id.clone(), kind: thread.kind.clone(), sessions };
+            let gone = crate::erase::Gone::conversation(agent, of);
+            crate::erase::rows(&self.store, &gone, false).await?;
+            let config = config.clone();
+            tokio::task::spawn_blocking(move || crate::erase::files(&config, &gone)).await??;
             self.publish(agent, "thread", json!({"thread": thread.id, "agent": agent, "reason": "deleted"}));
         }
+        self.store.forget_agent_turn_times(agent).await?;
         self.cache.forget_agent(agent);
         Ok(())
+    }
+
+    /// What is kept in memory of a deleted conversation, or agent (erase.rs).
+    pub(crate) fn forget_kept(&self, gone: &crate::erase::Gone) {
+        match &gone.of {
+            None => {
+                self.cache.forget_agent(&gone.agent);
+                self.lab_views.forget_agent(&gone.agent);
+            }
+            Some(of) => {
+                of.sessions.iter().for_each(|s| self.cache.forget(&gone.agent, s));
+                self.lab_views.forget(&of.thread);
+            }
+        }
     }
 
     /// The thread holding a Hermes session (a segment, a continuation of one, or a new thread for a root session).
@@ -1678,6 +1691,7 @@ async fn delete_thread(
     }
     let _guard = threads.registry.lock().await;
     let segments = threads.segments(&thread.id).await?;
+    let sessions: Vec<String> = segments.iter().map(|s| s.session_id.clone()).collect();
     let deleted = if _lab.is_some() {
         Some(
             threads
@@ -1685,6 +1699,8 @@ async fn delete_thread(
                 .await
                 .map_err(unavailable)?
                 .into_iter()
+                // a report of the Boîte that is not of these sessions stays in the main conversation
+                .filter(|item| !item.id.starts_with("o_") || sessions.contains(&item.segment))
                 .map(|item| item.id)
                 .collect(),
         )
@@ -1710,26 +1726,17 @@ async fn delete_thread(
         }
         threads.source(&agent).forget(&segment.session_id);
     }
-    // what waited to start in it goes with it (it would start in a session Hermes no longer has)
-    let sessions: Vec<String> = segments.iter().map(|s| s.session_id.clone()).collect();
-    crate::msg_queue::queues_of(&state).forget_sessions(&agent.name, &sessions);
-    // where its long turns' time went (sites): with it (turn_status.rs, review R1)
-    threads.store.forget_turn_times(&agent.name, &sessions).await?;
-    threads.store.run("DELETE FROM thread_segments WHERE thread_id = ?", vec![text(&thread.id)]).await?;
-    threads.store.run("DELETE FROM notifications WHERE thread_id = ?", vec![text(&thread.id)]).await?;
-    // its messages sent and never stored go with it: kept, they came back as « Pas envoyé » in the main thread
-    // started again under the same id (6/11, release journeys)
-    threads.store.run("DELETE FROM thread_sends WHERE thread_id = ?", vec![text(&thread.id)]).await?;
-    threads.store.run("DELETE FROM thread_instant WHERE thread_id = ?", vec![text(&thread.id)]).await?;
-    // its long texts' files with it (long_texts.rs, Alex 24/11)
-    long_texts::forget(&threads.store, &state.config(), &agent, Some(&thread.id)).await?;
-    if thread.kind != "main" {
-        threads.store.run("DELETE FROM threads WHERE id = ?", vec![text(&thread.id)]).await?;
-    }
     if let Some(ids) = deleted {
-        threads.lab_views.forget(&thread);
         lab::deleted(&state.store, &thread, ids).await?;
     }
+    // every word of it: the one list, a deleted agent's too (erase.rs). Its messages of the Boîte with it: they came
+    // back in the main conversation (21/12); so did its messages sent and never stored, as « Pas envoyé » (6/11)
+    let (config, name, of) = (state.config(), agent.name.clone(), sessions.clone());
+    let hidden = tokio::task::spawn_blocking(move || crate::erase::hidden_sessions(&config, &name, &of))
+        .await
+        .map_err(anyhow::Error::from)?;
+    let of = crate::erase::Conversation { thread: thread.id.clone(), kind: thread.kind.clone(), sessions };
+    crate::erase::conversation(&state, &crate::erase::Gone::conversation(&agent.name, of), hidden).await?;
     threads.publish(&agent.name, "thread", json!({"thread": thread.id, "agent": agent.name, "reason": "deleted"}));
     tracing::info!(agent = %agent.name, thread = %thread.id, kind = %thread.kind, "thread deleted");
     Ok(web::no_content())

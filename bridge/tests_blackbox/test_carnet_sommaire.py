@@ -23,9 +23,11 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 from bbkit.common import AUTH
 from bbkit.mcp import call, give_token, rpc, text_of
 
+pytestmark = pytest.mark.usefixtures("engine")   # on Hermes and on the Rust engine, which places run (22/12)
 FIXTURES = Path(__file__).parent / "fixtures" / "carnet_1_0"
 CONTRACT = Path(__file__).resolve().parents[2] / "contracts" / "carnet" / "sommaire.json"
 MONTHS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre",

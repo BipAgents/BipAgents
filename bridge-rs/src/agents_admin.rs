@@ -734,6 +734,7 @@ pub fn write_description(config: &Config, agent: &AgentConfig, role: &str) -> an
 /// 'quotidien' already exists » at every retry (lab, 13/11).
 fn taken_profiles(config: &Config) -> Vec<String> {
     let mut taken: Vec<String> = config.agents.keys().cloned().collect();
+    taken.extend(crate::erase::names(config)); // a deleted agent's, its words not all erased yet
     if config.hermes.enabled() {
         if let Ok(entries) = std::fs::read_dir(PathBuf::from(install_home(config)).join("profiles")) {
             taken.extend(entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()));
@@ -3242,6 +3243,11 @@ pub async fn set_health_categories(
 /// A deleted agent: its profile (or space), browser, shares and tokens gone; out of the configuration. (Its vault
 /// handles go in the route, as in Python.)
 pub async fn delete_agent(shared: &SharedConfig, agent: &AgentConfig, run: &Run) -> anyhow::Result<()> {
+    delete_from(shared, agent, run, false).await
+}
+
+/// `again`: a stop cut a first try short (erase.rs), its profile may be gone already.
+async fn delete_from(shared: &SharedConfig, agent: &AgentConfig, run: &Run, again: bool) -> anyhow::Result<()> {
     let config = shared.get();
     if crate::threads::activation::serving() {
         crate::threads::activation::retire(&config, &agent.name)?;
@@ -3251,7 +3257,7 @@ pub async fn delete_agent(shared: &SharedConfig, agent: &AgentConfig, run: &Run)
         crate::spaces::Spaces::new(run.clone()).remove(&config, agent).await?;
     } else if config.hermes.rust_agent {
         crate::profile_files::delete_profile_native(Path::new(&install_home(&config)), &agent.name)?;
-    } else {
+    } else if !again || profile_folder(&config, agent).exists() {
         run(strings(&[&config.hermes.bin, "profile", "delete", &agent.name, "--yes"]), hermes_env(&config)).await?;
     }
     if crate::browsers::folder(&config, &agent.name).exists() {
@@ -3262,9 +3268,22 @@ pub async fn delete_agent(shared: &SharedConfig, agent: &AgentConfig, run: &Run)
     }
     let before = crate::rules_live::offered_now(&config);
     shared.remove_agent(&agent.name);
+    crate::erase::left(&config, &agent.name);
+    forget_agent(shared, agent, run, &before).await?;
+    tracing::info!(target: "bipbridge::agents", agent = %agent.name, "agent deleted");
+    Ok(())
+}
+
+/// What the bridge keeps of an agent that is out of the configuration (done again after a stop: erase.rs).
+async fn forget_agent(
+    shared: &SharedConfig,
+    agent: &AgentConfig,
+    run: &Run,
+    before: &[(String, bool)],
+) -> anyhow::Result<()> {
     let config = shared.get();
     crate::shares::forget(&config, &agent.name, run).await?; // out of the rules too (rules.rs `forget_agent`)
-    crate::rules_live::agents_changed(&config, run, &before).await;
+    crate::rules_live::agents_changed(&config, run, before).await;
     if crate::agent_prepare::deferring() {
         // new agents being prepared: `agents_changed` left the tools to their queue, which may have given them
         // already; the « pour tous » lists without this agent now (review n7)
@@ -3283,7 +3302,6 @@ pub async fn delete_agent(shared: &SharedConfig, agent: &AgentConfig, run: &Run)
     crate::project_agent::forget(&config, &agent.name);
     crate::friends_cards::forget(&config, &agent.name);
     crate::agent_hops::forget_first(&config, &agent.name);
-    tracing::info!(target: "bipbridge::agents", agent = %agent.name, "agent deleted");
     Ok(())
 }
 
@@ -3834,27 +3852,49 @@ async fn remove_agent(state: AppState, agent_id: String) -> ApiResult<Response> 
     let agent = managed_or_404(&state, &agent_id)?;
     let _guard = LOCK.lock().await;
     let family = crate::family_agent::is_family(&state.config(), &agent.name);
-    let result = async {
-        // its long texts' files (threads/long_texts.rs), while its uploads folder is still known
-        crate::threads::long_texts::forget(&state.store, &state.config(), &agent, None).await?;
-        delete_agent(&state.config, &agent, &default_run()).await?;
-        if family {
-            crate::family_agent::deleted(&state, &agent); // the members' apps drop it at once
-        }
-        crate::agent_groups::set_group(&state.config(), &agent.name, "")?;
-        crate::connectors::forget(&state.config(), &agent.name); // its connectors (connectors.rs)
-        crate::drives::forget_agent(&state.config(), &agent.name).await; // its online documents' folders
-        crate::obsidian::forget_agent(&state.config(), &agent.name); // the Obsidian vault's agents
-        crate::google_calendar::forget_agent(&state.config(), &agent.name).await; // its Google Calendar
-        crate::outlook::forget_agent(&state.config(), &agent.name).await; // its Outlook
-        crate::secrets::forget(&agent);
-        state.vault.forget_agent(&state.config(), &agent.name).await
-    }
-    .await;
-    match result {
+    crate::erase::asked(&state.config(), &agent.name, family); // a stop from here on: finished at the next start
+    match remove_held(&state, &agent, family, false).await {
         Ok(()) => Ok(web::no_content()),
-        Err(exc) => Err(hermes_failed(exc, 502, "Hermes could not delete the agent")),
+        Err(exc) => {
+            let config = state.config();
+            if config.agents.contains_key(&agent.name) && profile_folder(&config, &agent).exists() {
+                crate::erase::cancelled(&config, &agent.name); // it stays: the person asks again
+            }
+            Err(hermes_failed(exc, 502, "Hermes could not delete the agent"))
+        }
     }
+}
+
+/// An agent deleted, all it had with it. `LOCK` is the caller's. `again`: taken up after a stop (erase.rs).
+pub(crate) async fn remove_held(state: &AppState, agent: &AgentConfig, family: bool, again: bool) -> anyhow::Result<()> {
+    // its long texts' files (threads/long_texts.rs), while its uploads folder is still known
+    crate::threads::long_texts::forget(&state.store, &state.config(), agent, None).await?;
+    delete_from(&state.config, agent, &default_run(), again).await?;
+    forget_rights(state, agent, family).await
+}
+
+/// The same from an agent already out of the configuration (a stop came after: erase.rs).
+pub(crate) async fn forget_removed(state: &AppState, agent: &AgentConfig, family: bool) -> anyhow::Result<()> {
+    let before = crate::rules_live::offered_now(&state.config());
+    forget_agent(&state.config, agent, &default_run(), &before).await?;
+    forget_rights(state, agent, family).await
+}
+
+/// What the person had given it, then every word of it (erase.rs).
+async fn forget_rights(state: &AppState, agent: &AgentConfig, family: bool) -> anyhow::Result<()> {
+    if family {
+        crate::family_agent::deleted(state, agent); // the members' apps drop it at once
+    }
+    crate::agent_groups::set_group(&state.config(), &agent.name, "")?;
+    crate::connectors::forget(&state.config(), &agent.name); // its connectors (connectors.rs)
+    crate::drives::forget_agent(&state.config(), &agent.name).await; // its online documents' folders
+    crate::obsidian::forget_agent(&state.config(), &agent.name); // the Obsidian vault's agents
+    crate::google_calendar::forget_agent(&state.config(), &agent.name).await; // its Google Calendar
+    crate::outlook::forget_agent(&state.config(), &agent.name).await; // its Outlook
+    crate::secrets::forget(agent);
+    state.vault.forget_agent(&state.config(), &agent.name).await?;
+    crate::erase::after(state, &agent.name).await;
+    Ok(())
 }
 
 /// `agents_admin_router()` (mounted under /v1 with the bridge key).

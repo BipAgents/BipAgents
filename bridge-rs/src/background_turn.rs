@@ -977,8 +977,10 @@ impl Pipeline {
         self.run_with(turn, |_| {}, Some(Reservation::AfterCall(calls, call))).await
     }
 
-    pub(crate) async fn run_trigger(&self, turn: &Turn, prior: &crate::triggers::Trigger) -> Result<Ran, NotRun> {
-        self.run_with(turn, |_| {}, Some(Reservation::Trigger(prior))).await
+    pub(crate) async fn run_trigger(
+        &self, turn: &Turn, prior: &crate::triggers::Trigger, started: impl FnOnce(&str),
+    ) -> Result<Ran, NotRun> {
+        self.run_with(turn, started, Some(Reservation::Trigger(prior))).await
     }
 
     pub(crate) async fn run_routine(

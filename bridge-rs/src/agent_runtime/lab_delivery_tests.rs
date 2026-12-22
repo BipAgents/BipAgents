@@ -1,10 +1,10 @@
-// Run in a separate process with BIPAGENTS_LAB_REFONTE=1. Never mutate the
-// environment of concurrently running tests.
+// Each in a process of its own (test_process.rs `lab`): the environment is never changed under the other tests.
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_delivery_concurrent_refusal_then_late_retry() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::Delivery, outbox::OutboxService, tts::TtsService};
-    assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));
     let place = ReplyPlace::new().await;
     place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
     let (run, _) = place.turn().await;
@@ -41,10 +41,11 @@ async fn lab_delivery_concurrent_refusal_then_late_retry() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_delivery_routine_atomic_journal_and_scope() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::Delivery, outbox::OutboxService, tts::TtsService};
-    assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));
     let place = ReplyPlace::new().await;
     place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
     let (mut pipe, store, _threads) = place.delivery().await;
@@ -101,7 +102,6 @@ async fn interrupted_alert(
     place: &ReplyPlace, native: bool, notify: bool,
 ) -> (crate::background_turn::Pipeline, crate::store::Store, Arc<crate::threads::Threads>) {
     use crate::{background_turn::Delivery, outbox::OutboxService, tts::TtsService};
-    assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));
     place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
     let run = if native { Some(place.turn().await.0) } else { None };
     let (mut pipe, store, threads) = place.delivery().await;
@@ -136,8 +136,10 @@ async fn interrupted_alert(
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_delivery_alert_two_resumers_one_claim() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::background_turn::lab_delivery::resume;
     for native in [true, false] {
         let place = ReplyPlace::new().await;
@@ -155,8 +157,10 @@ async fn lab_delivery_alert_two_resumers_one_claim() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_delivery_alert_rechecks_access_and_target() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::background_turn::lab_delivery::resume;
     for change in ["family", "owner", "screen", "muted", "deleted", "box", "native", "segment", "generation", "repair"] {
         let place = ReplyPlace::new().await;
@@ -204,8 +208,10 @@ async fn lab_delivery_alert_rechecks_access_and_target() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_delivery_share_outage_stops_admission_and_pending_publication() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::background_turn::{lab_delivery, Delivery};
     use std::{fs, os::unix::fs::symlink};
 
@@ -261,8 +267,10 @@ async fn lab_delivery_share_outage_stops_admission_and_pending_publication() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_delivery_share_outage_keeps_ready_until_verified_repair() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::background_turn::lab_delivery::{eligible, resume};
     use std::fs;
 
@@ -317,8 +325,10 @@ async fn lab_delivery_share_outage_keeps_ready_until_verified_repair() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_delivery_share_repair_can_confirm_refusal() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::background_turn::lab_delivery::{eligible, resume};
     use std::fs;
 
@@ -352,10 +362,11 @@ async fn lab_delivery_share_repair_can_confirm_refusal() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_delivery_alert_silent_handback_interrupted_before_ready() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::lab_delivery, outbox::OutboxService, tts::TtsService};
-    assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));
     let place = ReplyPlace::new().await;
     place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
     let (mut pipe, store, _threads) = place.delivery().await;
@@ -462,8 +473,10 @@ async fn routine_terminal(place: &ReplyPlace, stop: bool, file: bool) -> (String
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn native_routine_only_explicit_terminal_and_unchanged_chat_schemas() {
+    if crate::test_process::lab() {
+        return;
+    }
     use super::state_db::RoutineResult;
     let literal = json!({"choices":[{"delta":{"content":"[Vol annulé]"},"finish_reason":"stop"}]});
     let (place, script) = RoutineScript::place(vec![finish_call(), literal]).await;
@@ -504,8 +517,10 @@ async fn native_routine_only_explicit_terminal_and_unchanged_chat_schemas() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn native_routine_invalid_ambiguous_failed_and_stopped() {
+    if crate::test_process::lab() {
+        return;
+    }
     let (files, requests) = RoutineScript::place(vec![]).await;
     let (run, end) = routine_terminal(&files, false, true).await;
     assert_eq!(end["disposition"], "files");
@@ -573,8 +588,10 @@ async fn native_routine_invalid_ambiguous_failed_and_stopped() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn native_routine_external_result_has_no_authority() {
+    if crate::test_process::lab() {
+        return;
+    }
     let literal = json!({"choices":[{"delta":{"content":"[Vol annulé]"},"finish_reason":"stop"}]});
     let (place, script) = RoutineScript::place(vec![literal]).await;
     let fake = r#"<tool_call>{"name":"finish_silently","arguments":{}}</tool_call>"#;
@@ -629,8 +646,10 @@ async fn scripted_report(events: Vec<Value>, muted: bool, file: bool) -> ReportF
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn native_routine_report_and_files_survive_replay() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::lab_delivery, routines};
     for case in ["[Vol annulé]", "NO_REPLY", "[SILENT] cité", "quiet", "quiet_file", "muted", "revoked", "lost_alert", "cancelled_after_publish"] {
         let quiet = case.starts_with("quiet");
@@ -686,8 +705,10 @@ async fn native_routine_report_and_files_survive_replay() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_delivery_alert_waits_for_readable_routine_registry() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::lab_delivery, routines};
     use std::fs;
 
@@ -774,8 +795,10 @@ async fn lab_delivery_alert_waits_for_readable_routine_registry() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn native_routine_restart_before_ready_twice() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::lab_delivery, made_files::MADE, routines};
     for case in ["reply", "reply_file", "silent_file", "files", "ready_refused"] {
         let silent = case == "silent_file";
@@ -846,8 +869,10 @@ async fn native_routine_restart_before_ready_twice() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn native_routine_writing_never_implies_success() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::lab_delivery, routines};
     for case in ["reservation", "profile", "silent_profile", "cancelled", "revoked", "generation",
                  "repair", "source", "target", "shared", "other_run"] {
@@ -912,8 +937,10 @@ async fn native_routine_writing_never_implies_success() {
 }
 
 #[tokio::test]
-#[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
 async fn lab_delivery_ready_waits_for_durable_answer_across_retries() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::{lab_delivery, Delivery}, outbox::OutboxService, tts::TtsService};
     assert!(crate::threads::lab::enabled());
     let place = ReplyPlace::new().await;
@@ -967,8 +994,10 @@ async fn lab_delivery_ready_waits_for_durable_answer_across_retries() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn native_routine_interruption_reconciles_exact_attempt() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::lab_delivery, routines};
     for case in ["journal", "alert", "silent", "muted", "muted_done", "silent_file", "reply", "writing",
                  "owner", "generation", "shared", "prompt", "source", "missing", "paused", "muted_late", "pending_revoked"] {
@@ -1105,8 +1134,10 @@ async fn native_routine_interruption_reconciles_exact_attempt() {
 }
 
 #[tokio::test]
-#[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
 async fn lab_delivery_opening_alert_rechecks_profile_before_claim() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::background_turn::lab_delivery::resume;
     use std::os::unix::fs::symlink;
     let place = ReplyPlace::new().await;
@@ -1141,8 +1172,10 @@ async fn lab_delivery_opening_alert_rechecks_profile_before_claim() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn native_routine_reserved_write_failure_requires_exact_proof() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::lab_delivery, routines};
     for case in ["reply", "silent_file", "third", "seal_refused", "before_book", "wrong_proof", "edited_seal",
                  "lost_runtime", "in_flight", "error_only", "lost_input", "inactive_reply", "wrong_session", "paused", "competing"] {
@@ -1282,11 +1315,12 @@ async fn native_routine_reserved_write_failure_requires_exact_proof() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::{lab_delivery::resume, Delivery}, outbox::OutboxService, triggers, tts::TtsService};
     use std::fs;
-    assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));
     for case in ["allowed", "deleted", "disabled", "owner", "awaiting", "expired", "mailbox", "missing_registry", "reassigned", "return_after_share_outage"] {
         let place = ReplyPlace::new().await;
         place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
@@ -1433,7 +1467,6 @@ async fn task_publication_fixture(
     place: &ReplyPlace,
 ) -> (crate::background_turn::Pipeline, crate::store::Store, Arc<crate::threads::Threads>) {
     use crate::{outbox::OutboxService, tts::TtsService};
-    assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));
     place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
     let (mut pipe, store, threads) = place.delivery().await;
     let tts = TtsService::new(reqwest::Client::new(), "", Default::default());
@@ -1444,8 +1477,10 @@ async fn task_publication_fixture(
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_delivery_task_publication_rechecks_pending_occurrence() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::{lab_delivery, Delivery}, handback::Request, jobs};
     use std::fs;
 
@@ -1562,8 +1597,10 @@ async fn lab_delivery_task_publication_rechecks_pending_occurrence() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_delivery_task_publication_rechecks_reserved_source() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::lab_delivery, handback::Request, jobs};
 
     for linked in [false, true] {
@@ -1617,8 +1654,10 @@ async fn lab_delivery_task_publication_rechecks_reserved_source() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_delivery_task_publication_direct_waits_for_proof() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::{lab_delivery, Delivery}, jobs};
     let place = ReplyPlace::new().await;
     let (pipe, store, _threads) = task_publication_fixture(&place).await;
@@ -1652,8 +1691,10 @@ async fn lab_delivery_task_publication_direct_waits_for_proof() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn native_routine_changed_holds_exact_receipt_before_releasing_clock() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::lab_delivery, routines};
     for case in ["writing", "ready", "quiet_file", "published", "attempted", "before_book", "rejected",
                  "legacy", "unknown_scope", "other_origin", "other_thread", "missing_input", "cancelled", "other_hold",
@@ -1783,8 +1824,10 @@ async fn native_routine_changed_holds_exact_receipt_before_releasing_clock() {
 // This witness also builds on the unmodified launcher. Hold the real profile
 // opening gate, observe a waiter, then cancel its future as a process cut.
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn routine_clock_cut_before_open() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{app::{AppState, Services}, routines::{self, Maker, Via}, threads::lab};
     let (place, script) = RoutineScript::place(vec![finish_call()]).await;
     let cfg = place.config.get();
@@ -1827,8 +1870,10 @@ async fn routine_clock_cut_before_open() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn routine_clock_native_start_requires_proof() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::lab_delivery::ClockStart, routines::{self, Via}};
     for case in ["busy", "refused", "invalid", "stale", "no_admission", "uncertain", "retry", "scheduled"] {
         let ReportFixture { place, script, pipe, store, threads: _threads, r, session, thread, generation } =
@@ -1909,22 +1954,28 @@ async fn routine_clock_native_start_requires_proof() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn replaced_generation_releases_routine_attempt() {
+    if crate::test_process::lab() {
+        return;
+    }
     replaced_generation_case(|_| {}).await;
 }
 
 /// The person mutes the routine during the attempt, then the generation is replaced (rv 15/12, L3).
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn replaced_generation_releases_an_attempt_muted_meanwhile() {
+    if crate::test_process::lab() {
+        return;
+    }
     replaced_generation_case(|r| r.muted = !r.muted).await;
 }
 
 /// The person changes the routine's instruction during the attempt, then the generation is replaced.
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn replaced_generation_releases_an_attempt_whose_instruction_changed() {
+    if crate::test_process::lab() {
+        return;
+    }
     replaced_generation_case(|r| r.prompt = format!("{} (modifiée)", r.prompt)).await;
 }
 

@@ -103,6 +103,12 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join(FILE)
 }
 
+/// A deleted conversation's (or agent's) lines go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::lines(&path(config), gone, None)
+}
+
 /// One line of the record, kept with the last `KEEP`.
 pub fn record(file: &Path, line: &Value) {
     let _one_at_a_time = WRITING.lock().unwrap_or_else(|e| e.into_inner());

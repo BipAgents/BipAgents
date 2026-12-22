@@ -47,7 +47,9 @@ const MARKS: [&str; 5] = [
 ];
 
 /// A `user` row starting so: Hermes' nudges and notes, its background process notices.
-const OPENINGS: [&str; 3] = [
+const OPENINGS: [&str; 4] = [
+    // the Rust engine's own summary (agent_runtime/compaction.rs)
+    crate::agent_runtime::SUMMARY_OPENING,
     "[System: ",
     "[System note: the language server reported problems in files you edited this turn",
     PROCESS_NOTICE,

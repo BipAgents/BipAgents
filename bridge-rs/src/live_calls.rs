@@ -94,6 +94,46 @@ fn forget_said(agent: &str, live_session: &str) {
     lock(&BRAKE_SAID).remove(&(agent.to_string(), live_session.to_string()));
 }
 
+fn at_home(config: &crate::config::Config) -> LiveCalls {
+    LiveCalls::new(&py::join(&config.data_dir(), "live-calls"))
+}
+
+/// A deleted conversation's calls go with it, a deleted agent's all (erase.rs).
+pub(crate) fn erase(config: &crate::config::Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let calls = at_home(config);
+    let _guard = lock(&FILE_LOCK);
+    if gone.whole() {
+        lock(&BRAKE_SAID).retain(|(agent, _), _| *agent != gone.agent);
+        crate::erase::remove(std::path::Path::new(&py::join(&calls.folder, &safe_name(&gone.agent))))?;
+    }
+    for session in gone.sessions() {
+        crate::erase::remove(std::path::Path::new(&calls.records_path(&gone.agent, session)))?;
+    }
+    let mut book = calls.book()?;
+    let before = book.all().count();
+    book.calls.retain(|c| !gone.takes(&c.agent, Some(&c.session)));
+    book.closing.retain(|c| !gone.takes(&c.agent, Some(&c.session)));
+    if book.all().count() != before {
+        calls.save_open(&book)?;
+    }
+    Ok(())
+}
+
+/// The Hermes sessions of the calls held in `sessions` (each call has its own, never shown).
+pub(crate) fn sessions_of(config: &crate::config::Config, agent: &str, sessions: &[String]) -> Vec<String> {
+    let calls = at_home(config);
+    let open = calls.snapshot();
+    let mut out: Vec<String> = open
+        .all()
+        .filter(|c| c.agent == agent && sessions.contains(&c.session))
+        .map(|c| c.live_session.clone())
+        .collect();
+    for session in sessions {
+        out.extend(calls.records(agent, session).iter().filter_map(|r| r["live_session"].as_str().map(str::to_string)));
+    }
+    out
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }

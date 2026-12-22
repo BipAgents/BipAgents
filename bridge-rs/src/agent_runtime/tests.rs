@@ -5422,6 +5422,9 @@ esac
     kill().await.unwrap();
 }
 
+/// A message that makes the engine panic (mod.rs), as a bug of ours would.
+pub(super) const CRASH: &str = "Peux-tu faire tomber le moteur demain pour moi ?";
+
 struct ReplyPlace {
     _tmp: tempfile::TempDir,
     config: SharedConfig,
@@ -5680,6 +5683,78 @@ async fn reply_uid_restart_replays_only_unacknowledged_direct_notifications() {
         assert_eq!(rows[0]["message_id"], format!("m_{uid}"));
         assert_eq!(rows[0]["ref_id"], "run_root");
     }
+}
+
+#[tokio::test]
+async fn a_message_cut_by_a_restart_gets_one_line_and_one_alert() {
+    let place = ReplyPlace::new().await;
+    let (pipe, store, threads) = place.delivery().await;
+    let hub = Arc::new(crate::runs::RunHub::new(pipe.hermes, pipe.push, 7200, Some(store.clone())));
+    let _ = hub.threads.set(Arc::downgrade(&threads));
+    store.remember_watch("bip", "run_cut", Some("api_uid"), true).await.unwrap();
+    let ask = "Peux-tu regarder la météo de demain pour moi ?";
+    place.db.append_message("api_uid", "user", Some(ask), None, None, None, None, None, None, None).unwrap();
+    let last = || {
+        let db = rusqlite::Connection::open(place.db.path()).unwrap();
+        db.query_row(
+            "SELECT COUNT(*), (SELECT content || '|' || COALESCE(display_kind,'') FROM messages ORDER BY id DESC LIMIT 1) FROM messages",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .unwrap()
+    };
+    // the first start stores the line and stops before its alert; the next ones tell it, once
+    store.run(
+        "CREATE TRIGGER reject_notice BEFORE INSERT ON notifications BEGIN SELECT RAISE(FAIL,'journal offline'); END",
+        vec![],
+    ).await.unwrap();
+    hub.clone().resume(place.config.get().agents.clone()).await;
+    let line = (2, "J’ai été interrompu. Renvoie ton message.|failed_turn".to_string());
+    assert_eq!(last(), line);
+    assert_eq!(store.watched_runs(7200.0).await.unwrap().len(), 1);
+    store.run("DROP TRIGGER reject_notice", vec![]).await.unwrap();
+    for _ in 0..2 {
+        hub.clone().resume(place.config.get().agents.clone()).await;
+        assert_eq!(last(), line);
+        assert!(store.watched_runs(7200.0).await.unwrap().is_empty());
+        let rows = store.run("SELECT message_id FROM notifications", vec![]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["message_id"], format!("m_{}", place.uid()));
+    }
+    // a turn that ended in its conversation has its answer: no line beside it
+    store.remember_watch("bip", "run_lost", Some("api_uid"), true).await.unwrap();
+    let (_, end) = place.turn().await;
+    assert_eq!(end["status"], "completed", "{end}");
+    let before = last();
+    hub.clone().resume(place.config.get().agents.clone()).await;
+    assert_eq!(last(), before);
+    assert!(store.watched_runs(7200.0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_bug_in_the_engine_ends_the_turn_and_the_next_message_goes_on() {
+    let place = ReplyPlace::new().await;
+    let run = place.runtime.start_run(&place.agent, json!(CRASH), "api_uid", None, None, None).unwrap();
+    let mut events = place.runtime.run_events(&run).unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(ev)) = events.next().await {
+            if ev.r#type.starts_with("run.") && ev.r#type != "run.started" {
+                return (ev.r#type, Value::Object(ev.data));
+            }
+        }
+        panic!("the turn never ended");
+    })
+    .await
+    .expect("the turn must end at once");
+    assert_eq!(end.0, "run.failed", "{end:?}");
+    assert_eq!(place.runtime.get_run(&run).unwrap()["status"], "failed");
+    let line: String = rusqlite::Connection::open(place.db.path())
+        .unwrap()
+        .query_row("SELECT content FROM messages ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(line, "J’ai été interrompu. Renvoie ton message.");
+    let (_, next) = place.turn().await;
+    assert_eq!(next["status"], "completed", "{next}");
 }
 
 #[tokio::test]
@@ -6387,8 +6462,10 @@ async fn slow_search_does_not_delay_a_file_or_prevent_stop_at_the_turn_limit() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn native_routine_flash_replays_tools_at_high_effort() {
+    if crate::test_process::lab() {
+        return;
+    }
     let todo = json!({"choices":[{"delta":{"reasoning_content":" routine\n","tool_calls":[{
         "index":0,"type":"function","id":"r","function":{"name":"todo_list","arguments":"{}"}
     }]},"finish_reason":"tool_calls"}]});

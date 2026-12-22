@@ -8,9 +8,12 @@ import re
 import time
 from datetime import datetime, timezone
 
+import pytest
 from bbkit.common import AUTH
 from bbkit.mcp import call, give_token, not_done, rpc, text_of
 from conftest import managed_install, profile
+
+pytestmark = pytest.mark.usefixtures("engine")   # on Hermes and on the Rust engine, which places run (22/12)
 
 
 def today():
@@ -516,14 +519,19 @@ def test_the_agents_memories_are_copied_once_for_the_nightly_pass_to_sort(bridge
     (memories / "USER.md").write_text("Alex, vit à Lyon")
     bridge.start()
     bridge.patch("/v1/notebook/settings", json={"language": "fr"}, headers=AUTH)
+    # numbered as sent: Zoé filed, the run said not worth it, nothing said of Lyon
     fakes.model.notebook_lines = [{"op": "note", "agent": "coach", "kind": "person", "page": "Zoé",
-                                   "section": "Infos", "facts": ["Fille d'Alex, 8 ans"]}]
+                                   "section": "Infos", "facts": ["Fille d'Alex, 8 ans"], "lines": [3]},
+                                  {"op": "skip", "lines": [2]}]
     run = tidy(bridge)
     assert run["seeded"] == 3 and run["inbox"] == 3 and run["model_called"] is True
     sent = fakes.model.chats[-1]["body"]["messages"][1]["content"]
-    assert "To sort" in sent and "Sa fille Zoé a 8 ans" in sent
+    lines = [line for line in sent.splitlines() if re.match(r"\d\. - ", line)]
+    order = [next(w for w in ("dimanche", "Zoé", "Lyon") if w in line) for line in lines]
+    assert "To sort" in sent and order == ["Lyon", "dimanche", "Zoé"], sent
     inbox = (notebook(bridge) / "carnet" / "À ranger.md").read_text()
-    assert "Zoé" not in inbox   # sorted
+    assert "Zoé" not in inbox and "dimanche" not in inbox   # filed, and set aside
+    assert "Lyon" in inbox   # nothing said of it: it stays
     assert (notebook(bridge) / "carnet" / "Personnes" / "Zoé.md").exists()
     assert "seeded" not in tidy(bridge)   # once
 

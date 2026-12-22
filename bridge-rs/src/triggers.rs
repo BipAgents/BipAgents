@@ -203,6 +203,9 @@ pub struct Event {
     /// Runs that could not start with this event (put back each time, `START_TRIES` at most).
     #[serde(skip_serializing_if = "is_zero")]
     pub tries: u32,
+    /// Not before this moment: its run failed before doing anything, it is tried again a little later (`try_later`).
+    #[serde(skip_serializing_if = "is_never")]
+    pub not_before: f64,
     /// A mass mailing by its headers (List-Id, List-Unsubscribe, Precedence bulk / list / junk, Auto-Submitted,
     /// X-Auto-Response-Suppress): a replies-due watch leaves it out (plans/sources.rs).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -213,8 +216,28 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
-/// Times a run may fail to start (no conversation, the agent refused) before its events are given up.
+fn is_never(at: &f64) -> bool {
+    *at == 0.0
+}
+
+/// A run's events and where it works, kept until its end is settled: the program stopped meanwhile finds them again
+/// (`resume_cut`). Gone with a pause or another mailbox, as the claim.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Attempt {
+    pub at: f64,
+    /// Empty: not in its conversation yet, nothing started.
+    pub session: String,
+    pub run: String,
+    pub events: Vec<Event>,
+    pub dropped: u64,
+}
+
+/// Times a run may fail before it did anything (no conversation, the agent refused, its AI silent, a restart) before
+/// its events are given up, and the person told.
 pub const START_TRIES: u32 = 3;
+/// How long before a failed run's events are tried again, in waits of a batch (`batch_seconds`): five minutes.
+const RETRY_BATCHES: f64 = 5.0;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -278,6 +301,8 @@ pub struct Trigger {
     pub plan_notice_at: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mail_claim: Option<MailClaim>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<Attempt>,
     /// Events left out because too many waited.
     pub dropped: u64,
     pub seen: Vec<String>,
@@ -339,6 +364,12 @@ static HOOK_CALLS: LazyLock<Mutex<HashMap<String, Vec<f64>>>> = LazyLock::new(De
 
 fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("triggers.json")
+}
+
+/// A deleted agent's triggers go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&path(config), gone, &["triggers"], &[])
 }
 
 // Only an absent directory entry allows first use. Never follow a link or
@@ -1167,6 +1198,7 @@ pub fn update(config: &Config, id: &str, f: &Fields) -> Result<Trigger, String> 
         }
         if !t.enabled {
             clear_pending(&mut t);
+            t.attempt = None;
         }
         if t.kind == MAIL && (!t.enabled || !same_source(&t, slot)) {
             discard_claim(&mut t);
@@ -1358,8 +1390,8 @@ pub fn due(t: &Trigger, settings: &Settings, now: f64) -> bool {
     if !t.enabled || t.pending.is_empty() || t.mail_claim.is_some() {
         return false;
     }
-    let first = t.pending.iter().map(|e| e.at).fold(f64::INFINITY, f64::min);
-    if now - first < settings.batch_seconds {
+    let first = t.pending.iter().map(|e| (e.at + settings.batch_seconds).max(e.not_before)).fold(f64::INFINITY, f64::min);
+    if now < first {
         return false;
     }
     within_limits(t, settings, now)
@@ -1396,7 +1428,8 @@ pub async fn scheduler(state: AppState) {
         let now = py::time_time();
         let Ok(store) = snapshot(&config) else { continue };
         for t in store.triggers {
-            if !ready_to_fire(&config, &t, now, paused) {
+            let cut = t.attempt.is_some() && !is_running(&t.id) && !matches!(t.mail_claim, Some(MailClaim::Held { .. }));
+            if !cut && !ready_to_fire(&config, &t, now, paused) {
                 continue;
             }
             if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(t.id.clone()) {
@@ -1405,7 +1438,11 @@ pub async fn scheduler(state: AppState) {
             let state = state.clone();
             tokio::spawn(async move {
                 let _running = Running(t.id.clone());
-                fire(&state, &t.id).await;
+                if cut {
+                    resume_cut(&state, &t.id).await;
+                } else {
+                    fire(&state, &t.id).await;
+                }
             });
         }
     }
@@ -1536,6 +1573,7 @@ fn record(config: &Config, prior: &Trigger, run: RunRecord) {
     let _ = try_change(config, |store| {
         if let Some(t) = store.triggers.iter_mut().find(|t| same_queue(t, prior) && t.mail_claim == prior.mail_claim) {
             t.mail_claim = None;
+            t.attempt = None;
             // Keep the reserve available until the claimed prefix can no
             // longer return ahead of the newer arrivals.
             if t.dropped == 0 && t.deferred_headers.as_ref().is_none_or(Vec::is_empty) {
@@ -1583,6 +1621,7 @@ fn holds_mail(config: &Config, t: &Trigger, events: &[Event], dropped: u64) -> b
 // No turn, alert or delivery from recovery. On a pause or source change the
 // same write that invalidates the claim also removes any private payload.
 fn discard_claim(t: &mut Trigger) {
+    t.attempt = None;
     let (events, message) = match t.mail_claim.take() {
         Some(MailClaim::Held { events, .. }) => (events.len(), "mail watch or access changed, not started"),
         Some(MailClaim::Starting { count, .. }) => (count, "start unconfirmed, not retried"),
@@ -1679,6 +1718,7 @@ fn recover_mail(config: &Config, prior: &Trigger) -> io::Result<bool> {
                     Err(_) => return false, // wait for proof, even across another restart
                     Ok(true) => {
                         t.mail_claim = None;
+                        t.attempt = None;
                         prepend(config, t, events.clone(), *dropped);
                         return true;
                     }
@@ -1711,6 +1751,7 @@ fn mark_mail_start(config: &Config, agent: &AgentConfig, prior: &mut Trigger, ev
             Ok(true) => {}
         }
         t.mail_claim = Some(marker.clone());
+        t.attempt.clone_from(&prior.attempt);
         true
     })?;
     if saved {
@@ -1719,10 +1760,33 @@ fn mark_mail_start(config: &Config, agent: &AgentConfig, prior: &mut Trigger, ev
     Ok(saved)
 }
 
+// Another event than an e-mail has no claim: what its run works on is kept alone.
+fn keep_attempt(config: &Config, prior: &Trigger) -> io::Result<bool> {
+    try_change(config, |store| {
+        let Some(t) = store.triggers.iter_mut().find(|t| same_queue(t, prior) && active(t)) else { return false };
+        t.attempt.clone_from(&prior.attempt);
+        true
+    })
+}
+
 /// A run that did not start: its events back at the head of the queue for the next round (its run still counted
 /// against the limits), each `START_TRIES` times at most; the run's line says what became of them.
 fn put_back(config: &Config, prior: &Trigger, events: &[Event], dropped: u64, why: &str) -> Option<String> {
     restore(config, prior, events, dropped, Some(why))
+}
+
+/// `put_back` for a run that failed before it did anything: an AI that doesn't answer needs a few minutes.
+fn try_later(config: &Config, prior: &Trigger, events: &[Event], dropped: u64, why: &str) -> Option<String> {
+    let mut events = events.to_vec();
+    for event in &mut events {
+        event.not_before = py::time_time() + RETRY_BATCHES * config.triggers.batch_seconds;
+    }
+    put_back(config, prior, &events, dropped, why)
+}
+
+/// Whether the failure just put back was the last one of some of `events`: given up, the person is told.
+fn given_up(events: &[Event]) -> bool {
+    events.iter().any(|e| e.tries + 1 >= START_TRIES)
 }
 
 // None: the session check failed before any turn. Waiting for proof is
@@ -1754,6 +1818,7 @@ fn restore(config: &Config, prior: &Trigger, events: &[Event], dropped: u64, why
         }
         let kept = again.len();
         slot.mail_claim = None;
+        slot.attempt = None;
         prepend(config, slot, again, dropped);
         Some(match (failure, kept, events.len() - kept) {
             (None, _, _) => "waiting for mail authorization or session storage".into(),
@@ -1810,6 +1875,8 @@ fn claim(config: &Config, prior: &Trigger, events: &[Event]) -> io::Result<bool>
             }
             let Some(binding) = mail_binding(config, slot, events, slot.dropped) else { return false };
             slot.mail_claim = Some(MailClaim::Held { binding, events: events.to_vec(), dropped: slot.dropped });
+        } else {
+            slot.attempt = Some(Attempt { at: now, events: events.to_vec(), dropped: slot.dropped, ..Default::default() });
         }
         slot.pending.drain(..events.len());
         if let Some(headers) = &mut slot.deferred_headers {
@@ -1831,7 +1898,7 @@ pub async fn fire(state: &AppState, id: &str) {
     let config = state.config();
     let Ok(store) = existing(&config) else { return };
     let Some(mut t) = store.triggers.into_iter().find(|t| t.id == id) else { return };
-    if t.mail_claim.is_some() {
+    if t.mail_claim.is_some() || t.attempt.is_some() {
         return;
     }
     let Some(agent) = config.agent(Some(&t.agent)).cloned() else { return };
@@ -1868,10 +1935,24 @@ pub async fn fire(state: &AppState, id: &str) {
     turn.budget = Some(t.budget_tokens);
     turn.max_seconds = settings.turn_max_seconds;
     turn.busy_wait = settings.busy_wait_seconds;
-    if t.kind == MAIL && !matches!(mark_mail_start(&state.config(), &agent, &mut t, &events), Ok(true)) {
+    let attempt = Attempt { at: py::time_time(), session, run: String::new(), events: events.clone(), dropped };
+    t.attempt = Some(attempt);
+    let marked = if t.kind == MAIL {
+        mark_mail_start(&state.config(), &agent, &mut t, &events)
+    } else {
+        keep_attempt(&state.config(), &t)
+    };
+    if !matches!(marked, Ok(true)) {
         return;
     }
-    let turn = match pipeline.run_trigger(&turn, &t).await {
+    let started = |run: &str| {
+        let mut t = t.clone();
+        if let Some(attempt) = &mut t.attempt {
+            attempt.run = run.to_string();
+        }
+        let _ = keep_run(&state.config(), &t);
+    };
+    let turn = match pipeline.run_trigger(&turn, &t, started).await {
         Ok(ran) => ran,
         Err(why) => {
             if !retryable_start(&why) {
@@ -1887,20 +1968,146 @@ pub async fn fire(state: &AppState, id: &str) {
                 return;
             }
             let Some(message) = put_back(&current, &t, &events, dropped, &why.to_string()) else { return };
+            if given_up(&events) {
+                tell_ended(&pipeline, &agent, &t, &format!("{}", at as i64), crate::routines::Ended::NotStarted).await;
+            }
             t.mail_claim = None; // the confirmed retry already consumed the marker
             record(&config, &t, RunRecord { at, ok: false, events: events.len(), tokens: 0, message });
             return;
         }
     };
-    if !crate::threads::lab::automation::after_pause(&state.store).await || !still_allowed(&state.config(), &agent, &t) {
+    // stopped at its time, it ends a moment later: only then is it known what it did
+    let mut untouched = None;
+    for _ in 0..20 {
+        let Some(rt) = state.hermes.rust_runtime().filter(|_| turn.status != "completed" && state.hermes.is_rust_agent(&agent)) else { break };
+        untouched = rt.ended_before_tools(&turn.run_id);
+        if untouched.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    settle(state, &pipeline, &agent, t, turn, at, untouched == Some(true)).await;
+}
+
+/// The run `prior.attempt` the program's stop cut (after a restart; never while it goes on, `RUNNING`): its answer
+/// told if it had written it, its events back in the queue if it had done nothing, else one line to the person.
+async fn resume_cut(state: &AppState, id: &str) {
+    let config = state.config();
+    let Some(t) = existing(&config).ok().and_then(|s| s.triggers.into_iter().find(|t| t.id == id)) else { return };
+    let (Some(attempt), Some(agent)) = (t.attempt.clone(), config.agent(Some(&t.agent)).cloned()) else { return };
+    if crate::threads::lab::automation::admit(state, &agent).await.is_err() {
+        return;
+    }
+    // an e-mail's run holds its claim: without it, an earlier version already settled it
+    let claimed = t.kind != MAIL || matches!(t.mail_claim, Some(MailClaim::Starting { .. }));
+    match checked_source(&config, &t) {
+        Err(_) => return, // waits for proof, as `recover_mail`
+        Ok(allowed) if !allowed || !claimed || !active(&t) => {
+            let _ = try_change(&config, |store| {
+                if let Some(slot) = store.triggers.iter_mut().find(|o| o.id == t.id && o.attempt == t.attempt) {
+                    discard_claim(slot);
+                }
+            });
+            return;
+        }
+        Ok(_) => {}
+    }
+    tracing::info!(target: "bipbridge::triggers", agent = %agent.name, trigger = id, "a routine's run cut by a restart");
+    if attempt.session.is_empty() {
+        let _ = restore(&config, &t, &attempt.events, attempt.dropped, None);
+        return;
+    }
+    let pipeline = Pipeline::of(state);
+    let ran = |status: &str, text: String| crate::background_turn::Ran {
+        run_id: attempt.run.clone(), session: attempt.session.clone(), status: status.into(), text, tokens: 0,
+        split: Default::default(), stopped: None, error: String::new(),
+    };
+    let (turn, untouched) = if let Some(rt) = state.hermes.rust_runtime().filter(|_| state.hermes.is_rust_agent(&agent)) {
+        let Ok(cut) = rt.cut_turn(&agent, &attempt.session, attempt.at).await else { return };
+        let Ok(reply) = rt.stored_reply(&agent, &attempt.session, &attempt.run).await else { return };
+        match reply {
+            Some((_, text)) => (ran("gone", text), false),
+            None => (ran("interrupted", String::new()), !cut.acted),
+        }
+    } else if attempt.run.is_empty() {
+        (ran("interrupted", String::new()), false)
+    } else {
+        // its Hermes kept the run through the restart
+        let left = (attempt.at + config.triggers.turn_max_seconds - py::time_time()).max(0.0);
+        pipeline.follow(&agent, Kind::Trigger, &attempt.run, &attempt.session, Some(t.budget_tokens));
+        (pipeline.wait(&agent, &attempt.run, &attempt.session, left, Default::default()).await, false)
+    };
+    settle(state, &pipeline, &agent, t, turn, attempt.at, untouched).await;
+}
+
+// Only the run that is kept: a pause or another mailbox meanwhile took the attempt away.
+fn keep_run(config: &Config, prior: &Trigger) -> io::Result<()> {
+    try_change(config, |store| {
+        if let (Some(kept), Some(ours)) = (
+            store.triggers.iter_mut().find(|t| same_queue(t, prior)).and_then(|t| t.attempt.as_mut()), &prior.attempt,
+        ) {
+            if kept.at == ours.at {
+                kept.run.clone_from(&ours.run);
+            }
+        }
+    })
+}
+
+/// One line to the person where the routine's words land: it could not start, or finish.
+async fn tell_ended(pipeline: &Pipeline, agent: &AgentConfig, t: &Trigger, run: &str, why: crate::routines::Ended) -> bool {
+    let lang = crate::handback::language_of(&pipeline.config.get(), agent);
+    let delivery = Delivery {
+        agent: agent.clone(),
+        session: t.attempt.as_ref().map(|a| a.session.clone()).unwrap_or_else(|| t.session.clone()),
+        key: format!("trigger:{}:{run}:ended", alert_producer(t)),
+        title: t.name.clone(),
+        text: match (lang.as_str(), why) {
+            ("nl", crate::routines::Ended::NotStarted) => format!("De routine ‘{}’ kon niet starten.", t.name),
+            ("nl", _) => format!("De routine ‘{}’ kon niet worden afgerond.", t.name),
+            _ => crate::routines::ended_line(&t.name, why, &lang),
+        },
+        as_written: false,
+        seen: false,
+        run_id: None,
+        notify: true,
+        files: Vec::new(),
+    };
+    pipeline.deliver(&delivery).await
+}
+
+/// A run's end: its words told; failed before it started any tool (`untouched`), its events back in the queue for a
+/// later round; else, or after `START_TRIES`, one line to the person. Never in silence, never an action done twice.
+async fn settle(
+    state: &AppState, pipeline: &Pipeline, agent: &AgentConfig, mut t: Trigger, turn: crate::background_turn::Ran, at: f64,
+    untouched: bool,
+) {
+    let config = state.config();
+    let id = t.id.clone();
+    let (events, dropped) = t.attempt.as_ref().map(|a| (a.events.clone(), a.dropped)).unwrap_or_default();
+    if !crate::threads::lab::automation::after_pause(&state.store).await || !still_allowed(&state.config(), agent, &t) {
         return;
     }
     let ok = turn.status == "completed" || turn.status == "gone";
     let silent = crate::background_turn::is_silent(&turn.text);
     let mut message = if !ok { format!("ended {}", turn.status) } else if silent { "silent".into() } else { "sent".into() };
     let key = format!("trigger:{}", alert_producer(&t));
-    if !ok && pipeline.tell_stopped(&agent, &turn, &t.name, &key).await {
+    if !ok && pipeline.tell_stopped(agent, &turn, &t.name, &key).await {
         message.push_str(", told");   // the brake stopped it: its plain line, never silence
+    } else if !ok {
+        let again = untouched.then(|| try_later(&config, &t, &events, dropped, &message)).flatten();
+        let retried = again.is_some() && !given_up(&events);
+        if let Some(again) = again {
+            message = again;
+            t.mail_claim = None; // the retry consumed the marker
+        }
+        if !retried {
+            use crate::routines::Ended;
+            let why = if turn.status == "timeout" { Ended::TooLong } else { Ended::Failed };
+            let run = if turn.run_id.is_empty() { format!("{}", at as i64) } else { turn.run_id.clone() };
+            if tell_ended(pipeline, agent, &t, &run, why).await {
+                message.push_str(", told");
+            }
+        }
     }
     if ok && !silent {
         // the agent's own message in the routine's conversation, pointed at by the Boîte (no copy of it)

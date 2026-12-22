@@ -140,7 +140,7 @@ fn summarize(rows: &[StoredMessage]) -> String {
         } else {
             crate::live_brief::visible(&text)
         };
-        let ours = row.is_summary && visible.starts_with("[Résumé automatique des ");
+        let ours = row.is_summary && visible.starts_with(super::SUMMARY_OPENING);
         let lines = if ours {
             visible.lines().filter_map(saved_excerpt).map(|(role, text)| (role.to_owned(), text.to_owned())).collect()
         } else if row.is_summary {
@@ -183,7 +183,7 @@ fn summarize(rows: &[StoredMessage]) -> String {
         }
     }
     excerpts.sort_by_key(|e| std::cmp::Reverse(e.score));
-    let mut summary = format!("[Résumé automatique des {} messages précédents de cette conversation]", rows.len());
+    let mut summary = format!("{}{} messages précédents de cette conversation]", super::SUMMARY_OPENING, rows.len());
     let mut fresh = SUMMARY_BYTES - summary.len();
     let mut total = fresh + SUMMARY_BYTES;
     for previous in [false, true] {

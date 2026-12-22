@@ -304,6 +304,19 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("plans.json")
 }
 
+/// A deleted agent's plans go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book_and(&path(config), gone, &["plans", "declined", "made", "hinted", "reminders"], &[], |store| {
+        // a move under way goes with its plan
+        let plans: Vec<String> = store["plans"].as_array().into_iter().flatten()
+            .filter_map(|p| p["id"].as_str().map(str::to_string)).collect();
+        if let Some(moving) = store.get_mut("moving").and_then(serde_json::Value::as_object_mut) {
+            moving.retain(|plan, _| plans.contains(plan));
+        }
+    })
+}
+
 fn read_store(config: &Config) -> io::Result<Store> {
     Ok(read_existing(config)?.unwrap_or_default())
 }
