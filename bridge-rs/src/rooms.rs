@@ -291,6 +291,9 @@ pub struct Message {
     /// On the person's message: the app's id for it (`POST /v1/threads/room:<id>/messages`), its bubble's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// On the person's message: its app draws reactions (threads/send.rs `reply_react`), so one alone can answer it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reacts: bool,
 }
 
 /// One agent's turn, queued or going on.
@@ -1394,7 +1397,7 @@ impl Rooms {
     /// devices see it while the router thinks), then routed, its turns queued, the worker woken; the same `client_id`
     /// again: `known`. Answers `{client_id, thread, state: started|queued|known, route, item}`.
     pub async fn post(self: &Arc<Self>, id: &str, text: &str, client_id: &str) -> Result<Value, HttpError> {
-        self.post_reply(id, text, client_id, None).await
+        self.post_reply(id, text, client_id, None, false).await
     }
 
     pub async fn post_reply(
@@ -1403,6 +1406,7 @@ impl Rooms {
         text: &str,
         client_id: &str,
         target: Option<&str>,
+        reacts: bool,
     ) -> Result<Value, HttpError> {
         let config = self.config.get();
         let room = load(&config, id).ok_or_else(HttpError::not_found)?;
@@ -1431,6 +1435,7 @@ impl Rooms {
             kind: "person".into(),
             text: text.clone(),
             client_id: Some(client_id.to_string()),
+            reacts,
             ..Default::default()
         };
         let mid = self
@@ -2170,11 +2175,14 @@ impl Rooms {
                     return (Step::Stop, Vec::new());
                 }
             };
-            let (text, files) = room_text(reply);
+            let (mut text, files) = room_text(reply);
             let mut quote = None;
             if let Some(b) = &outcome.bubble {
                 if let Some(i) = source_index(room, &item_id(turn.cause)) {
-                    if let Some(s) = b["emoji"].as_str().filter(|s| crate::threads::bubbles::emoji(s)) {
+                    let emoji = b["emoji"].as_str().filter(|s| crate::threads::bubbles::emoji(s));
+                    if let Some(s) = emoji.filter(|_| text.is_empty() && files.is_empty() && !room.messages[i].reacts) {
+                        text = s.into(); // an app from before would show no answer
+                    } else if let Some(s) = emoji {
                         let first =
                             room.messages[i].reactions.insert(format!("agent:{}", turn.agent), s.into()).is_none();
                         silent = first && text.is_empty() && files.is_empty();

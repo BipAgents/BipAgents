@@ -2202,6 +2202,11 @@ async fn sends_route(
         .iter()
         .any(|i| i.client_id.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&client_id)));
     let mut answer = follow::state_of(&items, &approvals, &questions, live.as_ref(), queued, &client_id, &thread.id);
+    if let Some(id) = answer["message"].as_str().filter(|_| follow::wordless(&answer)).map(str::to_owned) {
+        if let Some(emoji) = bubbles::answer(&state, &thread, &id).await {
+            follow::reacted(&mut answer, &emoji);
+        }
+    }
     if let Some(status) = dispatch {
         for key in ["dispatch_state", "message_id", "run_id", "reply_id"] {
             answer[key] = status[key].clone();
@@ -2753,7 +2758,7 @@ async fn send_route(
             return Err(HttpError::new(422, "a discussion takes words only"));
         }
         let answer = crate::rooms::rooms_of(&state)
-            .post_reply(room, &body.text, &body.client_id, body.reply_to.as_deref())
+            .post_reply(room, &body.text, &body.client_id, body.reply_to.as_deref(), body.reply_react == 1)
             .await?;
         sent(false);
         return Ok(web::ok(answer));

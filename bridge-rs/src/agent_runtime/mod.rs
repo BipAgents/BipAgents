@@ -6,7 +6,7 @@
 //! tool diet, security invariants, and Runs API event stream expected by `bridge-rs` and all BipAgents apps.
 
 pub mod browser_vault;
-mod bubbles;
+pub(crate) mod bubbles;
 pub mod builtin_tools;
 mod compaction;
 pub mod llm;
@@ -2264,6 +2264,9 @@ impl RustAgentRuntime {
                         memory_context::project_user(&mut row["content"], original, &built.live, removed);
                     }
                 }
+                if m.role == "user" {
+                    bubbles::remove_marker(&mut row["content"]);
+                }
                 if let Some(ctx) = &bubbles {
                     ctx.mark(m, &mut row["content"]);
                 }
@@ -2271,6 +2274,7 @@ impl RustAgentRuntime {
             }
             finish_missing_tools(&mut messages, &mut pending);
             let mut user = user;
+            bubbles::remove_marker(&mut user);
             if let Some(ctx) = &bubbles {
                 ctx.prompt(&mut user);
             }
@@ -2646,15 +2650,22 @@ impl RustAgentRuntime {
             }
 
             let mut action = None;
-            if bubbles.is_some()
-                && !resp.interrupted_by_steer
-                && !resp.interrupted_by_cancel
-                && resp.tool_calls.len() == 1
-                && resp.tool_calls[0].name == bubbles::TOOL
-            {
-                let args = serde_json::from_str::<Value>(&resp.tool_calls[0].arguments).unwrap_or_default();
+            if let Some(ctx) = bubbles.as_ref().filter(|_| {
+                !resp.interrupted_by_steer
+                    && !resp.interrupted_by_cancel
+                    && resp.tool_calls.len() == 1
+                    && resp.tool_calls[0].name == bubbles::TOOL
+            }) {
+                let mut args = serde_json::from_str::<Value>(&resp.tool_calls[0].arguments).unwrap_or_default();
                 if let Some(words) = args["text"].as_str().filter(|s| !s.trim().is_empty()) {
                     resp.content = words.to_owned();
+                }
+                // an app from before draws no reaction: the emoji is then said, or the person sees no answer
+                if !ctx.reacts && resp.content.trim().is_empty() {
+                    if let Some(emoji) = args["emoji"].as_str().filter(|s| crate::threads::bubbles::emoji(s)) {
+                        resp.content = emoji.to_owned();
+                        args["emoji"] = Value::Null;
+                    }
                 }
                 if !resp.content.trim().is_empty() || args["emoji"].as_str().is_some_and(crate::threads::bubbles::emoji)
                 {

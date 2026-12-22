@@ -1058,6 +1058,11 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         };
         body.notes = Some([body.notes.take(), Some(note)].into_iter().flatten().collect::<Vec<_>>().join("\n"));
     }
+    if body.reply_react == 1 && state.hermes.is_rust_agent(agent) {
+        // the agent may answer with a reaction alone: this app shows it (agent_runtime/bubbles.rs)
+        let mark = crate::agent_runtime::bubbles::REACTS.to_owned();
+        body.notes = Some([body.notes.take(), Some(mark)].into_iter().flatten().collect::<Vec<_>>().join("\n"));
+    }
     if body.kinds.iter().any(|k| k == "voice") && state.hermes.is_rust_agent(agent) {
         body.notes = Some(format!("<!--bip:voice-->\n{}", body.notes.take().unwrap_or_default()));
     }

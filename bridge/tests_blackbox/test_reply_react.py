@@ -1,6 +1,7 @@
 """Public reactions, durable replies and the exact user-visible wire contract."""
 import json
 import os
+import re
 
 import pytest
 
@@ -133,7 +134,8 @@ def test_native_reaction_ends_turn_and_quote_is_separate(bridges, fakes):
         if not body.get("stream"):
             return {"content": "Title"}
         calls.append(body)
-        args = {"emoji": "❤️"} if len(calls) == 1 else {"quote": 1, "emoji": "👍", "text": "D’accord"}
+        first = re.search(r"\[(\d+)\] Merci !", json.dumps(body["messages"], ensure_ascii=False))
+        args = {"emoji": "❤️"} if len(calls) == 1 else {"quote": int(first[1]), "emoji": "👍", "text": "D’accord"}
         return {"tool_calls": [{"index": 0, "id": "react1", "type": "function",
                                 "function": {"name": "respond", "arguments": json.dumps(args)}}]}
 
@@ -147,7 +149,7 @@ def test_native_reaction_ends_turn_and_quote_is_separate(bridges, fakes):
         def read():
             return page(b, thread, reply_react=1)
 
-        assert send(b, thread, "reply_001", "Merci !").is_success
+        assert send(b, thread, "reply_001", "Merci !", reply_react=1).is_success
         assert wait_until(lambda: any(i.get("reactions") for i in read()["items"]) and
                           not read()["pending"]["run"], timeout=25)
         first = read()["items"]

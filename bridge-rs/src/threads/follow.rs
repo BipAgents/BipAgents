@@ -17,6 +17,7 @@
 //! - `needs`: `approval`, `payment`, `question`, `pick`, `task` (a card of this turn, a tool whose card is to act on);
 //! - `reply`: `{id, text, needs}`: the agent's messages after the person's joined (the last one's id), `needs` `media`
 //!   or `pick` when it holds what a voice can't say (a file, a page, a card);
+//!   An emoji put on the person's message and no words is an answer too: `reply` is that emoji, `id` their message;
 //! - `next`: when to ask again (milliseconds; null: nothing more will change for this message). The thread's hint
 //!   (`GET /v1/threads/events?thread=`) is a reason to ask sooner.
 //!
@@ -229,6 +230,18 @@ pub fn state_of(
     }
     out["next"] = Value::Null;
     out
+}
+
+/// The turn is over with no words: whether an emoji of the agent's on the person's message is the answer (`reacted`).
+pub(super) fn wordless(out: &Value) -> bool {
+    out["state"] == "running" && out["run"].is_null()
+}
+
+/// Its answer was that emoji.
+pub(super) fn reacted(out: &mut Value, emoji: &str) {
+    out["state"] = json!("reply");
+    out["reply"] = json!({"id": out["message"], "text": emoji, "needs": null});
+    out["next"] = Value::Null;
 }
 
 #[cfg(test)]
