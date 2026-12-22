@@ -153,11 +153,19 @@ def test_a_purchase_watcher_s_checklist_follows_the_vault_and_the_switch(bridges
     assert "4242424242424242" not in json.dumps(purchase(bridge, conn))
 
 
+def under_way(bridge):
+    """The sites the agent's browser holds as a purchase under way (contact_sites.rs `CART_FILE`)."""
+    path = bridge.data / "browsers" / "vie" / "cart-sites.json"
+    return [row["s"] for row in json.loads(path.read_text())] if path.exists() else []
+
+
 def test_the_agent_creates_the_account_in_the_watchers_conversation(bridges, fakes):
     bridge, conn, card = setup(bridges, fakes)
     fakes.hermes.run_output = "Ton compte sur shop.example est prêt ; il me manque ton numéro de téléphone."
     started = bridge.post(f"/v1/agents/vie/connectors/{conn['id']}/purchase/account", headers=AUTH, json={"way": "create"})
     assert started.status_code == 202 and started.json() == {"ok": True}, started.text
+    # its person asked for it: a purchase under way there, so no « Donner tes coordonnées » card (22/12, the cards lab)
+    assert under_way(bridge) == ["shop.example"]
     assert wait_until(lambda: purchase_turns(fakes), timeout=20)
     [turn] = purchase_turns(fakes).values()
     note = turn["input"]
@@ -213,6 +221,7 @@ def test_a_rehearsal_never_pays_and_its_verdict_is_kept(bridges, fakes):
     [(run, turn)] = purchase_turns(fakes).items()
     note = turn["input"]
     assert "A rehearsal your person asked for: go once through shop.example" in note and "€45.00" in note
+    assert under_way(bridge) == ["shop.example"]
     assert "NEVER pay: pay_with_card is refused during a rehearsal" in note and "[REHEARSAL OK]" in note
     assert "a code word for the app, never translated" in note
     assert step(bridge, conn, "rehearsal")["state"] == "running"
@@ -376,6 +385,7 @@ def test_a_rehearsal_waiting_for_the_watchers_conversation_never_refuses_its_rea
     assert bridge.post(run, headers=AUTH).status_code in (200, 202)
     watch_turns = lambda: [r for r in fakes.hermes.started.values() if "<!--bip:watch" in (r.get("input") or "")]
     assert wait_until(watch_turns, timeout=30), fakes.hermes.started
+    assert under_way(bridge) == ["shop.example"]   # woken to buy: a purchase under way there, before any button
     try:
         # meanwhile the person taps « Répétition » in the checklist: its turn waits for the conversation
         started = bridge.post(f"/v1/agents/vie/connectors/{conn['id']}/purchase/rehearse", headers=AUTH)
