@@ -5983,7 +5983,9 @@ fn model_usage_keeps_the_session_and_logs_a_broken_breakdown() {
     assert_eq!(std::fs::read_to_string(path).unwrap().matches("could not record per-model usage").count(), 1);
 }
 
+mod cut_calls;
 mod local_time;
+mod long_memory;
 mod sse_utf8;
 
 #[tokio::test]
