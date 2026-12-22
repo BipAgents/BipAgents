@@ -378,6 +378,13 @@ struct Loading {
     last: Option<std::time::Instant>,
 }
 
+/// How long the page's agreement to a click or key in one of its frames is worth. The frame checks it after two or three
+/// messages: 50 ms as a rule, up to 450 ms on a core taken by other programs (22/12, 5 good clicks of 20 refused at 350).
+pub(crate) const PARENT_AGREES_MS: u64 = 1350;
+/// How long the page then stays in our own task, unable to change, unless the frame is done first: always longer than
+/// its agreement is worth, so a late click is refused, never made on a page that moved.
+pub(crate) const PARENT_HOLD_MS: u64 = PARENT_AGREES_MS + 150;
+
 impl Cdp {
     pub(crate) async fn watch_loading(&mut self, session: &str) {
         if self.requests.is_none()
@@ -628,7 +635,7 @@ impl Cdp {
         token: &str,
     ) -> Result<Option<f64>, FillError> {
         let started = std::time::Instant::now();
-        let params = json!({"expression":expression, "contextId":ctx, "timeout":1000});
+        let params = json!({"expression":expression, "contextId":ctx, "timeout":PARENT_HOLD_MS + 500});
         let id = self.send_command("Runtime.evaluate", params, Some(session)).await?;
         let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
         while let Some(answer) = self.read_one(deadline).await? {
@@ -658,7 +665,7 @@ impl Cdp {
     /// finish it rather than risk interrupting the next page task.
     pub(crate) async fn finish_parent_click(&mut self, session: &str) {
         if let Some((_, started)) = self.parent_hold.take() {
-            if started.elapsed() < Duration::from_millis(100) {
+            if started.elapsed() < Duration::from_millis(PARENT_HOLD_MS / 2) {
                 let _ = self.call("Runtime.terminateExecution", json!({}), Some(session)).await;
             }
         }
