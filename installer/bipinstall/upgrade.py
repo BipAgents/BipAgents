@@ -64,6 +64,30 @@ def blocked_pull() -> List[str]:
     return lines
 
 
+ENDED = "bipagents.updated"   # git config of the checkout: the version the last update that went to its end brought
+
+
+def to_bring(before: str, after: str, runs: Optional[str]) -> List[str]:
+    """The files changed since the version before, and since the last update that went to its end. One stopped on the
+    way (killed, its environment failing, the lock held: 22/12, a person's place) left its files here and nothing
+    else: the next one, even to the same version, saw nothing new and kept the bridge, the browser's image... from
+    before. When that version isn't known (updates before 1.3.1 didn't say it; the bridge that runs, `runs`, isn't
+    the version before's) or its files are gone from the checkout: everything."""
+    ended = git("config", ENDED).stdout.strip()
+    found: List[str] = []
+    for start in {before, ended or before} - {after}:
+        diff = git("diff", "--name-only", start, after)
+        if diff.returncode != 0:
+            ended, runs = "", "unknown"
+            break
+        found += diff.stdout.split()
+    if not ended and runs and runs != rustbridge.key_at(REPO, before):
+        return git("ls-tree", "-r", "--name-only", after).stdout.split()
+    if not ended:
+        git("config", ENDED, before)
+    return found
+
+
 def own_hermes() -> bool:
     """Hermes came with BipAgents (False: the person's own Hermes, whose settings stay theirs)."""
     record = Path.home() / ".config" / "bipagents" / RECORD
@@ -408,7 +432,8 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
                 say(f"  {line}")
             return 1
     after = head()
-    changed = git("diff", "--name-only", before, after).stdout.split() if before != after else []
+    runs = rustbridge.running(Path.home())
+    changed = to_bring(before, after, runs)
     news = git("log", "--format=%h %s", f"{before}..{after}").stdout.splitlines() if before != after else []
     say(ui.bip("happy", f"BipAgents: {len(news)} change(s)." if news else "BipAgents is up to date."))
     for line in news[:15]:
@@ -428,9 +453,11 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
     if config and bridgeconf.rust_agent_enabled(config) and not migrations.is_offer_place(Path.home()):
         rust_sandbox.prepare(runner, Path.home(), hermes.sandbox_runtime(), say=say)
 
-    # 2. What runs here (the bridge also when an earlier update ran before its release was out).
+    # 2. What runs here (the bridge also when an earlier update ran before its release was out, or stopped before the
+    # restart).
     args.before_switch = "bridge update"
-    bridge = bool(config) and (touched("bridge-rs/") or rustbridge.missed(Path.home()))
+    bridge = bool(config) and (touched("bridge-rs/") or rustbridge.missed(Path.home())
+                               or runs not in (None, rustbridge.key(REPO)))
     if bridge:
         # its binaries for this version; unattended (the nightly timer, the guichet's waves), a release still being
         # built is waited for a few minutes; else, or past that, the current bridge keeps running
@@ -591,4 +618,6 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
         say("\nCommands it would run:")
         for line in runner.log:
             say(f"  $ {line}")
+    elif not (config and rustbridge.missed(Path.home())):
+        git("config", ENDED, after)
     return 70 if activation_failed else 0  # EX_SOFTWARE, reported as failure by the seat agent

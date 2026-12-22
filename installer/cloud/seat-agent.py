@@ -42,6 +42,7 @@ ASCII only, like user-data.yaml and add-seat.sh (installer/tests/test_cloud_init
 """
 import base64
 import contextlib
+import hashlib
 import json
 import os
 import pwd
@@ -224,6 +225,7 @@ def reset(number, setup):
     user = account(number)
     log("place %d (%s): installed again" % (number, user))
     wipe(user)
+    note_update(number, "", 0)
     path = "/etc/bipagents/cloud%d.json" % number
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
@@ -551,7 +553,11 @@ def update(number, commit, repo=None, pretest=False):
         log("place %d (%s): update busy (exit 75, another update holds the lock)" % (number, user))
     elif rc != 0:
         log("place %d (%s): update exited %d (see /var/log/bipagents-update%d.log)" % (number, user, rc, number))
-    shared_gc()
+    note_update(number, commit, rc)
+    try:
+        shared_gc()
+    except (OSError, subprocess.SubprocessError) as exc:   # not the place's update, which ended
+        log("shared Hermes gc stopped: %s" % exc)
 
 
 def reopen(number, pair, home=None):
@@ -913,6 +919,91 @@ def running(uid, words, proc="/proc"):
     return False
 
 
+BRIDGES = ".local/share/bipagents/bridge"   # its programs, <release key>/bipbridge (bipinstall/rustbridge.py)
+
+
+def bridges_running(home, uid, proc="/proc"):
+    """The release keys of the place's bridge that runs (one, two for the second a restart takes): the program
+    itself, not what the place's files name. An update that stopped on the way leaves the new files beside the
+    program from before (22/12, a person's place)."""
+    keys, folder = set(), os.path.join(home, BRIDGES) + "/"
+    try:
+        pids = [pid for pid in os.listdir(proc) if pid.isdigit()]
+    except OSError:
+        return keys
+    for pid in pids:
+        try:
+            if os.stat(os.path.join(proc, pid)).st_uid != uid:
+                continue
+            program = os.readlink(os.path.join(proc, pid, "exe"))
+            with open(os.path.join(proc, pid, "cmdline"), "rb") as fh:
+                words = fh.read().split(b"\0")
+        except OSError:
+            continue
+        key, _, name = program[len(folder):].partition("/")
+        # its service's (`serve`), not a command of its own; "(deleted)": its folder replaced since it started
+        if program.startswith(folder) and name in ("bipbridge", "bipbridge (deleted)") and b"serve" in words[1:2]:
+            keys.add(key)
+    return keys
+
+
+_BRIDGE_KEYS = {}
+
+
+def bridge_key(commit, repos=None):
+    """The release key of BipAgents `commit` (rustbridge.py `key_at`), from root's own checkouts, never by git in a
+    place's; None when none of them has it."""
+    # (what a place's files say: a commit's letters only, never another word to git)
+    if commit not in _BRIDGE_KEYS and len(commit) == 12 and all(c in "0123456789abcdef" for c in commit):
+        for repo in repos or (SHARED_REPO, PRETEST_REPO):
+            try:
+                said = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", commit + ":bridge-rs"],
+                                      capture_output=True, text=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if said.returncode == 0:
+                _BRIDGE_KEYS[commit] = hashlib.sha256(said.stdout.strip().encode()).hexdigest()[:12]
+                break
+    return _BRIDGE_KEYS.get(commit)
+
+
+def bridge_current(home, uid, commit):
+    """Whether the bridge that runs is the one of the place's version `commit`; None: not known (none runs, or root's
+    checkouts don't have that version)."""
+    keys = bridges_running(home, uid) if commit else set()
+    wanted = bridge_key(commit) if keys else None
+    return None if wanted is None else wanted in keys
+
+
+UPDATES = "/var/lib/bipagents/updates.json"   # each place's last update that stopped early (root's: the place's disk
+                                              # may be what stopped it)
+
+
+def note_update(number, commit, code):
+    """How place `number`'s update to `commit` ended: its updater's exit code, or the name of what stopped it. Kept
+    until one ends well (0), told the guichet at each beat."""
+    path = _state_file(UPDATES)
+    data = _read_json_state(path)
+    if not code:
+        if data.pop(str(number), None) is None:
+            return
+    elif isinstance(code, int):
+        code = 128 - code if code < 0 else code   # killed: as a shell says it
+        why = "another update was running" if code == 75 else "killed, signal %d" % (code - 128) if code > 128 else ""
+        data[str(number)] = {"why": "exit %d%s" % (code, " (%s)" % why if why else ""), "commit": commit[:12],
+                             "at": time.time()}
+    else:
+        data[str(number)] = {"why": str(code)[:60], "commit": commit[:12], "at": time.time()}
+    _write_json_state(path, data)
+
+
+def update_beat_fields(number):
+    last = _read_json_state(_state_file(UPDATES)).get(str(number))
+    if not isinstance(last, dict) or not last.get("why"):
+        return {}
+    return {"update_failed": "%s: %s" % (last.get("commit"), last["why"]), "update_failed_at": last.get("at")}
+
+
 def version(home, *, length=12):
     """The BipAgents commit the place runs (its repository's HEAD, read without git), else None. Its files only: a ref
     is a name under refs/, never a path elsewhere."""
@@ -1132,6 +1223,10 @@ def health():
             seats[str(number)]["backup_cleanup_failed"] = True
         elif cleanup.get("pruned") and not since:
             seats[str(number)]["backup_cleanup_failed"] = False
+        current = bridge_current(entry.pw_dir, entry.pw_uid, seats[str(number)]["version"])
+        if current is not None:
+            seats[str(number)]["bridge_current"] = current
+        seats[str(number)].update(update_beat_fields(number))
         if engine == "rust":
             seats[str(number)]["engine"] = "rust"
             seats[str(number)]["engine_ok"] = bool(engine_ok)
@@ -2212,10 +2307,11 @@ PSI_STUCK = 40.0                                 # ...and its programs all waiti
 # never stopped by `unstick`: the place's bridge, its Hermes (the hub's gateway, its spaces'), the shared Pocket
 # voice server (place 1 serves every place's), its backup (bipagents-backup.service, the app's button, and
 # bipagents-backup-check.service, the timer's look: restic stopped mid-way left a lock that refused every backup
-# after it, 02/12; its memory is bounded instead, backup.py `memory_env`) and the place's own systemd
+# after it, 02/12; its memory is bounded instead, backup.py `memory_env`), the place's own systemd, and root's own work
+# in the place (`sudo -iu`, an update: logind's session-*.scope, no place's account logs in: deny_places_ssh)
 PROTECTED_UNITS = ("bipagents-bridge.service", "bipagents-hermes.service", "bipagents-pocket.service",
                    "bipagents-pocket.socket", "init.scope")
-PROTECTED_PREFIXES = ("hermes-gateway", "bipagents-space-", "bipagents-backup")
+PROTECTED_PREFIXES = ("hermes-gateway", "bipagents-space-", "bipagents-backup", "session-")
 ZRAM_TRIED = "/var/lib/bipagents/zram-tried"
 MEMORY_FOR_PLACES = 0.8      # of the server's memory, shared among its places (MemoryHigh)
 MAX_ABOVE_HIGH_MB = 128      # a place's MemoryMax over its MemoryHigh (within its hard part)
@@ -3975,6 +4071,7 @@ def _ordinary_update_order(number, commit, moves, home, updater, repo, pretest, 
             (updater or update)(number, commit)
     except (OSError, subprocess.SubprocessError) as exc:
         log("update of place %s stopped: %s" % (number, exc))
+        note_update(number, commit, type(exc).__name__)
     return True
 
 
@@ -4011,6 +4108,7 @@ def remove(number, body, moves=MOVES, wipe_account=None, run=subprocess.run):
             return False
     log("place %d (%s): removed" % (number, user))
     (wipe_account or wipe)(user)
+    note_update(number, "", 0)
     run(["ufw", "delete", "allow", "%d/tcp" % (442 + number)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         os.unlink("/etc/bipagents/cloud%d.json" % number)
