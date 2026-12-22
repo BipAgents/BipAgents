@@ -178,7 +178,9 @@ def uninstall(runner: Runner, *, everything: bool, home: Optional[Path] = None, 
             wait_until_stopped()
 
     # 4. The bridge's config, keys, certificate and outbox; the `bipagents` command (upgrade.install_command).
-    stop_shares(home / ".local" / "share" / "bipagents", runner, notes)
+    from .moving import MOVED
+    if not (home / ".config" / "bipagents" / MOVED).exists():   # moved: its conversations and their shares go on there
+        stop_shares(home / ".local" / "share" / "bipagents", runner, notes)
     remove(home / ".config" / "bipagents", runner)
     remove(home / ".local" / "share" / "bipagents", runner)
     command = home / ".local" / "bin" / "bipagents"
