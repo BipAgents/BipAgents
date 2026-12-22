@@ -1,6 +1,7 @@
 """The last check must hold through trusted input (local pages, no payment data)."""
 import http.server
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -390,7 +391,8 @@ def pin_test_processes(session, cpu):
                 continue
             pid = int(entry.name)
             parents[pid] = int((entry / "stat").read_text().rsplit(")", 1)[1].split()[1])
-            if profile in (entry / "cmdline").read_bytes().split(b"\0"):
+            # (a recent Chromium rewrites its own command line, with spaces)
+            if profile in (entry / "cmdline").read_bytes().replace(b" ", b"\0").split(b"\0"):
                 processes.add(pid)
         except OSError:
             continue
@@ -426,6 +428,81 @@ def test_frame_activation_under_load():
         for worker in workers:
             worker.terminate()
             worker.wait()
+        session.close()
+
+
+# The wall clock of Chrome's page processes, moved by the seconds held in a file they all map.
+CLOCK = """
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+static volatile long *moved;
+__attribute__((constructor)) static void start(void) {
+    const char *path = getenv("BIP_CLOCK");
+    int fd = path ? open(path, O_RDONLY) : -1;
+    void *at = fd < 0 ? MAP_FAILED : mmap(0, sizeof(long), PROT_READ, MAP_SHARED, fd, 0);
+    if (at != MAP_FAILED) moved = at;
+}
+int clock_gettime(clockid_t id, struct timespec *t) {
+    int failed = syscall(SYS_clock_gettime, id, t);
+    if (!failed && moved && id == CLOCK_REALTIME) t->tv_sec += *moved;
+    return failed;
+}
+int gettimeofday(struct timeval *restrict t, void *restrict zone) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    t->tv_sec = now.tv_sec;
+    t->tv_usec = now.tv_nsec / 1000;
+    return 0;
+}
+time_t time(time_t *t) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (t) *t = now.tv_sec;
+    return now.tv_sec;
+}
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not shutil.which("cc"), reason="needs Linux and a C compiler")
+def test_frame_click_after_the_clock_moved(tmp_path, monkeypatch):
+    # The computer slept between the starts of the page's process and of the frame's: their timeOrigin + now() are an
+    # hour apart, their Date.now() agree. An ordinary click in the frame must still be accepted.
+    (tmp_path / "clock.c").write_text(CLOCK)
+    subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-nostdlib", "-fno-stack-protector", "-o", tmp_path / "clock.so",
+                    tmp_path / "clock.c"], check=True)
+    # In the profile's folder: the one a Chromium in a container sees too.
+    (tmp_path / "chrome").write_text(f"""#!/bin/sh
+for a in "$@"; do case "$a" in --user-data-dir=*) p="${{a#*=}}" ;; esac; done
+cp '{tmp_path}/clock.so' "$p/clock.so" && head -c 8 /dev/zero > "$p/clock"
+exec '{browser.CHROME}' --renderer-cmd-prefix="env LD_PRELOAD=$p/clock.so BIP_CLOCK=$p/clock" "$@"
+""")
+    (tmp_path / "chrome").chmod(0o755)
+    monkeypatch.setattr(browser, "CHROME", str(tmp_path / "chrome"))
+    session = browser.Session(settings=DEVTOOLS)
+    try:
+        gap = "performance.timeOrigin+performance.now()-Date.now()"
+        (session.dir / "site" / "frame.html").write_text(f"""<body style="margin:0">
+            <button style="width:300px;height:80px" onclick="top.postMessage('clicked','*')">+</button>
+            <script>top.postMessage({gap},'*')</script>""")
+        open_cart(session, "window.hits=0;onmessage=e=>{if(e.data==='clicked')hits++;else window.frameGap=e.data}",
+                  '<h1>Choose tickets</h1><iframe id=host width=300 height=80></iframe>')
+        assert abs(session.page(gap)) < 60_000
+        with open(session.dir / "profile" / "clock", "r+b") as clock:
+            clock.write((3600).to_bytes(8, sys.byteorder))
+        frame = session.base.replace("127.0.0.1", "localhost") + "/frame.html"
+        session.page(f"host.onload=()=>window.loaded=true;host.src='{frame}'")
+        wait_for_widget(session, "window.loaded && window.frameGap !== undefined")
+        page_gap, frame_gap = session.page(f"[{gap},frameGap]")
+        assert page_gap < -3_500_000 and abs(frame_gap) < 60_000, (page_gap, frame_gap)
+        answer = session.tool("click_element", selector="#host")
+        assert "Clicked element." in answer, answer
+        wait_for_widget(session, "hits===1")
+    finally:
         session.close()
 
 
