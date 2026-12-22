@@ -644,6 +644,9 @@ def main(argv: List[str]) -> int:
     if "--engine" in argv:   # only the Bips' engine, into a folder (Node scripts import it: check-motions.mjs, banner.mjs)
         bips_engine(Path(argv[argv.index("--engine") + 1]))
         return 0
+    sys.path.insert(0, str(ROOT))
+    import legal_source   # the legal texts are the live sites' ones, or nothing is built
+    legal_source.check()
     version = time.strftime("%Y%m%d%H%M%S")
     built = [bipagents(version)]
     kerfy = SRC / "kerfystudio"
@@ -651,7 +654,6 @@ def main(argv: List[str]) -> int:
         sys.path.insert(0, str(kerfy))
         from kerfy_build import build as kerfy_build   # the publisher's site (its own module)
         built.append(kerfy_build(ROOT, REPO, version))
-    sys.path.insert(0, str(ROOT))
     import hosting   # OVH's Apache: .htaccess (CSP with the inline scripts' hashes), 404 page, security.txt
     for path in built:
         hosting.finish(path, path.name, config())

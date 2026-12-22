@@ -2,7 +2,7 @@
 
 # Condiciones de uso de BipAgents
 
-> Última actualización: 26 de noviembre de 2026.
+> Última actualización: 22 de diciembre de 2026.
 
 ## 1. Objeto
 
@@ -26,11 +26,11 @@ política de privacidad y el aviso legal siguen disponibles en Ajustes › Acerc
 
 - BipAgents es una app para hablar con **tus propios agentes de IA**: escribirles, enviarles notas de voz, conversar
   con ellos en Live, recibir sus respuestas y sus solicitudes de aprobación como notificación, intercambiar archivos.
-- **BipAgents está construida sobre Hermes Agent, software libre de Nous Research**
-  (https://github.com/NousResearch/hermes-agent). Nous Research no edita la app y no es responsable de ella; Kerfy
-  Studio no responde de Hermes Agent en sí, solo de las modificaciones que le aplica el instalador de BipAgents.
-  BipAgents es una aplicación independiente: no está editada, aprobada ni patrocinada por Nous Research, y no tiene
-  ningún vínculo con los titulares de marcas homónimas.
+- **BipAgents hace funcionar tus agentes con su propio motor**, compatible con Hermes Agent, software libre de Nous
+  Research (https://github.com/NousResearch/hermes-agent). Nous Research no edita la app y no es responsable de ella.
+  Si usas tu propio Hermes Agent, Kerfy Studio no responde de él, solo de las modificaciones que le aplica el
+  instalador de BipAgents. BipAgents es una aplicación independiente: no está editada, aprobada ni patrocinada por
+  Nous Research, y no tiene ningún vínculo con los titulares de marcas homónimas.
 - Tus agentes funcionan de una de estas dos formas:
   - **en tu propio ordenador o servidor**, que instalas y gestionas tú mismo, con el **modelo de IA que has elegido** (una
     API en la nube o un modelo local); la app se conecta a ellos a través de Tailscale o de tu red local;
@@ -228,12 +228,12 @@ mantenimiento o en caso de abuso. No cuentes con una notificación para una aler
 
 ## 14. Evolución y disponibilidad
 
-La app evoluciona con las versiones de Hermes Agent, de iOS y de Android. Kerfy Studio puede modificarla por motivos
-técnicos, de seguridad o de compatibilidad, sin coste para ti. Si una evolución retira una función importante, o si
-Kerfy Studio deja de distribuir la app o de hacer funcionar el relé, se te informa en la app al menos 30 días antes,
-salvo urgencia de seguridad, decisión de Apple o de Google u obligación legal. La compatibilidad se comprueba con la
-versión de Hermes Agent probada por el instalador de BipAgents. El código fuente sigue disponible con licencia MIT.
-Para la oferta todo incluido, consulta también sus condiciones (secciones 11 y 13).
+La app evoluciona con las versiones de iOS y de Android. Kerfy Studio puede modificarla por motivos técnicos, de
+seguridad o de compatibilidad, sin coste para ti. Si una evolución retira una función importante, o si Kerfy Studio
+deja de distribuir la app o de hacer funcionar el relé, se te informa en la app al menos 30 días antes, salvo urgencia
+de seguridad, decisión de Apple o de Google u obligación legal. La compatibilidad con Hermes Agent se comprueba con la
+versión probada por el instalador de BipAgents. El código fuente sigue disponible con licencia MIT. Para la oferta
+todo incluido, consulta también sus condiciones (secciones 11 y 13).
 
 ## 15. Tus contenidos
 
@@ -256,8 +256,8 @@ Kerfy Studio responde de los daños causados por un incumplimiento de sus obliga
 común. No responde de lo que no depende de él, en particular:
 
 - de los contenidos producidos por el modelo de IA que has elegido;
-- de las acciones de tus agentes que has aprobado o que tu configuración de Hermes Agent autoriza, salvo si se deben a
-  un defecto de la app;
+- de las acciones de tus agentes que has aprobado o que tu configuración autoriza, salvo si se deben a un defecto de
+  la app;
 - si usas tu propio servidor, de ese servidor, de su proveedor de alojamiento, de tu proveedor de modelos y de
   Tailscale;
 - de Apple, de Google o de los servicios conectados a tus agentes;

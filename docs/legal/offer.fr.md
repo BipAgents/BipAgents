@@ -2,7 +2,7 @@
 
 # Conditions générales de vente de l'offre tout compris
 
-> Dernière mise à jour : 18 décembre 2026.
+> Dernière mise à jour : 22 décembre 2026.
 
 ## 1. Objet
 
@@ -85,9 +85,9 @@ de paiement de Stripe affiche le prix, la monnaie et le total que tu paies.
 Pour chaque personne du forfait :
 
 - **Sa place** : son propre compte Linux sur un serveur que Kerfy Studio loue à un hébergeur partenaire, où tournent
-  ses agents IA. Ils sont construits sur Hermes Agent, logiciel libre de Nous Research
-  (https://github.com/NousResearch/hermes-agent) ; BipAgents n'est ni édité, ni approuvé, ni sponsorisé par Nous
-  Research.
+  ses agents IA. Ils tournent avec le moteur de BipAgents, compatible avec Hermes Agent, logiciel libre de Nous
+  Research (https://github.com/NousResearch/hermes-agent) ; BipAgents n'est ni édité, ni approuvé, ni sponsorisé par
+  Nous Research.
 - **Les voix des Bips**, sur son téléphone quand il le permet, sinon par sa place.
 - **Une sauvegarde chiffrée quelques minutes après chaque activité, et au moins une fois par jour** (section 9).
 
@@ -277,14 +277,20 @@ temps de le remplir, puis effacé ([politique de confidentialité](privacy.fr.md
 
 - **Ce qui est sur ta place t'appartient** : tes agents, tes conversations, tes fichiers, leur mémoire. Kerfy Studio ne
   revendique aucun droit dessus.
-- **Kerfy Studio n'accède pas au contenu des places.** Son logiciel ne le lit pas : les seuls ordres
-  qu'un serveur exécute sont réinstaller une place, la mettre à jour vers une version publiée du code source ouvert de BipAgents, ou la rouvrir, et aucun ne lit son contenu.
-  L'accès aux comptes de Kerfy Studio chez les hébergeurs est réservé à la société. Un accès au contenu d'une place
-  n'aurait lieu que pour répondre à une obligation légale, et tu en serais informé quand la loi le permet. Comme tout
-  hébergeur, OVHcloud et Hetzner ont un accès physique à leurs serveurs.
+- **Kerfy Studio n'accède pas au contenu des places.** Son logiciel ne le lit pas : les ordres qu'un serveur exécute
+  servent à réinstaller une place, la mettre à jour vers une version publiée du code source ouvert de BipAgents, la
+  rouvrir, la déplacer vers un autre serveur, l'effacer ou protéger les clés de son coffre ; aucun ne nous transmet
+  son contenu. L'accès aux comptes de Kerfy Studio chez les hébergeurs est réservé à la société. Un accès au contenu
+  d'une place n'aurait lieu que pour répondre à une obligation légale, et tu en serais informé quand la loi le permet.
+  Comme tout hébergeur, OVHcloud et Hetzner ont un accès physique à leurs serveurs.
 - **Sauvegardes** : ta place se sauvegarde quelques minutes après chaque activité, et au moins une fois par jour, chiffrée sur la place avant de partir, avec une
   clé qui reste sur ta place et sur tes appareils (plus la copie chiffrée que ton code de récupération ouvre, section 7).
-  Kerfy Studio garde ces sauvegardes sur son serveur de sauvegarde, illisibles sans cette clé : celles des 2 dernières heures, puis une par heure pendant 48 heures, une par jour pendant 21 jours, rien au-delà. Quand une place bêta est libérée ([conditions de la bêta](beta.fr.md)), son serveur est remis à zéro et seule la copie chiffrée de ses sauvegardes (21 jours d'historique au plus) est gardée, puis effacée au bout de 30 jours. Réglages › Offre tout compris › Sauvegardes montre la dernière et en lance une tout de suite.
+  Kerfy Studio garde ces sauvegardes sur son serveur de sauvegarde, illisibles sans cette clé. Nous prévoyons de garder
+  celles des 2 dernières heures, puis une par heure pendant 48 heures et une par jour pendant 21 jours. Aujourd'hui, un
+  défaut en garde certaines plus longtemps ([politique de confidentialité](privacy.fr.md), section 5.5). Quand une place
+  bêta est libérée ([conditions de la bêta](beta.fr.md)), son serveur est remis à zéro et seule la copie chiffrée de ses
+  sauvegardes est gardée, puis effacée au bout de 30 jours. Réglages › Offre tout compris › Sauvegardes montre la
+  dernière et en lance une tout de suite.
 - **L'image quotidienne d'OVHcloud** : sur ses serveurs, OVHcloud fait aussi, de son côté, une image quotidienne du
   serveur entier, qu'il garde chez lui (un point de restauration par jour, non chiffré par Kerfy Studio). Quand une
   place est réinstallée pour quelqu'un d'autre, l'image qui la contenait est remplacée dans la journée environ.
@@ -295,20 +301,19 @@ temps de le remplir, puis effacé ([politique de confidentialité](privacy.fr.md
   le monde.
 - **Mise en veille** : une place sans demande de l'app depuis 14 jours et sans routine planifiée s'endort ; elle se
   réveille quand tu ouvres l'app, en quelques instants. Rien n'est perdu.
-- **Mises à jour** : Kerfy Studio met à jour le logiciel des places (BipAgents, Hermes Agent) par vagues, et peut
-  revenir à la version d'avant si une vague se passe mal. Une mise à jour peut remplacer les modifications que tu
-  aurais faites aux fichiers installés par BipAgents.
+- **Mises à jour** : Kerfy Studio met à jour le logiciel des places par vagues, et peut revenir à la version d'avant
+  si une vague se passe mal. Une mise à jour peut remplacer les modifications que tu aurais faites aux fichiers
+  installés par BipAgents.
 - **Surveillance technique** : les serveurs envoient à Kerfy Studio des données techniques (mémoire, disque, charge, si
   le logiciel de chaque place tourne et s'il est en pleine tâche, sa version, l'heure de sa dernière sauvegarde, ton
   fuseau horaire) et, les premiers jours d'une place, quelques mesures d'usage ([politique de
   confidentialité](privacy.fr.md), sections 5.6 et 5.12), jamais de contenu.
-  Chaque semaine, ta place indique aussi quelles fonctions ont été utilisées (section 5.13 de la même politique).
 - Garde une copie de ce qui compte pour toi : le bouton « Télécharger mes données », dans les Réglages de l'app, te
   donne à tout moment une archive de tes données (conversations, Carnet, fichiers, mémoire de tes agents), sans les
-  secrets, comme les mots de passe et les clés d'accès. Il est disponible à partir de la version 1.1.1 de l'app ; avant,
-  l'app permet déjà d'exporter ton Carnet. Ta place n'a pas d'accès SSH. Pour partir avec tout : Hermes Agent est un
-  logiciel libre, BipAgents fonctionne aussi avec ton propre ordinateur ou ton propre serveur, où l'accès SSH reste
-  possible, et cette archive te permet d'y emporter tes données.
+  secrets, comme les mots de passe et les clés d'accès. Il est disponible à partir de la version 1.1.1 de l'app ;
+  avant, l'app permet déjà d'exporter ton Carnet. Ta place n'a pas d'accès SSH. Pour partir avec tout : BipAgents est
+  un logiciel libre et fonctionne aussi avec ton propre ordinateur ou ton propre serveur, où l'accès SSH reste
+  possible ; cette archive te permet d'y emporter tes données.
 
 ## 10. Usage acceptable
 
@@ -397,11 +402,11 @@ que tu récupères tes données, puis elle est effacée avec ses sauvegardes (se
   (articles L224-25-17 à L224-25-23). Écris à support@bipagents.com.
 - Les réponses des agents sont produites par un modèle d'IA et peuvent être fausses (conditions d'utilisation,
   section 8) : c'est une caractéristique du service, décrite avant l'achat.
-- **Mises à jour** : Kerfy Studio maintient ta place à jour (sécurité, compatibilité, corrections). Il peut aussi faire
-  évoluer le service au-delà, pour des raisons valables : sécurité, évolution de Hermes Agent, d'iOS ou d'Android,
-  modèles d'IA disponibles et leur prix, capacité des serveurs. Ces évolutions ne te coûtent rien de plus. Quand l'une
-  d'elles change ton usage, tu en es informé dans l'app à l'avance, avec sa date ; si elle te gêne de façon plus que
-  mineure, tu peux résilier sans frais dans les 30 jours (article L224-25-26).
+- **Mises à jour** : Kerfy Studio maintient ta place à jour (sécurité, compatibilité, corrections). Il peut aussi
+  faire évoluer le service au-delà, pour des raisons valables : sécurité, évolution d'iOS ou d'Android, modèles d'IA
+  disponibles et leur prix, capacité des serveurs. Ces évolutions ne te coûtent rien de plus. Quand l'une d'elles
+  change ton usage, tu en es informé dans l'app à l'avance, avec sa date ; si elle te gêne de façon plus que mineure,
+  tu peux résilier sans frais dans les 30 jours (article L224-25-26).
 
 ## 14. Responsabilité
 

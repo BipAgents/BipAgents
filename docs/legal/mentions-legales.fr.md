@@ -1,6 +1,6 @@
 # Mentions légales
 
-> Dernière mise à jour : 18 décembre 2026.
+> Dernière mise à jour : 22 décembre 2026.
 
 ## Éditeur
 
@@ -58,9 +58,9 @@ Pour les autorités : **contact@kerfystudio.com** ; pour les utilisateurs : **su
 Le code source de BipAgents est publié sous **licence MIT** : https://github.com/BipAgents/BipAgents. Les composants tiers restent sous leur
 propre licence, indiquée dans le dépôt.
 
-BipAgents est construit sur **Hermes Agent, logiciel libre de Nous Research**
-(https://github.com/NousResearch/hermes-agent). BipAgents est une application indépendante : elle n'est ni éditée,
-ni approuvée, ni sponsorisée par Nous Research, et n'a aucun lien avec les titulaires de marques homonymes.
+BipAgents a son propre moteur, compatible avec **Hermes Agent, logiciel libre de Nous Research**
+(https://github.com/NousResearch/hermes-agent). BipAgents est une application indépendante : elle n'est ni éditée, ni
+approuvée, ni sponsorisée par Nous Research, et n'a aucun lien avec les titulaires de marques homonymes.
 
 « BipAgents » et « Kerfy Studio » sont les noms de l'application et de la société qui l'édite ; la licence MIT du code
 ne donne pas le droit de les utiliser pour présenter un autre produit comme le leur. App Store est une marque d'Apple

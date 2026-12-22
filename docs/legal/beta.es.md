@@ -2,7 +2,7 @@
 
 # Condiciones de la beta
 
-> Última actualización: 18 de diciembre de 2026.
+> Última actualización: 22 de diciembre de 2026.
 
 La beta pública de BipAgents te permite probar la app y la oferta todo incluido antes de que abran las suscripciones.
 La ofrece Kerfy Studio, el editor de BipAgents.
@@ -24,16 +24,15 @@ La ofrece Kerfy Studio, el editor de BipAgents.
   «Conservar mi servidor». Si nadie escribe, la conversación común de tus agentes de la familia y tus usos compartidos en
   lectura se detienen con la liberación. Tu cuenta sigue abierta.
 - **Después de la liberación.** Tu servidor se pone a cero y se da a otra persona: no queda nada en él. Solo guardamos
-  la copia cifrada de las copias de seguridad de tu servidor (21 días de historial como máximo: conversaciones, memoria de
+  la copia cifrada de las copias de seguridad de tu servidor (conversaciones, memoria de
   los agentes, archivos, Cuaderno, ajustes), 30 días en Scaleway, en París, y después se borra para siempre. La clave
   de esta copia ya solo está en tu teléfono y en una caja sellada que solo abre tu código de recuperación: Kerfy
   Studio no puede leer la copia.
   Durante esos 30 días, «Recuperar mi servidor» la vuelve a poner en un servidor nuevo, si queda alguna plaza libre. Si ya no
   tienes ni tu teléfono ni tu código de recuperación, no se puede abrir y empiezas de cero. Exporta tus datos antes de
   la liberación: después, ya no se pueden exportar.
-- **Fin de la beta.** La beta termina al final del día 5 de enero de 2027, hora de París. Tu servidor sigue
-  siendo gratis durante 31 días, del 6 de enero al 5 de febrero de 2027, ambos incluidos. Nunca pasa a ser de
-  pago sin que tú elijas una suscripción. Sin suscripción en esa fecha, tu servidor
+- **Fin de la beta.** La beta termina el 5 de enero de 2027. Después, tu servidor sigue siendo gratis hasta el 5 de
+  febrero de 2027. Nunca pasa a ser de pago sin que tú elijas una suscripción. Sin suscripción en esa fecha, tu servidor
   se libera como se indica arriba: solo se guarda su copia cifrada durante 30 días, y si te suscribes durante esos
   30 días recuperas tus agentes. Te avisamos por correo y en la app al menos 7 días antes.
 - **Sin garantía.** Es una versión de prueba: puede que falten funciones, que cambien, que fallen o que dejen de
