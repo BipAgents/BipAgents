@@ -19,6 +19,36 @@ pub(super) fn short_history(history: &[StoredMessage]) -> bool {
     true
 }
 
+/// A browser reading as the runtime frames it, straight from its tool or through `tool_call`.
+const PAGE: &str = "<untrusted_tool_result source=\"mcp__stealth__";
+/// What stays of a page reading once its turn is over (bytes, its frame's opening included): about 600 tokens, which
+/// half the pages fit in. Less saves little more, and the person's next question then opens the page again.
+const PAGE_KEPT: usize = 2_500;
+const PAGE_CUT: &str = "[The rest of this page is left out here: open it again with the browser if you need it.]\n</untrusted_tool_result>";
+
+/// Where one model browses and another answers, each reads the prompt from a cache of its own, and only when the whole
+/// earlier request is the start of the new one. The pages one of them read are new to the other, at the full price, and
+/// stay in every later call. So once their turn is over they are replayed short. The last page of a turn stays whole:
+/// what the person asks next, and a purchase going on, are about it. The words of both sides, the calls with their
+/// addresses and the short results (a click, a form, a refusal) are never touched, nor what is stored. Each row gives
+/// the same text at every turn: the prompt's cached start doesn't move.
+pub(super) fn shorten_pages(history: &mut [StoredMessage]) {
+    // read from the end: the first page met in a turn is its last
+    let mut last_seen = false;
+    for row in history.iter_mut().rev() {
+        if row.role == "user" && !row.content.as_deref().unwrap_or_default().starts_with(crate::threads::timeline::STEER_OPEN) {
+            last_seen = false;
+        }
+        let Some(page) = row.api_content.as_deref().or(row.content.as_deref())
+            .filter(|text| row.role == "tool" && text.starts_with(PAGE) && text.len() > PAGE_KEPT + PAGE_CUT.len()) else { continue };
+        if std::mem::replace(&mut last_seen, true) {
+            let short = format!("{}\n{PAGE_CUT}", &page[..page.floor_char_boundary(PAGE_KEPT)]);
+            row.api_content = None;
+            row.content = Some(short);
+        }
+    }
+}
+
 pub(super) fn starts_browsing(words: &str, history: &[StoredMessage]) -> bool {
     let words = words.split("<!--bip:task-rules").next().unwrap_or_default();
     if crate::browsers::wants_browser(words) {
@@ -67,6 +97,36 @@ pub(super) fn step_reasoning<'a>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_the_pages_of_past_turns_are_cut_the_same_way_each_time() {
+        let row = |role: &str, content: String| StoredMessage {
+            id: 0, session_id: String::new(), role: role.into(), content: Some(content), api_content: None,
+            tool_call_id: None, tool_calls: None, tool_name: None, timestamp: 0.0, finish_reason: None, reasoning: None,
+            active: true, compacted: false, is_summary: false, display_kind: None, message_uid: None,
+        };
+        let page = |n: usize| row("tool", format!("{PAGE}navigate\">\n{}{n}\n</untrusted_tool_result>", "é".repeat(2000)));
+        let turn = |from: usize| vec![
+            row("user", "Un hôtel, 90 € au plus, ne paie pas".into()), page(from),
+            // words added while it worked: the same turn
+            row("user", format!("{} — x]\nprès de la gare", crate::threads::timeline::STEER_OPEN)), page(from + 1),
+            row("tool", format!("{PAGE}click_element\">\nDone\n</untrusted_tool_result>")),
+            row("tool", "un fichier ".repeat(500)), row("assistant", "Trouvé.".into()),
+        ];
+        let words = |rows: &[StoredMessage]| rows.iter().map(|r| r.content.clone().unwrap()).collect::<Vec<_>>();
+        let (first, mut one) = (turn(1), turn(1));
+        shorten_pages(&mut one);
+        for (i, (before, after)) in words(&first).iter().zip(words(&one)).enumerate() {
+            if i == 1 {
+                assert!(after.len() < PAGE_KEPT + 200 && after.ends_with(PAGE_CUT) && before.starts_with(&after[..PAGE_KEPT - 2]));
+            } else {
+                assert_eq!(*before, after, "row {i}");
+            }
+        }
+        let mut two = [turn(1), turn(3)].concat();
+        shorten_pages(&mut two);
+        assert_eq!(words(&two)[..one.len()], words(&one)[..]);
+    }
 
     #[test]
     fn browser_reasoning_survives_other_tools_until_the_end_of_the_run() {

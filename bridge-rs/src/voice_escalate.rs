@@ -123,7 +123,8 @@ pub async fn ask_model(
         tracing::info!(status = response.status().as_u16(), "voice escalation: the agent's model refused");
         return None;
     }
-    let data: Value = response.json().await.ok()?;
+    let mut data: Value = response.json().await.ok()?;
+    crate::model_route::plain_answer(&mut data);
     parse(data.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or(""))
 }
 

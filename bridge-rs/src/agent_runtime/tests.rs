@@ -6061,6 +6061,7 @@ fn model_usage_keeps_the_session_and_logs_a_broken_breakdown() {
 mod cut_calls;
 mod local_time;
 mod long_memory;
+mod mistral;
 mod sse_utf8;
 
 #[tokio::test]

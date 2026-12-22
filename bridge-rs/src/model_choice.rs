@@ -384,7 +384,8 @@ async fn check_model(http: &reqwest::Client, preset: &Preset, base_url: &str, mo
     if !resp.status().is_success() {
         return Err(failed(status_problem(resp.status()), Some(resp.status().as_u16())));
     }
-    let answered = |data: Value| {
+    let answered = |mut data: Value| {
+        crate::model_route::plain_answer(&mut data);
         data.pointer("/choices/0/message/content").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
     };
     if !resp.json::<Value>().await.is_ok_and(answered) {

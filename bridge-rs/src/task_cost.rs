@@ -132,9 +132,11 @@ impl Prices {
 /// small calls of the bridge (offer_ideas.rs' passes), which has no guichet list: counted at `[notebook]`'s 0.50 / 1.50
 /// a pass was counted 5 times what the key paid (bench 1.1: 0.00009 € measured for GLM-5.3 Flash, 0.0004–0.0006 €
 /// counted), and the 0.10 € cap stopped them after about 200 passes instead of 1 100.
-pub const ROUTER_PRICES: [(&str, Prices); 2] = [
+pub const ROUTER_PRICES: [(&str, Prices); 4] = [
     ("glm-5.3-flash", Prices { input: 0.10, cached: 0.02, output: 0.35 }),
     ("deepseek-v4.1-flash", Prices { input: 0.25, cached: 0.25, output: 0.90 }),
+    ("mistral-5-nano", Prices { input: 0.1155, cached: 0.01375, output: 0.33 }),
+    ("mistral-5-flash", Prices { input: 0.231, cached: 0.0275, output: 0.66 }),
 ];
 
 /// `ROUTER_PRICES` for `model` (`deepseek/deepseek-v4.1-flash`, `GLM-5.3-Flash`), None for one not listed.
