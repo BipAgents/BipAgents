@@ -429,8 +429,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
     async fn listing_recognizes_only_the_published_form_without_replaying_it() {
+        if crate::test_process::lab() {
+            return;
+        }
         use axum::body::Body;
         use tower::ServiceExt;
         async fn fetch(state: &AppState, key: &str) -> Response {
@@ -487,8 +489,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
     async fn delayed_form_survives_phone_exit_and_retries_keep_other_devices_choices() {
+        if crate::test_process::lab() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path());
         let body = form();
@@ -555,8 +559,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
     async fn rejects_invalid_or_sensitive_input_and_never_acknowledges_a_failed_write() {
+        if crate::test_process::lab() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path());
         let mut body = form();
@@ -649,8 +655,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
     async fn migrated_cut_keeps_registration_and_finishes_only_the_published_form() {
+        if crate::test_process::lab() {
+            return;
+        }
         for point in ["before", "after"] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
@@ -732,8 +740,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
     async fn published_cut_finishes_once_before_listing_and_never_resurrects_a_welcome() {
+        if crate::test_process::lab() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let cfg = cut(root, "after");
@@ -775,8 +785,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
     async fn cut_before_publication_and_foreign_or_replaced_profiles_never_finish() {
+        if crate::test_process::lab() {
+            return;
+        }
         let before = tempfile::tempdir().unwrap();
         let cfg = cut(before.path(), "before");
         let state = restart(before.path());
@@ -822,8 +834,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
     async fn same_id_recovers_write_failure_but_rejects_changed_choices_cold_and_cached() {
+        if crate::test_process::lab() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let cfg = cut(root, "after");

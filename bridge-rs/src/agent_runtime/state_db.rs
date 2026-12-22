@@ -2073,8 +2073,10 @@ mod durability_tests {
 }
 
 #[test]
-#[ignore = "requires BIPAGENTS_LAB_REFONTE=1"]
 fn durability_checkpoint_waits_for_reader_and_rejects_unknown_schema() {
+    if crate::test_process::lab() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     assert!(StateDb::sync_recovered(root).is_err());

@@ -5250,8 +5250,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
     fn lab_trim_keeps_ready_task_and_other_agents_ancestors_until_claim_or_deletion() {
+        if crate::test_process::lab() {
+            return;
+        }
         for settle in [
             "UPDATE notifications SET push='lab:attempted'",
             "INSERT INTO lab_deletions VALUES('bip','main','m',2)",
@@ -5278,8 +5280,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
     fn lab_trim_defers_on_locked_journal_or_unreadable_link() {
+        if crate::test_process::lab() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let (board, db) = trim_alert_fixture(dir.path());
         let cfg = board.config.get();
@@ -5301,8 +5305,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
     fn lab_trim_covers_handoff_and_releases_noncanonical_alerts() {
+        if crate::test_process::lab() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let (board, db) = trim_alert_fixture(dir.path());
         let cfg = board.config.get();
@@ -5554,8 +5560,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
     fn lab_pause_only_extends_an_outstanding_task() {
+        if crate::test_process::lab() {
+            return;
+        }
         assert!(crate::threads::lab::enabled());
         let later = 300.0 + 2.0 * TELL_AGAIN_SECONDS;
         for state in ["done", "failed"] {

@@ -756,8 +756,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
     fn opening_verified_reader_rejects_stale_or_replaced_proofs() {
+        if crate::test_process::lab() {
+            return;
+        }
         use std::os::unix::fs::symlink;
         assert!(crate::threads::lab::enabled());
         for fault in ["commit", "snapshot", "file", "dir", "link", "hard", "journal", "sidecar", "personal"] {
@@ -812,8 +814,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
     fn opening_preflight_is_never_reused_after_initialization() {
+        if crate::test_process::lab() {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let runtime = StateDb::open(&root).unwrap();
@@ -834,8 +838,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
     fn fresh_lab_keeps_unmarked_profiles() {
+        if crate::test_process::lab() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let (cfg, agent, db) = place(temp.path());
         db.execute_batch(
@@ -856,8 +862,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
     fn durability_creation_writers_and_personal_scope() {
+        if crate::test_process::lab() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let (mut cfg, agent, _db) = place(temp.path());
         let bridge = Path::new(&cfg.outbox.db_path);
@@ -877,8 +885,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
     fn registration_precedes_publication_and_survives_reopen() {
+        if crate::test_process::lab() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let (cfg, agent, db) = place(temp.path());
         db.execute_batch(
@@ -906,8 +916,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
     fn phase_generation_or_replacement_prevents_publication() {
+        if crate::test_process::lab() {
+            return;
+        }
         for change in ["phase='maintenance'", "generation=8", "generation=0", "dirty=0"] {
             let temp = tempfile::tempdir().unwrap();
             let (cfg, agent, db) = place(temp.path());
@@ -926,8 +938,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
     fn no_adoption_or_success_on_session_failure() {
+        if crate::test_process::lab() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let (mut cfg, mut agent, _db) = place(temp.path());
         let folder = PathBuf::from(&cfg.hermes.home).join("profiles/lilas");
@@ -953,8 +967,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
     fn durability_exclusive_schema_rejects_downgrade_and_replacement() {
+        if crate::test_process::lab() {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let (cfg, agent, _db) = place(&root);
@@ -1049,8 +1065,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
     fn linked_ancestors_create_and_resume_but_never_follow_profile_links() {
+        if crate::test_process::lab() {
+            return;
+        }
         use std::os::unix::fs::symlink;
         for (outbox, home) in [(true, false), (false, true), (true, true)] {
             let tmp = tempfile::tempdir().unwrap();
@@ -1110,8 +1128,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
     fn missing_bridge_is_never_bootstrapped_by_creation() {
+        if crate::test_process::lab() {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let (cfg, agent, db) = place(tmp.path());
         drop(db);
@@ -1126,8 +1146,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
     fn reject_replaced_anchors_and_unsafe_files() {
+        if crate::test_process::lab() {
+            return;
+        }
         use std::os::unix::fs::symlink;
         for fault in ["bridge", "hard", "link", "profiles", "folder", "journal", "retarget", "personal"] {
             let tmp = tempfile::tempdir().unwrap();
@@ -1183,15 +1205,17 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
     fn encrypted_profile_requires_live_mount_and_exact_destinations() {
+        if crate::test_process::lab() {
+            return;
+        }
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let space = root.join("space");
         if std::env::var_os("BIP_TEST_PROFILE_CHILD").is_none() {
             let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--ignored", "--exact", std::thread::current().name().unwrap()])
+                .args(["--exact", std::thread::current().name().unwrap()])
                 .env("BIP_TEST_PROFILE_CHILD", "1")
                 .env(crate::space::DIR_ENV, &space)
                 .env(crate::space::FAKE_ENV, "1")

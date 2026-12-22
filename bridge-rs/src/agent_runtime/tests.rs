@@ -6445,8 +6445,10 @@ async fn slow_search_does_not_delay_a_file_or_prevent_stop_at_the_turn_limit() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn native_routine_flash_replays_tools_at_high_effort() {
+    if crate::test_process::lab() {
+        return;
+    }
     let todo = json!({"choices":[{"delta":{"reasoning_content":" routine\n","tool_calls":[{
         "index":0,"type":"function","id":"r","function":{"name":"todo_list","arguments":"{}"}
     }]},"finish_reason":"tool_calls"}]});

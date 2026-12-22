@@ -193,6 +193,8 @@ pub mod person_ok;
 /// The bridge's own words for a person in their language: the class guard (tracker row `bridge-texts-language`).
 #[cfg(test)]
 mod person_texts_tests;
+#[cfg(test)]
+pub(crate) mod test_process;
 pub mod tool_kinds;
 /// The providers EUrouter tries first, for its prompt cache.
 pub mod model_route;
