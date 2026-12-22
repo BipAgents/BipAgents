@@ -173,8 +173,9 @@ resync() {
   git -C "$DIR" fetch --depth 1 --quiet origin "${branch#refs/heads/}" && git -C "$DIR" checkout --quiet -B main FETCH_HEAD
 }
 
-# What this checkout last took from its origin (an install's own commits are never rolled back: below).
-remember() { git -C "$DIR" config bipagents.pulled "$(git -C "$DIR" rev-parse HEAD)"; }
+# What this checkout last took from its origin (an install's own commits are never rolled back: below). A note only: an
+# update never stops there, its new files already in place (`set -e`).
+remember() { git -C "$DIR" config bipagents.pulled "$(git -C "$DIR" rev-parse HEAD)" || true; }
 
 if [ -n "$check_only" ]; then
   [ -d "$DIR/.git" ] || { echo "BipAgents isn't installed in $DIR" >&2; exit 1; }
