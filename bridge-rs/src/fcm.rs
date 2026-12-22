@@ -159,7 +159,8 @@ impl FcmClient {
     ) -> anyhow::Result<ApnsResult> {
         let mut android = Map::new();
         android.insert("priority".into(), json!(if options.priority >= 10 { "HIGH" } else { "NORMAL" }));
-        if let Some(collapse) = options.collapse_id.as_deref().filter(|c| !c.is_empty()) {
+        // FCM only retains four collapse keys per offline device. Android deduplicates messages by n.
+        if let Some(collapse) = options.collapse_id.as_deref().filter(|c| !c.is_empty() && payload["t"] != "boite") {
             android.insert("collapse_key".into(), json!(pyx::head(collapse, 64)));
         }
         let message = json!({"token": device_token, "data": data_message(payload), "android": android});

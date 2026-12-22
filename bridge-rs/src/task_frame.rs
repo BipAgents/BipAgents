@@ -176,6 +176,9 @@ impl Frame {
 #[serde(default)]
 pub struct Fix {
     pub id: String,
+    /// Shared AI card: the journal id still owed, reserved in the same edit as the pause.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alert_id: Option<String>,
     pub at: f64,
     /// `repair` or `keep`.
     pub variant: String,
@@ -232,7 +235,7 @@ pub enum After {
     Tell,
     /// Paused after repeated failures.
     Pause,
-    /// First routine paused by this agent's AI outage. Pushed once.
+    /// Create the shared outage card or alert its first audible owner.
     AiAlert(String),
     /// Another routine on the same pending card.
     JoinedAi,

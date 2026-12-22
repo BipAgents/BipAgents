@@ -89,7 +89,9 @@ def test_a_routine_report_is_read_on_demand_and_its_podcast_is_its_one_audio_fil
     files; a report bringing its own audio (create_podcast's .m4a) gets no reading on top: one audio file, the podcast."""
     bridge = bridges.new().start()
     plain = boite_message(bridge, fakes, "Trois rendez-vous aujourd'hui, rien d'urgent.", name="Point du matin")
-    assert plain["has_audio"] is True and plain["attachments"] == []
+    # The journal is visible as soon as the report commits, before synthesis finishes.
+    assert wait_until(lambda: any(i["id"] == plain["id"] and i["has_audio"] for i in boite_items(bridge)))
+    assert plain["attachments"] == []
     podcast = "/bipagents/audio/wellness/20261109-070000-point-du-matin.m4a"
     item = boite_message(bridge, fakes, f"Ton podcast du matin est prêt.\nMEDIA:{podcast}", name="Podcast du matin")
     assert item["text"] == "Ton podcast du matin est prêt." and item["has_audio"] is False
