@@ -178,11 +178,13 @@ def engine(request, bridges, fakes, monkeypatch) -> str:
         with contextlib.closing(sqlite3.connect(folder / "state.db", timeout=20)) as db, db:
             db.executescript(schema.read_text())
             first = last_active - len(messages) * 1e-5
-            db.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))   # given again: as it is now
-            db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            # (given again with more: only what is new is added, as the engine does)
+            [known] = db.execute("SELECT COUNT(*) FROM messages WHERE session_id = ?", (session_id,)).fetchone()
             db.execute("INSERT INTO sessions (id, source, title, started_at, last_activity_at, message_count)"
-                       " VALUES (?, 'api_server', ?, ?, ?, ?)", (session_id, title, first, last_active, len(messages)))
-            for n, m in enumerate(messages, start=1):
+                       " VALUES (?1, 'api_server', ?2, ?3, ?4, ?5) ON CONFLICT (id) DO UPDATE SET"
+                       " last_activity_at = ?4, message_count = ?5",
+                       (session_id, title, first, last_active, len(messages)))
+            for n, m in list(enumerate(messages, start=1))[known:]:
                 calls = json.dumps(m["tool_calls"]) if m.get("tool_calls") else None
                 db.execute("INSERT INTO messages (session_id, role, content, tool_calls, timestamp, message_uid)"
                            " VALUES (?, ?, ?, ?, ?, ?)", (session_id, m["role"], m["content"], calls,

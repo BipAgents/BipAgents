@@ -1407,9 +1407,8 @@ async fn seven_days_through_the_scheduler_and_model() {
     let turns = history.clone();
     let router = Router::new()
         .route("/api/sessions", get(move || async move {
-            let rows = listing.lock().unwrap();
-            let last = rows.last().map_or(json!(0.0), |m| m["timestamp"].clone());
-            Json(json!({"sessions":[{"id":"s","message_count":rows.len(),"last_active":last}]}))
+            let count = listing.lock().unwrap().len();
+            Json(json!({"sessions":[{"id":"s","message_count":count}]}))
         }))
         .route("/api/sessions/s/messages", get(move || async move {
             Json(json!({"messages":*turns.lock().unwrap()}))
@@ -1479,9 +1478,9 @@ async fn seven_days_through_the_scheduler_and_model() {
             let at = start + day as f64 * DAY + tick as f64 * c.proactive.tick_seconds;
             if tick == 40 {
                 history.lock().unwrap().extend([
-                    json!({"role":"user","content":line,"timestamp":at}),
-                    json!({"role":"assistant","content":"private answer","timestamp":at}),
-                    json!({"role":"user","content":"Train pour Lisbonne","timestamp":at}),
+                    json!({"role":"user","content":line}),
+                    json!({"role":"assistant","content":"private answer"}),
+                    json!({"role":"user","content":"Train pour Lisbonne"}),
                 ]);
             }
             py::TEST_TIME

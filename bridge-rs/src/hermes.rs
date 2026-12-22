@@ -1079,8 +1079,8 @@ impl HermesClient {
     }
 
     /// What was said in a conversation after `since` (Unix seconds), oldest first, the rows a summary replaced since
-    /// included: a reader that keeps the time it read up to misses nothing of a busy day (the Carnet's nightly pass, the
-    /// ideas). Through Hermes' API: its last pages, back to that time.
+    /// included: a reader that keeps the time it read up to misses nothing of a busy day (the Carnet's nightly pass).
+    /// Through Hermes' API: its last pages, back to that time.
     pub async fn session_messages_since(
         &self,
         agent: &AgentConfig,
