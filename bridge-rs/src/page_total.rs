@@ -171,7 +171,7 @@ static MENTION: LazyLock<Regex> = LazyLock::new(|| {
 /// Its first group: the words that compare, never those of a total; the others (« pour », « encore »…) can end one.
 static THRESHOLD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:(sup[ée]rieure? [àa]|\bover|\babove|more than|plus de|bestellwert(?: von)?|m[áa]s de|meer dan|\bd[èe]s)|\bpour|\bon orders?(?: of)?|\bspend|\bd[ée]pensez|\bajoutez|\bencore|\bnoch|\bgasta|\bbesteed)\s*[:\-–]?\s*(?:€|\$|£|eur|usd|gbp|chf)?\s*$",
+        r"(?i)(?:(sup[ée]rieure?s? [àa]|superior(?:es)? a|\bover|\babove|more than|plus de|bestellwert(?: von)?|m[áa]s de|meer dan|\bd[èe]s)|\bpour|\bon orders?(?: of)?|\bspend|\bd[ée]pensez|\bajoutez|\bencore|\bnoch|\bgasta|\bbesteed|\bboven)\s*[:\-–]?\s*(?:€|\$|£|eur|usd|gbp|chf)?\s*$",
     )
     .expect("threshold pattern")
 });
@@ -2017,6 +2017,9 @@ mod correction_13 {
             "¡Solo te faltan 32,03 € para conseguir el envío gratis!",
             "Nog € 32,03 voor gratis verzending",
             "Je hebt nog € 32,03 nodig voor gratis verzending",
+            "Livraison offerte pour les commandes supérieures à 60 €",
+            "Envío gratis en pedidos superiores a 60 €",
+            "Gratis bezorging bij bestellingen boven € 60",
         ] {
             let page = format!("{line}\nSous-total 27,97 €\nTotal à payer 27,97 €");
             if total(&page, 2797) != PageTotal::Approved {
