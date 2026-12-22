@@ -335,9 +335,12 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at DESC);
 "#;
 
+/// A column's name, and what follows it in `ADD COLUMN`.
+type Columns = Vec<(String, String)>;
+
 /// Each table of `SCHEMA_SQL` and its columns, as SQLite reads them. Left out: the search index (its own columns), and
 /// what no `ADD COLUMN` can add (a key, a value required without a default), there since the table's first day.
-static SCHEMA_COLUMNS: LazyLock<Vec<(String, Vec<(String, String)>)>> = LazyLock::new(|| {
+static SCHEMA_COLUMNS: LazyLock<Vec<(String, Columns)>> = LazyLock::new(|| {
     let read = || -> rusqlite::Result<_> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;

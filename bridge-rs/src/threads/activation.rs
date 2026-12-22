@@ -180,13 +180,16 @@ fn lock(cfg: &Config, exclusive: bool) -> Result<File> {
     let file = File::open(source.parent().context("missing place")?)?;
     // A program being started here holds a copy of every open file until it runs: a lock just let go may last that
     // long. Wait for it, a real holder still refuses.
-    for _ in 0..25 {
-        if (if exclusive { file.try_lock() } else { file.try_lock_shared() }).is_ok() {
-            return Ok(file);
+    let take = || if exclusive { file.try_lock() } else { file.try_lock_shared() };
+    let mut tries = 25;
+    while let Err(busy) = take() {
+        tries -= 1;
+        if tries == 0 {
+            return Err(busy).context(if exclusive { "stop the bridge before changing conversation mode" } else { "conversation migration in progress" });
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    bail!(if exclusive { "stop the bridge before changing conversation mode" } else { "conversation migration in progress" })
+    Ok(file)
 }
 
 fn current(db: &Connection) -> Result<Status> {
