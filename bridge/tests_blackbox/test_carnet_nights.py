@@ -214,7 +214,7 @@ def a_night(bridge, model):
 
 def test_a_summary_made_meanwhile_hides_nothing_from_the_night(bridges):
     model = MockOpenAI(lambda b: {"content": '{"op": "end"}' if is_tidy(b) else "Entendu."}).start()
-    bridge = rust(bridges, model, compression=4000)
+    bridge = rust(bridges, model, compression=3000)
     thread = main_thread(bridge)
     for n in range(10):
         thread = talk(bridge, thread, f"a{n}", meeting(n, GARDEN * 12 if n > 4 else ""))
