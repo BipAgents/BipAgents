@@ -9,8 +9,7 @@
 //!
 //! Logging in (`vault_login`, 16/11): the bridge types a login's identifier and password into the agent's page, the
 //! login chosen by the page's site (its registrable domain, then its login page: vault_match.rs), in that site's frames
-//! only (login_fill.rs `find_login`). Hermes' `browser_vault` fill still works on a login's exact origin, password only,
-//! and its `enter_code` gives the second factor.
+//! only (login_fill.rs `find_login`). `browser_vault`'s `enter_code` gives the second factor of a saved key.
 //!
 //! An account, step by step:
 //!
@@ -866,7 +865,9 @@ async fn login(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> anyho
         if typed_password { other_password_hint(&logins, &item, same_password).map(|l| format!(" {l}")) } else { None };
     Ok(text(&format!(
         "{done} You never see the password: don't read the fields back. Now submit the form yourself (its button). If \
-         the site then asks for a verification code, use browser_vault action=enter_code.{}",
+         the site then asks for a verification code: browser_vault action=enter_code if its key is saved; a code sent \
+         by SMS or e-mail, your person types it on the page themselves: tell them to open your browser in the app and \
+         take it over (« Prendre la main »).{}",
         other.unwrap_or_default()
     )))
 }

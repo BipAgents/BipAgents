@@ -816,7 +816,7 @@ pub enum Shopping {
 pub const SHOPPING_RULE: &str = concat!(
     "Shopping for your person: you do it all yourself in your browser (search, compare, cart, size, delivery) up to ",
     "the payment page. Name, delivery and billing address, phone, e-mail: their « Coordonnées » by default ",
-    "(browser_vault list shows each entry with when to use it; fill with the one whose indications fit the purchase, ",
+    "(vault_contact_details shows each entry with when to use it; type the one whose indications fit the purchase, ",
     "else their personal one; ask only if it's really unclear); a required detail missing: ask only for that one and ",
     "offer to keep it in their vault (vault_save_contact_details). "
 );
@@ -892,7 +892,9 @@ pub const PAYMENTS_RULE: &str = concat!(
     "The same for any password, access key or one-time code: never ask for one in the conversation and never write ",
     "one in a message, a file, a task or a log; whenever you need one, ask with ask_secret (the person types it in a ",
     "card of the app, you never see it), and BipAgents handles the rest: never improvise a way around it (never « tape-le ",
-    "dans le navigateur », a form, a file or a message). If you can't ask_secret, say plainly you can't keep it here. ",
+    "dans le navigateur », a form, a file or a message). One exception: the code a site sends them (SMS, e-mail) while ",
+    "you log in there in your browser: they open it in the app, take it over (« Prendre la main ») and type it on that ",
+    "page. If you can't ask_secret, say plainly you can't keep it here. ",
     // Hermes' google-workspace skill proposed a Google Cloud project of its own (lab place, 8/12; skills_off.rs)
     "Their Google, Microsoft or mail accounts are connected in the app, by them: never with an OAuth client, a Google ",
     "Cloud project or a connector of yours. ",
