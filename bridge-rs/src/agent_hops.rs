@@ -441,6 +441,12 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("agent-hops.json")
 }
 
+/// A deleted agent's cards « Continuer ? » go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&path(config), gone, &["cards"], &[])
+}
+
 fn load(config: &Config) -> Cards {
     std::fs::read(path(config)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }

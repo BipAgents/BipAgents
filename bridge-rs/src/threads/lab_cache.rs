@@ -38,8 +38,12 @@ impl Cache {
         cache.push_back(Arc::new(view));
     }
 
-    pub fn forget(&self, thread: &Thread) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|v| v.thread.id != thread.id);
+    pub fn forget(&self, thread: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|v| v.thread.id != thread);
+    }
+
+    pub fn forget_agent(&self, agent: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|v| v.thread.agent != agent);
     }
 }
 

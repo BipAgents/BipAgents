@@ -894,7 +894,7 @@ fn render_souls(config: &std::sync::Arc<Config>, agents: &[String]) {
 /// One approval made by the bridge at once: kept in the auto log (`KEEP_DAYS`), logged.
 pub fn record(config: &Config, line: Line) -> Line {
     let line = Line { id: if line.id.is_empty() { py::token_hex(6) } else { line.id }, at: py::time_time(), ..line };
-    tracing::info!(target: "bipbridge::approval_level", agent = %line.agent, kind = %line.kind, summary = %line.summary, "approved by the level");
+    tracing::info!(target: "bipbridge::approval_level", agent = %line.agent, kind = %line.kind, "approved by the level"); // never its words: a log outlives its agent
     change(config, |b| b.lines.push(line.clone()));
     line
 }

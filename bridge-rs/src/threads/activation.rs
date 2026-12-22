@@ -467,7 +467,7 @@ fn prepare(cfg: &Config, db: &mut Connection) -> Result<i64> {
     Ok(generation)
 }
 
-fn activate(cfg: &Config, db: &mut Connection) -> Result<()> {
+pub(crate) fn activate(cfg: &Config, db: &mut Connection) -> Result<()> {
     let status = current(db)?;
     if status.state == "active" {
         verify_active(cfg, db, &status)?;
@@ -653,23 +653,7 @@ mod tests {
 
     // Serving state belongs to one bridge process and must not affect neighbouring tests.
     fn isolated() -> bool {
-        const MARK: &str = "BIP_TEST_ACTIVATION_CHILD";
-        let thread = std::thread::current();
-        let name = thread.name().unwrap();
-        if std::env::var(MARK).as_deref() == Ok(name) {
-            return false;
-        }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(MARK, name)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        true
+        crate::test_process::isolated(&[])
     }
 
     #[tokio::test]

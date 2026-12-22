@@ -236,6 +236,12 @@ fn path(config: &Config) -> std::path::PathBuf {
     std::path::Path::new(&config.data_dir()).join("routines.json")
 }
 
+/// A deleted agent's routines go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&path(config), gone, &["routines", "transfers", "migrated"], &[])
+}
+
 #[cfg(test)]
 thread_local! {
     static FAIL_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2938,12 +2944,9 @@ fn next_words(next: Option<(f64, f64)>, zone: Tz, lang: &str) -> Option<String> 
     })
 }
 
-/// The short notice of a run that ended without its report (fr, en, de, es; else English): what happened, when it
-/// tries again, and the routine page's « Lancer maintenant » to run it now.
-pub fn ended_notice(name: &str, why: Ended, next: Option<(f64, f64)>, zone: Tz, lang: &str) -> String {
-    let lang = crate::souls::agent_language(Some(lang));
-    let lang = lang.as_str();
-    let what = match (lang, why) {
+/// The first words of `ended_notice`, alone for a routine started by an event (triggers.rs).
+pub(crate) fn ended_line(name: &str, why: Ended, lang: &str) -> String {
+    match (lang, why) {
         (_, Ended::Offline) => crate::loop_brake::notice_head(&crate::loop_brake::Over::Offline(String::new()), lang),
         ("fr", Ended::Looping) => format!("La routine « {name} » n'a pas pu finir : elle tournait en rond."),
         ("fr", Ended::TooLong) => format!("La routine « {name} » n'a pas pu finir : elle prenait trop de temps."),
@@ -2965,7 +2968,15 @@ pub fn ended_notice(name: &str, why: Ended, next: Option<(f64, f64)>, zone: Tz, 
         (_, Ended::TooLong) => format!("The routine “{name}” couldn't finish: it was taking too long."),
         (_, Ended::Failed) => format!("The routine “{name}” couldn't finish: something stopped it."),
         (_, Ended::NotStarted) => format!("The routine “{name}” couldn't start."),
-    };
+    }
+}
+
+/// The short notice of a run that ended without its report (fr, en, de, es; else English): what happened, when it
+/// tries again, and the routine page's « Lancer maintenant » to run it now.
+pub fn ended_notice(name: &str, why: Ended, next: Option<(f64, f64)>, zone: Tz, lang: &str) -> String {
+    let lang = crate::souls::agent_language(Some(lang));
+    let lang = lang.as_str();
+    let what = ended_line(name, why, lang);
     let again = match (lang, next_words(next, zone, lang)) {
         ("fr", Some(w)) => format!(" Elle réessaiera {w}."),
         ("de", Some(w)) => format!(" Sie versucht es {w} wieder."),

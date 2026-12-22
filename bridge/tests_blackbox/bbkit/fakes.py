@@ -641,6 +641,10 @@ class FakeModel(Fake):
                                          sse("run.completed", run_id="run_l1", output="Salut")]
         # the Carnet's nightly pass (its instructions start « You tidy »): the lines it answers
         self.notebook_lines: List[Dict[str, Any]] = []
+        #: The nightly pass's answer cut at its token limit: this unfinished line after `notebook_lines`
+        #: (`finish_reason: length`); `notebook_silent`: no word at all
+        self.notebook_cut: Optional[str] = None
+        self.notebook_silent = False
         # the nightly pass's pages left in « Autres » (its instructions start « You file notes »): the lines it answers
         self.category_lines: List[Dict[str, Any]] = []
         # records from an archive (its instructions start « You extract precise records »): per document of the
@@ -742,8 +746,10 @@ class FakeModel(Fake):
                                      "usage": {"prompt_tokens": -(-sent * 2 // 7), "completion_tokens": max(1, -(-len(content) * 2 // 7))}},
                                     status_code=self.status)
             if body["messages"][0]["content"].startswith("You tidy"):
-                content = "\n".join(json.dumps(line, ensure_ascii=False) for line in self.notebook_lines)
-                return JSONResponse({"choices": [{"message": {"content": content}}],
+                lines = [json.dumps(line, ensure_ascii=False) for line in self.notebook_lines]
+                lines.append(self.notebook_cut if self.notebook_cut is not None else '{"op": "end"}')
+                return JSONResponse({"choices": [{"message": {"content": "" if self.notebook_silent else "\n".join(lines)},
+                                                  "finish_reason": "stop" if self.notebook_cut is None else "length"}],
                                      "usage": {"prompt_tokens": 3000, "completion_tokens": 300}},
                                     status_code=self.status)
             content = "\n".join(json.dumps(line, ensure_ascii=False) for line in facts_answer(body))

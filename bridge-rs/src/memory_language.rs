@@ -267,6 +267,13 @@ pub fn checked(answer: &str, before: &Memory, target: &str, limits: (usize, usiz
     Ok(after)
 }
 
+/// The copies [`apply`] left in an agent's `folder`. « Oublie ça » erases them (notebook/forget.rs): being in another
+/// language, they would hide the fact.
+pub fn copies(folder: &Path) -> Vec<std::path::PathBuf> {
+    let memories = folder.join("memories");
+    FILES.iter().map(|(_, file, _)| memories.join(format!("{file}{BACKUP_SUFFIX}"))).filter(|p| p.is_file()).collect()
+}
+
 /// The previous files kept, then the translation written (each file as Hermes writes it, under its lock).
 pub fn apply(folder: &Path, after: &Memory) -> anyhow::Result<()> {
     let memories = folder.join("memories");

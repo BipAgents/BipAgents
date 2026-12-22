@@ -218,6 +218,34 @@ async fn the_key_points_are_written_in_a_throwaway_session_then_kept() {
     assert_eq!(saved["count"], 20);
 }
 
+/// 22/12: past 500 rows a read is always the last 500, so the count of rows covered never moved again and the notes held
+/// nothing new. The last row covered says it.
+#[tokio::test]
+async fn the_key_points_go_on_in_a_long_conversation() {
+    let s = setup().await;
+    let numbered = |first: usize| -> Vec<Value> {
+        let mut rows = talk(12, first);
+        for (n, row) in rows.iter_mut().enumerate() {
+            row["id"] = json!(first * 10 + n);
+        }
+        rows
+    };
+    s.fake.lock().unwrap().add("s1", numbered(600), "Discussion", 0.0);
+    assert!(s.briefs.refresh(&s.agent, "s1", Some(600)).await.unwrap());
+    // as many rows as before: four new ones came in, the first four are out of the read
+    let mut rows = numbered(600);
+    rows.drain(..4);
+    let mut new = talk(4, 700);
+    for (n, row) in new.iter_mut().enumerate() {
+        row["id"] = json!(9000 + n);
+    }
+    rows.extend(new.into_iter().take(4));
+    s.fake.lock().unwrap().add("s1", rows, "Discussion", 0.0);
+    assert!(s.briefs.refresh(&s.agent, "s1", Some(604)).await.unwrap());
+    let again = s.fake.lock().unwrap().chats[1]["message"].as_str().unwrap().to_string();
+    assert!(again.contains("message 700") && !again.contains("message 60"), "{again}");
+}
+
 #[tokio::test]
 async fn which_conversations_are_due() {
     let s = setup().await;

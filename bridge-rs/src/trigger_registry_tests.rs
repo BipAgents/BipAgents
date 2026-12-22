@@ -457,8 +457,10 @@ fn duplicate_mail_reference_also_requires_confirmation_after_dequeue() {
 }
 
 #[test]
-#[ignore = "requires BIPAGENTS_LAB_REFONTE=1"]
 fn mail_cursor_cannot_advance_past_a_duplicate_whose_directory_sync_failed() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::profile_files::FAIL_FOLDER_SYNC;
     assert!(crate::threads::lab::enabled());
     let (_dir, c) = fixture();

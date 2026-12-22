@@ -361,6 +361,9 @@ pub(crate) fn check_writer(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// How long after its start a message cut by a stop still gets its line (`watched_runs`).
+const CUT_MESSAGE_DAYS: i64 = 30;
+
 impl Store {
     pub fn open(path: &str) -> anyhow::Result<Store> {
         if path != ":memory:" {
@@ -372,6 +375,8 @@ impl Store {
         let conn = open_wal(std::path::Path::new(path), std::time::Duration::from_secs(5))
             .with_context(|| format!("cannot open {path}"))?;
         durable_writer(&conn)?;
+        // what is deleted is written over, never left readable in the file's free pages (erase.rs)
+        conn.pragma_update(None, "secure_delete", "ON")?;
         conn.execute_batch(SCHEMA)?;
         Self::migrate(&conn)?;
         crate::threads::lab::init(&conn)?;
@@ -556,14 +561,6 @@ impl Store {
         Ok(())
     }
 
-    /// The long turns' summaries of these conversations' Hermes sessions (their conversation deleted: review R1).
-    pub async fn forget_turn_times(&self, agent: &str, sessions: &[String]) -> anyhow::Result<()> {
-        for session in sessions {
-            self.run("DELETE FROM turn_times WHERE agent=? AND session_id=?", vec![text(agent), text(session)]).await?;
-        }
-        Ok(())
-    }
-
     /// Every long turn's summary of the agent (all its conversations let go: threads `forget_agent`).
     pub async fn forget_agent_turn_times(&self, agent: &str) -> anyhow::Result<()> {
         self.run("DELETE FROM turn_times WHERE agent=?", vec![text(agent)]).await?;
@@ -594,9 +591,16 @@ impl Store {
         Ok(())
     }
 
+    /// The runs to look at after a restart. A person's message (`reply_run`) stays longer: it gets its answer's alert
+    /// or a line however long the program was down, within `CUT_MESSAGE_DAYS`.
     pub async fn watched_runs(&self, max_age_seconds: f64) -> anyhow::Result<Vec<Row>> {
         let cutoff = iso(utcnow() - Duration::microseconds((max_age_seconds * 1_000_000.0) as i64));
-        self.run("DELETE FROM watched_runs WHERE created_at < ?", vec![text(&cutoff)]).await?;
+        let messages = iso(utcnow() - Duration::days(CUT_MESSAGE_DAYS));
+        self.run(
+            "DELETE FROM watched_runs WHERE created_at < ? AND (reply_run IS NULL OR created_at < ?)",
+            vec![text(&cutoff), text(&messages)],
+        )
+        .await?;
         self.run("SELECT * FROM watched_runs ORDER BY created_at", vec![]).await
     }
 
@@ -891,7 +895,8 @@ mod tests {
 
         assert_eq!(store.purge_turn_times(90).await.unwrap(), 1);
         assert_eq!(all().await, ["r_b", "r_new", "r_side"]);
-        store.forget_turn_times("vie", &["s2".to_string()]).await.unwrap();
+        let of = crate::erase::Conversation { thread: "t2".into(), kind: "side".into(), sessions: vec!["s2".into()] };
+        crate::erase::rows(&store, &crate::erase::Gone::conversation("vie", of), false).await.unwrap();
         assert_eq!(all().await, ["r_b", "r_new"]);
         store.forget_agent_turn_times("vie").await.unwrap();
         assert_eq!(all().await, ["r_b"]);

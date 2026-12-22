@@ -24,8 +24,12 @@ BRIDGE_CMD="/path/to/bipbridge serve" python -m pytest tests_blackbox -q -p no:c
 ... -m pytest tests_blackbox/test_voice_and_approvals.py -q -k follow
 
 # In parallel on the build server (pytest-xdist, whole files per worker, longest first from durations.json; tests
-# marked `serial` after, alone): from the repository's root, after the release builds of bridge-rs/ and relay/
-scripts/blackbox-parallel.sh [--workers 10] [--junit out.xml] [tests_blackbox/test_x.py …]
+# marked `serial` after, alone): from the repository's root. It builds the bridge itself with the trial profile (the
+# release's code without the slow link); --release: the release build, made before (the release battery)
+scripts/blackbox-parallel.sh [--release] [--workers 4] [--junit out.xml] [tests_blackbox/test_x.py …]
+
+# The second of four parts, for as many machines (.github/workflows/tests.yml): each file in exactly one part
+BB_PART=2/4 python -m pytest tests_blackbox -q -p no:cacheprovider -n 4 --dist loadfile
 
 # Without the 29 tests that wait for the bridge's own timers (jobs' 10 s polls, the cron watcher, keepalives…)
 ... -m pytest tests_blackbox -q -p no:cacheprovider -m "not slow"

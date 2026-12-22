@@ -1282,6 +1282,12 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("offer_ideas.json")
 }
 
+/// A deleted agent's own ideas go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&path(config), gone, &["runs", "grants"], &["agents"])
+}
+
 pub fn load(config: &Config) -> PassState {
     std::fs::read_to_string(path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
@@ -1437,15 +1443,20 @@ fn person_turns(messages: &[Dict]) -> impl Iterator<Item = (&Dict, String)> {
             return None;
         }
         let raw = crate::notebook::tidy::content(m);
-        if ["<!--bip:routine", "<!--bip:task-rules", "<!--bip:trigger", "<!--bip:tell\n"]
-            .iter().any(|marker| raw.contains(marker))
-        {
+        if scheduled(&raw, m.get("display_kind").and_then(Value::as_str)) {
             return None;
         }
         let words = crate::threads::timeline::person_text(&crate::instant_reply::without_note(&raw))?;
         let text = tk::squeeze(&words);
         (!text.is_empty()).then_some((m, text))
     })
+}
+
+/// Whether a `user` row (as stored, `kind`: its display kind) is scheduled work's prompt, not the person's words
+/// (the Carnet's nightly pass too: notebook/tidy.rs).
+pub(crate) fn scheduled(raw: &str, kind: Option<&str>) -> bool {
+    kind.is_some_and(|k| k.starts_with("bip_routine"))
+        || ["<!--bip:routine", "<!--bip:task-rules", "<!--bip:trigger", "<!--bip:tell\n"].iter().any(|m| raw.contains(m))
 }
 
 pub fn new_turns(messages: &[Dict]) -> Vec<String> {

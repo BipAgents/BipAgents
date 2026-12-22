@@ -529,8 +529,14 @@ pub fn forget(config: &Config, agent: &str) {
     let result = update_state(config, |s| {
         let off: Vec<String> = strings(s.get("off")).into_iter().filter(|a| a != agent).collect();
         s.insert("off".into(), json!(off));
-        if let Some(Value::Object(cursors)) = s.get_mut("cursors") {
-            cursors.remove(agent);
+        for path in ["/cursors", "/tidy/read"] {
+            let mut state = Value::Object(std::mem::take(s));
+            if let Some(Value::Object(read)) = state.pointer_mut(path) {
+                read.remove(agent);
+            }
+            if let Value::Object(back) = state {
+                *s = back;
+            }
         }
     });
     if let Err(err) = result {

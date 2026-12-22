@@ -298,6 +298,25 @@ fn save_book(config: &Config, book: &Book) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A deleted agent's exchanges with the others go with it, once no agent of this place is left in them: until then they
+/// are in the other one's conversation, as it wrote them (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book_and(&path(config), gone, &[], &[], |book| {
+        let Some(pairs) = book.get_mut("pairs").and_then(Value::as_object_mut) else { return };
+        pairs.retain(|_, pair| {
+            let agents = pair["agents"].as_array().cloned().unwrap_or_default();
+            if !agents.iter().any(|a| *a == *gone.agent) {
+                return true;
+            }
+            if let Some(sessions) = pair.get_mut("sessions").and_then(Value::as_object_mut) {
+                sessions.shift_remove(&gone.agent);
+            }
+            agents.iter().filter_map(Value::as_str).any(|a| a != gone.agent && config.agents.contains_key(a))
+        });
+    })
+}
+
 fn change<T>(config: &Config, edit: impl FnOnce(&mut Book) -> T) -> anyhow::Result<T> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut book = load_book(config);

@@ -147,6 +147,11 @@ fn store_path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("space-tidy.json")
 }
 
+/// What was tidied for a deleted agent goes with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    crate::erase::book(&store_path(config), gone, &["history"], &["told"])
+}
+
 fn load(config: &Config) -> Store {
     crate::tools_knowledge::read_text(&store_path(config))
         .ok()

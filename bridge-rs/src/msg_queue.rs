@@ -612,9 +612,19 @@ impl Queues {
             if gone {
                 q.changed();
             }
-            let known = sessions.iter().filter(|s| q.runs.remove(s.as_str()).is_some()).count() > 0;
-            (gone || known, ())
+            let mut runs: Vec<String> = sessions.iter().filter_map(|s| q.runs.remove(s.as_str())).collect();
+            // the words it was running, and those steered into its last turns
+            let ran = q.running.take_if(|r| sessions.contains(&r.session_id));
+            runs.extend(ran.map(|r| r.run_id));
+            let steers = q.steers.len();
+            q.steers.retain(|s| !runs.contains(&s.run_id));
+            (gone || !runs.is_empty() || q.steers.len() != steers, ())
         });
+    }
+
+    /// An agent deleted: its queue goes, from memory too (its file: erase.rs).
+    pub fn forget(&self, agent: &str) {
+        lock(&self.state).remove(agent);
     }
 
     pub fn remove(&self, agent: &str, item_id: &str) -> Option<AgentQueue> {
@@ -1101,6 +1111,7 @@ impl Queues {
                 }
             }
         }
+        self.hub.resumed().await;
         loop {
             let mut agents: Vec<String> = {
                 let state = lock(&self.state);
