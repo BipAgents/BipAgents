@@ -228,11 +228,14 @@ def test_a_message_waiting_behind_the_turn_has_the_eyes_until_its_own_reply(desk
         d.found.set()
         d.said.set()
         assert thinking.wait(20), d.bridge.log_tail(12)
-        assert wait_until(lambda: rows(d.view(), ADDED)[0]["id"].startswith("m_"), timeout=10), d.view()["items"]
+        if lab:
+            # (without the durable receipts, the message keeps its `s_` item until its turn ends)
+            assert wait_until(lambda: rows(d.view(), ADDED)[0]["id"].startswith("m_"), timeout=10), d.view()["items"]
         assert signs(d.view(), ADDED) == [EYES] and signs(d.view(), FIRST) == []
         own.set()
         assert wait_until(d.idle, timeout=15)
         assert signs(d.view(), ADDED) == [{**EYES, "emoji": "❤️"}]
+        assert wait_until(lambda: watch.seen[-1] == [("m_", ["❤️"])], timeout=5)
         steps = watch.stop()
         assert all(len(one) == 1 and len(one[0][1]) == 1 for one in steps), steps
         assert steps[0] == [("s_", ["👀"])] and steps[-1] == [("m_", ["❤️"])], steps
