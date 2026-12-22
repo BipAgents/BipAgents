@@ -23,7 +23,7 @@ def tool(name, args, index):
 
 @pytest.mark.parametrize("scenario", [
     "purchase", "separate", "declined", "expired", "no-card", "no-call", "wrong-total", "no-place",
-    "sold-out", "higher-price",
+    "sold-out", "higher-price", "restart",
 ])
 def test_native_task_payment(bridges, fakes, tmp_path, scenario):
     separate = scenario == "separate"
@@ -88,6 +88,11 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
             if scenario in findings:
                 return {"content": findings[scenario]}
             return tool("pay_with_card", dict(ARGS, amount="40") if scenario == "wrong-total" else ARGS, 1)
+        if scenario == "restart" and not retry.is_set():
+            # the card was waiting when the program stopped: its call is told as one that may have acted
+            assert "Do not retry automatically" in json.dumps(body["messages"])
+            retry.set()
+            return tool("pay_with_card", ARGS, 3)
         if last["role"] == "tool" and "Now call confirm_payment" in last["content"]:
             typed.set()
             checked.wait(20)
@@ -179,7 +184,15 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
             assert wait_until(lambda: busy.stat().st_mtime_ns > previous, timeout=20)
             assert cards()[0]["request_id"] == payment
             assert b.post(f"/v1/vault/payments/{payment}/approve", headers=AUTH, json={"code": CODE}).status_code == 204
-        if scenario != "expired":
+        if scenario == "restart":
+            b.process.kill()
+            b.process.wait(timeout=10)
+            b.restart()
+            assert not cards()
+            late = b.post("/v1/approve", headers=AUTH, json={"agent": "wellness", "run_id": waiting["run_id"],
+                          "request_id": payment, "choice": "once"})
+            assert late.status_code in (404, 409), late.text
+        elif scenario != "expired":
             choice = "once" if scenario == "purchase" else "deny"
             assert b.post("/v1/approve", headers=AUTH, json={"agent": "wellness", "run_id": waiting["run_id"],
                           "request_id": payment, "choice": choice}).status_code == 200

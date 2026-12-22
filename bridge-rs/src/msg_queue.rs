@@ -1101,6 +1101,7 @@ impl Queues {
                 }
             }
         }
+        self.hub.resumed().await;
         loop {
             let mut agents: Vec<String> = {
                 let state = lock(&self.state);

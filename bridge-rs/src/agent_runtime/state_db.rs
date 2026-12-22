@@ -427,6 +427,19 @@ pub(crate) fn update_stores(config: &crate::config::Config) {
     }
 }
 
+/// A turn the program's stop cut, as its conversation kept it (`StateDb::cut_turn`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct CutTurn {
+    /// Its message is in the conversation: never sent there again.
+    pub(crate) taken: bool,
+    /// It had asked for a tool (kept before the tool starts): what it did is unknown, never done again by itself.
+    pub(crate) acted: bool,
+    /// It ended there, with its answer or with a failed turn's line.
+    pub(crate) answered: bool,
+    /// The last words given to it.
+    pub(crate) words: Option<String>,
+}
+
 impl StateDb {
     pub fn open(profile_dir: &Path) -> rusqlite::Result<Self> {
         let file = if crate::threads::lab::enabled() && !crate::profile_files::hands_off(profile_dir) {
@@ -1334,6 +1347,24 @@ impl StateDb {
         let conn = Connection::open_with_flags(profile.join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         Self::read_reply_on(&conn, session, uid)
+    }
+
+    /// What the turn started in `session` at `at` had left there when the program stopped.
+    pub(super) fn cut_turn(profile: &Path, session: &str, at: f64) -> rusqlite::Result<CutTurn> {
+        let conn = Connection::open_with_flags(profile.join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.query_row(
+            "SELECT COALESCE(MAX(role='user'),0),
+                    COALESCE(MAX(role='tool' OR tool_calls IS NOT NULL),0),
+                    COALESCE(MAX(role='assistant' AND tool_calls IS NULL AND COALESCE(content,'')<>''
+                        AND COALESCE(display_kind,'')<>'hidden'
+                        AND COALESCE(finish_reason,'') NOT IN ('cancelled','interrupted_by_steer')),0),
+                    (SELECT content FROM messages WHERE session_id=?1 AND role='user'
+                        AND COALESCE(_compressed_summary,0)=0 ORDER BY id DESC LIMIT 1)
+             FROM messages WHERE session_id=?1 AND timestamp>=?2",
+            params![session, at],
+            |r| Ok(CutTurn { taken: r.get(0)?, acted: r.get(1)?, answered: r.get(2)?, words: r.get(3)? }),
+        )
     }
 
     pub(crate) fn read_reply_on(conn: &Connection, session: &str, uid: &str) -> rusqlite::Result<Option<String>> {

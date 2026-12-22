@@ -83,10 +83,14 @@ const MODEL_RETRY_AFTER: f64 = 5.0 * 60.0;
 const MODEL_WAIT_MAX: f64 = 12.0 * 3600.0;
 /// A task the person stopped with its conversation (`stop_launched`): over, nothing told.
 pub const STOPPED_REASON: &str = "stopped";
-/// A task whose launch was interrupted by a bridge restart before it got a run id (`resume_following`, D3 / N6).
+/// A task the bridge's restart stopped: its run gone with the program (our engine lives in it), its start cut before it
+/// had one (D3 / N6), or stopped at its next step for an update (update_drain.rs). It goes on in its own conversation.
 pub const RESTART_REASON: &str = "restarting";
-/// What a task waits for, paused, before it goes on by itself (`resume_after_space`, `_memory`, `_credit`, a move, or
-/// a restart recovery).
+/// A task cut this many times (`restarts`) is over the next time, and says so: one that makes the program fall each
+/// time it runs never holds it down.
+const RESTARTS_MAX: i64 = 3;
+/// What a task waits for, paused, before it goes on by itself (`resume_after_space`, `_memory`, `_credit`, `_restart`,
+/// a move).
 pub const WAITS: [&str; 6] = [SPACE_REASON, MEMORY_REASON, MODEL_REASON, crate::credit::REASON, "moving", RESTART_REASON];
 /// Why a task ends when its agent was deleted (while it ran, or while it waited its turn).
 pub const AGENT_GONE: &str = "this agent isn't on this install any more";
@@ -495,6 +499,13 @@ pub fn drafts_line(config: &crate::config::Config, agent: &crate::config::AgentC
          emptied a day after the task ends; what you give with give_file or create_page stays.",
         crate::space_tidy::SCRATCH_SEEN
     ))
+}
+
+/// A task over, to be told (`Jobs::settle`): its words or what it found, why it ended before its end, its last run.
+struct Over {
+    full: String,
+    why: Option<String>,
+    run_id: String,
 }
 
 /// Python's `JobError` (safe to show).
@@ -1086,6 +1097,12 @@ impl Jobs {
                 text = format!("{text}\n\n{note}");
             }
         }
+        // its words on disk before its start: a stop in between loses nothing (`resume_following`)
+        job.insert("queued_text".into(), json!(text));
+        self.save_unless_stopped(&mut job)?;
+        if is_over(&job) {
+            return Ok(job);
+        }
         if let Err(err) = self.launch(&mut job, &text).await {
             if let Ok(path) = path_of(&self.config.get(), &tk::str_or_empty(job.get("id"))) {
                 let _ = std::fs::remove_file(path);
@@ -1175,9 +1192,7 @@ impl Jobs {
     /// (heavy_work.rs `task_gate`; checked each minute).
     pub async fn resume_after_space(self: &Arc<Self>, config: &crate::config::Config) {
         for job in tasks(config) {
-            if state_of(&job) == "paused"
-                && matches!(job.get("reason").and_then(Value::as_str), Some(SPACE_REASON | RESTART_REASON))
-            {
+            if state_of(&job) == "paused" && job.get("reason") == Some(&json!(SPACE_REASON)) {
                 if self.ended_without_agent(&job) {
                     continue;
                 }
@@ -1196,6 +1211,68 @@ impl Jobs {
                 }
             }
         }
+    }
+
+    /// The bridge restarts for an update (update_drain.rs): our engine's running tasks stop at their next step (an
+    /// action under way ends first), paused on disk, and go on after it. One waiting for its person's answer is left
+    /// alone: a stop would answer for them.
+    pub async fn pause_for_restart(&self) {
+        for mut job in tasks(&self.config.get()) {
+            if state_of(&job) != "running" || crate::archives::records_fill::is_extract(&job) {
+                continue;
+            }
+            let Ok(agent) = self.agent(&agent_of(&job)) else { continue };
+            let run_id = tk::str_or_empty(job.get("run_id"));
+            if self.hermes.is_rust_agent(&agent)
+                && !self.hub.as_ref().is_some_and(|hub| hub.waits_for_person(&agent.name, &run_id))
+            {
+                self.stop(&agent, &mut job, RESTART_REASON).await;
+            }
+        }
+    }
+
+    /// The tasks a restart stopped go on, each in its own conversation (at the start, each minute, and once an update
+    /// left this program running). Never while one is under way: they would stop again.
+    pub async fn resume_after_restart(self: &Arc<Self>) {
+        for job in tasks(&self.config.get()) {
+            if state_of(&job) != "paused" || job.get("reason") != Some(&json!(RESTART_REASON)) || self.ended_without_agent(&job) {
+                continue;
+            }
+            if crate::update_drain::restarting() {
+                return;
+            }
+            let id = tk::str_or_empty(job.get("id"));
+            match self.resume(&id).await {
+                Ok(_) => tracing::info!(job = %id, "task goes on after the restart"),
+                Err(e) => tracing::info!(job = %id, error = %format!("{e:#}"), "task not resumed after the restart yet"),
+            }
+        }
+    }
+
+    /// What a task cut with the program goes on with: « continue » once its conversation has the run's message (the
+    /// engine tells the model a tool without a result may have acted, never to do it again), else that message; then
+    /// the words passed on to it that never reached its conversation.
+    async fn words_after_cut(&self, agent: &AgentConfig, job: &Dict) -> String {
+        let session = tk::str_or_empty(job.get("session_id"));
+        let at = first_number(job, &["launched_at", "step_started"]);
+        let text = tk::str_or_empty(job.get("run_text"));
+        let taken = match self.hermes.rust_runtime() {
+            Some(rt) => rt.cut_turn(agent, &session, at).await.map_or(true, |cut| cut.taken),
+            None => true,
+        };
+        let mut words = if taken || text.is_empty() { CONTINUE.to_string() } else { text };
+        let passed = job.get("passed_on").and_then(Value::as_array).cloned().unwrap_or_default();
+        let passed: Vec<_> = passed.iter().filter(|p| p["at"].as_f64().is_some_and(|t| t >= at)).collect();
+        if !passed.is_empty() {
+            let rows = self.hermes.session_messages(agent, &session).await.unwrap_or_default();
+            let said: Vec<String> = rows.iter().map(|row| tk::str_or_empty(row.get("content"))).collect();
+            for text in passed.iter().filter_map(|p| p["text"].as_str()) {
+                if !said.iter().any(|row| row.contains(text.trim())) {
+                    words = format!("{words}\n\n{}", passed_on(text));
+                }
+            }
+        }
+        words
     }
 
     /// `heavy_work` answered « later » to the agent's own background task: that task stopped at its next step,
@@ -1484,6 +1561,17 @@ impl Jobs {
             }
             return Ok(());
         }
+        if self.hermes.is_rust_agent(&agent) && crate::update_drain::restarting() {
+            // the program is about to restart: queued, it starts in the new one
+            job.insert("state".into(), json!("paused"));
+            job.insert("reason".into(), json!(RESTART_REASON));
+            job.insert("queued_text".into(), json!(text));
+            waiting_from_now(job);
+            if !self.save_unless_stopped(job)? {
+                tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job queued: an update restarts the bridge");
+            }
+            return Ok(());
+        }
         let (c, name, memory) = (self.config.get(), agent.name.clone(), self.memory.clone());
         let id = tk::str_or_empty(job.get("id"));
         // A start_task or safety-net continuation, never an independent task or another agent's work.
@@ -1640,6 +1728,7 @@ impl Jobs {
                 return Err(job_error("this account changed during task setup"));
             }
         }
+        let launched_at = py::time_time();
         let run_id = match pipeline.start(&turn).await {
             Ok((run_id, _)) => run_id,
             Err(NotRun::Credit) => return Err(JobError(self.credit_refused()).into()),
@@ -1675,7 +1764,10 @@ impl Jobs {
             ("run_id", json!(run_id)),
             ("base", Value::Object(base)),
             ("before", before),
+            ("launched_at", json!(launched_at)),
             ("step_started", json!(now)),
+            // kept while it runs: sent again if the program stops before its conversation has it (`words_after_cut`)
+            ("run_text", json!(text)),
             ("started", started),
             ("finished", Value::Null),
             ("runs", json!(runs)),
@@ -1827,32 +1919,11 @@ impl Jobs {
                 continue;
             }
             if state == "new" && !crate::archives::records_fill::is_extract(&job) {
-                let id = tk::str_or_empty(job.get("id"));
-                let run_id = tk::str_or_empty(job.get("run_id"));
-                let has_work = job.get("queued_text").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
-                    || !tk::str_or_empty(job.get("session_id")).is_empty();
-                if run_id.is_empty() && has_work && !stopped_on_disk(&job) && config.agent(Some(&agent_of(&job))).is_some() {
-                    // D3 (#26.3): a crash during `claimed_launch` left state=="new" with no run_id: put back as paused and resume
-                    let recovered = {
-                        let _held = writes();
-                        if let Some(mut latest) = load(&config, &id).filter(|j| state_of(j) == "new" && !stopped_on_disk(j)) {
-                            latest.insert("state".into(), json!("paused"));
-                            let reason = tk::str_or_empty(latest.get("reason"));
-                            if !WAITS.contains(&reason.as_str()) {
-                                latest.insert("reason".into(), json!(RESTART_REASON));
-                            }
-                            save(&config, &latest).is_ok()
-                        } else {
-                            false
-                        }
-                    };
-                    if recovered {
-                        let this = self.clone();
-                        tokio::spawn(async move {
-                            let _ = this.resume(&id).await;
-                        });
-                        count += 1;
-                    }
+                // D3 (#26.3): the bridge stopped while the task started, before its run: put back, it goes on below
+                count += 1;
+                if let Some(over) = self.start_cut(&config, &tk::str_or_empty(job.get("id"))) {
+                    let this = self.clone();
+                    tokio::spawn(async move { this.tell_end_again(over).await });
                 }
                 continue;
             }
@@ -1861,6 +1932,23 @@ impl Jobs {
             }
             let Some(agent) = config.agent(Some(&agent_of(&job))) else { continue };
             let (run_id, session) = (tk::str_or_empty(job.get("run_id")), tk::str_or_empty(job.get("session_id")));
+            if self.hermes.is_rust_agent(agent) {
+                // our engine's run ended with the program: its answer if it had written it, else the task goes on
+                // below (`settle`); what is over is told apart, its agent may take a while to say it
+                let id = tk::str_or_empty(job.get("id"));
+                match self.pipeline().status(agent, &run_id, &session).await {
+                    Some(end) => {
+                        let mut job = job.clone();
+                        if let Some(over) = self.settle(agent, &mut job, end).await {
+                            let (this, agent) = (self.clone(), agent.clone());
+                            self.followers().insert(id, tokio::spawn(async move { this.tell_over(&agent, &mut job, over).await }));
+                        }
+                    }
+                    None => self.follow(&id),
+                }
+                count += 1;
+                continue;
+            }
             if !run_id.is_empty() {
                 self.pipeline().follow(agent, Kind::Task, &run_id, &session, None);
                 if let Some(hub) = &self.hub {
@@ -1877,7 +1965,38 @@ impl Jobs {
             self.follow(&tk::str_or_empty(job.get("id")));
             count += 1;
         }
+        self.resume_after_restart().await;
         count
+    }
+
+    /// The task `id` whose start the program's stop cut (« new »): waiting again with its words, or over once cut too
+    /// often (`RESTARTS_MAX`): returned, its end is to be told.
+    fn start_cut(&self, config: &crate::config::Config, id: &str) -> Option<Dict> {
+        let _held = writes();
+        let mut job = load(config, id).filter(|j| state_of(j) == "new")?;
+        let restarts = int_of(job.get("restarts")) + 1;
+        let stopped = stopped_on_disk(&job);
+        if stopped || restarts > RESTARTS_MAX {
+            job.insert("state".into(), json!("done"));
+            job.insert("reason".into(), json!(if stopped { STOPPED_REASON } else { "interrupted" }));
+            job.insert("finished".into(), json!(py::time_time()));
+            job.insert("hand_back_due".into(), json!(!stopped));
+            job.remove("queued_text");
+        } else {
+            job.insert("state".into(), json!("paused"));
+            if !WAITS.contains(&tk::str_or_empty(job.get("reason")).as_str()) {
+                job.insert("reason".into(), json!(RESTART_REASON));
+            }
+            if tk::str_or_empty(job.get("queued_text")).is_empty() && tk::str_or_empty(job.get("session_id")).is_empty() {
+                // a start cut before 1.3.1, which kept no words: its own
+                let field = |k: &str| tk::str_or_empty(job.get(k));
+                job.insert("queued_text".into(), json!(format!("{}\n\n{}", field("title"), field("prompt"))));
+            }
+            job.insert("restarts".into(), json!(restarts));
+            waiting_from_now(&mut job);
+        }
+        save(config, &job).ok()?;
+        (is_over(&job) && !stopped).then_some(job)
     }
 
     /// The key comments a task under way still held when the bridge stopped (their hold only in memory): told after the
@@ -2035,6 +2154,13 @@ impl Jobs {
     }
 
     async fn ended(&self, agent: &AgentConfig, job: &mut Dict, end: End) {
+        if let Some(over) = self.settle(agent, job, end).await {
+            self.tell_over(agent, job, over).await;
+        }
+    }
+
+    /// The task's file at its run's end: over, or waiting to go on by itself. Some: over, and to be told (`tell_over`).
+    async fn settle(&self, agent: &AgentConfig, job: &mut Dict, end: End) -> Option<Over> {
         let End { mut status, output, usage, error } = end;
         // Hermes' own lines (background_turn.rs `hermes_line`) are never a report: nothing else, the run was interrupted
         let words = crate::background_turn::without_hermes_lines(&output);
@@ -2054,6 +2180,9 @@ impl Jobs {
         let session = self.hermes.session(agent, &session_id).await.unwrap_or_default();
         count(job, &session, usage.as_ref());
         set_eur(&self.config.get(), job);
+        // our engine's run gone with the program, its answer never written: a restart cut it
+        let cut = status == "gone" && output.is_empty() && self.hermes.is_rust_agent(agent);
+        let words = if cut { self.words_after_cut(agent, job).await } else { String::new() };
         // read then written at once: the person's stop that came meanwhile (`stop_launched`) is the reason
         let run_id = tk::str_or_empty(job.get("run_id"));
         let held = writes();
@@ -2062,7 +2191,7 @@ impl Jobs {
             !["running", "stopping"].contains(&state_of(l).as_str())
                 || (!run_id.is_empty() && tk::str_or_empty(l.get("run_id")) != run_id)
         }) {
-            return; // already settled or restarted meanwhile (A17)
+            return None; // already settled or restarted meanwhile (A17)
         }
         if latest.as_ref().is_some_and(stopped_on_disk) {
             job.insert("stopping".into(), json!(STOPPED_REASON));
@@ -2085,7 +2214,7 @@ impl Jobs {
         self.remember_browser(agent, &run_id, job);
         let outage = status == "failed" && crate::agent_runtime::llm::model_unavailable(&error);
         let capped = (status != "completed" && (self.capped(agent, &run_id)
-            || (outage && cap_spent(&config, job) >= task_budget(&config, job)))).then(|| json!(LIMIT_REASON));
+            || ((outage || cut) && cap_spent(&config, job) >= task_budget(&config, job)))).then(|| json!(LIMIT_REASON));
         // the brake stopped it (the same tool again and again): « loop », and what it found told (never silence)
         let braked = (status != "completed").then(|| self.braked(agent, &run_id)).flatten();
         // This is a controlled end, so the Runs API reports "completed". Never infer it from model text.
@@ -2095,12 +2224,19 @@ impl Jobs {
             job.insert("refusal_loop".into(), json!(true));
         }
         let looped = (braked.is_some() || refusal).then(|| json!("loop"));
-        let stopping = job.get("stopping").filter(|v| py::truthy(v)).cloned().or(capped).or(looped);
+        // a stop only to wait finds nothing left to do once the run wrote its answer
+        let answered = status == "completed" && !output.is_empty();
+        let stopping = job.get("stopping").filter(|v| py::truthy(v))
+            .filter(|why| !answered || !why.as_str().is_some_and(|why| WAITS.contains(&why)))
+            .cloned().or(capped).or(looped);
         let interrupted = ["cancelled", "canceled", "interrupted"].contains(&status.as_str());
+        // stopped for an update before the program ended, it was not cut in what it did
+        let restarts = int_of(job.get("restarts")) + i64::from(cut && stopping.is_none());
         // The first wait survives further unsuccessful resumptions and restarts.
         let since = job.get("model_wait_since").and_then(Value::as_f64);
         let reason = match &stopping {
             Some(why) => py::py_str(why),
+            None if cut && restarts <= RESTARTS_MAX => RESTART_REASON.to_string(),
             None if interrupted => "interrupted".to_string(),
             None if outage && now - since.unwrap_or(now) < MODEL_WAIT_MAX => MODEL_REASON.to_string(),
             None => String::new(),
@@ -2114,9 +2250,16 @@ impl Jobs {
             }
         }
         if WAITS.contains(&reason.as_str()) {
-            // room, the credit, a move: it goes on by itself (`resume_after_*`)
+            // room, the credit, a move, a restart: it goes on by itself (`resume_after_*`)
             job.insert("state".into(), json!("paused"));
             job.insert("reason".into(), json!(reason));
+            if cut {
+                job.insert("restarts".into(), json!(restarts));
+                job.insert("queued_text".into(), json!(words));
+            }
+            if reason == RESTART_REASON {
+                waiting_from_now(job);
+            }
         } else if !reason.is_empty() {
             // its limit, three hours, the brake, Hermes interrupting it, the person's stop: over, never waiting for
             // anyone (nobody sees it to go on with it); what it found is told in one line (but behind a stop)
@@ -2170,6 +2313,7 @@ impl Jobs {
         job.insert("stopping".into(), Value::Null);
         job.insert("stop_asked".into(), Value::Null);
         job.insert("run_id".into(), Value::Null);
+        job.remove("run_text");
         // over and to be told (never behind the person's stop): due until `handed_back`, a restart in between tells it
         // (`resume_following`; review of 11/12)
         let tells = ["done", "failed"].contains(&state_of(job).as_str()) && reason != STOPPED_REASON;
@@ -2191,13 +2335,17 @@ impl Jobs {
         // the conversation it was launched from reads again whether its agent still works (bg_work.rs): over without a
         // result, no more; over with one, until the agent's message is written
         self.touch_asker(job).await;
-        if !tells {
-            return; // nothing goes on behind the person's stop
-        }
+        // nothing goes on behind the person's stop
+        tells.then(|| Over { full, why: why.map(str::to_string), run_id })
+    }
+
+    /// A task over told where it reports.
+    async fn tell_over(&self, agent: &AgentConfig, job: &mut Dict, over: Over) {
+        let Over { full, why, run_id } = over;
         // words passed on that its run never took (Hermes' `pending_steer` at its end, runs.rs `untaken`): its
         // status may come before its event stream's end, which carries them (review of 11/12)
         self.untaken_at_end(agent, job, &run_id).await;
-        self.tell_end(agent, job, &full, why).await;
+        self.tell_end(agent, job, &full, why.as_deref()).await;
     }
 
     /// The words passed on to the task that its run `run_id` never took, kept on its file (`untaken`): when words were
@@ -2751,6 +2899,12 @@ tell them in one plain sentence that {} finished it and has its result for them;
                 Some(Value::String(text)) if !text.is_empty() => text.clone(),
                 _ => CONTINUE.to_string(),
             };
+            // the words its stopped run never took go with it now (over, they would be told as come too late)
+            let text = match job.remove("untaken").as_ref().and_then(Value::as_str) {
+                Some(untaken) if !untaken.trim().is_empty() => format!("{text}\n\n{untaken}"),
+                _ => text,
+            };
+            job.insert("queued_text".into(), json!(text));
             job.insert("state".into(), json!("new"));
             save(&config, &job)?;
             (job, before, text)
@@ -3602,7 +3756,7 @@ impl Jobs {
         job.insert("passed_at".into(), json!(now));
         if steered {
             let mut all = job.get("passed_on").and_then(Value::as_array).cloned().unwrap_or_default();
-            all.push(json!({"at": now, "text": tk::head(text, 500)}));
+            all.push(json!({"at": now, "text": tk::head(text, 4000)}));
             job.insert("passed_on".into(), Value::Array(all));
         }
         let _ = save(&config, &job);
@@ -4247,7 +4401,7 @@ pub async fn sweep_task_browsers(config: &crate::config::Config) {
 /// itself (`WAITS`: the person's pause « stopped », « time », « loop », « interrupted »: nothing resumes those any more)
 /// is over with that reason, untold, its own browser (a copy of the agent's logins) removed by `sweep_task_browsers`
 /// at the start, and the same work asked again is a new task (`same_task`); « seen », the home's mark, goes. A task
-/// still « new » (its start died with the bridge) failed. How many were changed.
+/// still « new » (its start died with the bridge) goes on (`resume_following`). How many were changed.
 pub fn forget_shown_tasks(config: &crate::config::Config) -> usize {
     let mut changed = 0;
     for mut job in tasks(config) {
@@ -4276,11 +4430,6 @@ pub fn forget_shown_tasks(config: &crate::config::Config) -> usize {
             job.insert("reason".into(), json!(if reason.is_empty() { STOPPED_REASON } else { reason.as_str() }));
             job.insert("finished".into(), json!(py::time_time()));
             job.remove("queued_text");
-            touched = true;
-        } else if state_of(&job) == "new" {
-            job.insert("state".into(), json!("failed"));
-            job.insert("error".into(), json!("the bridge stopped while the task started"));
-            job.insert("finished".into(), json!(py::time_time()));
             touched = true;
         }
         if touched && save(config, &job).is_ok() {
