@@ -2472,7 +2472,7 @@ fn flash_profile(data: &Yaml) -> bool {
 
 /// Automatic Flash turns keep thinking enabled. Respect a level chosen for the profile.
 pub(crate) fn flash_background_options(config: &Config, agent: &AgentConfig) -> Option<Value> {
-    let data = load_or_empty(&profile_config_path(config, agent)).ok()?;
+    let data = read_config(config, agent).ok()?;
     if !flash_profile(&data) || chosen_thinking(&profile_folder(config, agent)).is_some()
         || data.get("model").and_then(|m| m.get("reasoning_effort")).is_some()
         || matches!(written_thinking(&data).as_deref(), Some("none" | "high" | "xhigh" | "max"))
@@ -2489,7 +2489,7 @@ pub(crate) fn flash_background_options(config: &Config, agent: &AgentConfig) -> 
 pub fn quick_turn_options(config: &Config, agent: &AgentConfig) -> Value {
     // DeepSeek Flash keeps GLM's floor, unless the person turned thinking off for this Bip: Flash follows « none ».
     let off = chosen_thinking(&profile_folder(config, agent)).as_deref() == Some("none");
-    let floor = load_or_empty(&profile_config_path(config, agent))
+    let floor = read_config(config, agent)
         .is_ok_and(|d| thinking_floor(&d) || (flash_profile(&d) && !off));
     if floor {
         json!({"reasoning": {"enabled": true, "effort": GLM_THINKING}})
@@ -2502,7 +2502,7 @@ pub fn quick_turn_options(config: &Config, agent: &AgentConfig) -> Value {
 /// tasks (decided 2026-10-28 after the bench). None: the agent's own level (another model, or a level the person
 /// set above « low »).
 pub fn task_turn_options(config: &Config, agent: &AgentConfig) -> Option<Value> {
-    let data = load_or_empty(&profile_config_path(config, agent)).ok()?;
+    let data = read_config(config, agent).ok()?;
     let level = written_thinking(&data).unwrap_or_else(|| GLM_THINKING.into());
     (thinking_floor(&data) && (level == "none" || level == GLM_THINKING))
         .then(|| json!({"reasoning": {"enabled": true, "effort": DEFAULT_THINKING}}))
@@ -2522,7 +2522,7 @@ pub fn auto_thinking(config: &Config, agent: &AgentConfig) -> Option<AutoThinkin
     if agent.host_home.as_deref().is_some_and(|h| !h.is_empty()) {
         return None; // set up by hand: its level is its administrator's
     }
-    let data = load_or_empty(&profile_config_path(config, agent)).ok()?;
+    let data = read_config(config, agent).ok()?;
     auto_thinking_of(&data, chosen_thinking(&profile_folder(config, agent)).as_deref())
 }
 
@@ -2544,8 +2544,9 @@ pub fn auto_thinking_of(data: &Yaml, chosen: Option<&str>) -> Option<AutoThinkin
     Some(AutoThinking { floor: thinking_floor(data) || flash_profile(data), glm })
 }
 
-fn profile_config_path(config: &Config, agent: &AgentConfig) -> PathBuf {
-    profile_folder(config, agent).join("config.yaml")
+/// The agent's config as its turns read it (offer_model.rs).
+fn read_config(config: &Config, agent: &AgentConfig) -> anyhow::Result<Yaml> {
+    crate::offer_model::config_of(config, agent, &profile_folder(config, agent))
 }
 
 /// `yaml.safe_load(path.read_text()) or {}`.
@@ -2557,7 +2558,7 @@ pub fn load_or_empty(path: &Path) -> anyhow::Result<Yaml> {
 /// How much the agent thinks before answering (none … xhigh), or None when its model is not one the bridge can
 /// set (an OpenAI-compatible server of the person's: provider `custom` with an address).
 pub fn read_thinking(config: &Config, agent: &AgentConfig) -> Option<String> {
-    let data = load_or_empty(&profile_config_path(config, agent)).ok()?;
+    let data = read_config(config, agent).ok()?;
     thinking_of(&data, chosen_thinking(&profile_folder(config, agent)).as_deref())
 }
 
@@ -2680,7 +2681,7 @@ pub fn read_model(config: &Config, agent: &AgentConfig) -> Option<Value> {
     if agent.host_home.as_deref().is_some_and(|h| !h.is_empty()) {
         return None;
     }
-    let data = load_or_empty(&profile_config_path(config, agent)).ok()?;
+    let data = read_config(config, agent).ok()?;
     let model = data.get("model").filter(|m| m.is_map())?;
     let provider = model.get("provider").and_then(Yaml::as_str);
     if !matches!(provider, Some("custom") | Some("openrouter")) {

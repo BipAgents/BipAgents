@@ -169,74 +169,87 @@ pub fn configured_on(config: &Config, offer: bool) -> Prices {
 pub fn from_catalogue(list: &Value, model: Option<&str>) -> Option<Prices> {
     let models = list.get("models")?.as_array()?;
     let find = |id: &str| models.iter().find(|m| m.get("id").and_then(Value::as_str) == Some(id));
+    // the offer's model may not be one of the choices the apps show
+    if let Some(offer) = crate::offer_model::read(list).filter(|o| Some(o.id) == model) {
+        return Some(offer.prices);
+    }
     let item = model
         .and_then(|m| find(m).or_else(|| find(m.rsplit('/').next().unwrap_or(m))))
         .or_else(|| list.get("default").and_then(Value::as_str).and_then(find))?;
     catalogue_prices(item)
 }
 
-fn catalogue_prices(item: &Value) -> Option<Prices> {
+pub(crate) fn catalogue_prices(item: &Value) -> Option<Prices> {
     let n = |k: &str| item.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0);
     let input = n("input_eur_per_mtok")?;
     Some(Prices { input, cached: n("cached_eur_per_mtok").unwrap_or(input), output: n("output_eur_per_mtok")? })
 }
 
-/// The route and its prices are one snapshot. A missing entry disables navigation
-/// overrides, even when an old claim still names a model in the agent's YAML.
-pub(crate) fn navigation(config: &Config) -> Option<(&str, Prices)> {
-    let item = config.jobs.catalogue.as_ref()?.1.get("navigation_model")?;
-    let id = item.get("id")?.as_str()?;
-    if id.is_empty() || id.chars().count() > 200 || id.chars().any(char::is_whitespace) {
-        return None;
-    }
-    Some((id, catalogue_prices(item)?))
-}
-
 static HTTP: LazyLock<reqwest::Client> =
     LazyLock::new(|| reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap_or_default());
 
-async fn read_catalogue(url: &str, region: &str) -> Option<Value> {
-    let resp = HTTP.get(format!("{url}/v1/models")).query(&[("region", region)]).send().await.ok()?;
+/// The guichet's address, and this place's token there: the model it is given is its own (offer_model.rs).
+fn guichet(config: &Config) -> (String, Option<String>) {
+    let url = crate::templates::guichet_url(config);
+    let token = crate::agent_email::place_token(&crate::place_backup::home())
+        .and_then(|(base, token)| (base == url.trim_end_matches('/')).then_some(token));
+    (url, token)
+}
+
+async fn read_catalogue((url, token): &(String, Option<String>), region: &str) -> Option<Value> {
+    let mut request = HTTP.get(format!("{url}/v1/models")).query(&[("region", region)]);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let resp = request.send().await.ok()?;
     let list = resp.error_for_status().ok()?.json::<Value>().await.ok()?;
     list.get("models")?.as_array()?;
     list.get("default")?.as_str()?;
     Some(list)
 }
 
-async fn refresh(shared: &SharedConfig, url: &str, now: f64) {
+/// Whether a new one was read.
+async fn refresh(shared: &SharedConfig, from: &(String, Option<String>), now: f64) -> bool {
     let config = shared.get();
     if config.jobs.catalogue.as_ref().is_some_and(|(at, _)| now - at < REFRESH_SECONDS) {
-        return;
+        return false;
     }
-    let Some(list) = read_catalogue(url, &config.jobs.region).await else {
+    let Some(mut list) = read_catalogue(from, &config.jobs.region).await else {
         tracing::info!("the guichet's catalogue unread: keeping the last snapshot");
-        return;
+        return false;
     };
     shared.update(|current| {
         if current.jobs.region == config.jobs.region
             && current.jobs.catalogue.as_ref().is_none_or(|(at, _)| *at < now)
         {
+            // null: the guichet can't price the offer's model now, the last one stays. No block at all (a guichet of
+            // before): each agent's own.
+            if list.get("offer_model").is_some() && crate::offer_model::read(&list).is_none() {
+                list["offer_model"] = current.jobs.catalogue.as_ref()
+                    .and_then(|(_, last)| last.get("offer_model")).cloned().unwrap_or_default();
+            }
             current.jobs.catalogue = Some((now, list));
         }
     });
+    true
+}
+
+async fn refresh_offer(shared: &SharedConfig) {
+    if crate::handover::on_offer() && refresh(shared, &guichet(&shared.get()), crate::py::time_time()).await {
+        crate::offer_model::keep(&shared.get());
+    }
 }
 
 /// Refresh existing places too, even if nobody starts a background task.
 pub(crate) async fn sync(shared: SharedConfig) {
     loop {
-        if crate::handover::on_offer() {
-            let url = crate::templates::guichet_url(&shared.get());
-            refresh(&shared, &url, crate::py::time_time()).await;
-        }
+        refresh_offer(&shared).await;
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
 }
 
 pub(crate) async fn for_task(shared: &SharedConfig, agent: &AgentConfig) -> Prices {
-    if crate::handover::on_offer() {
-        let url = crate::templates::guichet_url(&shared.get());
-        refresh(shared, &url, crate::py::time_time()).await;
-    }
+    refresh_offer(shared).await;
     current_prices(&shared.get(), agent)
 }
 
@@ -249,7 +262,7 @@ fn current_prices(config: &Config, agent: &AgentConfig) -> Prices {
 /// The prices of other calls such as offer ideas, using the same regional snapshot.
 pub async fn for_agent(config: &Config, agent: &AgentConfig) -> Prices {
     if config.jobs.catalogue.is_none() && crate::handover::on_offer() {
-        if let Some(list) = read_catalogue(&crate::templates::guichet_url(config), &config.jobs.region).await {
+        if let Some(list) = read_catalogue(&guichet(config), &config.jobs.region).await {
             if let Some(prices) = from_catalogue(&list, crate::health::model_of(config, agent).as_deref()) {
                 return prices;
             }
@@ -265,47 +278,93 @@ mod tests {
     const GLM: Prices = Prices { input: 0.10, cached: 0.02, output: 0.35 };
 
     #[tokio::test]
-    async fn a_claimed_place_switches_both_ways_on_catalogue_sync() {
-        use axum::{routing::get, Json, Router};
+    async fn a_place_follows_the_offers_model_both_ways_and_keeps_the_last_one() {
         use crate::agent_runtime::profile::load_profile;
+        use axum::{extract::Request, routing::get, Json, Router};
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::with_key("test");
         config.hermes.home = dir.path().to_string_lossy().into_owned();
+        config.hermes.rust_agent = true;
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.jobs.region = "eu".into();
         let agent = AgentConfig { name: "default".into(), ..Default::default() };
-        let request = crate::cloud_setup::ClaimRequest::from_value(&json!({"model":{
-            "name":"nano","provider":"custom","base_url":"https://eurouter.test/v1","key":"test-key"
-        }})).unwrap();
+        let request = crate::cloud_setup::ClaimRequest::from_value(&json!({"model":{"name":"glm-5.3-flash",
+            "provider":"custom","base_url":"https://eurouter.test/v1","key":"test-key","vision":true}})).unwrap();
         crate::cloud_setup::write_model_files(dir.path(), &request.model, &[]).unwrap();
+        let on_disk = || std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+        let written = on_disk();
         let shared = SharedConfig::new(config);
-        let model = || load_profile(&shared.get(), &agent);
-        assert!(model().navigation_model.is_none());
-
-        let list = json!({"default":"nano","models":[{"id":"nano","input_eur_per_mtok":0.1,"output_eur_per_mtok":0.3}]});
-        let mut enabled = list.clone();
-        enabled["navigation_model"] = json!({"id":"flash","input_eur_per_mtok":0.2,"cached_eur_per_mtok":0.04,"output_eur_per_mtok":0.6});
-        let replies = std::sync::Arc::new(std::sync::Mutex::new(vec![list, json!({}), enabled]));
-        let mock = Router::new().route("/v1/models", get(move || async move {
-            Json(replies.lock().unwrap().pop().unwrap())
+        let bare = json!({"default":"glm-5.3-flash","models":[
+            {"id":"glm-5.3-flash","input_eur_per_mtok":0.1,"cached_eur_per_mtok":0.02,"output_eur_per_mtok":0.35}]});
+        let with = |block: Value| {
+            let mut list = bare.clone();
+            list["offer_model"] = block;
+            list
+        };
+        let glm = with(json!({"id":"glm-5.3-flash","vision":true,
+            "input_eur_per_mtok":0.1,"cached_eur_per_mtok":0.02,"output_eur_per_mtok":0.35}));
+        let nano = with(json!({"id":"mistral-5-nano","vision":true,
+            "input_eur_per_mtok":0.105,"cached_eur_per_mtok":0.0125,"output_eur_per_mtok":0.3,
+            "navigation_model":{"id":"mistral-5-flash","input_eur_per_mtok":0.21,"cached_eur_per_mtok":0.025,"output_eur_per_mtok":0.6}}));
+        let replies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let queue = replies.clone();
+        let mock = Router::new().route("/v1/models", get(move |request: Request| async move {
+            assert_eq!(request.headers()["authorization"], "Bearer the-place");
+            assert_eq!(request.uri().query(), Some("region=eu"));
+            Json(queue.lock().unwrap().pop().unwrap_or_default()) // {}: not a catalogue
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let from = (format!("http://{}", listener.local_addr().unwrap()), Some("the-place".to_string()));
         let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
-        refresh(&shared, &url, 1.0).await;
-        assert_eq!(model().navigation_model.as_deref(), Some("flash"));
-        assert_eq!(navigation(&shared.get()).unwrap().1, Prices { input: 0.2, cached: 0.04, output: 0.6 });
-        refresh(&shared, &url, REFRESH_SECONDS).await;
-        assert_eq!(model().navigation_model.as_deref(), Some("flash"));
-        refresh(&shared, &url, REFRESH_SECONDS + 1.0).await;
-        assert_eq!(model().navigation_model.as_deref(), Some("flash"), "ignore an invalid catalogue");
-        refresh(&shared, &url, REFRESH_SECONDS + 61.0).await;
-        assert!(model().navigation_model.is_none());
-        assert_eq!(model().model.model, "nano");
-        assert_eq!(model().model.api_key, "test-key");
-        // A place claimed while the option was set may still have the old field on disk.
-        let mut stale = request.model;
-        stale.navigation_model = Some("old".into());
-        crate::cloud_setup::write_model_files(dir.path(), &stale, &[]).unwrap();
-        assert!(model().navigation_model.is_none());
+        let mut now = 1.0;
+        let mut step = async |reply: Option<Value>| {
+            replies.lock().unwrap().extend(reply);
+            refresh(&shared, &from, now).await;
+            now += REFRESH_SECONDS;
+            let config = shared.get();
+            let turn = load_profile(&config, &agent);
+            assert_eq!(turn.model.api_key, "test-key");
+            assert_eq!(crate::health::model_of(&config, &agent).as_ref(), Some(&turn.model.model));
+            let route = &turn.model.extra_body["provider"];
+            assert_eq!((&route["data_collection"], &route["max_retention_days"]), (&json!("deny"), &json!(0)));
+            (turn.model.model, turn.model.supports_vision, turn.navigation_model, current_prices(&config, &agent).input)
+        };
+        let on_glm = ("glm-5.3-flash".to_string(), true, None, 0.1);
+        let on_nano = ("mistral-5-nano".to_string(), true, Some("mistral-5-flash".to_string()), 0.105);
+        assert_eq!(step(Some(bare.clone())).await, on_glm, "a guichet of before");
+        assert_eq!(step(Some(with(Value::Null))).await, on_glm, "never told one");
+        assert_eq!(step(Some(glm.clone())).await, on_glm);
+        assert_eq!(step(Some(nano.clone())).await, on_nano);
+        assert_eq!(step(None).await, on_nano, "not a catalogue");
+        assert_eq!(step(Some(with(Value::Null))).await, on_nano, "no price now");
+        let mut half = nano.clone();
+        half["offer_model"]["navigation_model"] = json!({"id":"mistral-5-flash"});
+        assert_eq!(step(Some(half)).await, on_nano, "never half of it");
+        // the bridge starts again, the guichet away
+        crate::offer_model::keep(&shared.get());
+        shared.update(|c| c.jobs.catalogue = None);
+        assert_eq!(load_profile(&shared.get(), &agent).model.model, "glm-5.3-flash");
+        shared.update(crate::offer_model::restore);
+        assert_eq!(step(None).await, on_nano, "the one it had");
+        let mut elsewhere = (*shared.get()).clone();
+        elsewhere.jobs.catalogue = None;
+        elsewhere.jobs.region = "us".into();
+        crate::offer_model::restore(&mut elsewhere);
+        assert!(elsewhere.jobs.catalogue.is_none(), "another region's");
+        // text only, then back
+        let mut blind = nano.clone();
+        blind["offer_model"]["vision"] = json!(false);
+        assert!(!step(Some(blind)).await.1);
+        assert_eq!(step(Some(glm.clone())).await, on_glm);
+        assert_eq!(on_disk(), written, "nothing written in the profile");
+        // a place claimed on Nano comes back to GLM too, with GLM's thinking floor
+        let mut claimed = request.model;
+        claimed.name = "mistral-5-nano".into();
+        claimed.navigation_model = Some("mistral-5-flash".into());
+        crate::cloud_setup::write_model_files(dir.path(), &claimed, &[]).unwrap();
+        assert_eq!(step(Some(nano)).await, on_nano);
+        assert_eq!(step(Some(glm)).await, on_glm);
+        assert_eq!(load_profile(&shared.get(), &agent).model.default_reasoning_effort.as_deref(), Some("low"));
         server.abort();
     }
 

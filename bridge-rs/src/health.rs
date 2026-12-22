@@ -1043,7 +1043,16 @@ on an iPhone).",
 /// checks it again at each call, against `[model] eu_hosted` (config.rs). Since 2026-11-01 (c7535789) the offer has
 /// no model choice: a safety net. On the person's own server, always (their choice, A3 in the review).
 pub fn eu_refusal(config: &Config, agent: &crate::config::AgentConfig) -> Option<String> {
-    eu_refusal_at(crate::handover::on_offer(), model_of(config, agent).as_deref(), &config.model_eu_hosted)
+    eu_refusal_on(crate::handover::on_offer(), config, agent)
+}
+
+pub(crate) fn eu_refusal_on(offer: bool, config: &Config, agent: &crate::config::AgentConfig) -> Option<String> {
+    let refused = |model: Option<&str>| eu_refusal_at(offer, model, &config.model_eu_hosted);
+    // what it read stays in the conversation, which its browsing model reads too
+    refused(model_of(config, agent).as_deref()).or_else(|| {
+        let browsing = offer.then(|| crate::agent_runtime::profile::load_profile(config, agent).navigation_model)??;
+        refused(Some(&browsing))
+    })
 }
 
 /// `eu_refusal`, `offer` saying whether this place is one of the offer's and `model` the agent's model (None:
@@ -1065,7 +1074,7 @@ pub fn eu_refusal_at(offer: bool, model: Option<&str>, eu_hosted: &[String]) -> 
 /// The agent's model as its Hermes profile names it (`model.default`), else the install's (the hub's config).
 pub(crate) fn model_of(config: &Config, agent: &crate::config::AgentConfig) -> Option<String> {
     let named = |folder: PathBuf| {
-        let data = crate::shares::profile_config(&folder);
+        let data = crate::offer_model::profile_config(config, agent, &folder);
         match data.get("model") {
             Some(Value::String(name)) => Some(name.clone()), // `model: <name>`, Hermes' short form
             Some(model) => model.get("default").and_then(Value::as_str).map(str::to_string),

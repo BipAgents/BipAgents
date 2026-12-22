@@ -330,7 +330,7 @@ pub fn proposals(job: &Dict, today_is: Option<NaiveDate>) -> Vec<Dict> {
 /// person's), read from its profile.
 pub fn model_of(config: &Config, agent: &AgentConfig) -> Result<IndexMap<String, String>, ScanError> {
     let folder = profile_folder(config, agent);
-    let data = crate::shares::profile_config(&folder);
+    let data = crate::offer_model::profile_config(config, agent, &folder);
     let model = match data.get("model") {
         Some(Value::Object(m)) => m.clone(),
         _ => Dict::new(),
