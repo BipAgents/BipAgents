@@ -263,8 +263,8 @@ pub fn danger_bin_of<'a>(names: impl Iterator<Item = &'a str>) -> Vec<u8> {
     all.into_iter().flat_map(u64::to_be_bytes).collect()
 }
 
-/// The list as read last, by path and modification time (one per process: the browser's proxy, the bridge).
-type Loaded = Option<(PathBuf, std::time::SystemTime, Vec<u64>)>;
+/// The list as read last, by path, modification time and size (one per process: the browser's proxy, the bridge).
+type Loaded = Option<(PathBuf, (std::time::SystemTime, u64), Vec<u64>)>;
 static LOADED: LazyLock<Mutex<Loaded>> = LazyLock::new(Default::default);
 
 /// Payment providers' and big shop platforms' names, never refused for the danger lists (review 09/12: one bad
@@ -315,7 +315,7 @@ pub fn never_blocked(name: &str) -> bool {
 /// Whether `host` or one of its parent domains (two labels at least) is on the list at `path` (a name never refused
 /// left out: `never_blocked`). No list: none.
 pub fn danger_listed(path: &Path, host: &str) -> bool {
-    let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else { return false };
+    let Ok(modified) = std::fs::metadata(path).and_then(|m| Ok((m.modified()?, m.len()))) else { return false };
     let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     let fresh = loaded.as_ref().is_some_and(|(p, m, _)| p == path && *m == modified);
     if !fresh {
