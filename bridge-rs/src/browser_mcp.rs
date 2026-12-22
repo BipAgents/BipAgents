@@ -5730,6 +5730,7 @@ impl Proxy {
         guard: FrameActivation<'_>,
         input: Value,
     ) -> Result<(), String> {
+        use crate::card_fill::{PARENT_AGREES_MS, PARENT_HOLD_MS};
         let FrameActivation { frame, world, token, parent_safe, keyboard } = guard;
         let (method, listener, changed) = if keyboard {
             ("Input.dispatchKeyEvent", "__bipKey", KEY_CHANGED)
@@ -5774,12 +5775,12 @@ impl Proxy {
                 cdp.call("Runtime.addBinding", binding, Some(session)).await.map_err(|_| changed.to_string())?;
                 let script = format!(r#"(() => {{
                     if (!({parent_safe})) return;
-                    // The child consumes its decision within 350 ms, even
-                    // under CPU contention. The parent stays in this task
-                    // for another 150 ms if the bridge stalls or disconnects.
+                    // The child must consume its decision by this deadline.
+                    // The parent stays in this task for longer than that,
+                    // even if the bridge stalls or disconnects.
                     const start = performance.now();
-                    __bipParentReady('{token}' + (Date.now() + 350));
-                    while (performance.now() - start < 500) {{}}
+                    __bipParentReady('{token}' + (Date.now() + {PARENT_AGREES_MS}));
+                    while (performance.now() - start < {PARENT_HOLD_MS}) {{}}
                 }})()"#);
                 cdp.parent_click_deadline(session, ctx, script, token).await.ok().flatten()
                     .ok_or_else(|| changed.to_string())?
