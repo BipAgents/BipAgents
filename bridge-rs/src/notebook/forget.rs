@@ -222,6 +222,8 @@ pub struct Target {
     pub pages: Vec<(Part, String)>,
     /// The person's own page (their memory lines are about them: the name is implied).
     pub about_self: bool,
+    /// For the person's own page: the words that say someone else (apart.rs `others`).
+    others: Vec<String>,
     /// No page named: the texts are forgotten wherever they are written.
     pub anywhere: bool,
     /// What the title shows (« Pointure : 36 », the page's name).
@@ -280,7 +282,7 @@ impl Target {
     fn parked(&self, page: &Page, line: &str) -> bool {
         self.about_self && self.whole.is_none() && page.kind() == "inbox" && {
             let fact = fact_of(line);
-            lexicon::extracted_health(&fact) && super::apart::for_the_person(&fact)
+            lexicon::extracted_health(&fact) && super::apart::for_the_person(&fact, &self.others)
         }
     }
 
@@ -369,6 +371,9 @@ pub fn target(config: &Config, request: &Request) -> Result<Target, Refused> {
         t.pages.push((f.part, f.path.clone()));
     }
     t.names.retain(|n| n.chars().count() >= 2);
+    if t.about_self {
+        t.others = super::apart::others(config);
+    }
     if texts.is_empty() {
         let f = &pages[0];
         let id = if f.page.id().is_empty() { f.path.clone() } else { f.page.id() };
@@ -1157,15 +1162,17 @@ pub fn ask_from_agent(config: &Config, agent: &str, page: &str, texts_asked: &[S
     let mut looked = planned(config, &request, &lang, "");
     if let (Err(Refused::Several(names)), false) = (&mut looked, health) {
         // the shared pages alone are asked about: the private ones' names are not said
-        *names = super::candidates(config, &[Part::Main], page, "")
-            .into_iter()
-            .filter(|f| f.page.kind() != "inbox")
-            .map(|f| f.page.title)
-            .collect();
-        if names.len() < 2 {
-            // one shared page at most: the texts are looked for wherever they are
-            request.page = None;
-            looked = if whole { Err(Refused::Nothing) } else { planned(config, &request, &lang, "") };
+        let mut main = super::candidates(config, &[Part::Main], page, "");
+        main.retain(|f| f.page.kind() != "inbox");
+        *names = main.iter().map(|f| f.page.title.clone()).collect();
+        if main.len() < 2 {
+            // the one there is, as if it were alone (never the same words on another's page); none: wherever they are
+            request.page = main.pop().map(|f| f.path);
+            looked = if whole && request.page.is_none() {
+                Err(Refused::Nothing)
+            } else {
+                planned(config, &request, &lang, "")
+            };
         }
     }
     let (shown, plan) = match looked {

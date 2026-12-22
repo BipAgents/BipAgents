@@ -69,6 +69,8 @@ struct Meant<'a> {
     shared: Option<&'a Found>,
     me: bool,
     tasks: bool,
+    /// Words that say someone else ([`others`]).
+    others: Vec<String>,
 }
 
 impl Meant<'_> {
@@ -96,7 +98,8 @@ impl Meant<'_> {
     }
 
     /// A line of « À ranger » filed for this page: where what it says starts (after « Papa : »); None: another's.
-    fn starts(&self, text: &str) -> Option<usize> {
+    /// `old`: the passage asked: said whole, a line that names someone (« Papa est allergique ») may be « Toi »'s.
+    fn starts(&self, text: &str, old: &str) -> Option<usize> {
         if let Some((name, _)) = text.split_once(" : ") {
             if self.is(name) {
                 return Some(name.len() + 3);
@@ -104,34 +107,46 @@ impl Meant<'_> {
         }
         let folded = fold(text);
         let named = !self.me && self.names.iter().any(|n| forget::has_words(&folded, n));
-        (named || (self.me || self.tasks) && for_the_person(text)).then_some(0)
+        (named || (self.me || self.tasks) && (folded == fold(old) || for_the_person(text, &self.others))).then_some(0)
     }
 }
 
-/// Whether a line of « À ranger » filed apart names no page (« Allergique aux noix », « Allergie : noix »): it was for
-/// the person's own page (`file_apart`), unlike « Papa : Contrôle cardiaque ».
-pub(super) fn for_the_person(text: &str) -> bool {
-    match text.split_once(" : ") {
-        Some((label, _)) => lexicon::label_of(label).is_some() || lexicon::extracted_health(label),
-        None => true,
-    }
+/// The words that say someone else than the person: the relations (« papa ») and the names of the people's pages.
+pub(super) fn others(config: &Config) -> Vec<String> {
+    let pages = [Part::Main, Part::Health].into_iter().flat_map(|part| all_pages(config, part));
+    let names = pages.filter(|(_, p)| p.kind() == "person").flat_map(|(_, p)| {
+        std::iter::once(p.title.clone()).chain(p.aliases()).flat_map(|n| {
+            let name = fold(&n);
+            [name.split(' ').next().unwrap_or("").to_string(), name]
+        }).collect::<Vec<_>>()
+    });
+    groups::CLOSE.iter().map(|w| w.to_string()).chain(names).filter(|n| n.chars().count() >= 2).collect()
+}
+
+/// Whether a line of « À ranger » filed apart names no page (« Allergique aux noix », « Allergie : noix ») nor anyone
+/// (`file_apart` leaves « Papa est allergique » as it is said): it was for the person's own page.
+pub(super) fn for_the_person(text: &str, others: &[String]) -> bool {
+    let folded = fold(text);
+    !others.iter().any(|name| forget::has_words(&folded, name))
+        && text.split_once(" : ").is_none_or(|(label, _)| lexicon::label_of(label).is_some() || lexicon::extracted_health(label))
 }
 
 /// The ranks of the lines `old` means among `texts` (None: a line not to touch): those it says whole (a fact filed in
-/// two sentences is two lines), else the first that holds it, as on any page (`correct_fact`).
+/// two sentences is two lines), else the first that holds it, as on any page (`correct_fact`). Never a line that says
+/// less (« Allergique aux noix » for « Allergique aux noix de cajou »): nobody would see it go.
 fn matching(texts: &[Option<String>], old: &str, lang: &str) -> Vec<usize> {
     let wanted = fold(old);
     if wanted.is_empty() {
         return Vec::new();
     }
-    let shaped = fold(&lexicon::reshape(old, lang));
-    let whole = |t: &String| *t == wanted || *t == shaped || t.contains(' ') && forget::has_words(&wanted, t);
+    let mut said: Vec<String> = template::split_fact(old).iter().map(|piece| fold(&lexicon::reshape(piece, lang))).collect();
+    said.push(wanted.clone());
     let ranks = |test: &dyn Fn(&String) -> bool| -> Vec<usize> {
         texts.iter().enumerate().filter(|(_, t)| t.as_ref().is_some_and(test)).map(|(i, _)| i).collect()
     };
-    let said = ranks(&whole);
-    if !said.is_empty() {
-        return said;
+    let whole = ranks(&|t: &String| said.contains(t));
+    if !whole.is_empty() {
+        return whole;
     }
     ranks(&|t: &String| t.contains(&wanted)).into_iter().take(1).collect()
 }
@@ -185,7 +200,9 @@ fn take_back(
     let shared_kind = shared.map(|s| s.page.kind()).unwrap_or_default();
     let me = self_word(query) || shared_kind == "self" || query == w.self_path();
     let tasks = shared_kind == "tasks" || fold(query) == fold(w.tasks) || query == w.tasks_path();
-    let meant = Meant { config, names, shared, me, tasks };
+    // (a task says who it is about: « Emmener papa à sa prise de sang »)
+    let others = if tasks { Vec::new() } else { others(config) };
+    let meant = Meant { config, names, shared, me, tasks, others };
     let own = own_lines(config, who.agent.as_deref().unwrap_or(&who.by));
     let new = tk::head(&tk::squeeze(new.trim().trim_start_matches("- ")), 600).to_string();
     // where the new text went: in the place of the first line taken back
@@ -216,7 +233,7 @@ fn take_back(
         let mut page = Page::parse(&before, w.inbox);
         let mut lines = body_lines(&page.body);
         let said = |l: &String| split_attribution(l.trim().trim_start_matches("- ")).0;
-        let starts = |l: &String| own.contains(l.trim()).then(|| meant.starts(&said(l))).flatten();
+        let starts = |l: &String| own.contains(l.trim()).then(|| meant.starts(&said(l), old)).flatten();
         let texts: Vec<Option<String>> = lines.iter().map(|l| starts(l).map(|at| fold(&said(l)[at..]))).collect();
         let ranks = matching(&texts, old, &lang);
         if let Some(first) = ranks.first().copied() {
@@ -505,6 +522,8 @@ mod tests {
         run(&config, "quotidien", RECORD, json!({"action": "add", "type": "purchase", "fields": {"item": "Doliprane 500 mg"}}));
         fix(&config, "quotidien", "Tâches", "Prendre rendez-vous chez le cardiologue", "");
         fix(&config, "quotidien", "Achats", "Doliprane", "");
+        run(&config, "quotidien", TASK, json!({"action": "add", "title": "Emmener papa à sa prise de sang", "due": "2027-01-04"}));
+        fix(&config, "quotidien", "Tâches", "Emmener papa à sa prise de sang", "");
         assert!(inbox(&config).1.is_empty(), "{:?}", inbox(&config));
         // in the private part: ticked by its id, or taken off, by the one who added it only
         crate::health::set_enabled(&config, "sante", true).unwrap();
@@ -533,5 +552,71 @@ mod tests {
         let said = fix(&config, "quotidien", "Toi", "allergique au pollen", "Allergique aux noix");
         assert!(said.contains(NOT_BACK), "{said}");
         assert!(!kept(&config).contains("noix") && kept(&config).contains("pollen"));
+    }
+
+    fn with_health(health: bool) -> (tempfile::TempDir, Config) {
+        let (dir, config) = setup();
+        crate::health::set_enabled(&config, "sante", health).unwrap();
+        (dir, config)
+    }
+
+    /// « Oublie pour les noix de cajou » (review of 22/12): the other allergy, whose words are all in it, stays.
+    #[test]
+    fn a_longer_text_never_takes_the_shorter_fact() {
+        for (health, both) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (_dir, config) = with_health(health);
+            write(&config, "quotidien", json!({"page": "Toi", "facts": ["Allergique aux noix"]}));
+            if both {
+                write(&config, "quotidien", json!({"page": "Toi", "facts": ["Allergique aux noix de cajou"]}));
+            }
+            fix(&config, "quotidien", "Toi", "Allergique aux noix de cajou.", "");
+            let now = kept(&config);
+            assert!(!now.contains("cajou") && now.contains("Allergique aux noix"), "{health} {both}: {now}");
+        }
+    }
+
+    /// A fact noted for Papa that says « papa », or for someone who has a page, has no prefix in « À ranger »: « Toi »
+    /// never takes it, by a correction nor by the person's « Oublier » (review of 22/12).
+    #[test]
+    fn toi_never_takes_a_line_that_names_someone() {
+        for (page, theirs) in [("Papa", "Contrôle cardiaque de papa le 3"), ("Marc", "Contrôle cardiaque de Marc le 3")] {
+            let (_dir, config) = with_health(false);
+            write(&config, "quotidien", json!({"page": "Marc Dupont", "kind": "person", "facts": ["Aime le vin"]}));
+            write(&config, "quotidien", json!({"page": page, "kind": "person", "facts": [theirs]}));
+            fix(&config, "quotidien", "Toi", "contrôle cardiaque", "");
+            assert!(kept(&config).contains(theirs), "{}", kept(&config));
+            write(&config, "quotidien", json!({"page": "Toi", "facts": ["Habite à Lyon", "Contrôle cardiaque le 9"]}));
+            fix(&config, "quotidien", "Toi", "contrôle cardiaque", "");
+            assert!(kept(&config).contains(theirs) && !kept(&config).contains("le 9"), "{}", kept(&config));
+            write(&config, "quotidien", json!({"page": "Toi", "facts": ["Contrôle cardiaque le 9"]}));
+            let request = forget::Request { texts: vec!["contrôle cardiaque".into()], page: Some("Toi".into()), private: false };
+            let shown = forget::preview(&config, &request, "fr", "", None).unwrap();
+            forget::confirm(&config, shown["token"].as_str().unwrap(), "").unwrap().unwrap();
+            assert!(kept(&config).contains(theirs) && !kept(&config).contains("le 9"), "{}", kept(&config));
+            // said whole, it goes
+            fix(&config, "quotidien", "Toi", theirs, "");
+            assert!(!kept(&config).contains("cardiaque"), "{}", kept(&config));
+        }
+    }
+
+    /// One shared « Léa Martin », a private « Léa Petit »: « forget » on « Léa » is answered as without the private page,
+    /// and never reaches Marc's same words (review of 22/12).
+    #[test]
+    fn a_private_namesake_changes_nothing_to_forget() {
+        for text in ["Pointure : 36", "Léa"] {
+            let seen = [false, true].map(|private| {
+                let (_dir, config) = with_health(true);
+                for name in ["Léa Martin", "Marc Dupont"] {
+                    write(&config, "quotidien", json!({"page": name, "kind": "person", "facts": ["Pointure : 36"]}));
+                }
+                if private {
+                    write(&config, "sante", json!({"page": "Léa Petit", "kind": "person", "private": true, "facts": ["Asthme léger"]}));
+                }
+                let said = write(&config, "quotidien", json!({"page": "Léa", "forget": [text]}));
+                (said, read_state(&config)["cards"][0]["view"].clone())
+            });
+            assert_eq!(seen[0], seen[1], "{text}");
+            assert!(!seen[1].1.to_string().contains("Marc"), "{}", seen[1].1);
+        }
     }
 }
