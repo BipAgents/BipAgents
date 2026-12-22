@@ -12,7 +12,7 @@
 //! price. Its budget is in euros (`budget_eur`), its spend too (`eur`); the hub stops its run before a model call
 //! that would pass what is left (runs.rs `limit_cost`).
 //!
-//! The prices: on a place of the offer, the guichet's list (read once an hour, the agent's model or the region's
+//! The prices: on a place of the offer, the guichet's list (read every ten minutes, the agent's model or the region's
 //! default); elsewhere, or the guichet away, `[jobs] price_in / price_cached / price_out` when set, else the
 //! `[notebook]` prices.
 //!
@@ -34,8 +34,8 @@ use crate::config::{AgentConfig, Config, SharedConfig};
 use crate::runs::RunUsage;
 use crate::Dict;
 
-/// How long the guichet's list is kept.
-pub const REFRESH_SECONDS: f64 = 3600.0;
+/// How long the guichet's list is kept: the longest a place stays on a model the guichet took back.
+pub const REFRESH_SECONDS: f64 = 600.0;
 
 /// Euros per million tokens: fresh input, input read from the router's cache, output.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -213,7 +213,9 @@ async fn read_catalogue((url, token): &(String, Option<String>), region: &str) -
 /// Whether a new one was read.
 async fn refresh(shared: &SharedConfig, from: &(String, Option<String>), now: f64) -> bool {
     let config = shared.get();
-    if config.jobs.catalogue.as_ref().is_some_and(|(at, _)| now - at < REFRESH_SECONDS) {
+    // one read « later » than now: the clock was ahead then, it is read again
+    let fresh = |at: f64| (0.0..REFRESH_SECONDS).contains(&(now - at));
+    if config.jobs.catalogue.as_ref().is_some_and(|(at, _)| fresh(*at)) {
         return false;
     }
     let Some(mut list) = read_catalogue(from, &config.jobs.region).await else {
@@ -222,7 +224,7 @@ async fn refresh(shared: &SharedConfig, from: &(String, Option<String>), now: f6
     };
     shared.update(|current| {
         if current.jobs.region == config.jobs.region
-            && current.jobs.catalogue.as_ref().is_none_or(|(at, _)| *at < now)
+            && current.jobs.catalogue.as_ref().is_none_or(|(at, _)| !fresh(*at))
         {
             // null: the guichet can't price the offer's model now, the last one stays. No block at all (a guichet of
             // before): each agent's own.
@@ -357,6 +359,10 @@ mod tests {
         let mut blind = nano.clone();
         blind["offer_model"]["vision"] = json!(false);
         assert!(!step(Some(blind)).await.1);
+        assert_eq!(step(Some(glm.clone())).await, on_glm);
+        // a list read while the clock was three days ahead is read again as soon as the clock is right
+        shared.update(|c| c.jobs.catalogue.as_mut().unwrap().0 = 1e9);
+        assert_eq!(step(Some(nano.clone())).await, on_nano, "the clock set back");
         assert_eq!(step(Some(glm.clone())).await, on_glm);
         assert_eq!(on_disk(), written, "nothing written in the profile");
         // a place claimed on Nano comes back to GLM too, with GLM's thinking floor

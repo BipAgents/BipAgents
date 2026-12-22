@@ -2018,7 +2018,7 @@ impl RustAgentRuntime {
             )
         };
         if two_caches && !task {
-            navigation::shorten_pages(&mut history);
+            navigation::shorten_pages(&mut history, &format_user_input(&input, &[]).0);
         }
         if rescue {
             // A scheduled run has its own session. If its prompt reached this history anyway,

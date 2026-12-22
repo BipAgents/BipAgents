@@ -1685,7 +1685,10 @@ impl Jobs {
         // Keep the confirmed cost of previous mixed runs, including their own price snapshots.
         let prior = eur_spent(&self.config.get(), job);
         let prices = task_cost::for_task(&self.config, &agent).await;
-        if job.contains_key("mixed_eur") || crate::offer_model::current(&self.config.get()).is_some_and(|o| o.navigation.is_some()) {
+        if job.contains_key("mixed_eur")
+            || Prices::of_job(job).is_some_and(|before| before != prices)
+            || crate::offer_model::current(&self.config.get()).is_some_and(|o| o.navigation.is_some())
+        {
             job.insert("mixed_eur".into(), json!(prior));
         }
         job.insert("prices".into(), prices.to_value());

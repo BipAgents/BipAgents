@@ -205,8 +205,9 @@ async fn nano_and_flash_each_keep_their_cached_start() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut cfg, agent) = make_test_place(&tmp, &format!("http://eurouter.test:{}/v1", addr.port()), "mistral-5-nano");
     let (dir, _) = profile::resolve_profile_dir(&cfg, &agent);
-    cfg.jobs.catalogue = Some((1.0, json!({"navigation_model":{
-        "id":"mistral-5-flash","input_eur_per_mtok":0.2,"cached_eur_per_mtok":0.04,"output_eur_per_mtok":0.6}})));
+    cfg.jobs.catalogue = Some((1.0, json!({"offer_model":{
+        "id":"mistral-5-nano","vision":true,"input_eur_per_mtok":0.1,"output_eur_per_mtok":0.3,"navigation_model":{
+        "id":"mistral-5-flash","input_eur_per_mtok":0.2,"cached_eur_per_mtok":0.04,"output_eur_per_mtok":0.6}}})));
     fake_price_browser(&dir);
     let proxy = dir.join("fake-browser");
     let script = std::fs::read_to_string(&proxy).unwrap();
@@ -251,19 +252,17 @@ async fn nano_and_flash_each_keep_their_cached_start() {
         }
     }
     assert!(requests[1]["tools"].to_string().len() < requests[0]["tools"].to_string().len());
-    // whole during its turn; after it, the last one only
-    for (request, steps) in [(3, vec![1, 2, 3]), (4, vec![3]), (5, vec![3]), (6, vec![3, 6]), (7, vec![3, 6])] {
+    // whole during its turn; after it, the last two only
+    for (request, steps) in [(3, vec![1, 2, 3]), (4, vec![2, 3]), (5, vec![2, 3]), (6, vec![2, 3, 6]), (7, vec![2, 3, 6])] {
         for step in steps {
             assert!(page(&requests[request], step).contains("FIN DE PAGE"), "request {request}, page {step}: {}", page(&requests[request], step).chars().take(900).collect::<String>());
         }
     }
     for request in 4..8 {
-        for step in [1, 2] {
-            let short = page(&requests[request], step);
-            assert!(short.len() < 2700 && short.contains("721 €") && !short.contains("FIN DE PAGE"), "{short}");
-            assert!(short.ends_with("</untrusted_tool_result>"));
-            assert_eq!(short, page(&requests[4], step));
-        }
+        let short = page(&requests[request], 1);
+        assert!(short.len() < 2700 && short.contains("721 €") && !short.contains("FIN DE PAGE"), "{short}");
+        assert!(short.ends_with("</untrusted_tool_result>"));
+        assert_eq!(short, page(&requests[4], 1));
     }
     // Nano's later request starts with all it had read before: only what is new is paid in full
     let (before, after) = (requests[4]["messages"].as_array().unwrap(), requests[7]["messages"].as_array().unwrap());

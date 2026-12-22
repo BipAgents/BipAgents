@@ -258,6 +258,7 @@ pub const FILES: &[(&str, Goes)] = &[
     ("files.json", Stays("a number of days")),
     ("time.json", Stays("the person's time zone")),
     ("measures.json", Stays("counts")),
+    ("offer-catalogue.json", Stays("the offer's models and prices, as the guichet last said them")),
     ("weather", Stays("a switch of 1.1, dropped at start; the forecasts' cache")),
     ("triggers-mail.json", Stays("mailboxes' positions")),
     ("device-keys.json", Stays("the phones' keys")),
