@@ -7,7 +7,9 @@
       pending = true;
       debugger;
       pending = false;
-      return performance.timeOrigin + performance.now() < approvedUntil;
+      // The two pages compare times: only the wall clock is common to them. timeOrigin + now() drifts apart once the
+      // computer has slept between their loads, and every click in the frame was then refused.
+      return Date.now() < approvedUntil;
     },
     approve(token, until) {
       if (!pending || token !== receipt) return false;

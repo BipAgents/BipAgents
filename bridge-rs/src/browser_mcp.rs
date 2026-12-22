@@ -612,7 +612,7 @@ const SCREEN_JS: &str = include_str!("../assets/browser_screen.js");
 const CHECKOUT_LOCKED: &str = "Not done: the order is read-only at checkout. Do not change the offer, quantity or extras. Read the page again and ask the person before changing the order.";
 const FRAME_EDIT_REFUSED: &str = "Not done: the embedded offer, quantity and extras are read-only on this page. Read the page again and ask the person before changing the order.";
 const KEY_CHANGED: &str = "Key interrupted: the page, focus or form changed. Do not retry automatically. Read the page again with get_page_content.";
-const CLICK_CHANGED: &str = "Click interrupted: the page changed during the gesture. Read the page again with get_page_content before deciding what to do.";
+const CLICK_CHANGED: &str = "Click interrupted: the page changed during the gesture and may have acted already. Read the page again with get_page_content before deciding what to do.";
 const STALE_SCREEN: &str = "Not done: the page or its controls changed. Read the page again with get_page_content and choose a current target.";
 const CHECKOUT_TTL: Duration = Duration::from_secs(10 * 60);
 
@@ -5714,7 +5714,7 @@ impl Proxy {
                     // under CPU contention. The parent stays in this task
                     // for another 150 ms if the bridge stalls or disconnects.
                     const start = performance.now();
-                    __bipParentReady('{token}' + (performance.timeOrigin + start + 350));
+                    __bipParentReady('{token}' + (Date.now() + 350));
                     while (performance.now() - start < 500) {{}}
                 }})()"#);
                 cdp.parent_click_deadline(session, ctx, script, token).await.ok().flatten()

@@ -226,7 +226,8 @@ def test_document_rewritten_in_click_capture_is_not_a_receipt(shop):
 def test_parent_checkout_cannot_race_an_embedded_quantity_change(shop, cross):
     (shop.dir / "site" / "quantity.html").write_text("""<body style="margin:0">
         <button style="width:100%;height:100%" onmouseover="top.postMessage('over','*')"
-                onclick="top.postMessage(performance.timeOrigin+performance.now(),'*')">+</button>""")
+                onclick="top.postMessage(performance.timeOrigin+performance.now(),'*')">+</button>
+        <script>requestAnimationFrame(()=>requestAnimationFrame(()=>top.postMessage('painted','*')))</script>""")
     origin = shop.base.replace("127.0.0.1", "localhost") if cross else shop.base
     frame = f'<iframe id=host data-src="{origin}/quantity.html" width=300 height=80></iframe>'
     outcomes = Counter()
@@ -239,10 +240,13 @@ def test_parent_checkout_cannot_race_an_embedded_quantity_change(shop, cross):
                 document.body.insertAdjacentHTML('beforeend',`{CHECKOUT}{PAY}`);
             }},{delay});
             if(typeof e.data==='number') window.clickedAt=e.data;
+            if(e.data==='painted') window.loaded=true;
         }}""", frame)
         # Start the frame after navigation so the cross-process load does
         # not keep the top-level network tracker waiting for its timeout.
-        shop.page("host.onload=()=>window.loaded=true;host.src=host.dataset.src")
+        # Painted, not only loaded: before a cross-site frame's first drawing Chrome gives the hover and the press to
+        # the top page. The button gets nothing and the checkout timer never starts (one series failed that way).
+        shop.page("host.src=host.dataset.src")
         deadline = time.monotonic() + 5
         while not shop.page("window.loaded") and time.monotonic() < deadline:
             time.sleep(.01)
