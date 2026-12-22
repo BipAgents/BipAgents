@@ -954,6 +954,7 @@ fn said_for_ack(words: &str, attachments: &[Attachment]) -> String {
 /// `POST /v1/threads/{thread}/messages`.
 pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>, body: NewMessage) -> ApiResult<Value> {
     super::activation::check(&agent.name)?;
+    crate::old_results::make_way(&agent.name);
     let threads = threads_of(state);
     let (_guard, mut receipt) = if let Some(target) = thread.as_ref().filter(|t| super::lab::scope(state, agent, t)) {
         let guard = super::lab::gate(&agent.name).await;
