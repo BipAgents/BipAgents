@@ -1251,6 +1251,27 @@ impl RustAgentRuntime {
             .map_err(|e| HermesError::Decode(e.to_string()))
     }
 
+    /// The conversation's last 500 rows (state_db.rs).
+    pub fn session_messages_latest(
+        &self,
+        agent: &AgentConfig,
+        session_id: &str,
+    ) -> Result<Vec<Map<String, Value>>, HermesError> {
+        let db = self.db_for(agent)?;
+        db.session_messages_latest(session_id, 500).map_err(|e| HermesError::Decode(e.to_string()))
+    }
+
+    /// What was said in it after `since` (state_db.rs).
+    pub fn session_messages_since(
+        &self,
+        agent: &AgentConfig,
+        session_id: &str,
+        since: f64,
+    ) -> Result<Vec<Map<String, Value>>, HermesError> {
+        let db = self.db_for(agent)?;
+        db.session_messages_since(session_id, since).map_err(|e| HermesError::Decode(e.to_string()))
+    }
+
     pub fn get_run(&self, run_id: &str) -> Result<Map<String, Value>, HermesError> {
         let handle = {
             self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run_id).cloned()
@@ -3421,6 +3442,10 @@ pub(crate) fn is_engine_http_error(err: &str) -> bool {
     true
 }
 
+/// How the summary of a conversation's older messages opens: a row of the engine's, never the person's words
+/// (hermes_rows.rs).
+pub(crate) const SUMMARY_OPENING: &str = "[Résumé automatique des ";
+
 /// Automatically compacts older history messages when total serialized length exceeds `max_chars`
 /// (honoring `compression.threshold_tokens` & `compression.protect_last_n` from `config.yaml`),
 /// keeping the most recent turns (never splitting assistant `tool_calls` from `tool` results).
@@ -3458,8 +3483,7 @@ fn compact_history_if_needed(
     }
     let keep_from_id = history[split_idx].id;
     let mut summary_lines = vec![format!(
-        "[Résumé automatique des {} messages précédents de cette conversation]",
-        split_idx
+        "{SUMMARY_OPENING}{split_idx} messages précédents de cette conversation]"
     )];
     for m in &history[..split_idx] {
         if matches!(m.role.as_str(), "user" | "assistant") {
