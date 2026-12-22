@@ -30,6 +30,7 @@
 
 pub(crate) mod bubbles;
 pub mod follow;
+pub(crate) mod eyes;
 mod instant;
 pub(crate) mod activation;
 pub(crate) mod lab;
@@ -979,17 +980,19 @@ impl Threads {
 
     /// Every item of the thread, in order: its segments' rows, the Boîte's messages among them.
     pub async fn items(&self, agent: &AgentConfig, thread: &Thread, segments: &[Segment]) -> anyhow::Result<Vec<Item>> {
-        self.items_and_tip(agent, thread, segments, Projection::Items).await.map(|(items, _, _)| items)
+        self.items_and_tip(agent, thread, segments, Projection::Items, false).await.map(|(items, _, _)| items)
     }
 
     /// Keep the last segment's rows until the page has also read its background
     /// activity. The rows and the activity then come from the same SQLite read.
+    /// `waiting`: the messages waiting behind a turn too, the agent's 👀 on them (eyes.rs).
     async fn items_and_tip(
         &self,
         agent: &AgentConfig,
         thread: &Thread,
         segments: &[Segment],
         projection: Projection,
+        waiting: bool,
     ) -> anyhow::Result<(Vec<Item>, Option<Arc<Vec<source::Row>>>, Option<String>)> {
         // A native turn may finish while we read its rows. Capture the attempt before that read.
         let active = if matches!(projection, Projection::OwnerPage | Projection::SyncWindow)
@@ -1056,7 +1059,11 @@ impl Threads {
             q.get(&agent.name).items.into_iter().filter_map(|i| i.client_id).collect()
         });
         reusable = reusable && queued.is_empty();
-        self.with_sends(agent, thread, &mut items, &queued, active.as_deref()).await?;
+        let shown: Vec<String> = match (self.queued.get().and_then(Weak::upgrade), segments.last()) {
+            (Some(q), Some(tip)) if waiting => q.get(&agent.name).waiting_with_eyes(&tip.session_id),
+            _ => Vec::new(),
+        };
+        self.with_sends(agent, thread, &mut items, &queued, &shown, active.as_deref()).await?;
         self.with_instant(agent, thread, &mut items, &queued).await?;
         self.with_files(agent, thread, &mut items).await?;
         self.with_took(agent, &mut items).await?;
@@ -1839,6 +1846,8 @@ async fn local_page(
     // the day dividers where the phone is (`tz`, its IANA zone), else where the person said they live
     let zone =
         q.get("tz").and_then(crate::dates::parse_zone).unwrap_or_else(|| crate::dates::load(&state.config()).zone());
+    let modern = sync || q.get("reply_react") == Some("1");
+    let capable = !thread.hidden && !crate::family_thread::is_common(&state.config(), &agent.name);
     // Legacy pages use the ordinary projection, including the original tip
     // rows. Only /changes needs a history proof or a reusable window.
     let legacy = if sync { None } else { LegacyRead::begin(state, &threads, &agent, &thread).await };
@@ -1863,7 +1872,7 @@ async fn local_page(
         let thread = threads.get(&thread.id).await?.unwrap_or(thread);
         let projection = if sync { Projection::SyncWindow } else { Projection::OwnerPage };
         let (items, tip, language) = threads
-            .items_and_tip(&agent, &thread, &segments, projection)
+            .items_and_tip(&agent, &thread, &segments, projection, capable && modern)
             .await
             .map_err(unavailable)?;
         (thread, segments, items, if sync || legacy.is_some() { tip } else { None }, language)
@@ -1880,10 +1889,11 @@ async fn local_page(
     let days = timeline::days(&items, zone);
     let Waiting { tip, approvals, questions, run } = waiting_here(state, &agent, &thread, &segments, &items).await;
     let (mut page, open) = conversation_page(items, &want, &days, run.as_ref().map(|r| r.1));
-    let modern = sync || q.get("reply_react") == Some("1");
-    let capable = !thread.hidden && !crate::family_thread::is_common(&state.config(), &agent.name);
     if capable {
         bubbles::decorate(state, &thread, &mut page.items, modern, None).await?;
+    }
+    if let (true, Some(tip)) = (capable && modern, tip.as_deref()) {
+        eyes::put(state, &agent.name, tip, &mut page.items);
     }
     let queue =
         tip.as_deref().map(|t| crate::msg_queue::queues_of(state).get(&agent.name).snapshot_of(&agent.name, t));
@@ -2249,7 +2259,7 @@ async fn all_items(
     };
     let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
     let projection = if read.is_some() { Projection::Attachment } else { Projection::Items };
-    let (items, _, _) = threads.items_and_tip(&agent, &thread, &segments, projection).await.map_err(unavailable)?;
+    let (items, _, _) = threads.items_and_tip(&agent, &thread, &segments, projection, false).await.map_err(unavailable)?;
     Ok((Some(agent), thread.id, items, read))
 }
 

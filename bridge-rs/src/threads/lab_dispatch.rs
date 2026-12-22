@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub(in crate::threads) enum Input<'a> {
-    Turn { notes: String, suffix: String },
+    Turn { notes: String, suffix: String, eyes: bool },
     Clarification(&'a str),
 }
 
@@ -25,6 +25,9 @@ struct Plan {
     thinking: Option<bool>,
     voice: bool,
     hashes: Vec<String>,
+    /// `msg_queue::Item::eyes`
+    #[serde(default)]
+    eyes: bool,
 }
 
 impl Receipt {
@@ -41,9 +44,9 @@ impl Receipt {
         let client = body.client_id.clone();
         let words = body.text.trim().to_owned();
         let session = session.to_owned();
-        let (notes, suffix, target) = match input {
-            Input::Turn { notes, suffix } => (notes, suffix, None),
-            Input::Clarification(run) => (String::new(), String::new(), Some(run.to_owned())),
+        let (notes, suffix, eyes, target) = match input {
+            Input::Turn { notes, suffix, eyes } => (notes, suffix, eyes, None),
+            Input::Clarification(run) => (String::new(), String::new(), false, Some(run.to_owned())),
         };
         if body.attachments.iter().any(|a| a.path.is_none()) || self.hashes.len() != body.attachments.len() {
             return Err(HttpError::new(422, "Cannot keep the attachment for recovery"));
@@ -60,6 +63,7 @@ impl Receipt {
             thinking: body.thinking,
             voice: body.kinds.iter().any(|k| k == "voice"),
             hashes: self.hashes,
+            eyes,
         })
         .map_err(anyhow::Error::from)?;
         state
@@ -476,6 +480,7 @@ pub(crate) async fn pending(state: &AppState, agent: &AgentConfig) -> ApiResult<
             phone: plan.phone,
             thinking: plan.thinking,
             voice: plan.voice,
+            eyes: plan.eyes,
             attachments: files.iter().map(send::Attachment::shown).collect(),
             ..Sent::default()
         };

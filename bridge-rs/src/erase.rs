@@ -321,6 +321,11 @@ pub const TABLES: &[(&str, Rows)] = &[
     ("lab_held_cards", Rows::Go(Some("json_extract(snapshot,'$.held.session') IN (SELECT value FROM json_each(?3))"))),
     ("threads", Rows::Go(Some("kind<>'main' AND id IN (SELECT value FROM json_each(?2))"))),
     ("thread_segments", Rows::Go(Some("session_id IN (SELECT value FROM json_each(?3))"))),
+    // replies and reactions name no agent: store.rs' triggers take them with the rows above, in the same transaction
+    ("bubble_sources", Rows::Keep(WITH_THREAD)),
+    ("bubble_quotes", Rows::Keep(WITH_THREAD)),
+    ("bubble_signs", Rows::Keep(WITH_THREAD)),
+    ("bubble_links", Rows::Keep(WITH_THREAD)),
     ("devices", Rows::Keep("the phones")),
     ("lab_agent_clock", Rows::Keep("a counter by agent: a name used again would count from zero")),
     ("lab_native_profiles", Rows::Keep("the names that can't be used again")),
@@ -331,6 +336,7 @@ pub const TABLES: &[(&str, Rows)] = &[
     ("lab_import_gaps", Rows::Keep("as lab_repair_keys")),
 ];
 
+const WITH_THREAD: &str = "no agent in it: gone with its `threads`, `thread_segments` or `thread_sends` row (triggers)";
 const IN_THREAD: &str = "thread_id IN (SELECT value FROM json_each(?2)) AND created_at<=?5";
 
 // -- the stores' files (each module takes its own lock around these) ------------------------------------------------------

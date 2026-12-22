@@ -1748,6 +1748,21 @@ impl RunHub {
         self.session_run_since(agent, session_id).map(|(run, _)| run)
     }
 
+    /// Every run whose turn still goes on in this conversation: `session_run`, and those whose end waits for the run that
+    /// goes on after them (a continuation, a rescue, a restart): words steered into one are still being worked on.
+    pub fn session_runs(&self, agent: &str, session_id: &str) -> Vec<String> {
+        let inner = lock(&self.inner);
+        let going = |sub: &&Arc<RunSubscription>| {
+            let st = lock(&sub.state);
+            sub.agent.name == agent
+                && !st.finished
+                && st.terminal.is_none()
+                && !st.dropped
+                && st.session_id.as_deref() == Some(session_id)
+        };
+        inner.subs.values().filter(going).map(|sub| sub.run_id.clone()).collect()
+    }
+
     /// `session_run` with when the hub began following it (Unix seconds): the turn's start for a run the bridge started
     /// (an app's send), the apps' working-line clock (`pending.run.started`) whichever phone follows it.
     /// A turn whose end waits for its continuation or rescue turn (`continued_by`) is not it: that one is (the apps'

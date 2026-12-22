@@ -720,7 +720,14 @@ like every `<!--bip:` note, taken off a late steer's « En attente » text): it 
 acknowledge again. A `thread` hint `instant` tells the phones; another, `taken`, once Hermes has stored steered words
 (the turn's next step read them): the apps draw a small check on that message (a stored person item with
 `added_during_run`). One sentence per conversation every 20 s; its tokens count with the agent's key (the offer:
-the place's AI key, metered by the router). A family agent's common conversation: a member's message during someone
+the place's AI key, metered by the router). **An app that draws reactions gets 👀 instead** (threads/eyes.rs, 1.3.2,
+Alex 21/12): it says so with each message (`reply_react: 1` in the body, as on its reads), and a message steered into a
+turn, or queued behind one, carries `{author: "agent:<id>", name, emoji: "👀"}` in its `reactions`, on its `s_` item then
+on the stored row, until the turn that takes it ends (reply, silence, failure, stop, the bridge restarted) or the agent
+reacts itself: no sentence, no model call, no note. It is worked out as the page is served, never stored: not pushed, not
+in a shared page, the search or the export, not told to the model. Such a queued message has an `s_` item too (`sending`,
+`queued` and `added_during_run` true; `pending.queue` still lists it) for an app that reads with `reply_react=1`. In a
+room, the 👀 is that of each agent whose waiting turn answers the message. A family agent's common conversation: a member's message during someone
 else's turn is queued (never steered); her sentence is asked without the conversation's other lines.
 **The first message too** (instant_reply.rs `first`, 20/11, Alex « dès le premier message », design « en parallèle »):
 an app that sends `instant_first: true` (iOS and Android from 20/11; an older app gets none) gets a line for a message

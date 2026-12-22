@@ -85,6 +85,7 @@ pub async fn queue_while_made(state: &AppState, agent: &AgentConfig, thread: &st
         phone: body.phone.as_deref().and_then(crate::reminders::phone_named).map(str::to_string),
         thinking: body.thinking,
         by: None,
+        eyes: false,
     };
     queues
         .add(agent, MADE_SESSION, &words, None, false, sent)
@@ -217,6 +218,10 @@ pub struct NewMessage {
     /// bridge; none, the creator's own. Never from an app.
     #[serde(skip)]
     pub by: Option<crate::family_thread::Author>,
+    /// 1: its app draws reactions (as `reply_react=1` on its reads). Sent while the agent works, the message gets the
+    /// Bip's 👀 instead of its sentence (eyes.rs).
+    #[serde(default)]
+    pub reply_react: Value,
 }
 
 impl Validate for NewMessage {
@@ -295,13 +300,15 @@ pub fn input_of(notes: Option<&str>, words: &str, attachments: &[Attachment]) ->
 impl Threads {
     /// The thread's messages sent through the bridge: the items Hermes stored get their `client_id` (and the ones just
     /// stored are matched once, in order: the first person's message since the send holding its words), the others
-    /// come as items `s_<client_id>` at the end — except those waiting in the queue (`pending.queue` shows them).
+    /// come as items `s_<client_id>` at the end — except those waiting in the queue (`queued`: `pending.queue` shows
+    /// them), unless `shown` names them (an app that draws the 👀 on them, eyes.rs): `queued: true` then.
     pub(super) async fn with_sends(
         &self,
         agent: &AgentConfig,
         thread: &Thread,
         items: &mut Vec<Item>,
         queued: &[String],
+        shown: &[String],
         active: Option<&str>,
     ) -> anyhow::Result<()> {
         let rows = self
@@ -384,11 +391,14 @@ impl Threads {
         for row in &rows {
             let id = s(row, "message_id");
             if !id.is_empty() {
-                if let Some(&added) = pending.get(&id) {
-                    let client_id = s(row, "client_id");
-                    if !queued.contains(&client_id) {
+                let client_id = s(row, "client_id");
+                let waits = shown.contains(&client_id) && !items.iter().any(|i| i.id == id);
+                match pending.get(&id) {
+                    Some(&added) if !queued.contains(&client_id) => {
                         waiting.push((client_id, s(row, "text"), since(row), s(row, "attachments"), added));
                     }
+                    _ if waits => waiting.push((client_id, s(row, "text"), since(row), s(row, "attachments"), true)),
+                    _ => {}
                 }
                 continue;
             }
@@ -438,6 +448,8 @@ impl Threads {
                         vec![text(&row.id), text(&agent.name), text(&client_id)],
                     )
                     .await?;
+            } else if shown.contains(&client_id) {
+                waiting.push((client_id, words.to_string(), at, s(row, "attachments"), true));
             } else if now - at < SENDS_KEPT_SECONDS as f64 && !queued.contains(&client_id) {
                 waiting.push((client_id, words.to_string(), at, s(row, "attachments"), false));
             }
@@ -500,6 +512,9 @@ impl Threads {
             body.insert("sending".into(), json!(true));
             if added {
                 body.insert("added_during_run".into(), json!(true));
+            }
+            if shown.contains(&client_id) {
+                body.insert("queued".into(), json!(true));
             }
             if !files.is_empty() {
                 body.insert("attachments".into(), Value::Array(files));
@@ -726,7 +741,7 @@ async fn known_now(state: &AppState, threads: &Threads, agent: &AgentConfig, cli
 /// the turn never took it; its `s_` item stayed « being sent » at the end of the conversation for two days). Shown
 /// `not_sent` (« Pas envoyé · Toucher pour réessayer »), and the same id sent again goes for real.
 pub fn lost(item: &Item) -> bool {
-    item.body.contains_key("sending") && utcnow().timestamp() as f64 - item.at > LOST_AFTER
+    item.body.contains_key("sending") && !item.body.contains_key("queued") && utcnow().timestamp() as f64 - item.at > LOST_AFTER
 }
 
 /// `DELETE /v1/threads/{thread}/sends/{client_id}` (finitions 1.1, an addition: an app 1.0 never calls it): the
@@ -1126,6 +1141,8 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     // needs a distinct bubble, including when a clarification arrives mid-run.
     body.after |= body.reply_to.is_some() && running.is_some();
     let waits = queues.get(&agent.name).items.iter().any(|i| i.session_id == tip);
+    // the Bip's 👀 on this message instead of its sentence (eyes.rs); a common conversation has no reactions
+    let eyes = body.reply_react == 1 && !thread.hidden && author.is_none();
     // in the family conversation, words steer only their writer's own turn: else they wait behind it; the others'
     // messages waiting there don't hold hers back (only her own do: they keep her order)
     let own_turn = |run: &str| {
@@ -1213,7 +1230,8 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         }
         // words into the turn going on (Hermes takes them at its next step); answered at once by a short line
         // (instant_reply.rs), the turn told so with them, so it does not acknowledge them again
-        instant = instant || !preference && crate::instant_reply::reserve(&agent.name, &cap_key, crate::py::time_time());
+        // (an app that draws reactions: 👀 on the message instead, nothing asked, nothing told to the turn: eyes.rs)
+        instant = instant || !eyes && !preference && crate::instant_reply::reserve(&agent.name, &cap_key, crate::py::time_time());
         let steer = if instant { crate::instant_reply::with_note(&said, Mode::Steered) } else { said.clone() };
         let steered = if let Some(receipt) = receipt.take() {
             receipt.keep(state, &thread, &body, tip, super::lab::dispatch::Input::Clarification(run)).await?;
@@ -1237,6 +1255,9 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         if let Some(run) = steered {
             // the latest words decide where a reminder asked in this turn goes
             state.hub.set_phone(&agent.name, &run, phone);
+            if eyes {
+                queues.took_with_eyes(&agent.name, &run, &body.client_id);
+            }
             threads.bump(&thread, "sent").await?;
             tell_if_lost(state, agent, &thread, tip, &body.client_id);
             told(tip);
@@ -1253,8 +1274,10 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     };
     let notes = [waited, body.notes.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
     // a message that waits behind a turn going on: answered at once too (« right after »), its turn told so
-    let instant = running.is_some() && !preference
+    let instant = running.is_some() && !eyes && !preference
         && (instant || crate::instant_reply::reserve(&agent.name, &cap_key, crate::py::time_time()));
+    // behind a turn, or behind what waits for one
+    let eyes = eyes && (running.is_some() || !queues.get(&agent.name).waiting_with_eyes(tip).is_empty());
     let input = match instant {
         true => input_of(Some(&notes), &crate::instant_reply::with_note(&said, Mode::Queued), &body.attachments),
         false => input_of(Some(&notes), &said, &body.attachments),
@@ -1272,7 +1295,7 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         } else {
             String::new()
         };
-        let prepared = super::lab::dispatch::Input::Turn { notes: notes.clone(), suffix };
+        let prepared = super::lab::dispatch::Input::Turn { notes: notes.clone(), suffix, eyes };
         receipt.keep(state, &thread, &body, tip, prepared).await?;
         // Never start the optional acknowledgement model before the durable receipt.
         first_line = first_mode.map(|_| ask_first());
@@ -1288,6 +1311,7 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
             phone: phone.map(str::to_string),
             thinking: body.thinking,
             by: by.clone(),
+            eyes,
         };
         let shown = sent.attachments.clone();
         if lab {
@@ -1364,6 +1388,7 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
                     phone: phone.map(str::to_string),
                     thinking: body.thinking,
                     by,
+                    eyes: false,
                 };
                 queues
                     .add(agent, tip, &words, None, false, sent)

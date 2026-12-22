@@ -255,6 +255,7 @@ pub async fn start(
         thinking: None,
         by: None,
         instant_first: false,
+        reply_react: Default::default(),
     };
     let sent = crate::threads::send::send(state, &agent, Some(thread.clone()), message).await?;
     let config = state.config();
