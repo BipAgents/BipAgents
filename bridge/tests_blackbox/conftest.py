@@ -2,9 +2,11 @@
 test (separate processes, `BRIDGE_CMD`). Nothing here imports the bridge's code."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
+import sqlite3
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -22,6 +24,7 @@ from bbkit.bridge import Bridge, Bridges, patched_hermes  # noqa: E402
 from bbkit.common import AUTH  # noqa: E402
 from bbkit.fakebin import install  # noqa: E402
 from bbkit.fakes import Fakes  # noqa: E402
+from bbkit.mcp import TOKEN, give_token  # noqa: E402
 
 
 def pytest_configure(config):
@@ -154,6 +157,69 @@ def managed_install(bridge: Bridge, fakes, agents=("coach",), **hermes: Any) -> 
         bridge.config["agents"][name] = {"display_name": name.title(), "hermes_url": f"{fakes.hermes.url}/p/{name}",
                                          "hermes_key": "k" * 32}
     return home
+
+
+@pytest.fixture(params=["hermes", "rust"])
+def engine(request, bridges, fakes, monkeypatch) -> str:
+    """The test on both engines (22/12: the Carnet's tests ran on Hermes alone while places run the Rust one). On
+    « rust », every bridge of the test runs it, and the fakes' `hermes.add_session` writes the conversation where that
+    engine keeps it, its agent's own state.db, instead of the fake Hermes."""
+    if request.param == "hermes":
+        return "hermes"
+    schema = Path(__file__).parents[2] / "bridge-rs" / "tests" / "golden" / "hermes_state_schema.sql"
+    waiting, folders = [], []
+
+    def write(session_id, messages, title="Discussion", last_active=0.0, agent="", **extra):
+        if not folders:
+            waiting.append((session_id, messages, title, last_active, agent))
+            return
+        folder = folders[-1] / (agent or "wellness")
+        folder.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(folder / "state.db", timeout=20)) as db, db:
+            db.executescript(schema.read_text())
+            first = last_active - len(messages) * 1e-5
+            # (given again with more: only what is new is added, as the engine does)
+            [known] = db.execute("SELECT COUNT(*) FROM messages WHERE session_id = ?", (session_id,)).fetchone()
+            db.execute("INSERT INTO sessions (id, source, title, started_at, last_activity_at, message_count)"
+                       " VALUES (?1, 'api_server', ?2, ?3, ?4, ?5) ON CONFLICT (id) DO UPDATE SET"
+                       " last_activity_at = ?4, message_count = ?5",
+                       (session_id, title, first, last_active, len(messages)))
+            for n, m in list(enumerate(messages, start=1))[known:]:
+                calls = json.dumps(m["tool_calls"]) if m.get("tool_calls") else None
+                db.execute("INSERT INTO messages (session_id, role, content, tool_calls, timestamp, message_uid)"
+                           " VALUES (?, ?, ?, ?, ?, ?)", (session_id, m["role"], m["content"], calls,
+                                                          m.get("timestamp", first + n * 1e-5), f"{session_id}-{n}"))
+
+    def new(*args, **kwargs):
+        bridge = make(*args, **kwargs)
+        start = bridge.start
+
+        def on_rust(*a, **k):
+            hermes = bridge.config.setdefault("hermes", {})
+            # (the HOME's own Hermes folder: its config says the install's model is the person's, bbkit/bridge.py)
+            home = Path(hermes.setdefault("home", str(bridge.home / ".hermes")))
+            hermes["rust_agent"] = True
+            for name in map(str.lower, bridge.config["agents"]):
+                folder = home / "profiles" / name
+                folder.mkdir(parents=True, exist_ok=True)
+                if not (folder / "config.yaml").exists():
+                    # its tools' entry there already, with the tests' token: the bridge makes no other at its start
+                    token = TOKEN if name == "wellness" else f"{TOKEN}-{name}"
+                    (folder / "config.yaml").write_text(
+                        "model:\n  provider: lmstudio\nmcp_servers:\n  bipagents:\n"
+                        f"    url: http://127.0.0.1:{bridge.port}/v1/agent-tools/mcp\n"
+                        f"    headers:\n      Authorization: Bearer {token}\n    call_context: true\n")
+                    give_token(bridge, name, token)
+            folders.append(home / "profiles")
+            while waiting:
+                write(*waiting.pop(0))
+            return start(*a, **k)
+        bridge.start = on_rust
+        return bridge
+    make = bridges.new
+    monkeypatch.setattr(bridges, "new", new)
+    monkeypatch.setattr(fakes.hermes, "add_session", write)
+    return "rust"
 
 
 def profile(home: Path, name: str) -> Path:

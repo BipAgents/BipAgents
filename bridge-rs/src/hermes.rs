@@ -557,6 +557,8 @@ pub(crate) enum TitleSource {
 
 /// Numbers tried past the last one known (`create_numbered_session`) before a random mark is used instead.
 const NUMBERED_TRIES: u32 = 64;
+/// Pages of 500 rows `session_messages_since` goes back through Hermes' API at most.
+const SINCE_PAGES: usize = 20;
 
 /// (agent, first title) → the last number Hermes took for it (`create_numbered_session`).
 fn numbered() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), u32>> {
@@ -1061,19 +1063,55 @@ impl HermesClient {
         })
     }
 
-    /// `GET /api/sessions/{id}/messages` (oldest first).
+    /// `GET /api/sessions/{id}/messages`: the conversation's last 500 rows, oldest first (Hermes' own default).
     pub async fn session_messages(
         &self,
         agent: &AgentConfig,
         session_id: &str,
     ) -> Result<Vec<Map<String, Value>>, HermesError> {
         if let Some(rt) = self.rust_for(agent) {
-            return rt.session_messages_page(agent, session_id, 0, 500, false);
+            return rt.session_messages_latest(agent, session_id);
         }
         let data = self
             .get_json(agent, &format!("/api/sessions/{session_id}/messages"), &[("inline_images", "false".into())])
             .await?;
         Ok(Self::items(data, ["messages", "data", "items"]))
+    }
+
+    /// What was said in a conversation after `since` (Unix seconds), oldest first, the rows a summary replaced since
+    /// included: a reader that keeps the time it read up to misses nothing of a busy day (the Carnet's nightly pass).
+    /// Through Hermes' API: its last pages, back to that time.
+    pub async fn session_messages_since(
+        &self,
+        agent: &AgentConfig,
+        session_id: &str,
+        since: f64,
+    ) -> Result<Vec<Map<String, Value>>, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return rt.session_messages_since(agent, session_id, since);
+        }
+        // (a row without its time is kept: a doubt never loses a message)
+        let after = |row: &Map<String, Value>| row.get("timestamp").and_then(Value::as_f64).is_none_or(|at| at > since);
+        let mut out: Vec<Map<String, Value>> = Vec::new();
+        for page in 0..SINCE_PAGES {
+            let params = [
+                ("order", "latest".to_string()),
+                ("limit", "500".to_string()),
+                ("offset", (page * 500).to_string()),
+                ("include_compacted", "true".to_string()),
+                ("inline_images", "false".to_string()),
+            ];
+            let data = self.get_json(agent, &format!("/api/sessions/{session_id}/messages"), &params).await?;
+            let mut rows = Self::items(data, ["messages", "data", "items"]);
+            let more = rows.len() == 500 && rows.first().is_some_and(after);
+            rows.retain(after);
+            rows.append(&mut out);
+            out = rows;
+            if !more {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// One rule for forgotten runs in tasks, rooms and agent pairs. A native
@@ -1099,7 +1137,7 @@ impl HermesClient {
         session_id: &str,
     ) -> Result<Vec<Map<String, Value>>, HermesError> {
         if let Some(rt) = self.rust_for(agent) {
-            return rt.session_messages_page(agent, session_id, 0, 500, false);
+            return rt.session_messages_latest(agent, session_id);
         }
         let data = self
             .get_json(agent, &format!("/api/sessions/{session_id}/messages"), &[("inline_images", "true".into())])
