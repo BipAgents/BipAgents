@@ -60,6 +60,7 @@ use self::tools::{
     parse_args_map, parse_guest_turn, run_tool_describe_multi, run_tool_search_multi, scrub_json_value,
     scrub_vault_secrets, wrap_untrusted_tool_result, ClosedTools, ToolSource,
 };
+pub(crate) use self::compaction::authored;
 
 /// Keep the target and a digest, not a document body or credentials, on
 /// destructive service gates. Never change which writes qualify as plain.
@@ -2841,10 +2842,15 @@ impl RustAgentRuntime {
                     Ok(s) => (s, false, None),
                     Err(e) => builtin_error(e),
                 },
-                "session_search" => match builtin_tools::exec_session_search(db, session_id, &args_map) {
-                    Ok(s) => (s, false, None),
-                    Err(e) => builtin_error(e),
-                },
+                // Up to a second and a half on a big store: off the bridge's one event loop.
+                "session_search" => {
+                    let (db, session, args) = (db.clone(), session_id.to_owned(), args_map.clone());
+                    let search = move || builtin_tools::exec_session_search(&db, &session, &args);
+                    match tokio::task::spawn_blocking(search).await.unwrap_or_else(|e| Err(e.to_string())) {
+                        Ok(s) => (s, false, None),
+                        Err(e) => builtin_error(e),
+                    }
+                }
                 "todo_list" => {
                     let todos = args_map.get("todos").cloned().unwrap_or_else(|| json!([]));
                     ("Todo list updated.".into(), false, Some(ToolExtra::Todos(todos)))

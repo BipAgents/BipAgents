@@ -134,9 +134,9 @@ fn state_db_matches_bridge_schema_and_strips_bip_now() {
     .unwrap();
     assert_eq!(strip_bip_now_prefix("<!--bip:now 2026-12-10 08:00-->Bonjour Alex !"), "Bonjour Alex !");
 
-    let hits = db.search_messages("Bonjour", None, 10).unwrap();
+    let (hits, _) = db.search_messages("Bonjour", None, 10).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0]["excerpt"].as_str(), Some("Bonjour Alex !"));
+    assert_eq!(hits[0].snippet, "Bonjour Alex !");
 }
 
 #[test]
