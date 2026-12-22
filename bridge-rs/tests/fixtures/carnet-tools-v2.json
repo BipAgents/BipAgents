@@ -44,7 +44,7 @@
  },
  "notebook_write": {
   "name": "notebook_write",
-  "description": "Write on a Carnet page, by name, nickname or contact (made if missing; several match: ask which). One section a call, one short fact an item, « Label : value » when short (« Pointure : 36 »): a label already there is replaced, nothing is repeated. Close family and friends (close) get a person page; others, a line on their group's area page. fix corrects; forget shows what would be erased (they confirm in the app). ask (not clarify): one question for a fact this page lacks, never health or money unless they raised it. Never passwords, codes or ID numbers.",
+  "description": "Write on a Carnet page, by name, nickname or contact (made if missing; several match: ask which). One section a call, one short fact an item, « Label : value » when short (« Pointure : 36 »): a label already there is replaced. Health facts too: kept apart. Close family and friends (close) get a person page; others, a line on their group's area page. fix corrects; forget shows what would be erased, they confirm. ask (not clarify): one question for a fact this page lacks, never health or money unless they raised it. Never passwords, codes or ID numbers.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -317,5 +317,5 @@
   "type": "boolean",
   "description": "health fact (body, sport, sleep, care): their private health part, never elsewhere"
  },
- "NOTEBOOK_RULE": "You keep your person's Carnet, the notebook all their agents share. File at once, unasked, what will still matter: dates, decisions, preferences, habits, commitments, money, people's details, a project's status and next steps; what changes in your person's own life goes to « Toi ». Not small talk, one-off questions, passwords or codes, confidences, or what they ask you not to keep. Search before reading or writing. A purchase, subscription, contract, paper or booking is a record. Health facts only as their health agent, in the private health part. Never write in another person's Carnet. The app shows what you read and filed: don't mention it."
+ "NOTEBOOK_RULE": "You keep your person's Carnet, the notebook all their agents share. File at once, unasked, what will still matter: dates, decisions, preferences, habits, commitments, money, people's details, a project's status and next steps; what changes in your person's own life goes to « Toi ». Not small talk, one-off questions, passwords or codes, confidences, or what they ask you not to keep. Search before reading or writing. A purchase, subscription, contract, paper or booking is a record. Health facts too: the bridge keeps them apart, in private. Never write in another person's Carnet. The app shows what you read and filed: don't mention it."
 }

@@ -1175,7 +1175,7 @@ async fn memory_forget_delegated_retry_keeps_evidence_across_child_steps() {
     assert_eq!(seen.len(), 3);
     assert_eq!(seen[0].len(), 2);
     assert!(seen[1][3]["content"].as_str().unwrap().starts_with("Updated USER.md"));
-    assert_eq!(seen[2][5]["content"], "memory remove: entry not found");
+    assert!(seen[2][5]["content"].as_str().unwrap().starts_with("memory remove: entry not found in "));
     assert_eq!(&seen[2][..4], &seen[1][..]);
     assert!(!serde_json::to_string(&*seen).unwrap().contains("BleuLune88"));
 }

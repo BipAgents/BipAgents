@@ -498,7 +498,7 @@ pub fn call_from(
                 op["phone"] = json!(ANDROID);
                 (op, "Asked: the Android phone takes it off its calendar at its next sync (usually within minutes).".into())
             } else {
-                return Ok(tool_text("unknown reminder id (see reminders_list)", true));
+                return Ok(tool_text("Nothing changed: unknown reminder id (see reminders_list)", true));
             }
         } else {
             return Ok(tool_text(&format!("unknown tool: {name}"), true));

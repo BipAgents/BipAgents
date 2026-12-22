@@ -161,7 +161,7 @@ fn fact_of(line: &str) -> String {
 }
 
 /// Whether folded `needle` is in folded `hay` as whole words.
-fn has_words(hay: &str, needle: &str) -> bool {
+pub(super) fn has_words(hay: &str, needle: &str) -> bool {
     !needle.is_empty() && format!(" {hay} ").contains(&format!(" {needle} "))
 }
 
@@ -275,6 +275,15 @@ impl Target {
         t.hit(search, false, true).is_some()
     }
 
+    /// Whether `line` of `page` (« À ranger ») is a health fact filed apart for the person's own page, which is the one
+    /// asked: it names no page (notebook::file_apart), so it counts as that page's.
+    fn parked(&self, page: &Page, line: &str) -> bool {
+        self.about_self && self.whole.is_none() && page.kind() == "inbox" && {
+            let fact = fact_of(line);
+            lexicon::extracted_health(&fact) && super::apart::for_the_person(&fact)
+        }
+    }
+
     fn links(&self, line: &str) -> bool {
         super::links_in(line).iter().any(|l| self.names.contains(&fold(l)))
     }
@@ -298,14 +307,16 @@ pub fn target(config: &Config, request: &Request) -> Result<Target, Refused> {
     if let Some(name) = request.page.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         let found: Vec<super::Found> =
             super::candidates(config, &parts, name, "").into_iter().filter(|f| f.page.kind() != "inbox").collect();
-        if found.len() > 1 {
+        if found.len() > 1 && !super::same_page(&found) {
             return Err(Refused::Several(found.iter().map(|f| f.page.title.clone()).collect()));
         }
-        match found.into_iter().next() {
-            Some(f) => pages.push(f),
-            None if texts.is_empty() => return Err(Refused::PageGone),
-            None => t.anywhere = true,
+        if found.is_empty() {
+            if texts.is_empty() {
+                return Err(Refused::PageGone);
+            }
+            t.anywhere = true;
         }
+        pages.extend(found);
     }
     for text in &texts {
         let fact = fact_of(text);
@@ -473,6 +484,14 @@ impl Plan {
         self.places.is_empty() && self.unsure.is_empty()
     }
 
+    /// Whether something of it is where `agent`, which has no access to health, reads: the shared pages, its own memory,
+    /// the common one.
+    fn open_to(&self, agent: &str, inbox: &str) -> bool {
+        self.common
+            || self.pages.iter().any(|(part, path, _, _)| *part == Part::Main && path != inbox)
+            || self.memories.iter().any(|m| m.agent == agent)
+    }
+
     fn place(&mut self, text: String) {
         if !self.places.contains(&text) {
             self.places.push(text);
@@ -554,14 +573,14 @@ pub fn plan(config: &Config, target: &Target, lang: &str, person: &str) -> Plan 
         for (path, page) in super::all_pages(config, part) {
             let Some(text) = super::read_page_text(config, part, &path) else { continue };
             let own = target.pages.contains(&(part, path.clone()));
-            if own && target.whole.as_ref().is_some_and(|(p, w, _)| *p == part && *w == path) {
+            if own && target.whole.is_some() {
                 plan.place(page_label(config, part, &page, lang, &t));
                 plan.pages.push((part, path.clone(), text, None));
                 continue;
             }
             let on_page = own || (target.about_self && page.kind() == "self");
-            let (new, _) = lines_without(&text, |l| target.hit(l, on_page, false), None);
-            if let Some(new) = new {
+            let hit = |l: &str| target.hit(l, on_page || target.parked(&page, l), false);
+            if let (Some(new), _) = lines_without(&text, hit, None) {
                 plan.place(page_label(config, part, &page, lang, &t));
                 plan.pages.push((part, path, text, Some(new)));
             }
@@ -582,7 +601,8 @@ pub fn plan(config: &Config, target: &Target, lang: &str, person: &str) -> Plan 
             continue;
         }
         let on_page = target.names.contains(&fold(&page.title)) || (target.about_self && page.kind() == "self");
-        if let (Some(new), _) = lines_without(&text, |l| target.hit(l, on_page, false), Some(ERASED)) {
+        let hit = |l: &str| target.hit(l, on_page || target.parked(&page, l), false);
+        if let (Some(new), _) = lines_without(&text, hit, Some(ERASED)) {
             plan.versions.push((file, new));
         }
     }
@@ -1036,6 +1056,11 @@ pub(super) fn is_print(text: &str) -> bool {
 
 /// The preview the app and the card show (contract.md §3.5), without its token.
 pub fn view(config: &Config, request: &Request, lang: &str, person: &str) -> Result<Value, Refused> {
+    planned(config, request, lang, person).map(|(view, _)| view)
+}
+
+/// [`view`], with its plan.
+fn planned(config: &Config, request: &Request, lang: &str, person: &str) -> Result<(Value, Plan), Refused> {
     let target = target(config, request)?;
     let plan = plan(config, &target, lang, person);
     if plan.is_empty() {
@@ -1052,10 +1077,11 @@ pub fn view(config: &Config, request: &Request, lang: &str, person: &str) -> Res
         notes.push(t.mail.to_string());
     }
     notes.push(t.backups.to_string());
-    Ok(json!({"title": title, "found_title": t.found,
+    let view = json!({"title": title, "found_title": t.found,
               "places": plan.places.iter().map(|p| json!({"text": p})).collect::<Vec<_>>(),
               "notes": notes, "unsure": plan.unsure.iter().map(|u| json!({"text": u})).collect::<Vec<_>>(),
-              "confirm": t.confirm, "cancel": t.cancel, "warning": t.warning}))
+              "confirm": t.confirm, "cancel": t.cancel, "warning": t.warning});
+    Ok((view, plan))
 }
 
 struct Pending {
@@ -1108,6 +1134,11 @@ pub fn confirm_target(config: &Config, token: &str, person: &str) -> anyhow::Res
 
 // -- the card in the conversation ----------------------------------------------------------------------------------
 
+/// The answer to an agent without access to health when nothing it can read holds the text: the same whether it is kept
+/// in the health part, in « À ranger », in the history, in another agent's memory, or nowhere.
+pub const UNSEEN: &str = "Nothing you can read says it. If it is kept where you can't read, the person sees it in the app \
+and confirms there; you are not told. Don't say it is erased.";
+
 /// `notebook_write {forget}` by `agent`: the preview put in a card of its turn (never erased by the agent). Returns
 /// the tool's answer.
 pub fn ask_from_agent(config: &Config, agent: &str, page: &str, texts_asked: &[String], health: bool) -> anyhow::Result<String> {
@@ -1118,22 +1149,38 @@ pub fn ask_from_agent(config: &Config, agent: &str, page: &str, texts_asked: &[S
     // the page's name alone among the texts: all of it
     let whole = texts_asked.iter().any(|t| fold(t) == page_folded);
     let texts_kept: Vec<String> = if whole { Vec::new() } else { texts_asked.to_vec() };
-    let request = Request { texts: texts_kept, page: Some(page.to_string()).filter(|p| !p.trim().is_empty()), private: health };
+    let mut request = Request { texts: texts_kept, page: Some(page.to_string()).filter(|p| !p.trim().is_empty()), private: health };
     let lang = match config.agent(Some(agent)) {
         Some(a) => crate::handback::language_of(config, a),
         None => super::language(config),
     };
-    let shown = match view(config, &request, &lang, "") {
-        Ok(v) => v,
+    let mut looked = planned(config, &request, &lang, "");
+    if let (Err(Refused::Several(names)), false) = (&mut looked, health) {
+        // the shared pages alone are asked about: the private ones' names are not said
+        *names = super::candidates(config, &[Part::Main], page, "")
+            .into_iter()
+            .filter(|f| f.page.kind() != "inbox")
+            .map(|f| f.page.title)
+            .collect();
+        if names.len() < 2 {
+            // one shared page at most: the texts are looked for wherever they are
+            request.page = None;
+            looked = if whole { Err(Refused::Nothing) } else { planned(config, &request, &lang, "") };
+        }
+    }
+    let (shown, plan) = match looked {
+        Ok(found) => found,
         Err(Refused::Several(names)) => return Ok(format!("Several pages: {}. Ask which one.", names.join(", "))),
-        Err(_) => return Ok("Nothing to forget: not in the Carnet nor in the memories.".into()),
+        Err(_) if health => return Ok("Nothing to forget: not in the Carnet nor in the memories.".into()),
+        Err(_) => return Ok(UNSEEN.into()),
     };
     let id = format!("bip-forget-{}", py::token_hex(4));
     let (session, run) = super::reads::current().unwrap_or((None, None));
     let card = json!({"id": id, "at": py::time_time(), "agent": agent, "session": session, "run": run, "card": "forget",
                       "state": "open", "request": request, "view": shown});
     super::update_state(config, |state| super::ask::push_card(state, card))?;
-    Ok("Shown to the person: they confirm in the app.".into())
+    let seen = health || plan.open_to(agent, &super::words(&super::language(config)).inbox_path());
+    Ok(if seen { "Shown to the person: they confirm in the app." } else { UNSEEN }.into())
 }
 
 /// A card's state changed (`done`, `cancelled`). Returns whether it was there.
@@ -1495,7 +1542,8 @@ mod tests {
             [ask_from_agent(&config, "quotidien", "Léa Martin", &["Pointure : 36".into()], false).unwrap(),
              ask_from_agent(&config, "quotidien", "Léa Martin", &["Léa chausse du 36".into()], false).unwrap()]
         });
-        assert_eq!(answers, ["Shown to the person: they confirm in the app."; 2]);
+        // (the second is only in another agent's memory: shown to the person all the same, this agent isn't told)
+        assert_eq!(answers, ["Shown to the person: they confirm in the app.", UNSEEN]);
         super::super::mark_tried(&config, &[super::super::Unsorted { page: "Marc Dupont".into(), kind: "person".into(), fact: "Aime le vin".into() }]).unwrap();
         super::super::update_state(&config, |s| {
             let cards = s.get_mut("cards").unwrap().as_array_mut().unwrap();
