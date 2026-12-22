@@ -66,6 +66,7 @@ use self::tools::{
     scrub_vault_secrets, wrap_untrusted_tool_result, ClosedTools, ToolSource,
 };
 pub(crate) use self::compaction::authored;
+pub(crate) use self::navigation::NO_LONGER;
 
 /// Keep the target and a digest, not a document body or credentials, on
 /// destructive service gates. Never change which writes qualify as plain.
@@ -2859,7 +2860,8 @@ impl RustAgentRuntime {
                         Some(data) => (output, data),
                         None => finish_tool(&handle, &toolset, tc, &output, is_err, todos, fresh.as_deref().unwrap_or_default()),
                     };
-                    let clean_output = match navigation::lost(&mut past_pages, &tc.name, &tc.arguments, &clean_output, is_err) {
+                    let page = navigation::lost(&mut past_pages, &tc.name, &tc.arguments, &clean_output, is_err);
+                    let clean_output = match &page {
                         Some(page) => navigation::PastPage::given_back(
                             &clean_output, &local_time::when(&cfg, &profile, page.at),
                             &scrub_vault_secrets(&page.text, fresh.as_deref().unwrap_or_default()),
@@ -2885,6 +2887,11 @@ impl RustAgentRuntime {
                         None,
                         None,
                     );
+                    if let (Some(page), Ok(row)) = (page, &stored) {
+                        if let Err(error) = db.write(|conn| crate::old_results::given_back(conn, *row, page.at)) {
+                            tracing::warn!(%error, "could not date a page given back");
+                        }
+                    }
                     if !handle.tool_stored(stored, "tool_result_storage_failed") {
                         return;
                     }

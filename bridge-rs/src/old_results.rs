@@ -43,6 +43,9 @@ const CURSOR: &str = "bip_old_results";
 /// (on a store of small rows, 31 MB erased left 1 MB of empty pages, and 43 MB less once written again).
 const FREED: &str = "bip_old_results_freed";
 
+/// Then its row: a result that repeats an earlier page (navigation.rs), noted with the day that page was first read.
+const COPY: &str = "bip_given_back:";
+
 const KEPT: [&str; 6] = ["todo_list", "todo", "memory", "clarify", "browser_vault", "message_agent"];
 
 pub fn is_gone(content: &str) -> bool {
@@ -92,8 +95,13 @@ pub struct Step {
     pub over: bool,
 }
 
-/// The next [`BATCH`] results written before `before`, erased. A row dated after `now` (a clock once wrong) is passed over
-/// and kept: waiting for its day would stop there for years.
+/// The result `row` repeats a page first read `at`: erased when that one is, not 30 days after it was given back.
+pub fn given_back(conn: &Connection, row: i64, at: f64) -> rusqlite::Result<()> {
+    note(conn, &format!("{COPY}{row}"), at as i64)
+}
+
+/// The next [`BATCH`] results written before `before`, erased, and the copies of pages first read before it. A row dated
+/// after `now` (a clock once wrong) is passed over and kept: waiting for its day would stop there for years.
 pub fn step(conn: &Connection, before: f64, now: f64) -> rusqlite::Result<Step> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let from = noted(&tx, CURSOR)?;
@@ -107,7 +115,23 @@ pub fn step(conn: &Connection, before: f64, now: f64) -> rusqlite::Result<Step> 
     let old = rows.iter().position(|(_, at, ..)| *at >= before && *at <= now).unwrap_or(rows.len());
     let mut done = Step { over: rows.len() < BATCH || old < rows.len(), ..Default::default() };
     rows.truncate(old);
-    let Some(upto) = rows.last().map(|r| r.0) else { return Ok(Step { over: true, ..done }) };
+    let upto = rows.last().map(|r| r.0);
+    let copies = tx
+        .prepare("SELECT m.id, CAST(s.value AS REAL), COALESCE(m.tool_name, ''), m.content FROM state_meta AS s JOIN messages AS m
+                  ON m.id = CAST(substr(s.key, ?1) AS INTEGER) WHERE s.key GLOB ?2 AND CAST(s.value AS REAL) < ?3")?
+        .query_map(params![COPY.len() as i64 + 1, format!("{COPY}*"), before], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?, r.get_ref(3)?.as_str().ok().map(str::to_string)))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    // (once each, and only a page given back: a row's number may serve again)
+    for copy in copies {
+        if copy.3.as_deref().is_some_and(|text| text.contains(crate::agent_runtime::NO_LONGER)) && rows.iter().all(|r| r.0 != copy.0) {
+            rows.push(copy);
+        }
+    }
+    if rows.is_empty() {
+        return Ok(done);
+    }
     let has = |name: &str| {
         tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1)", [name], |r| r.get::<_, bool>(0))
     };
@@ -126,7 +150,10 @@ pub fn step(conn: &Connection, before: f64, now: f64) -> rusqlite::Result<Step> 
         done.rows += 1;
         done.bytes += content.len() - gone.len();
     }
-    note(&tx, CURSOR, upto)?;
+    if let Some(upto) = upto {
+        note(&tx, CURSOR, upto)?;
+    }
+    tx.execute("DELETE FROM state_meta WHERE key GLOB ?1 AND CAST(value AS REAL) < ?2", params![format!("{COPY}*"), before])?;
     if done.bytes > 0 {
         note(&tx, FREED, noted(&tx, FREED)? + done.bytes as i64)?;
     }

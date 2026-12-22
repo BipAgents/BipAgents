@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 
 use super::state_db::StoredMessage;
-use crate::browser_mcp::SUMMARY_CLIPPED;
+use crate::browser_mcp::{NAVIGATE_READABLE_CHARS, NO_TEXT_YET, SUMMARY_CLIPPED};
 use serde_json::Value;
 
 const SHORT_HISTORY_TOKENS: usize = 10_000;
@@ -70,7 +70,7 @@ pub(super) struct PastPage {
 }
 
 /// Between a page that no longer opens and what it said ([`PastPage::given_back`]).
-const NO_LONGER: &str = "[This address no longer opens the page you read on ";
+pub(crate) const NO_LONGER: &str = "[This address no longer opens the page you read on ";
 
 /// The pages `cut`, each address with its last full reading. Not those the request still holds whole elsewhere.
 fn past_pages(history: &[StoredMessage], mut cut: HashMap<usize, String>) -> Vec<PastPage> {
@@ -119,12 +119,11 @@ fn past_pages(history: &[StoredMessage], mut cut: HashMap<usize, String>) -> Vec
 /// The page `tool` asked for, when it was read before and no longer opens: the call failed or was refused, or another
 /// page came (an error, a sign-in, an empty basket). Each is given once a turn: the request holds it from then on.
 pub(super) fn lost(pages: &mut Vec<PastPage>, tool: &str, args: &str, output: &str, failed: bool) -> Option<PastPage> {
-    let (url, alone) = asked(tool, args).filter(|_| !pages.is_empty())?;
+    // (a click in the same call may have left the page, or been refused on it: that says nothing of the address)
+    let (url, _) = asked(tool, args).filter(|(_, alone)| *alone && !pages.is_empty())?;
     let i = pages.iter().position(|p| p.addresses[0] == url)
         .or_else(|| pages.iter().rposition(|p| p.addresses.contains(&url)))?;
-    // (a click in the same call may have left the page: its text then says nothing of the address)
-    let opens = !failed && (!alone || address(output).is_some() && pages[i].opens_in(output));
-    (!opens).then(|| pages.remove(i))
+    (failed || !pages[i].opens_in(output)).then(|| pages.remove(i))
 }
 
 impl PastPage {
@@ -133,12 +132,14 @@ impl PastPage {
         format!("{output}\n{NO_LONGER}{when}. What it said then (if you use it, tell your person the page no longer opens):]\n{text}")
     }
 
-    /// Whether `output` (often its first 800 characters only) shows this page: half the sentences it opened with, or
-    /// its title when it opens with none.
+    /// Whether `output` (often its first 800 characters only) still shows this page, compared by its letters: a basket,
+    /// a search or a parcel whose figures changed opens, and its old price must not come back beside the new one. It
+    /// does with half the sentences this page opened with, or with its title over at least half as much text.
     fn opens_in(&self, output: &str) -> bool {
-        let Some((head, body)) = address(&self.text).and_then(|url| self.text.split_once(&format!("{url}\n\n"))) else { return true };
-        let (mut from, mut sentences, mut found) = (0, 0, 0);
-        for line in body.lines() {
+        let (Some((title, was)), Some((new_title, now))) = (shown(&self.text), shown(output)) else { return true };
+        let letters = |text: &str| text.chars().filter(|c| c.is_alphabetic()).collect::<String>();
+        let (mut from, mut sentences, mut found, new) = (0, 0, 0, letters(now));
+        for line in was.lines() {
             if from > 600 {
                 break;
             }
@@ -146,10 +147,11 @@ impl PastPage {
             from += size;
             if size >= 40 {
                 sentences += 1;
-                found += usize::from(output.contains(&line.chars().take(200).collect::<String>()));
+                found += usize::from(new.contains(&letters(&line.chars().take(200).collect::<String>())));
             }
         }
-        if sentences > 0 { found * 2 >= sentences } else { output.contains(head.lines().last().unwrap_or_default()) }
+        now.starts_with(NO_TEXT_YET) || sentences > 0 && found * 2 >= sentences
+            || letters(title) == letters(new_title) && now.len() * 2 >= was.len().min(NAVIGATE_READABLE_CHARS)
     }
 }
 
@@ -161,8 +163,15 @@ fn asked(tool: &str, args: &str) -> Option<(String, bool)> {
     let outer = super::parse_args_map(args);
     let args = if tool == "tool_call" { outer.get("arguments")?.as_object()? } else { &outer };
     let alone = crate::browser_mcp::parse_then_click(args).is_none()
-        && args.get("actions").and_then(Value::as_array).is_none_or(Vec::is_empty);
+        && ["then_click", "actions"].iter().all(|more| args.get(*more).and_then(Value::as_array).is_none_or(Vec::is_empty));
     Some((plain(args.get("url")?.as_str()?), alone))
+}
+
+/// The title and the words of the page a reading shows, without its links and controls.
+fn shown(text: &str) -> Option<(&str, &str)> {
+    let (head, words) = text.split_once(&format!("\n{}\n\n", address(text)?))?;
+    let end = ["\n\nLinks and buttons: ", "\nCurrent controls (page data):"].iter().filter_map(|mark| words.find(mark)).min();
+    Some((head.lines().last().unwrap_or_default(), &words[..end.unwrap_or(words.len())]))
 }
 
 /// The address of the page a reading shows: its line under the title, then an empty one (browser_mcp.rs `readable_text`).
@@ -289,19 +298,23 @@ mod tests {
         let login = read("navigate", "Connexion", &format!("{FROM}/login"), &body("Identifie-toi"));
         let emptied = read("navigate", "Billet", &billet, "Ton panier est vide.");
         let refused = super::super::wrap_untrusted_tool_result(NAVIGATE, "Not done in time: the page didn't load.");
+        let (refused, unread) = (&refused, super::super::wrap_untrusted_tool_result(NAVIGATE, "{\"success\": true}"));
         let same = read("navigate", "Billet", &billet, &format!("{}\n{SUMMARY_CLIPPED}", body("Billet").chars().take(800).collect::<String>()));
-        for output in [&gone, &login, &emptied, &refused] {
+        for output in [&gone, &login, &emptied, refused] {
             for url in [billet.clone(), format!("{FROM}/b"), "https://fete.example/billet/".into()] {
                 let args = json!({"url":url,"then_click":"","actions":[]});
-                assert_eq!(lost_after(browsed(), args, output, false).as_ref(), Some(&was), "{url} {output}");
+                assert_eq!(lost_after(browsed(), args, output, output == refused).as_ref(), Some(&was), "{url} {output}");
             }
         }
-        // it opens, another address, a page the request holds whole, or a click in the same call: nothing
-        for (url, more, output) in [(&billet, "", &same), (&format!("{FROM}/autre"), "", &gone), (&format!("{FROM}/parking"), "", &gone),
+        // it opens (or nobody knows), another address, a page the request holds whole, or a click in the same call: nothing
+        for (url, more, output) in [(&billet, "", &same), (&billet, "", &unread), (&format!("{FROM}/autre"), "", &gone), (&format!("{FROM}/parking"), "", &gone),
                                     (&billet, "Payer", &gone)] {
             assert_eq!(lost_after(browsed(), json!({"url":url,"then_click":more}), output, false), None, "{url} {more}");
         }
-        assert_eq!(lost_after(browsed(), json!({"url":billet,"then_click":"Payer"}), &refused, true).as_ref(), Some(&was));
+        // the click refused on the page (a card, a password): the page did open
+        for more in [json!("Payer"), json!(["Payer"])] {
+            assert_eq!(lost_after(browsed(), json!({"url":billet,"then_click":more}), refused, true), None);
+        }
         let wrapped = json!({"name":NAVIGATE,"arguments":{"url":billet}}).to_string();
         let mut pages = shorten_pages(&mut browsed(), "Et le code ?");
         assert!(lost(&mut pages, "mcp__stealth__get_page_content", "{}", &gone, false).is_none());
@@ -322,6 +335,38 @@ mod tests {
             assert_eq!(lost_after(again.clone(), json!({"url":billet}), came, false), None);
             let later = [again, visit("e", "http://a.example", "http://a.example/", "A"), visit("f", "http://b.example", "http://b.example/", "B")].concat();
             assert_eq!(lost_after(later, json!({"url":billet}), came, false).as_ref(), Some(&was));
+        }
+    }
+
+    /// A page whose figures or words changed still opens: its old price never comes back beside the new one.
+    #[test]
+    fn a_page_that_changed_gives_nothing_back() {
+        let url = format!("{FROM}/panier");
+        let links = format!("\n\nLinks and buttons: {}", "Continuer mes achats -> http://www.fete.example/boutique | ".repeat(60));
+        let clip = |text: &str| format!("{}\n{SUMMARY_CLIPPED}", text.chars().take(1000).collect::<String>());
+        let basket = |lamp: &str, total: &str| format!("Panier\n\nArticle Quantité Prix\nLampe de chevet en chêne clair, ampoule comprise 1 {lamp} €\n\
+            Tapis rond en laine tissée, 120 cm, bleu nuit 1 {total} €\n\nTotal de la commande, livraison comprise : {total} €\n\nCommander");
+        let parcel = |at: &str| format!("Suivi\n\nTon colis {at}\n\nNuméro 5817, 2 articles");
+        let news = |of: &str| (0..30).map(|i| format!("{of} numéro {i} de la une, avec quelques mots de plus pour la phrase\n\n")).collect::<String>();
+        let many = "Des avis de clients sur cette page, et bien d'autres choses encore à lire.\n\n".repeat(30);
+        for (what, was, now) in [
+            ("basket", basket("39,90", "128,40") + &links, basket("1 049,90", "1 138,40")),
+            ("long basket", basket("39,90", "128,40") + &many, clip(&(basket("44,90", "133,40") + &many))),
+            ("parcel", parcel("est en route, livraison prévue demain avant midi") + &links, parcel("a été remis à ta voisine du premier étage ce matin")),
+            ("news", news("Titre du matin"), clip(&news("Tout autre chose le soir"))),
+            ("loading", basket("39,90", "128,40") + &links, NO_TEXT_YET.to_owned()),
+        ] {
+            let mut history = browsed();
+            history[1].tool_calls = Some(json!([{"id":"a","type":"function","function":{"name":NAVIGATE,"arguments":json!({"url":url}).to_string()}}]));
+            history[2].content = Some(read("navigate", "Mon panier (2)", &url, "Un court résumé."));
+            history[3].content = Some(read("get_page_content", "Mon panier (2)", &url, &was));
+            let args = json!({"url":url,"then_click":""}).to_string();
+            let mut pages = shorten_pages(&mut history, "Et maintenant, combien ?");
+            assert!(pages.iter().any(|p| p.addresses[0] == plain(&url)), "{what}: cut");
+            let output = read("navigate", "Mon panier (3)", &url, &format!("{now}\nCurrent controls (page data):\nPage: Mon panier (3) | {url}"));
+            assert!(lost(&mut pages, NAVIGATE, &args, &output, false).is_none(), "{what}");
+            let emptied = read("navigate", "Mon panier (0)", &url, "Panier\n\nTon panier est vide.\n\nLinks and buttons: Continuer mes achats");
+            assert!(lost(&mut pages, NAVIGATE, &args, &emptied, false).is_some(), "{what}: emptied");
         }
     }
 

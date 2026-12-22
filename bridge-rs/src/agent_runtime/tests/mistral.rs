@@ -353,6 +353,9 @@ for line in sys.stdin:
         let stored: Vec<_> = db.load_active_messages(&sid).unwrap().into_iter().filter(|m| m.role == "tool").map(|m| m.content.unwrap()).collect();
         assert_eq!(result(5, 5), stored[3], "what is replayed later is what was read");
         assert_eq!(result(6, 5), stored[3]);
+        // erased with the first reading (old_results.rs)
+        let copies: i64 = db.write(|c| c.query_row("SELECT count(*) FROM state_meta WHERE key GLOB 'bip_given_back:*'", [], |r| r.get(0))).unwrap();
+        assert_eq!(copies, i64::from(mistral));
         if mistral {
             assert!(!result(4, 1).contains("5817"), "cut once its turn is over");
             let (now, then) = stored[3].split_once("\n[This address no longer opens the page you read on ").unwrap();

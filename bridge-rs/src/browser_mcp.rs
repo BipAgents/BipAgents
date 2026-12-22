@@ -3235,6 +3235,9 @@ total: t.length, text: t.slice({start}, {end}), main, links, fields, actions, fr
 pub(crate) const SUMMARY_CLIPPED: &str =
     "[Summary clipped; use controls below to act, call get_page_content only if details are missing.]";
 
+/// In place of a page's text while it has none.
+pub(crate) const NO_TEXT_YET: &str = "(this page shows no text yet: it may still be loading; read it again in a few seconds)";
+
 /// What the agent reads for `get_page_content`: the page's title and address, its readable text (`readable_script`'s
 /// answer), how to read on when it was cut, and its links and buttons. None when the answer isn't the script's.
 pub fn readable_text(answer: &Value, start: usize, limit: usize) -> Option<String> {
@@ -3247,7 +3250,7 @@ pub fn readable_text(answer: &Value, start: usize, limit: usize) -> Option<Strin
     let total = page.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
     let mut out = format!("{}\n{}\n\n", field("title"), field("url"));
     if text.is_empty() {
-        out.push_str("(this page shows no text yet: it may still be loading; read it again in a few seconds)");
+        out.push_str(NO_TEXT_YET);
     } else {
         out.push_str(text);
     }
