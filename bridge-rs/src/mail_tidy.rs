@@ -882,6 +882,12 @@ fn store_path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("mail").join("tidy.json")
 }
 
+/// A deleted agent's mail tidy jobs go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&store_path(config), gone, &["cards", "jobs"], &[])
+}
+
 fn load(config: &Config) -> Store {
     std::fs::read_to_string(store_path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }

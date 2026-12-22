@@ -796,6 +796,49 @@ fn agent_of(job: &Dict) -> String {
     py::py_str(job.get("agent").unwrap_or(&Value::Null))
 }
 
+fn ended(job: &Dict) -> bool {
+    ["done", "failed"].contains(&state_of(job).as_str())
+}
+
+/// Whether the task was asked in one of `sessions` of `agent`.
+fn asked_in(job: &Dict, agent: &str, sessions: &[String]) -> bool {
+    agent_of(job) == agent
+        && job.get("from_session").and_then(Value::as_str).is_some_and(|s| sessions.iter().any(|x| x == s))
+}
+
+/// A deleted agent's tasks go with it, a deleted conversation's finished ones too (one still at work ends first). What
+/// a chain between agents had spent stays counted (`trim`). erase.rs.
+pub(crate) fn erase(config: &crate::config::Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _ledger = CHAIN_LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let going: Vec<Dict> = tasks(config)
+        .into_iter()
+        .filter(|j| match gone.whole() {
+            true => agent_of(j) == gone.agent,
+            false => ended(j) && asked_in(j, &gone.agent, gone.sessions()),
+        })
+        .collect();
+    let spent: Vec<(String, f64)> = going
+        .iter()
+        .filter_map(|j| chain_of(j).filter(|l| l.by_agents && !l.uid.is_empty()).map(|l| (l.uid, eur_spent(config, j))))
+        .collect();
+    record_trimmed_chains(config, &spent).map_err(std::io::Error::other)?;
+    for job in &going {
+        if let Ok(path) = path_of(config, &tk::str_or_empty(job.get("id"))) {
+            crate::erase::remove(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// The conversations of the finished tasks asked in `sessions` (each task has its own, never shown).
+pub(crate) fn ended_sessions(config: &crate::config::Config, agent: &str, sessions: &[String]) -> Vec<String> {
+    tasks(config)
+        .iter()
+        .filter(|j| ended(j) && asked_in(j, agent, sessions))
+        .map(|j| tk::str_or_empty(j.get("session_id")))
+        .collect()
+}
+
 /// `job.get(a) or job.get(b) or 0` as a number.
 fn first_number(job: &Dict, keys: &[&str]) -> f64 {
     for key in keys {
@@ -3390,7 +3433,7 @@ pub(crate) async fn start_agent_task(
     let config = jobs.config.get();
     // the same task under way: said first, whoever asks (never a second one)
     if let Some(under_way) = same_task(&config, &agent.name, prompt) {
-        tracing::info!(agent = %agent.name, title = %under_way, "the same task started again: not twice");
+        tracing::info!(agent = %agent.name, "the same task started again: not twice");
         return Ok(already_there(&under_way));
     }
     // the agent in its person's turn starts tasks (or another agent, agent_messages.rs): a background task never

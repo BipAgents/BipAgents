@@ -354,6 +354,24 @@ fn with_suffix(path: &str, suffix: &str) -> String {
     format!("{dir}{stem}{suffix}")
 }
 
+/// A deleted conversation's notes and recaps go with it, a deleted agent's all (erase.rs).
+pub(crate) fn erase(config: &crate::config::Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let data = config.data_dir();
+    let (_briefs, _recaps) = (lock(&BRIEF_LOCK), lock(&RECAP_LOCK));
+    for (folder, suffix) in [("briefs", "json"), ("call-recaps", "txt")] {
+        let own = py::join(&py::join(&data, folder), &safe_name(&gone.agent));
+        if gone.whole() {
+            crate::erase::remove(std::path::Path::new(&own))?;
+        }
+        for session in gone.sessions() {
+            let name = format!("{}.{suffix}", pystr::head(&safe_name(session), 120));
+            crate::erase::remove(std::path::Path::new(&py::join(&own, &name)))?;
+        }
+    }
+    let _scratch = lock(&SCRATCH_LOCK);
+    crate::erase::book(&std::path::Path::new(&data).join("briefs/scratch.json"), gone, &["sessions"], &[])
+}
+
 /// An int (Python's `isinstance(x, int)`, bool included).
 fn as_int(value: Option<&Value>) -> Option<i64> {
     match value? {

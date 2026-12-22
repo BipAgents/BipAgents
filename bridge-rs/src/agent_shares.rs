@@ -300,6 +300,13 @@ pub(crate) fn update<R>(path: &PathBuf, change: impl FnOnce(&mut Dict) -> R) -> 
     Ok(out)
 }
 
+/// The family's conversations with a deleted agent go with it (erase.rs); who it was shared with is
+/// family_agent.rs' and `sync`'s.
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&owner_path(config), gone, &["conversations"], &[])
+}
+
 pub(crate) fn read(path: &PathBuf) -> Dict {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     load(path)

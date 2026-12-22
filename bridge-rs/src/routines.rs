@@ -232,6 +232,12 @@ fn path(config: &Config) -> std::path::PathBuf {
     std::path::Path::new(&config.data_dir()).join("routines.json")
 }
 
+/// A deleted agent's routines go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&path(config), gone, &["routines", "transfers", "migrated"], &[])
+}
+
 #[cfg(test)]
 thread_local! {
     static FAIL_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

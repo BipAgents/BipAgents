@@ -366,6 +366,12 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("triggers.json")
 }
 
+/// A deleted agent's triggers go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&path(config), gone, &["triggers"], &[])
+}
+
 // Only an absent directory entry allows first use. Never follow a link or
 // turn a failed open (including NotFound after metadata) into an empty store.
 fn try_load(config: &Config) -> io::Result<Option<Store>> {

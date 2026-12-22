@@ -160,6 +160,12 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join(FILE)
 }
 
+/// A deleted conversation's (or agent's) carts go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&path(config), gone, &[""], &[])
+}
+
 fn load(config: &Config) -> Vec<Cart> {
     std::fs::read_to_string(path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }

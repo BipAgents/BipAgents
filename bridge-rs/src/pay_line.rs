@@ -42,6 +42,12 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join(FILE)
 }
 
+/// A deleted conversation's (or agent's) lines go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::lines(&path(config), gone, None)
+}
+
 /// A turn's tool is one of the payment tools (`pay_with_card`, `mcp_bipagents_pay_pay_with_card`,
 /// `mcp__bipagents_link__cancel_payment`…).
 pub fn is_pay_tool(name: &str) -> bool {

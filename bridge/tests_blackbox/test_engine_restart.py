@@ -152,9 +152,9 @@ def place(bridges):
         p.close()
 
 
-def use(name, id="tc_act"):
+def use(name, id="tc_act", **arguments):
     return {"tool_calls": [{"index": 0, "id": id, "type": "function",
-                            "function": {"name": f"mcp__outside__{name}", "arguments": "{}"}}]}
+                            "function": {"name": f"mcp__outside__{name}", "arguments": json.dumps(arguments)}}]}
 
 
 @pytest.mark.parametrize("how", ["term", "kill"])
@@ -252,7 +252,7 @@ def test_a_long_task_cut_twice_still_knows_what_it_sent(place):
         if p.cuts == 2:
             return {"content": "Courses 6613 faites."}
         p.step += 1
-        return p.hold() if p.step > (14, 6)[p.cuts] else use("read_page", f"tc_page_{n}")
+        return p.hold() if p.step > (14, 6)[p.cuts] else use("read_page", f"tc_page_{n}", page=n)
 
     p = place(script)
     p.cuts = p.step = 0
