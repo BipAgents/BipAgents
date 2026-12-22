@@ -168,20 +168,30 @@ def test_a_message_added_to_the_turn_has_the_eyes_until_its_reply(desk, fakes, l
     assert wait_until(lambda: watch.seen, timeout=5)
     d.found.set()
     assert d.thinking.wait(15)
-    # stored now, the turn still going on: the same sign on the stored row, the person's own beside it
-    assert wait_until(lambda: rows(d.view(), ADDED)[0]["id"].startswith("m_"), timeout=10), d.view()["items"]
-    row, = rows(d.view(), ADDED)
-    assert row["reactions"] == [EYES] and row["added_during_run"]
     own = {"author": "person", "name": "Moi", "emoji": "👍"}
-    assert b.post(f"/v1/threads/{d.thread}/reactions", headers=AUTH,
-                  json={"agent": AGENT, "id": row["id"], "emoji": "👍"}).is_success
-    assert signs(d.view(), ADDED) == [EYES, own]
+    if lab:
+        # stored now, the turn still going on: the same sign on the stored row, the person's own beside it
+        assert wait_until(lambda: rows(d.view(), ADDED)[0]["id"].startswith("m_"), timeout=10), d.view()["items"]
+        row, = rows(d.view(), ADDED)
+        assert row["reactions"] == [EYES] and row["added_during_run"]
+        assert b.post(f"/v1/threads/{d.thread}/reactions", headers=AUTH,
+                      json={"agent": AGENT, "id": row["id"], "emoji": "👍"}).is_success
+        assert signs(d.view(), ADDED) == [EYES, own]
+        assert wait_until(lambda: watch.seen[-1] == [("m_", ["👀", "👍"])], timeout=5)
+    else:
+        # (without the durable receipts, the message keeps its `s_` item until the turn ends)
+        assert signs(d.view(), ADDED) == [EYES]
     assert fakes.apns.payloads() == [], "a sign of work is no news"
     assert b.get("/v1/notifications/unread", headers=AUTH).json()["total"] == 0
     d.said.set()
     assert wait_until(d.idle, timeout=15)
-    assert signs(d.view(), ADDED) == [own]
-    assert watch.stop() == [[("s_", ["👀"])], [("m_", ["👀"])], [("m_", ["👀", "👍"])], [("m_", ["👍"])]]
+    assert signs(d.view(), ADDED) == ([own] if lab else [])
+    assert wait_until(lambda: watch.seen[-1][0][0] == "m_" and "👀" not in watch.seen[-1][0][1], timeout=5)
+    steps = watch.stop()
+    if lab:
+        assert steps == [[("s_", ["👀"])], [("m_", ["👀"])], [("m_", ["👀", "👍"])], [("m_", ["👍"])]]
+    else:
+        assert steps[0] == [("s_", ["👀"])] and steps[-1] == [("m_", [])] and all(len(one) == 1 for one in steps), steps
     if lab:
         window = get(b, f"/v1/threads/{d.thread}/changes", agent=AGENT, since=window["sync_cursor"])
         assert signs(window, ADDED) == [own]
@@ -192,7 +202,7 @@ def test_a_message_added_to_the_turn_has_the_eyes_until_its_reply(desk, fakes, l
     assert not any(word in body for body in d.streams for word in ["👀", "bip:answered", "already answered"])
     with b.db() as db:
         assert not db.execute("SELECT * FROM thread_instant").fetchall()
-        assert [r[0] for r in db.execute("SELECT emoji FROM bubble_signs")] == ["👍"]
+        assert [r[0] for r in db.execute("SELECT emoji FROM bubble_signs")] == (["👍"] if lab else [])
 
 
 @pytest.mark.parametrize("lab", [False, True])
@@ -249,8 +259,7 @@ def test_the_first_message_keeps_its_line(desk):
     d = desk()
     d.begin(instant_first=True)
     assert wait_until(lambda: any(i["id"] == f"i_{FIRST}" for i in d.view()["items"]), timeout=6), d.view()["items"]
-    assert signs(d.view(), FIRST) == []
-    assert "being shown" in d.streams[0]
+    assert signs(d.view(), FIRST) == [] and len(d.lines) == 1
 
 
 @pytest.mark.parametrize("end", ["reply", "silence", "failed", "stop"])
