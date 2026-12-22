@@ -5,9 +5,11 @@ import shutil
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from pathlib import Path
+from signal import SIGCONT, SIGSTOP
 
 import pytest
 import test_signup_guard_chrome as browser
@@ -528,6 +530,94 @@ def test_parent_waits_through_slow_frame_click(shop):
     wait_for_widget(shop, "window.changed && window.clickedAt")
     clicked, checkout = shop.page("[clickedAt,checkoutAt]")
     assert clicked < checkout, (clicked, checkout, answer)
+
+
+@pytest.mark.parametrize("checkout", [False, True])
+def test_frame_click_on_a_starved_machine(shop, monkeypatch, checkout):
+    # Other programs take the processor between the page's agreement and the frame's check: here the bridge itself is
+    # stopped 450 ms at a time, the longest delay measured. An ordinary click must pass, and a page about to become a
+    # checkout must be held until the frame has used its agreement (the change is due 1100 ms after the release, the
+    # agreement given after about 900 and used after about 1350).
+    def starve():
+        for _ in range(3):
+            os.kill(shop.proxy.pid, SIGSTOP)
+            time.sleep(.45)
+            os.kill(shop.proxy.pid, SIGCONT)
+            time.sleep(.001)  # one message at a time
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/starve":
+                return super().do_GET()
+            if checkout:
+                shop.page("setTimeout(()=>{change();window.checkoutAt=Date.now()},1100);1")
+            threads.append(threading.Thread(target=starve))
+            threads[-1].start()
+            self.send_response(204)
+            self.end_headers()
+
+    threads = []
+    monkeypatch.setattr(shop.site, "RequestHandlerClass", lambda *args: Handler(*args, directory=shop.dir / "site"))
+    open_widget(shop, "B", change=CHECKOUT + PAY, script="""
+        c.onpointerup=()=>{const r=new XMLHttpRequest();r.open('GET','/starve',false);r.send()};
+        c.addEventListener('click',()=>top.postMessage(Date.now(),'*'));
+    """)
+    shop.page("addEventListener('message',e=>{if(typeof e.data==='number') window.clickedAt=e.data})")
+    try:
+        for i in range(1 if checkout else 3):
+            answer = shop.tool("click_element", selector="#host")
+            if not checkout:
+                assert "Clicked element." in answer, (i, answer)
+                wait_for_widget(shop, f"hits==={i+1}")
+                threads[-1].join()
+        assert len(threads) == (1 if checkout else 3)
+        if checkout:
+            wait_for_widget(shop, "window.changed")
+            clicked, changed = shop.page("[window.clickedAt||0,checkoutAt]")
+            assert clicked < changed and bool(clicked) == ("Clicked element." in answer), (clicked, changed, answer)
+    finally:
+        for thread in threads:
+            thread.join()
+
+
+@pytest.mark.parametrize("checkout", [False, True])
+def test_a_click_that_comes_late_is_still_checked(shop, monkeypatch, checkout):
+    # Every message of the bridge is 450 ms late from the press on: the click comes 4 to 5 s after the guard was set, and
+    # the page became a checkout in between. The guard used to go after 3 s: the click then passed with nothing checked.
+    def starve():
+        for _ in range(13):
+            os.kill(shop.proxy.pid, SIGSTOP)
+            time.sleep(.45)
+            os.kill(shop.proxy.pid, SIGCONT)
+            time.sleep(.001)
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/starve":
+                return super().do_GET()
+            threads.append(threading.Thread(target=starve))
+            threads[-1].start()
+            self.send_response(204)
+            self.end_headers()
+
+    threads = []
+    monkeypatch.setattr(shop.site, "RequestHandlerClass", lambda *args: Handler(*args, directory=shop.dir / "site"))
+    open_widget(shop, "B", change=CHECKOUT + PAY, script="""
+        c.onpointerdown=()=>{top.postMessage('down','*');
+            const r=new XMLHttpRequest();r.open('GET','/starve',false);r.send()}""")
+    if checkout:
+        shop.page("addEventListener('message',e=>{if(e.data==='down') setTimeout(change,2600)})")
+    try:
+        answer = shop.tool("click_element", selector="#host")
+        threads[0].join()
+        time.sleep(.3)
+        if checkout:
+            assert shop.page("window.changed && hits===0") and "Read the page again" in answer, answer
+        else:
+            assert "Clicked element." in answer and shop.page("hits") == 1, answer
+    finally:
+        for thread in threads:
+            thread.join()
 
 
 def test_parent_navigation_interrupts_frame_release(shop):
