@@ -2017,7 +2017,9 @@ impl RustAgentRuntime {
                 profile.compression_protect_last_n,
             )
         };
-        let warm_pages = if two_caches && !task { navigation::shorten_pages(&mut history, crate::py::time_time()) } else { vec![] };
+        if two_caches && !task {
+            navigation::shorten_pages(&mut history);
+        }
         if rescue {
             // A scheduled run has its own session. If its prompt reached this history anyway,
             // omit that entire exchange from the rescue request only, preserving tool/result pairs.
@@ -2226,7 +2228,6 @@ impl RustAgentRuntime {
         let mut removed = memory_context::Removed::default();
         let mut messages = project_context(&built, api_user_content, &mut removed);
         let prefix_len = messages.len();
-        let mut flash_view = false;
         if reading && !local_choice && toolset.direct_schemas.is_empty() {
             handle.set_terminal("failed", String::new(), Some("reading_unavailable".into()));
             return;
@@ -2383,7 +2384,6 @@ impl RustAgentRuntime {
                     built = build_context();
                     let (_, user) = format_user_input(&input, &built.turn_notes);
                     messages.splice(..prefix_len, project_context(&built, user, &mut removed));
-                    flash_view = false;
                 } else {
                     built.live = live;
                 }
@@ -2403,10 +2403,6 @@ impl RustAgentRuntime {
             let reasoning = navigation::step_reasoning(
                 &mut browsing, navigation::browser_step(&messages[prefix_len..], false), model_options.as_ref(), base_reasoning.as_ref(),
             );
-            if two_caches && browsing && !std::mem::replace(&mut flash_view, true) {
-                navigation::warm(&mut messages[..prefix_len], &warm_pages);
-                memory_context::project_tools(&mut messages, &built.live, &mut removed);
-            }
             if browsing && reasoning.is_some_and(|r| r["effort"] == "high")
                 && model_options.as_ref().is_some_and(|o| o["browser_reasoning"]["effort"] == "high")
             {
