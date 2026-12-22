@@ -888,6 +888,11 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     if !has_workspace_mount(profile) {
         let source = elsewhere.as_ref().map_or(&profile.terminal.cwd, |(at, _)| at);
         start.args(["-v", &format!("{}:/workspace:{workspace_access}", source.display())]);
+        // Fedora: labelling the person's folder would change all its files, for good, and those they are hard linked
+        // to. This container goes without SELinux's own confinement instead, as on Debian; the rest is the same.
+        if selinux && elsewhere.is_some() {
+            start.arg("--security-opt=label=disable");
+        }
     }
     if profile.outbox_alias() {
         start.args(["-v", &format!("{}:/envoi:{workspace_access}", profile.terminal.cwd.display())]);

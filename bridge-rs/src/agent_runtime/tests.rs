@@ -8142,6 +8142,8 @@ echo '{"id":3,"result":{"content":[{"type":"text","text":"ready"}]}}'"#).unwrap(
         let run = calls.lines().rfind(|l| l.starts_with("run ")).unwrap();
         assert!(run.contains(&format!("-v {}:/workspace:rw ", docs.display())), "{run}");
         assert!(run.contains(&format!("--label bipagents.workspace={identity} ")), "{run}");
+        // never relabelled: the container goes without SELinux's labels, only for this folder
+        assert_eq!(run.contains(" --security-opt=label=disable "), std::path::Path::new("/sys/fs/selinux/enforce").is_file(), "{run}");
         let inspect = calls.lines().rfind(|l| l.starts_with("container inspect")).unwrap();
         assert!(inspect.contains(&format!(r#"(eq (index .Config.Labels "bipagents.workspace") "{identity}")"#)), "{inspect}");
     }
