@@ -6,18 +6,26 @@ import json
 
 import pytest
 from bbkit.common import AUTH
-from bbkit.mcp import call, give_token, text_of
+from bbkit.mcp import call as mcp_call, give_token, text_of
+from conftest import managed_install, profile, wait_registered
 
+pytestmark = pytest.mark.usefixtures("engine")   # on Hermes and on the Rust engine
 NUTS = "Allergique aux noix"
-WELLNESS, CODING = "agent-token-for-wellness-0123456789", "agent-token-for-coding-0123456789"
 
 
-def write(bridge, token=WELLNESS, **arguments):
-    return text_of(call(bridge, "notebook_write", {"page": "Toi", **arguments}, token=token))
+def tool(bridge, agent, name, **arguments):
+    # each change of an agent's tools writes its entry anew: its token given again
+    token = f"{agent}-token-" + "x" * 30
+    give_token(bridge, agent, token)
+    return text_of(mcp_call(bridge, name, arguments, token=token))
 
 
-def remove(bridge, old, token=WELLNESS):
-    return write(bridge, token, fix=[{"old": old, "new": ""}])
+def write(bridge, agent, **arguments):
+    return tool(bridge, agent, "notebook_write", page="Toi", **arguments)
+
+
+def remove(bridge, agent, old):
+    return write(bridge, agent, fix=[{"old": old, "new": ""}])
 
 
 def on_disk(bridge, text):
@@ -28,32 +36,34 @@ def on_disk(bridge, text):
 
 @pytest.mark.parametrize("health", [False, True], ids=["no_health_agent", "health_agent"])
 def test_forget_this_takes_the_health_fact_off_the_disk(bridges, fakes, health):
-    bridge = bridges.new().start()
-    agents = [a["id"] for a in bridge.get("/v1/agents", headers=AUTH).json()["agents"]]
-    holder, prober = [a for a in agents if a != "wellness"][:2]
-    give_token(bridge)
-    give_token(bridge, prober, CODING)
+    bridge = bridges.new()
+    agents = ["vie", "budget", "coach"]
+    home = managed_install(bridge, fakes, agents=agents)
+    for name in agents:
+        (profile(home, name) / "SOUL.md").write_text(f"Tu es {name.title()}.\n")
+    bridge.start()
+    wait_registered(bridge, agents)
     assert bridge.patch("/v1/notebook/settings", json={"language": "fr"}, headers=AUTH).status_code == 200
     if health:
-        on = bridge.patch(f"/v1/agents/{holder}/settings", headers=AUTH, json={"health": True})
+        on = bridge.patch("/v1/agents/coach/settings", headers=AUTH, json={"health": True})
         assert on.status_code == 200, on.text
-    nobody = remove(bridge, NUTS)
-    assert write(bridge, kind="self", facts=[NUTS]) == "Saved apart (health): not in the shared part."
+    nobody = remove(bridge, "vie", NUTS)
+    assert write(bridge, "vie", kind="self", facts=[NUTS]) == "Saved apart (health): not in the shared part."
     where = on_disk(bridge, NUTS)
     assert where == (["private/Toi.md"] if health else ["carnet/À ranger.md"]), where
 
     # an agent without access: nothing changed, nothing learnt, by a correction nor by « forget »
-    assert remove(bridge, NUTS, CODING) == nobody and on_disk(bridge, NUTS) == where
-    unseen = write(bridge, CODING, forget=["Allergique au pollen"])
-    assert write(bridge, CODING, forget=[NUTS]) == unseen and "Don't say it is erased" in unseen
-    found = text_of(call(bridge, "notebook_search", {"words": "allergique noix"}, token=CODING))
-    assert found == "Nothing found in the Carnet."
+    assert remove(bridge, "budget", NUTS) == nobody and on_disk(bridge, NUTS) == where
+    unseen = write(bridge, "budget", forget=["Allergique au pollen"])
+    assert write(bridge, "budget", forget=[NUTS]) == unseen and "Don't say it is erased" in unseen
+    # (« Carnet » or « Notebook », by the agent's language)
+    assert tool(bridge, "budget", "notebook_search", words="allergique noix").startswith("Nothing found in the ")
     # … while the person has its card
     cards = json.loads((bridge.state_dir / "notebook" / "state.json").read_text())["cards"]
     assert [c["state"] for c in cards if c["card"] == "forget"] == ["open"]
 
     # « oublie ça » by the agent that noted it: gone, and never told as erased everywhere
-    assert remove(bridge, NUTS) == nobody and "Don't say it is erased" in nobody
+    assert remove(bridge, "vie", NUTS) == nobody and "Don't say it is erased" in nobody
     assert on_disk(bridge, NUTS) == []
     # what is left is the history: the person's confirmation takes it too
     preview = bridge.post("/v1/notebook/forget/preview", params={"lang": "fr"}, json={"texts": [NUTS], "page": "Toi"},
