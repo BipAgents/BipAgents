@@ -177,10 +177,38 @@ resync() {
 # update never stops there, its new files already in place (`set -e`).
 remember() { git -C "$DIR" config bipagents.pulled "$(git -C "$DIR" rev-parse HEAD)" || true; }
 
+# A git killed in this folder (memory, the machine cut) leaves its lock, and every update after it would fail there. One
+# over an hour old goes, when no git of this account runs (pgrep's 1; anything else: not known, it stays).
+clear_locks() {
+  local none=0
+  pgrep -u "$(id -u)" -x 'git(-.*)?' >/dev/null 2>&1 || none=$?
+  [ "$none" = 1 ] || return 0
+  find "$DIR/.git" -name '*.lock' -type f -mmin +60 -print -exec rm -f {} + 2>/dev/null |
+    sed 's/^/BipAgents: lock left by a git that was stopped, removed: /' >&2 || true
+  half_written || true
+}
+# What a checkout killed on the way had already put in place: files that hold what the version last fetched holds for
+# them (the last one maybe cut). git takes them for changes made by hand and would stop there for ever; they go back.
+# Anything else in them is a change made by hand: never touched.
+half_written() {
+  local f
+  git -C "$DIR" diff --name-only -z | while IFS= read -r -d '' f; do
+    ! of_the_next "$f" || git -C "$DIR" checkout --quiet -- "$f"
+  done
+  git -C "$DIR" ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do
+    ! of_the_next "$f" || rm -f "$DIR/$f"
+  done
+}
+of_the_next() {
+  [ -f "$DIR/$1" ] && git -C "$DIR" cat-file -e "FETCH_HEAD:$1" 2>/dev/null || return 1
+  { git -C "$DIR" show "FETCH_HEAD:$1" | head -c "$(($(wc -c <"$DIR/$1")))" || true; } 2>/dev/null | cmp -s - "$DIR/$1"
+}
+
 if [ -n "$check_only" ]; then
   [ -d "$DIR/.git" ] || { echo "BipAgents isn't installed in $DIR" >&2; exit 1; }
   # the installer's --check fetches and compares, nothing moves
 elif [ -d "$DIR/.git" ]; then
+  clear_locks
   # The version before, for `install.sh update` (what changed); a pull that cannot go on is explained by it.
   export BIPAGENTS_BEFORE="$(git -C "$DIR" rev-parse HEAD)"
   if [ -n "${BIPAGENTS_TO:-}" ]; then
