@@ -1209,6 +1209,17 @@ async fn upload_errors() {
     assert_eq!(upload(&app, &[("agent", None, b"wellness")]).await.status, 400);
 }
 
+/// A phone that lost a document's content sent its name with nothing in it: the agent read an empty file.
+#[tokio::test]
+async fn an_empty_file_is_refused_and_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = TestApp::new(common::config(dir.path(), &Urls::default()));
+    let empty = upload(&app, &[("agent", None, b"wellness"), ("file", Some("rapport.pdf"), b"")]).await;
+    assert_eq!(empty.status, 400, "{}", empty.text());
+    assert!(!dir.path().join("uploads/wellness").exists());
+    assert_eq!(upload(&app, &[("agent", None, b"wellness"), ("file", Some("rapport.pdf"), b"x")]).await.status, 200);
+}
+
 #[test]
 fn sanitize_filename() {
     let long = "é".repeat(200) + ".pdf";
