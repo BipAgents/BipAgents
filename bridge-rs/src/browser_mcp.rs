@@ -3231,6 +3231,10 @@ total: t.length, text: t.slice({start}, {end}), main, links, fields, actions, fr
     )
 }
 
+/// The end of a page's short text (`navigate`, a click), when the page says more.
+pub(crate) const SUMMARY_CLIPPED: &str =
+    "[Summary clipped; use controls below to act, call get_page_content only if details are missing.]";
+
 /// What the agent reads for `get_page_content`: the page's title and address, its readable text (`readable_script`'s
 /// answer), how to read on when it was cut, and its links and buttons. None when the answer isn't the script's.
 pub fn readable_text(answer: &Value, start: usize, limit: usize) -> Option<String> {
@@ -3249,7 +3253,8 @@ pub fn readable_text(answer: &Value, start: usize, limit: usize) -> Option<Strin
     }
     let end = start + text.encode_utf16().count(); // JavaScript counts UTF-16 units
     if total > end && limit < READABLE_CHARS {
-        out.push_str("\n[Summary clipped; use controls below to act, call get_page_content only if details are missing.]");
+        out.push('\n');
+        out.push_str(SUMMARY_CLIPPED);
     } else if total > end {
         out.push_str(&format!(
             "\n\n[{} more characters of this page. To read on, run execute_script with: {} — or only the part around \

@@ -272,6 +272,106 @@ async fn nano_and_flash_each_keep_their_cached_start() {
     assert_eq!(kept.iter().filter(|m| m.content.as_deref().is_some_and(|c| c.contains("FIN DE PAGE"))).count(), 4);
 }
 
+/// Three pages read, then the first answers 404: Mistral, whose request holds it cut, reads again what it said, with
+/// its time, in the answer of that opening. GLM's requests hold each result as it was stored, and nothing else.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_page_that_is_gone_is_read_again_from_the_conversation() {
+    for model in ["mistral-5-nano", "glm-5.3-flash"] {
+        let mistral = model.starts_with("mistral");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let server = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+            let log = log.clone();
+            async move {
+                if body["tools"].is_null() {
+                    return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
+                }
+                let step = {
+                    let mut requests = log.lock().unwrap();
+                    requests.push(body);
+                    requests.len()
+                };
+                // turn 1: three pages; 2: the first again, gone; 3: nothing
+                let page = [Some("billet"), Some("parking"), Some("table"), None, Some("billet"), None, None][step - 1];
+                let (delta, finish) = match page {
+                    Some(page) => (json!({"tool_calls":[{"index":0,"id":format!("page0000{step}"),"type":"function","function":{
+                        "name":"mcp__stealth__navigate","arguments":json!({"url":format!("https://fete.example/{page}")}).to_string()}}]}), "tool_calls"),
+                    None => (json!({"content":format!("Réponse {step}.")}), "stop"),
+                };
+                let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}],"usage":{"prompt_tokens":100,"completion_tokens":9}});
+                Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(format!("data: {data}\n\ndata: [DONE]\n\n"))).unwrap()
+            }
+        }));
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut cfg, agent) = make_test_place(&tmp, &format!("http://eurouter.test:{}/v1", addr.port()), model);
+        let (dir, _) = profile::resolve_profile_dir(&cfg, &agent);
+        let mut offer = json!({"id":model,"vision":true,"input_eur_per_mtok":0.1,"output_eur_per_mtok":0.3});
+        if mistral {
+            offer["navigation_model"] = json!({"id":"mistral-5-flash","input_eur_per_mtok":0.2,"cached_eur_per_mtok":0.04,"output_eur_per_mtok":0.6});
+        }
+        cfg.jobs.catalogue = Some((1.0, json!({"offer_model":offer})));
+        fake_price_browser(&dir);
+        std::fs::write(dir.join("fake-browser"), r#"#!/usr/bin/env python3
+import sys, json
+opened = set()
+for line in sys.stdin:
+    call = json.loads(line)
+    if "id" in call:
+        url = call.get("params", {}).get("arguments", {}).get("url", "")
+        words = "".join(f"{url[21:]} phrase {i} : les portes ouvrent une heure avant le concert.\n\n" for i in range(50)) + "Code 5817"
+        title, words = ("Page introuvable", "Erreur 404") if url in opened else ("Fête", words)
+        opened.add(url)
+        result = {"content":[{"type":"text","text":f"The page is loaded. Its readable text:\n{title}\n{url}\n\n{words}"}]}
+        print(json.dumps({"jsonrpc":"2.0","id":call["id"],"result":result}),flush=True)
+"#).unwrap();
+        let db = StateDb::open(&dir).unwrap();
+        let sid = db.create_session("Fête", "bip", Some(model)).unwrap();
+        let http = reqwest::Client::builder().no_proxy().resolve("eurouter.test", addr).build().unwrap();
+        let rt = Arc::new(RustAgentRuntime::new(http, SharedConfig::new(cfg)));
+        for text in ["Ouvre ces trois pages", "Le code du vestiaire ?", "Merci"] {
+            let id = rt.start_run(&agent, json!(text), &sid, None, None, None).unwrap();
+            let mut events = rt.run_events(&id).unwrap();
+            while let Some(Ok(ev)) = events.next().await {
+                if ev.r#type == "run.completed" { break; }
+                assert_ne!(ev.r#type, "run.failed", "{:?}", ev.data);
+                assert!(!format!("{:?}", ev.data).contains("no longer opens"), "the steps shown don't change");
+            }
+        }
+        srv.abort();
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 7, "{model}");
+        let result = |request: usize, step: usize| {
+            let id = format!("page0000{step}");
+            let rows = requests[request]["messages"].as_array().unwrap();
+            rows.iter().find(|m| m["tool_call_id"] == id).unwrap()["content"].as_str().unwrap().to_owned()
+        };
+        let stored: Vec<_> = db.load_active_messages(&sid).unwrap().into_iter().filter(|m| m.role == "tool").map(|m| m.content.unwrap()).collect();
+        assert_eq!(result(5, 5), stored[3], "what is replayed later is what was read");
+        assert_eq!(result(6, 5), stored[3]);
+        if mistral {
+            assert!(!result(4, 1).contains("5817"), "cut once its turn is over");
+            let (now, then) = stored[3].split_once("\n[This address no longer opens the page you read on ").unwrap();
+            assert!(now.contains("Erreur 404") && now.ends_with("</untrusted_tool_result>"));
+            let (when, page) = then.split_once(". That page said then:]\n").unwrap();
+            assert!(when.contains("(UTC") && !when.contains("bip:now"), "{when}");
+            assert_eq!(page, stored[0]);
+            // nothing earlier in the request moved
+            let (before, after) = (requests[4]["messages"].as_array().unwrap(), requests[5]["messages"].as_array().unwrap());
+            assert_eq!(before[..], after[..before.len()]);
+        } else {
+            for (i, step) in [1, 2, 3, 5].into_iter().enumerate() {
+                assert_eq!(result(6, step), stored[i]);
+            }
+            assert!(stored[3].contains("Erreur 404") && !requests[6].to_string().contains("no longer opens"));
+        }
+    }
+}
+
 /// The bridge decides nothing turn by turn for Mistral 5: its level is GLM's floor, always the same.
 #[test]
 fn mistral5_keeps_one_level_from_turn_to_turn() {

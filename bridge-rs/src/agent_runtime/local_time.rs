@@ -24,6 +24,13 @@ impl RustAgentRuntime {
     }
 }
 
+/// A past instant (Unix seconds) as the agent reads the time: « mardi 22 décembre 2026, 15:10, Europe/Paris (UTC+01:00) ».
+pub(super) fn when(config: &crate::config::Config, profile: &LoadedProfile, at: f64) -> String {
+    let at = chrono::DateTime::from_timestamp(at as i64, 0).unwrap_or_default();
+    let line = now::line_at(at, profile.current_zone(&dates::load(config)), &profile.language);
+    line.trim_start_matches(now::OPEN).trim_end_matches("-->").to_owned()
+}
+
 /// Only the reserved, standalone first line is bridge metadata. Keep everything
 /// after it byte for byte, including other notes, quoted dates and literal tags.
 fn stamp_text(text: &mut String, line: &str) {
