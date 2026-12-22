@@ -245,7 +245,7 @@ pub(crate) fn message_text(content: &str) -> String {
     }
 }
 
-fn row_text(content: &str) -> String {
+pub(crate) fn row_text(content: &str) -> String {
     // a row Hermes kept as JSON (`\x00json:`, a photo's data URL inside: source.rs `stored_content`): its parts
     let items = match crate::threads::source::stored_content(content.to_string()) {
         Value::Array(items) => items,

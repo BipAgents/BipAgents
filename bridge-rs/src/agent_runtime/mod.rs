@@ -7,6 +7,7 @@
 
 pub mod browser_vault;
 pub mod builtin_tools;
+mod compaction;
 pub mod llm;
 mod local_time;
 pub mod mcp_bridge;
@@ -44,6 +45,7 @@ use crate::background_turn::lab_delivery::RoutineReport;
 use crate::config::{AgentConfig, Config, SharedConfig};
 use crate::hermes::{EventStream, HermesError, SSEEvent};
 
+use self::compaction::compact_history_if_needed;
 use self::llm::{
     chat_with_resilience_interruptible, generate_title, CallUsage, StreamInterrupt, StreamInterruptHandle,
 };
@@ -3419,67 +3421,6 @@ pub(crate) fn is_engine_http_error(err: &str) -> bool {
         }
     }
     true
-}
-
-/// Automatically compacts older history messages when total serialized length exceeds `max_chars`
-/// (honoring `compression.threshold_tokens` & `compression.protect_last_n` from `config.yaml`),
-/// keeping the most recent turns (never splitting assistant `tool_calls` from `tool` results).
-fn compact_history_if_needed(
-    db: &StateDb,
-    session_id: &str,
-    history: Vec<state_db::StoredMessage>,
-    max_chars: usize,
-    protect_last_n: usize,
-) -> Vec<state_db::StoredMessage> {
-    let keep_tail = protect_last_n.saturating_mul(2).max(4);
-    if history.len() <= keep_tail + 2 {
-        return history;
-    }
-    let total_chars: usize = history
-        .iter()
-        .map(|m| {
-            m.api_content
-                .as_deref()
-                .or(m.content.as_deref())
-                .map_or(0, str::len)
-        })
-        .sum();
-    if total_chars <= max_chars {
-        return history;
-    }
-    // Find a safe cut boundary keeping at least `keep_tail` messages and starting on a `user` turn
-    // (guarantees assistant `tool_calls` and subsequent `tool` results are NEVER split apart!).
-    let mut split_idx = history.len().saturating_sub(keep_tail);
-    while split_idx > 1 && history[split_idx].role != "user" {
-        split_idx -= 1;
-    }
-    if split_idx <= 1 {
-        return history;
-    }
-    let keep_from_id = history[split_idx].id;
-    let mut summary_lines = vec![format!(
-        "[Résumé automatique des {} messages précédents de cette conversation]",
-        split_idx
-    )];
-    for m in &history[..split_idx] {
-        if matches!(m.role.as_str(), "user" | "assistant") {
-            let txt = state_db::strip_bip_now_prefix(m.content.as_deref().unwrap_or(""));
-            if !txt.is_empty() {
-                let clipped: String = txt.chars().take(180).collect();
-                summary_lines.push(format!("- {}: {}", m.role, clipped));
-            }
-        }
-    }
-    let summary_text = summary_lines.join("\n").chars().take(4_000).collect::<String>();
-    match db.compact_old_messages(session_id, keep_from_id, &summary_text)
-        .and_then(|_| db.load_active_messages(session_id))
-    {
-        Ok(compacted) => compacted,
-        Err(error) => {
-            tracing::warn!(%error, "could not load compacted history");
-            history
-        }
-    }
 }
 
 // Keep at most eight deferred or child reads in flight. Refill each slot as
