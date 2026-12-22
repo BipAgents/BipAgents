@@ -251,9 +251,9 @@ def test_a_service_added_or_changed_restarts_its_hermes_once_idle_even_within_th
     time.sleep(1)
     assert restarts(bridge) == []   # no reason yet: no restart
     added = bridge.post("/v1/agents/compta/services", headers=AUTH,
-                        json={"catalog": "home_assistant", "address": "http://100.91.112.69:8740", "token": "t"})
+                        json={"catalog": "home_assistant", "address": "http://100.64.0.10:8740", "token": "t"})
     assert added.status_code == 201, added.text
-    assert servers(folder)["home_assistant"]["url"] == "http://100.91.112.69:8740/api/mcp"
+    assert servers(folder)["home_assistant"]["url"] == "http://100.64.0.10:8740/api/mcp"
     assert wait_until(lambda: len(restarts(bridge)) == 1, timeout=15)
     assert wait_until(lambda: compta_last_restart(bridge).get("reason") == "requested: its services changed",
                       timeout=15)

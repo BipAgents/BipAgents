@@ -561,7 +561,7 @@ mod tests {
             ("custom", "http://[::1]:8080/v1"),
             ("custom", "http://gx10-0430.local:8888/v1"),
             ("custom", "http://spark.tail1234.ts.net:8888/v1"),
-            ("custom", "http://100.91.112.69:8888/v1"),
+            ("custom", "http://100.64.0.10:8888/v1"),
             ("ollama", ""),
             ("lmstudio", ""),
             ("llamacpp", ""),

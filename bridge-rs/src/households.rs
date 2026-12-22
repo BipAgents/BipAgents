@@ -521,7 +521,7 @@ mod tests {
     #[test]
     fn addresses_the_internet_cannot_reach() {
         for url in [
-            "http://100.91.112.69:8642",
+            "http://100.64.0.10:8642",
             "https://aibox.tail1234.ts.net:8642",
             "http://192.168.1.20:8642",
             "http://10.0.0.4",

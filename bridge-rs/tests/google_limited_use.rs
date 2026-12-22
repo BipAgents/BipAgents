@@ -166,7 +166,7 @@ async fn an_agent_on_a_provider_that_may_train_never_gets_googles_tools() {
         "model:\n  provider: xai\n  default: grok\n",
         "model:\n  provider: custom\n  base_url: https://api.openai.com/v1\n  default: gpt\n",
         "model:\n  provider: custom\n  base_url: http://192.168.1.9:8000/v1\n  default: deepseek-v4\n",
-        "model:\n  provider: custom\n  base_url: http://100.91.112.69:8888/v1\n  default: x\n",
+        "model:\n  provider: custom\n  base_url: http://100.64.0.10:8888/v1\n  default: x\n",
     ] {
         std::fs::write(folder.join("config.yaml"), yaml).unwrap();
         assert!(!bipbridge::limited_use::kept(&config, "gpt"), "{yaml}");
