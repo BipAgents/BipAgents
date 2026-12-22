@@ -580,6 +580,46 @@ def test_frame_click_on_a_starved_machine(shop, monkeypatch, checkout):
             thread.join()
 
 
+@pytest.mark.parametrize("checkout", [False, True])
+def test_a_click_that_comes_late_is_still_checked(shop, monkeypatch, checkout):
+    # Every message of the bridge is 450 ms late from the press on: the click comes 4 to 5 s after the guard was set, and
+    # the page became a checkout in between. The guard used to go after 3 s: the click then passed with nothing checked.
+    def starve():
+        for _ in range(13):
+            os.kill(shop.proxy.pid, SIGSTOP)
+            time.sleep(.45)
+            os.kill(shop.proxy.pid, SIGCONT)
+            time.sleep(.001)
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/starve":
+                return super().do_GET()
+            threads.append(threading.Thread(target=starve))
+            threads[-1].start()
+            self.send_response(204)
+            self.end_headers()
+
+    threads = []
+    monkeypatch.setattr(shop.site, "RequestHandlerClass", lambda *args: Handler(*args, directory=shop.dir / "site"))
+    open_widget(shop, "B", change=CHECKOUT + PAY, script="""
+        c.onpointerdown=()=>{top.postMessage('down','*');
+            const r=new XMLHttpRequest();r.open('GET','/starve',false);r.send()}""")
+    if checkout:
+        shop.page("addEventListener('message',e=>{if(e.data==='down') setTimeout(change,2600)})")
+    try:
+        answer = shop.tool("click_element", selector="#host")
+        threads[0].join()
+        time.sleep(.3)
+        if checkout:
+            assert shop.page("window.changed && hits===0") and "Read the page again" in answer, answer
+        else:
+            assert "Clicked element." in answer and shop.page("hits") == 1, answer
+    finally:
+        for thread in threads:
+            thread.join()
+
+
 def test_parent_navigation_interrupts_frame_release(shop):
     (shop.dir / "site" / "new-checkout.html").write_text(CHECKOUT + PAY)
     open_widget(shop, "B", handlers="""onpointerdown="top.postMessage('change','*')"

@@ -201,9 +201,11 @@ static FOR_AFTER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*(?:€|\$|£|eur|euros?|usd|gbp|chf)?\s*(?:de plus|more|mehr|m[áa]s|meer)?\s*(?:pour|for|to|away from|f[üu]r|um|bis|para|voor|tot|hasta|until|avant)\b")
         .expect("for after pattern")
 });
-/// « … encore 32,03 € d'achat ».
-static OF_PURCHASES: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^\s*(?:€|eur|euros?)?\s*d['\x{2019}]achats?\b").expect("of purchases pattern"));
+/// « … encore 32,03 € d'achat », « … encore 32,03 € à dépenser »: never what is owed.
+static OF_PURCHASES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:€|eur|euros?)?\s*(?:d['\x{2019}]achats?|[àa] d[ée]penser|[àa] ajouter (?:[àa] votre|au) panier|[àa] ajouter pour)\b")
+        .expect("of purchases pattern")
+});
 /// Words between « pour » and free delivery that tie it to an order, not to the amount.
 static ORDER_WITH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[.!?;:|()\d]|\b(?:avec|with|mit|con|met|commande|order|articles?|items?|bestellung|artikel|pedido|bestelling)\b")
@@ -1941,6 +1943,9 @@ mod correction_13 {
             "Il vous reste encore 32,03 € pour profiter de la livraison offerte",
             "Livraison offerte : il vous reste encore 32,03 € d'achat",
             "Montant manquant : encore 32,03 € pour la livraison gratuite",
+            "Il vous reste encore 32,03 € à dépenser pour profiter de la livraison offerte",
+            "Livraison offerte : il vous reste encore 32,03 € à dépenser",
+            "Il vous reste encore 32,03 € à ajouter à votre panier pour bénéficier de la livraison gratuite",
             "Livraison offerte et paiement en 3 fois pour 50 € d'achat",
             "Encore 32,03 € et livraison offerte !",
             "Ajoutez 32,03 € et profitez de la livraison gratuite",
