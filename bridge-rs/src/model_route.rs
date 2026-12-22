@@ -54,7 +54,10 @@ pub fn pins(base_url: &str) -> bool {
 /// order sent its calls to GreenPT and, with fallbacks, to Aki or Lyceum without a cache (two jumps in a day, a
 /// routine at Aki that read nothing back). DeepSeek is pinned to GreenPT, the provider that caches it (119 of 124
 /// calls of the bench, 99.2 % read back); another one only when GreenPT is down (`allow_fallbacks`).
-pub const MODEL_ORDERS: [(&str, &[&str]); 1] = [("deepseek", &["greenpt"])];
+///
+/// Mistral 5 is served by Mistral alone today (22/12: 99 % read back from the second call); named, so a second host
+/// appearing at the router never splits its cache.
+pub const MODEL_ORDERS: [(&str, &[&str]); 2] = [("deepseek", &["greenpt"]), ("mistral-5", &["mistral"])];
 
 /// The providers to try for `model`: its own order ([`MODEL_ORDERS`], by a part of its name), else the place's
 /// (`[]`, pinning off, stays off).
@@ -96,13 +99,22 @@ pub fn add_to_body(order: &[String], base_url: &str, body: &mut Value) {
     }
 }
 
+/// Mistral's own API (a person's key at home): a flat `reasoning_effort`, and no router's field.
+pub(crate) fn mistral_api(base: &str) -> bool {
+    url::Url::parse(base.trim()).ok().and_then(|u| u.host_str().map(str::to_lowercase))
+        .is_some_and(|host| host == "mistral.ai" || host.ends_with(".mistral.ai"))
+}
+
 /// Routers take an effort, whereas local chat templates use their own switches.
 pub(crate) fn routes_effort(base: &str) -> bool {
-    pins(base) || url::Url::parse(base).is_ok_and(|url| url.host_str() == Some("openrouter.ai"))
+    pins(base) || mistral_api(base) || url::Url::parse(base).is_ok_and(|url| url.host_str() == Some("openrouter.ai"))
 }
 
 /// For short prompts that otherwise routinely exhaust the cap, ask for "none" where available.
 pub fn no_thinking(base: &str, body: &mut Value) {
+    if mistral_short(base, body) {
+        return;
+    }
     if !routes_effort(base) {
         body["chat_template_kwargs"] = json!({"enable_thinking": false, "thinking": false});
     } else {
@@ -112,10 +124,40 @@ pub fn no_thinking(base: &str, body: &mut Value) {
     }
 }
 
+/// Room for Mistral 5's thinking before a short call's answer, over the tokens the call allows: it can't be switched
+/// off, and at 400 tokens one waiting sentence in three came back empty, all of them spent thinking (« length »).
+const THINKING_ROOM: i64 = 1200;
+
+/// The tokens a short call to `model` may write over its own allowance: [`THINKING_ROOM`], or none.
+pub(crate) fn thinking_room(base: &str, model: &str) -> i64 {
+    use crate::agent_runtime::llm::{is_mistral5, mistral_effort};
+    let thinks = is_mistral5(model) && routes_effort(base)
+        || mistral_api(base) && mistral_effort(model, None).is_some_and(|effort| effort != "none");
+    if thinks { THINKING_ROOM } else { 0 }
+}
+
+/// A Mistral model's lowest level for a short call, with its room to think. False: not one of theirs.
+fn mistral_short(base: &str, body: &mut Value) -> bool {
+    use crate::agent_runtime::llm::{is_mistral5, mistral_effort};
+    let model = body["model"].as_str().unwrap_or("").to_owned();
+    if !mistral_api(base) && !(is_mistral5(&model) && routes_effort(base)) {
+        return false;
+    }
+    if let Some(effort) = mistral_effort(&model, None) {
+        body["reasoning_effort"] = json!(effort);
+        // a model that thinks chooses its own
+        body.as_object_mut().map(|map| map.remove("temperature"));
+        if let Some(most) = body["max_tokens"].as_i64() {
+            body["max_tokens"] = json!(most + thinking_room(base, &model));
+        }
+    }
+    true
+}
+
 /// Keep bounded calls from spending the whole allowance on default reasoning.
 /// Don't add a router-specific parameter to an arbitrary OpenAI-compatible server.
 pub(crate) fn short_effort(base: &str, body: &mut Value) {
-    if routes_effort(base) {
+    if !mistral_short(base, body) && routes_effort(base) {
         body["reasoning_effort"] = json!("low");
     }
 }
@@ -184,7 +226,16 @@ pub(crate) async fn send_short(
             (status, raw) = send(request, &retry_body).await?;
         }
     }
-    Ok((status, serde_json::from_slice(&raw).unwrap_or(Value::Null)))
+    let mut data = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    plain_answer(&mut data);
+    Ok((status, data))
+}
+
+/// An answer given as a list of chunks (Mistral's own API) read as the others' plain string.
+pub(crate) fn plain_answer(data: &mut Value) {
+    if let Some(message) = data.pointer_mut("/choices/0/message") {
+        crate::agent_runtime::llm::plain_content(message);
+    }
 }
 
 pub(crate) fn cut_before_answer(data: &Value) -> bool {

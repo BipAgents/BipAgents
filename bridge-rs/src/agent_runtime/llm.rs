@@ -244,6 +244,85 @@ pub fn is_glm_model(model: &str) -> bool {
     bare.starts_with("glm")
 }
 
+/// Mistral 5 (Nano, Flash), with or without a provider prefix. It takes only two levels, `low` and `high`: `none`,
+/// `medium` and `xhigh` are HTTP 400 at EUrouter (measured 22/12), and a change of level or of tool list makes the next
+/// call pay its whole prompt again, since both come before the conversation in its cache.
+pub fn is_mistral5(model: &str) -> bool {
+    let bare = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    bare.starts_with("mistral-5")
+}
+
+/// The level a Mistral model takes for the one asked, each refusing the others' (their documentation, 22/12; Mistral 5
+/// measured): never one that costs more than asked. None: a model of theirs without levels.
+pub(crate) fn mistral_effort(model: &str, asked: Option<&str>) -> Option<&'static str> {
+    let bare = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    let is = |names: &[&str]| names.iter().any(|name| bare.starts_with(name));
+    let high = matches!(asked, Some("high" | "xhigh" | "max"));
+    if is(&["mistral-5"]) {
+        Some(if high { "high" } else { "low" })
+    } else if is(&["mistral-large-4"]) {
+        Some(if high { "high" } else if asked == Some("medium") { "medium" } else { "low" })
+    } else if is(&["mistral-small-2603", "mistral-small-4", "mistral-medium-3-5"]) {
+        Some(if high { "high" } else { "none" })
+    } else {
+        None
+    }
+}
+
+/// Mistral answers with a list of chunks, the thinking then the words, where the others answer with a string.
+/// (the words, the thinking); None for a plain string or nothing.
+pub(crate) fn chunks(content: &Value) -> Option<(String, String)> {
+    fn text(value: &Value, out: &mut String) {
+        match value {
+            Value::String(s) => out.push_str(s),
+            Value::Array(list) => list.iter().for_each(|item| text(item, out)),
+            Value::Object(_) => text(&value["text"], out),
+            _ => {}
+        }
+    }
+    let list = content.as_array()?;
+    let (mut words, mut thinking) = (String::new(), String::new());
+    for chunk in list {
+        match chunk["type"].as_str() {
+            Some("thinking") => text(&chunk["thinking"], &mut thinking),
+            Some("text") => text(&chunk["text"], &mut words),
+            _ => {}
+        }
+    }
+    Some((words, thinking))
+}
+
+/// A message or a streamed delta in the usual shape: its chunk list as `content` and `reasoning_content` strings.
+pub(crate) fn plain_content(message: &mut Value) {
+    if let Some((words, thinking)) = chunks(&message["content"]) {
+        message["content"] = json!(words);
+        if !thinking.is_empty() {
+            message["reasoning_content"] = json!(thinking);
+        }
+    }
+}
+
+/// What Mistral's own server takes: the call ids of a conversation begun on another model in its format (nine letters
+/// or digits), the same id giving the same one each time so the prompt's cached start doesn't move.
+fn mistral_call_ids(messages: &mut [Value]) {
+    fn fit(id: &mut Value) {
+        use sha2::{Digest, Sha256};
+        if let Some(given) = id.as_str().filter(|s| s.len() != 9 || !s.bytes().all(|b| b.is_ascii_alphanumeric())) {
+            *id = json!(hex::encode(Sha256::digest(given))[..9]);
+        }
+    }
+    for message in messages {
+        if let Some(id) = message.get_mut("tool_call_id") {
+            fit(id);
+        }
+        for call in message.get_mut("tool_calls").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(id) = call.get_mut("id") {
+                fit(id);
+            }
+        }
+    }
+}
+
 /// Flash's direct API names and versioned router slugs, including provider prefixes.
 pub fn is_deepseek_flash(model: &str) -> bool {
     let name = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
@@ -534,11 +613,17 @@ pub fn build_payload(
         msgs.push(json!({"role": "user", "content": hint}));
     }
 
+    let direct_mistral = crate::model_route::mistral_api(&endpoint.base_url);
+    if direct_mistral {
+        mistral_call_ids(&mut msgs);
+    }
+
     let mut body = Map::new();
     body.insert("model".into(), json!(endpoint.model));
     body.insert("messages".into(), Value::Array(msgs));
     body.insert("stream".into(), json!(opts.stream));
-    if opts.stream {
+    // Mistral's own API counts the tokens of a stream without being asked, and refuses fields it doesn't know.
+    if opts.stream && !direct_mistral {
         body.insert("stream_options".into(), json!({"include_usage": true}));
     }
 
@@ -554,6 +639,15 @@ pub fn build_payload(
     let on_eurouter = crate::model_route::pins(&endpoint.base_url);
     if flash {
         flash_thinking(endpoint, opts, &mut body);
+    } else if direct_mistral || (is_mistral5(&endpoint.model) && crate::model_route::routes_effort(&endpoint.base_url)) {
+        let asked = match &opts.reasoning {
+            _ if opts.disable_thinking_for_recovery => None,
+            Some(r) => r["effort"].as_str().filter(|_| r["enabled"] != false),
+            None => endpoint.default_reasoning_effort.as_deref(),
+        };
+        if let Some(effort) = mistral_effort(&endpoint.model, asked) {
+            body.insert("reasoning_effort".into(), json!(effort));
+        }
     } else if opts.disable_thinking_for_recovery {
         if glm {
             if on_eurouter {
@@ -620,11 +714,25 @@ pub fn build_payload(
             pmap.insert("max_retention_days".into(), json!(0));
         }
         return val;
+    } else if direct_mistral {
+        body.remove("provider");
+        if let Some(key) = cache_key(endpoint, opts) {
+            body.insert("prompt_cache_key".into(), json!(key));
+        }
     } else if !endpoint.provider_order.is_empty() && !body.contains_key("provider") {
         body.insert("provider".into(), json!({"order": endpoint.provider_order}));
     }
 
     Value::Object(body)
+}
+
+/// Which prompt cache a conversation's calls go to at Mistral's own API: the same for every call of one conversation on
+/// one model, and nothing of the person in it. (EUrouter finds the same share with or without one: not sent there.)
+fn cache_key(endpoint: &ModelEndpoint, opts: &CallOptions) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let folder = opts.dump_sessions_dir.as_ref()?.to_string_lossy();
+    let key = format!("{folder}\0{}\0{}", opts.dump_session_id.as_ref()?, endpoint.model);
+    Some(hex::encode(Sha256::digest(key))[..32].to_owned())
 }
 
 /// True when the endpoint speaks the native Anthropic Messages API (`api.anthropic.com/v1/messages`).
@@ -1282,7 +1390,10 @@ where
     let mut byte_stream = match reply {
         Reply::Finished(reply) => return Ok(reply),
         Reply::Stream(stream) => stream,
-        Reply::Json(val) => {
+        Reply::Json(mut val) => {
+            if let Some(message) = val.pointer_mut("/choices/0/message") {
+                plain_content(message);
+            }
             let usage = extract_usage(&val);
             let choice = val.get("choices").and_then(Value::as_array).and_then(|a| a.first());
             let finish_reason = choice.and_then(|c| c.get("finish_reason")).and_then(Value::as_str).map(str::to_string);
@@ -1379,8 +1490,11 @@ where
     while stream.read(
         &mut byte_stream, opts, tc_acc.is_empty() && !raw_content.is_empty(), "model stream read failed",
     ).await? {
-        while let Some(v) = stream.next_event(tc_acc.is_empty() && !raw_content.is_empty())? {
+        while let Some(mut v) = stream.next_event(tc_acc.is_empty() && !raw_content.is_empty())? {
             retry::check_stream_error(&v, raw_content.is_empty() && tc_acc.is_empty() && finish_reason.is_none())?;
+            if let Some(delta) = v.pointer_mut("/choices/0/delta") {
+                plain_content(delta);
+            }
             clean = clean
                 && v["choices"].as_array().is_some_and(|a| a.len() == 1 || (a.is_empty() && v["usage"].is_object()));
             let u = extract_usage(&v);

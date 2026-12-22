@@ -2021,7 +2021,8 @@ async fn pass(state: &AppState, config: &Config, g: &mut Gathered, now: f64, zon
         return record;
     }
     let p = prices(config, &agent, model.as_ref()).await;
-    let estimate = p.cost(offers_tokens(instructions(g.reading).len() + user.len()), 0, MAX_OUTPUT_TOKENS);
+    let most = MAX_OUTPUT_TOKENS + model.as_ref().map_or(0, |(base, name, _, _)| crate::model_route::thinking_room(base, name));
+    let estimate = p.cost(offers_tokens(instructions(g.reading).len() + user.len()), 0, most);
     let spent = spend_of(&load(config), &month);
     let today_spent = spent.days.get(&today).copied().unwrap_or(0.0);
     g.look.budget = local || day_budget(config.proactive.passes_cap.min(0.10), spent.eur, today_spent, today_of(zone, now)) >= estimate;

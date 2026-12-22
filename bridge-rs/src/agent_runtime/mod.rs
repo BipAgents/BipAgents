@@ -1999,7 +1999,13 @@ impl RustAgentRuntime {
         }
         let task = model_options.as_ref().is_some_and(|o| o["bip_task"] == true);
         let rescue = model_options.as_ref().is_some_and(|o| o["bip_loop_rescue"] == true);
-        let allow_small = !reading && !rescue && !guest_turn && !routine && (task || navigation::short_history(&history));
+        // Mistral 5 reads its tools before the conversation: a list that changes makes it pay the whole prompt again. So
+        // each of the two models keeps one list, whatever the conversation's length: all the tools to answer, the
+        // browser's to browse.
+        let mistral = llm::is_mistral5(&profile.model.model);
+        let two_caches = mistral && navigation_endpoint.is_some();
+        let allow_small = !reading && !rescue && !guest_turn && !routine
+            && (task || two_caches || navigation::short_history(&history));
         // Prior messages have no model tag. In a mixed thread preserve tool calls
         // and results, but only replay private reasoning within the current turn.
         let replay_reasoning = navigation_endpoint.is_none() && llm::is_deepseek_flash(&profile.model.model);
@@ -2020,6 +2026,9 @@ impl RustAgentRuntime {
                 profile.compression_protect_last_n,
             )
         };
+        if two_caches && !task {
+            navigation::shorten_pages(&mut history, &format_user_input(&input, &[]).0);
+        }
         if rescue {
             // A scheduled run has its own session. If its prompt reached this history anyway,
             // omit that entire exchange from the rescue request only, preserving tool/result pairs.
@@ -2044,7 +2053,10 @@ impl RustAgentRuntime {
             if let Some(Value::Array(tcs)) = &msg.tool_calls {
                 for tc in tcs {
                     if let Some(name) = tc.get("function").and_then(|f| f.get("name")).and_then(Value::as_str) {
-                        history_called_tools.insert(name.to_string());
+                        // (still callable by name, without a place in Mistral's list)
+                        if !mistral {
+                            history_called_tools.insert(name.to_string());
+                        }
                     }
                 }
             }
@@ -2158,10 +2170,13 @@ impl RustAgentRuntime {
             let search = sources::Search::new(&crate::site_memory::directory(&cfg), &display_user_text, task);
             handle.state.lock().unwrap_or_else(|e| e.into_inner()).search = search;
         }
-        let initial_browser = !guest_turn && !routine && navigation::starts_browsing(&display_user_text, &history);
+        let mut browsing = !guest_turn && !routine && crate::turn_thinking::browser_request(&display_user_text);
+        // the browser's list goes with the model that browses
+        let initial_browser = if two_caches { browsing } else {
+            !guest_turn && !routine && navigation::starts_browsing(&display_user_text, &history)
+        };
         let small = allow_small && initial_browser;
         let mut may_switch = allow_small && !small;
-        let mut browsing = !guest_turn && !routine && crate::turn_thinking::browser_request(&display_user_text);
         let mut toolset = tools::resolve_for_turn(
             &profile, all_tools, scope.as_ref().or(guest_allow.as_ref()), &history_called_tools, small,
         );
@@ -2271,7 +2286,9 @@ impl RustAgentRuntime {
             return;
         }
 
-        if let Some((_, prices)) = crate::task_cost::navigation(&cfg).filter(|_| navigation_endpoint.is_some()) {
+        if let Some((_, prices)) = crate::offer_model::current(&cfg).and_then(|o| o.navigation)
+            .filter(|_| navigation_endpoint.is_some())
+        {
             handle.state.lock().unwrap_or_else(|e| e.into_inner()).navigation_usage =
                 Some(crate::task_cost::NavigationUsage::new(prices));
         }

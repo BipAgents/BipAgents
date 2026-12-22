@@ -187,6 +187,8 @@ fn fixture() -> Fixture {
     let root = dir.path().canonicalize().unwrap();
     let runtime = root.join("run");
     std::fs::create_dir_all(&runtime).unwrap();
+    // as the system makes it: an umask of 002 (Debian, Ubuntu) would leave it writable by the group, and refused
+    std::fs::set_permissions(&runtime, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     std::env::set_var("XDG_RUNTIME_DIR", &runtime);
     let place = Place::new(root.join("data"), root.join("space"));
     sealed_keys::forget_memory(&place.data);

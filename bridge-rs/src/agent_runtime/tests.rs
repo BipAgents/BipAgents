@@ -6061,6 +6061,7 @@ fn model_usage_keeps_the_session_and_logs_a_broken_breakdown() {
 mod cut_calls;
 mod local_time;
 mod long_memory;
+mod mistral;
 mod sse_utf8;
 
 #[tokio::test]
@@ -7006,9 +7007,10 @@ async fn navigation_model_switches_in_one_thread_and_accounts_for_each_cache() {
     let url = format!("http://eurouter.test:{}/v1", addr.port());
     let (mut cfg, agent) = make_test_place(&tmp, &url, "nano");
     let (dir, _) = profile::resolve_profile_dir(&cfg, &agent);
-    cfg.jobs.catalogue = Some((1.0, json!({"navigation_model":{
+    cfg.jobs.catalogue = Some((1.0, json!({"offer_model":{"id":"nano","vision":false,
+        "input_eur_per_mtok":0.1,"output_eur_per_mtok":0.3,"navigation_model":{
         "id":"flash","input_eur_per_mtok":0.2,"cached_eur_per_mtok":0.04,"output_eur_per_mtok":0.6
-    }})));
+    }}})));
     fake_price_browser(&dir);
     let db = StateDb::open(&dir).unwrap();
     let sid = db.create_session("Prices", "bip", Some("nano")).unwrap();
@@ -7053,6 +7055,100 @@ async fn navigation_model_switches_in_one_thread_and_accounts_for_each_cache() {
         ).unwrap();
         assert_eq!(actual, cached);
     }
+}
+
+/// The offer's model changes while a turn runs: that turn ends on the one it started with, the next one reads the same
+/// conversation (GLM's reasoning, its tool call and its id, the photo) with the new one. And GLM's requests are the
+/// same whether the guichet says GLM or nothing.
+#[tokio::test]
+async fn a_conversation_goes_from_glm_to_nano_at_its_next_turn_and_back() {
+    let seen: Arc<Mutex<Vec<Value>>> = Default::default();
+    let to_switch: Arc<Mutex<Option<SharedConfig>>> = Default::default();
+    let block = |id: &str| json!({"offer_model":{"id":id,"vision":true,"input_eur_per_mtok":0.1,"output_eur_per_mtok":0.3}});
+    let (log, place) = (seen.clone(), to_switch.clone());
+    let server = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+        let (log, place) = (log.clone(), place.clone());
+        async move {
+            if body["tools"].is_null() {
+                return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
+            }
+            let first = body["messages"].as_array().unwrap().last().unwrap()["role"] == "user" && {
+                !body["messages"].to_string().contains("call_7f3a9c21d4e84b0f")
+            };
+            log.lock().unwrap().push(body);
+            let (delta, finish) = if first {
+                if let Some(shared) = &*place.lock().unwrap() {
+                    shared.update(|c| c.jobs.catalogue = Some((2.0, block("mistral-5-nano"))));
+                }
+                (json!({"reasoning_content":"GLM thinks","tool_calls":[{"index":0,"id":"call_7f3a9c21d4e84b0f","type":"function",
+                    "function":{"name":"todo_list","arguments":r#"{"todos":[{"id":"1","content":"Read the photo","status":"pending"}]}"#}}]}), "tool_calls")
+            } else {
+                (json!({"content":"done"}), "stop")
+            };
+            let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+            Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(format!("data: {data}\n\ndata: [DONE]\n\n"))).unwrap()
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+    let http = reqwest::Client::builder().no_proxy().resolve("eurouter.test", addr).build().unwrap();
+    let url = format!("http://eurouter.test:{}/v1", addr.port());
+    let photo = json!([{"role":"user","content":[{"type":"text","text":"What is on it?"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]);
+
+    let mut requests = Vec::new();
+    for (catalogue, switches) in [(None, false), (Some((1.0, block("glm-5.3-flash"))), true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut cfg, agent) = make_test_place(&tmp, &url, "glm-5.3-flash");
+        cfg.jobs.catalogue = catalogue;
+        let (dir, _) = profile::resolve_profile_dir(&cfg, &agent);
+        let yaml = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
+        std::fs::write(dir.join("config.yaml"), yaml.replace("api_key: test-key", "api_key: test-key\n  supports_vision: true")).unwrap();
+        let db = StateDb::open(&dir).unwrap();
+        let sid = db.create_session("Photo", "bip", Some("glm-5.3-flash")).unwrap();
+        let shared = SharedConfig::new(cfg);
+        *to_switch.lock().unwrap() = switches.then(|| shared.clone());
+        let rt = Arc::new(RustAgentRuntime::new(http.clone(), shared.clone()));
+        let turn = async |input: Value| {
+            let id = rt.start_run(&agent, input, &sid, None, None, None).unwrap();
+            let mut events = rt.run_events(&id).unwrap();
+            while let Some(Ok(ev)) = events.next().await {
+                if ev.r#type == "run.completed" { break; }
+                assert_ne!(ev.r#type, "run.failed", "{:?}", ev.data);
+            }
+        };
+        turn(photo.clone()).await;
+        if switches {
+            turn(json!("Thanks")).await;
+            shared.update(|c| c.jobs.catalogue = Some((3.0, block("glm-5.3-flash"))));
+            turn(json!("Bye")).await;
+        }
+        requests.push(std::mem::take(&mut *seen.lock().unwrap()));
+    }
+    srv.abort();
+    let models = |bodies: &[Value]| bodies.iter().map(|b| b["model"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(models(&requests[0]), ["glm-5.3-flash", "glm-5.3-flash"]);
+    assert_eq!(models(&requests[1]), ["glm-5.3-flash", "glm-5.3-flash", "mistral-5-nano", "glm-5.3-flash"]);
+    // the hour is in the messages, each place's folder in its instructions: everything else to the byte
+    for (told, before) in requests[1].iter().zip(&requests[0]) {
+        let rest = |body: &Value| {
+            let mut body = body.clone();
+            let roles: Vec<Value> = body["messages"].as_array().unwrap().iter().map(|m| m["role"].clone()).collect();
+            body["messages"] = json!(roles);
+            body.to_string()
+        };
+        assert_eq!(rest(told), rest(before));
+    }
+    let nano = &requests[1][2];
+    assert_eq!((&nano["provider"]["data_collection"], &nano["provider"]["max_retention_days"]), (&json!("deny"), &json!(0)));
+    let sent = nano["messages"].as_array().unwrap();
+    assert!(sent.iter().any(|m| m["content"][1]["image_url"]["url"] == "data:image/png;base64,AAAA"), "the photo");
+    let pair = sent.windows(2).find(|p| p[0]["tool_calls"][0]["id"] == "call_7f3a9c21d4e84b0f").expect("the call");
+    assert_eq!((&pair[1]["role"], &pair[1]["tool_call_id"]), (&json!("tool"), &json!("call_7f3a9c21d4e84b0f")));
+    assert!(sent.iter().any(|m| m["role"] == "assistant" && m["content"] == "done"));
+    assert!(!nano["messages"].to_string().contains("GLM thinks"), "another model's reasoning isn't sent");
 }
 
 #[cfg(unix)]
