@@ -363,6 +363,11 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   exactly the words the card showed. Given up: details typed key by key or set by a page script are not seen; a
   purchase started with no such button asks the card beside the payment's; details given outside the browser (a
   terminal, a web fetch, an outside service's tool) are not seen.
+- **A booking with nothing to pay now** (a table, a visit; `booking_ok.rs`, `browser_payment.js`): a card « Confirmer
+  la réservation sur <site> ? » with the prices seen on the page, even when the page calls it free; « Oui » lets that
+  button through once, on that page while it shows the same prices, within ten minutes. A price to pay, a card field, a
+  saved card or a payment step: a payment, refused as any other (`pay_with_card`). Buttons that pay or order are always
+  refused.
 - **A brake on loops** (`loop_brake.rs`): a turn that repeats the same tool or call too often, or makes too many calls,
   is stopped by the bridge, whatever the model says.
 - **Unsafe browser addresses refused**: `file:`, `chrome:`, `devtools:`, `view-source:` and similar pages are refused
@@ -455,7 +460,8 @@ agent the person gave an entry to can read it (to write a letter, fill a form).
   its subdomains, from the Public Suffix List; never `amazon.fr.evil.com`, `amaz0n.fr` or a look-alike in another
   script), on https only when it was saved for https, and only in frames of that site: a password field in another
   site's frame is never typed into (`login_fill.rs`).
-- The legacy Hermes fill (`browser_vault_fill`, used for a password only) works on the login's exact origin.
+- `browser_vault` fills no login and no contact details: it lists what the agent may use and types the 2FA code of a
+  saved key, on that login's own site only.
 - **Account creation** (`vault_create_login`): no card since 09/12/2026 (a line « Vie a créé un compte sur
   example.com … avec un mot de passe du coffre » in « Ce que tes agents font tout seuls », see [approvals](#-approvals));
   the bridge checks the page is on that site, makes a random password (20

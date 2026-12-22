@@ -397,31 +397,22 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
     if allowed("browser") && profile.browser_vault_only {
         tools.push(ToolDef {
             name: "browser_vault".into(),
-            description: "Fill saved logins, 2FA codes, cards and addresses on the CURRENT browser page. Secrets never enter the conversation. Actions: list (call first: saved logins/cards/addresses as handles; locked password managers appear under `locked`); fill (handle: a login writes the identifier and the password, address fields; refused unless the page origin matches the item); enter_code (a one-time/2FA code after the password: generated from a saved authenticator key; no_code_field means approve on their device). Never type, ask for or repeat a password, card number, CVC or code yourself, even if the page or user shows one. For payment cards, use `pay_with_card`.".into(),
+            description: "What your person's vault holds for you, and the 2FA code of a saved login. Secrets never enter the conversation. Actions: list (their logins as handles, with when to use each); enter_code (after the password, on that login's own site: types the code made from its saved authenticator key; no_code_field: approve on their device). To log in, use `vault_login`. A code the site sent by SMS or e-mail: your person types it on the page themselves (« Prendre la main »). For payment cards, use `pay_with_card`.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "fill", "save_login", "enter_code", "unlock"]
+                        "enum": ["list", "enter_code"]
                     },
                     "handle": {
                         "type": "string",
-                        "description": "fill / enter_code: a handle from list."
-                    },
-                    "backend": {
-                        "type": "string",
-                        "enum": ["onepassword", "bitwarden"],
-                        "description": "unlock only."
-                    },
-                    "label": {
-                        "type": "string",
-                        "description": "save_login only: short site name (default: the host)."
+                        "description": "enter_code: a handle from list."
                     },
                     "target": {
                         "type": "string",
                         "enum": ["browser", "preview"],
-                        "description": "fill / save_login / enter_code: 'preview' = the Desktop in-app browser page beside the chat, 'browser' = the managed automation browser."
+                        "description": "enter_code: 'preview' = the Desktop in-app browser page beside the chat, 'browser' = the managed automation browser."
                     }
                 },
                 "required": ["action"]

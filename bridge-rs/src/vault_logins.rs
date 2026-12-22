@@ -9,8 +9,7 @@
 //!
 //! Logging in (`vault_login`, 16/11): the bridge types a login's identifier and password into the agent's page, the
 //! login chosen by the page's site (its registrable domain, then its login page: vault_match.rs), in that site's frames
-//! only (login_fill.rs `find_login`). Hermes' `browser_vault` fill still works on a login's exact origin, password only,
-//! and its `enter_code` gives the second factor.
+//! only (login_fill.rs `find_login`). `browser_vault`'s `enter_code` gives the second factor of a saved key.
 //!
 //! An account, step by step:
 //!
@@ -124,6 +123,7 @@ pub fn tools() -> Vec<Value> {
     .into_iter()
     .chain(crate::vault_contacts::tools()) // « Coordonnées » (vault_contacts.rs)
     .chain(std::iter::once(crate::contact_sites::tool())) // the person's details to a new site: a card (contact_sites.rs)
+    .chain(std::iter::once(crate::booking_ok::tool())) // a booking (booking_ok.rs)
     .chain(std::iter::once(crate::terms_consent::tool())) // a site's terms, ticked by the bridge (terms_consent.rs)
     // logging in with a saved login: identifier and password (16/11)
     .chain(std::iter::once(json!({
@@ -865,7 +865,9 @@ async fn login(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> anyho
         if typed_password { other_password_hint(&logins, &item, same_password).map(|l| format!(" {l}")) } else { None };
     Ok(text(&format!(
         "{done} You never see the password: don't read the fields back. Now submit the form yourself (its button). If \
-         the site then asks for a verification code, use browser_vault action=enter_code.{}",
+         the site then asks for a verification code: browser_vault action=enter_code if its key is saved; a code sent \
+         by SMS or e-mail, your person types it on the page themselves: tell them to open your browser in the app and \
+         take it over (« Prendre la main »).{}",
         other.unwrap_or_default()
     )))
 }
@@ -929,6 +931,7 @@ pub async fn call(
         }
         crate::terms_consent::TOOL => Ok(crate::terms_consent::call(state, agent, arguments).await),
         crate::contact_sites::TOOL => Ok(crate::contact_sites::call(state, agent, arguments).await),
+        crate::booking_ok::TOOL => Ok(crate::booking_ok::call(state, agent, arguments).await),
         other => Ok(refusal(&format!("unknown tool: {other}"))),
     }
 }
@@ -941,7 +944,7 @@ person's vault makes and types into your browser (you never see it, you never ty
 vault_confirm_login once the site has accepted it. Only for accounts the person asked for. accept_terms ticks a site's \
 terms or consent box for you. vault_contact_details reads the contact details (coordonnées) the person keeps for you: never make one up, ask for a \
 missing one; vault_save_contact_details keeps ones they give you; vault_give_contact_details asks them before their \
-details go to a new site, when your browser says so.";
+details go to a new site, and confirm_booking before a booking, when your browser says so.";
 
 fn call_boxed<'a>(
     state: &'a AppState,

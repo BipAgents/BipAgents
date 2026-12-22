@@ -376,6 +376,33 @@ struct Loading {
     /// Active requests: `(started_at, is_document)`. Document navigations are never aged out early.
     pending: std::collections::HashMap<String, (std::time::Instant, bool)>,
     last: Option<std::time::Instant>,
+    /// The page's own frame and its site, None when Chrome didn't say.
+    main: Option<(String, Option<String>)>,
+}
+
+impl Loading {
+    /// How a request that starts is waited for: Some(true) the page's own document, until it ends; Some(false) its
+    /// data or a frame of its own site, for a moment; None not at all. The end of another site's frame is told in that
+    /// frame's own session, never here: waited for, it held every page with a map or a booking widget for five seconds.
+    fn waits_for(&mut self, params: &Value) -> Option<bool> {
+        let kind = params["type"].as_str()?;
+        if kind != "Document" {
+            return matches!(kind, "XHR" | "Fetch").then_some(false);
+        }
+        let Some((frame, site)) = self.main.as_mut() else { return Some(true) };
+        let asked = frame_site(params["request"]["url"].as_str().unwrap_or(""));
+        if params["frameId"].as_str() == Some(frame.as_str()) {
+            *site = asked;
+            return Some(true);
+        }
+        (asked.is_some() && asked == *site).then_some(false)
+    }
+}
+
+/// A page's site as Chrome separates them: its scheme and its registrable domain.
+fn frame_site(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    Some(format!("{}://{}", url.scheme(), crate::contact_sites::site_of(url.host_str()?)))
 }
 
 impl Cdp {
@@ -383,7 +410,10 @@ impl Cdp {
         if self.requests.is_none()
             && self.call("Network.enable", json!({"maxPostDataSize": 0}), Some(session)).await.is_ok()
         {
-            self.requests = Some(Box::default());
+            let tree = self.call("Page.getFrameTree", json!({}), Some(session)).await.unwrap_or_default();
+            let page = &tree["frameTree"]["frame"];
+            let main = page["id"].as_str().map(|id| (id.to_string(), frame_site(page["url"].as_str().unwrap_or(""))));
+            self.requests = Some(Box::new(Loading { main, ..Loading::default() }));
         }
     }
 
@@ -504,15 +534,14 @@ impl Cdp {
         if let Some(r) = self.requests.as_mut() {
             if let Some(id) = event.pointer("/params/requestId").and_then(Value::as_str) {
                 match method {
-                    "Network.requestWillBeSent"
-                        if matches!(
-                            event.pointer("/params/type").and_then(Value::as_str),
-                            Some("Document" | "XHR" | "Fetch")
-                        ) && r.pending.len() < 256 =>
-                    {
-                        let is_doc = event.pointer("/params/type").and_then(Value::as_str) == Some("Document");
-                        r.pending.insert(id.to_owned(), (std::time::Instant::now(), is_doc));
-                    }
+                    "Network.requestWillBeSent" => match r.waits_for(&event["params"]) {
+                        Some(is_doc) if r.pending.len() < 256 => {
+                            r.pending.insert(id.to_owned(), (std::time::Instant::now(), is_doc));
+                        }
+                        // redirected to another site: no longer waited for
+                        None => drop(r.pending.remove(id)),
+                        _ => {}
+                    },
                     "Network.loadingFinished" | "Network.loadingFailed" if r.pending.remove(id).is_some() => {
                         r.last = Some(std::time::Instant::now());
                     }
@@ -1883,6 +1912,25 @@ pub fn secure(scheme: &str, host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of 21/12, point 1: another site's frame ends in its own session, never here: not waited for.
+    #[test]
+    fn only_the_pages_own_loading_is_waited_for() {
+        let asks = |kind: &str, frame: &str, url: &str| json!({"type": kind, "frameId": frame, "request": {"url": url}});
+        let mut r = Loading { main: Some(("MAIN".into(), frame_site("https://www.resto-essai.fr/"))), ..Loading::default() };
+        assert_eq!(r.waits_for(&asks("Document", "MAIN", "https://resto-essai.fr/menu")), Some(true));
+        assert_eq!(r.waits_for(&asks("Document", "F1", "https://widget.example/book")), None);
+        assert_eq!(r.waits_for(&asks("Document", "F1", "http://resto-essai.fr/map")), None, "http is another site");
+        assert_eq!(r.waits_for(&asks("Document", "F1", "https://book.resto-essai.fr/")), Some(false), "for a moment only");
+        assert_eq!(r.waits_for(&asks("Document", "F1", "data:text/html,x")), None);
+        assert_eq!(r.waits_for(&asks("XHR", "MAIN", "https://api.example/")), Some(false));
+        assert_eq!(r.waits_for(&asks("Image", "MAIN", "https://resto-essai.fr/a.png")), None);
+        // the page left for another site: its own frames are that site's now
+        assert_eq!(r.waits_for(&asks("Document", "MAIN", "https://widget.example/")), Some(true));
+        assert_eq!(r.waits_for(&asks("Document", "F2", "https://widget.example/book")), Some(false));
+        // Chrome didn't say which frame is the page's: every document is waited for, as before
+        assert_eq!(Loading::default().waits_for(&asks("Document", "F1", "https://widget.example/")), Some(true));
+    }
 
     /// Chrome 157 lists its address bar's suggestion popup as a page; closed, it comes back at once (its image, 13/11):
     /// `fresh` waited for it to close (« another tab would not close ») and every payment was handed over, nothing

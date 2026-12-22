@@ -314,6 +314,7 @@ impl AppState {
         self.spawn(purge_loop(self.clone()));
         self.spawn(crate::freed_memory::run_forever());
         self.spawn(crate::erase::run_forever(self.clone())); // a deletion a stop cut short; what the ones of before left
+        self.spawn(crate::old_results::run_forever(self.clone())); // what the tools answered, 30 days
         self.spawn(crate::home_link::poll(self.clone()));
         self.spawn(crate::task_cost::sync(self.config.clone()));
         self.spawn(crate::site_memory::catalog::sync(crate::site_memory::directory(&config)));

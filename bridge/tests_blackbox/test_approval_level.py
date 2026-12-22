@@ -60,7 +60,7 @@ def test_one_rule_for_everyone_and_an_older_apps_level_is_ignored(bridges, fakes
     assert kinds["mail_archive"] == {"kind": "mail_archive", "critical": False, "undo": True}
     for critical in ["payment", "secret", "held_mail", "mail_trash", "command", "phone_exit", "calendar_write",
                      "calendar_delete", "files_delete", "service_send", "routine_way", "routine_change", "trigger",
-                     "contact_site", "notes_delete"]:
+                     "contact_site", "booking", "notes_delete"]:
         assert kinds[critical]["critical"] is True, critical
     for free in ["service_write", "notes_change", "drive_replace"]:
         assert kinds[free]["critical"] is False, free

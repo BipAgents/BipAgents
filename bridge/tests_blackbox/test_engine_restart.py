@@ -429,3 +429,24 @@ def test_an_event_cut_in_an_action_is_told_and_never_acts_twice(place, fakes, ki
     time.sleep(4)
     assert p.connector.acted == ["send_email"] and [t for t, _ in p.asked if t == "event"] == ["event"]
     assert [n["id"] for n in journal(p.bridge)] == [n["id"] for n in rows]
+
+
+@pytest.mark.parametrize("when", ["at_once", "after_the_line"])
+def test_the_phone_sends_the_cut_message_again_under_its_id(place, when):
+    """Its answer was lost with the stop, the phone tries again: one message, one line, nothing asked twice."""
+    def script(turn, n, whole):
+        return p.hold() if n == 1 else {"content": "Bien reçu 5521."}
+
+    p = place(script)
+    assert send(p.bridge, p.thread, "message-1", ASK).status_code == 200
+    assert p.held.wait(30), p.bridge.log_tail()
+    p.cut("kill")
+    if when == "after_the_line":
+        assert wait_until(lambda: p.told(LINE), timeout=30), p.bridge.log_tail()
+    again = [send(p.bridge, p.thread, "message-1", ASK) for _ in range(3)]
+    assert wait_until(lambda: p.told(LINE), timeout=30), p.bridge.log_tail()
+    time.sleep(12)   # past LOST_AFTER
+    again.append(send(p.bridge, p.thread, "message-1", ASK))
+    # never « started » nor « steered »: the phone drops its copy, nothing goes to the model again
+    assert all(r.status_code == 200 and r.json()["state"] in ("known", "needs_review") for r in again), again
+    assert len(p.asked) == 1 and len(p.told(LINE)) == 1 and len(p.told(ASK)) == 1

@@ -429,6 +429,13 @@ pub(crate) fn result_words(raw: &str) -> String {
     text.trim_end().to_string()
 }
 
+/// Whether a tool's result (`result_words`) says its call failed: the step's status.
+pub(crate) fn failed_result(tool: &str, result: &str) -> bool {
+    result.trim_start().starts_with("{\"error\"")
+        // a refusal of the bridge's tools, plain since 14/11 (tool_answers.rs): a step not done
+        || crate::tool_answers::refused_in_hermes(tool, result)
+}
+
 fn steer_words(text: &str) -> Option<String> {
     let t = text.trim();
     if !t.starts_with(STEER_OPEN) || !t.ends_with(STEER_CLOSE) {
@@ -811,11 +818,11 @@ pub fn segment_items(
                     let called = called_tool(&name, &args, answered.and_then(|r| r.tool_name.as_deref()));
                     let status = match &result {
                         None => "running",
-                        Some(r) if r.trim_start().starts_with("{\"error\"") => "failed",
-                        // a refusal of the bridge's tools, plain since 14/11 (tool_answers.rs): a step not done
-                        Some(r) if crate::tool_answers::refused_in_hermes(&called, r) => "failed",
+                        Some(r) if failed_result(&called, r) => "failed",
                         Some(_) => "done",
                     };
+                    // erased after 30 days (old_results.rs): the step without its detail, as one that answered nothing
+                    let result = result.filter(|r| !crate::old_results::is_gone(r));
                     let tool = json!({"name": name, "call_id": call_id, "arguments": cut(&args, RESULT_MAX),
                                       "result": result.map(|r| cut(&r, RESULT_MAX)), "status": status, "via": null});
                     let mut body = json!({"kind": "tool", "tool": tool});

@@ -38,7 +38,7 @@ pub const RUNS_KEPT: usize = 60;
 /// One turn's text sent at most.
 pub const TURN_CHARS: usize = 700;
 /// What the model may answer.
-pub const MAX_OUTPUT_TOKENS: i64 = 900;
+pub const MAX_OUTPUT_TOKENS: i64 = 2500;
 /// Nights the same passages are sent again to a model that answers nothing, and a line of « À ranger » it says nothing
 /// about, at most.
 const TRIES: i64 = 3;
@@ -56,7 +56,9 @@ again: about a person (birthday, family, preferences, what was agreed), a subjec
 steps), an area of life. A fact is not a task: a birthday or someone else's deadline is a dated fact on its page. \
 Add a task only when the person asked for it (« remind me… », « I have to… »: origin asked) or stated their own \
 commitment with a deadline (origin own); never invent one. Skip small talk, one-off questions, passwords and codes, and \
-anything the person asked not to keep. Use an existing page's exact name when the fact is about it. Write each fact \
+anything the person asked not to keep. Each turn says the day it was said: \
+« demain », « samedi » count from that day, never from today; write the date itself, and add no task whose day is \
+past. Use an existing page's exact name when the fact is about it. Write each fact \
 short (one fact an item), in the person's language. Never file health facts. Each turn and line is tagged with its \
 agent and the agent's group (« Pro », « Perso », « Famille »… or work): a Pro or work agent's facts go on the project's \
 subject page or the « Travail » area, never on a family page (« Famille », « Famille élargie », « Toi »'s family). \
@@ -654,8 +656,9 @@ async fn run_inner(
     let mut size = 0;
     for (agent, turn) in queue.iter().take(limit) {
         let block = format!(
-            "[{}]\nPerson: {}\nAgent: {}",
+            "[{} · said {}]\nPerson: {}\nAgent: {}",
             agent_tag(config, &agent.name),
+            chrono::DateTime::from_timestamp(turn.at as i64, 0).unwrap_or_default().with_timezone(&Local).format("%A %Y-%m-%d"),
             clip(&turn.person, TURN_CHARS),
             clip(&turn.reply, TURN_CHARS / 2)
         );
@@ -972,6 +975,11 @@ pub fn apply(
                     left_out = true;
                     Ok(false)
                 }
+            }
+            // said days ago (the first nights catch up): never a reminder for a day already past
+            "task" if !s("due").is_empty() && s("due") < Local::now().format("%Y-%m-%d").to_string() => {
+                left_out = true;
+                Ok(false)
             }
             "task" => super::add_task_locked(config, part, &s("title"), &s("due"), &page, origin, "", &who)
                 .map(|added| !added.existing),

@@ -564,8 +564,8 @@ impl StateDb {
     /// Not made on a nearly full disk: it would take the room the next messages need.
     fn add_time_index(conn: &Connection) -> rusqlite::Result<()> {
         let there = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_messages_session')";
-        let room = conn.path().and_then(|p| crate::heavy_work::statvfs(Path::new(p).parent()?))
-            .is_none_or(|(_, free)| free >= 64 << 20);
+        let room = conn.path().and_then(|p| crate::heavy_work::free_bytes(Path::new(p).parent()?))
+            .is_none_or(|free| free >= 64 << 20);
         if conn.query_row(there, [], |r| r.get(0))?
             || (!room && conn.query_row("SELECT EXISTS(SELECT 1 FROM messages)", [], |r| r.get(0))?)
         {
@@ -738,6 +738,11 @@ impl StateDb {
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         Ok(conn)
+    }
+
+    /// A write by another part of the bridge (old_results.rs), on a connection opened as this store's own.
+    pub(crate) fn write<T>(&self, write: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+        write(&self.profile_conn()?)
     }
 
     fn read_conn(&self) -> rusqlite::Result<DbConnection<'_>> {
