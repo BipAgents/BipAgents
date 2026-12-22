@@ -417,7 +417,8 @@ agent the person gave an entry to can read it (to write a letter, fill a form).
   its subdomains, from the Public Suffix List; never `amazon.fr.evil.com`, `amaz0n.fr` or a look-alike in another
   script), on https only when it was saved for https, and only in frames of that site: a password field in another
   site's frame is never typed into (`login_fill.rs`).
-- The legacy Hermes fill (`browser_vault_fill`, used for a password only) works on the login's exact origin.
+- `browser_vault` fills no login and no contact details: it lists what the agent may use and types the 2FA code of a
+  saved key, on that login's own site only.
 - **Account creation** (`vault_create_login`): no card since 09/12/2026 (a line « Vie a créé un compte sur
   example.com … avec un mot de passe du coffre » in « Ce que tes agents font tout seuls », see [approvals](#-approvals));
   the bridge checks the page is on that site, makes a random password (20

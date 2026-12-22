@@ -428,8 +428,8 @@ lettre, remplir un formulaire).
   `amaz0n.fr` ou un sosie dans un autre alphabet), seulement en https quand il a été gardé pour https, et seulement
   dans les cadres de ce site : un champ de mot de passe dans le cadre d'un autre site n'est jamais rempli
   (`login_fill.rs`).
-- Le remplissage des anciennes passerelles Hermes (`browser_vault_fill`, pour un mot de passe seul) fonctionne sur l'origine exacte de
-  l'identifiant.
+- `browser_vault` ne remplit ni identifiant ni coordonnées : il liste ce que l'agent peut utiliser et tape le code de
+  validation d'une clé gardée, sur le site de cet identifiant seulement.
 - **Création de compte** (`vault_create_login`) : plus de carte depuis le 09/12/2026 (une ligne « Vie a créé un compte
   sur example.com … avec un mot de passe du coffre » dans « Ce que tes agents font tout seuls ») ; le bridge vérifie que la page est bien sur ce site, crée un mot de passe aléatoire
   (20 caractères par défaut, dans les règles du site), le tape dans le champ de mot de passe qui a le focus et sa

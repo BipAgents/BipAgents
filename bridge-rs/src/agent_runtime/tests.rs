@@ -7658,3 +7658,94 @@ async fn batch_brake_rescue_ignores_background_prompts_and_never_dispatches_call
         assert!(!messages.contains("Private job") && !messages.contains("Next message"));
     }
 }
+
+/// A page as Chrome's DevTools tell it, every field found: what reaches it as text.
+async fn listening_page(origin: &'static str) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use futures::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let typed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (seen, at) = (typed.clone(), base.clone());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut head = [0u8; 16];
+            let n = stream.peek(&mut head).await.unwrap_or(0);
+            if head[..n].starts_with(b"GET /json/list") {
+                let _ = stream.read(&mut [0u8; 4096]).await;
+                let list = json!([{"type": "page", "webSocketDebuggerUrl": format!("ws://{at}/page")}]).to_string();
+                let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list}", list.len());
+                let _ = stream.write_all(answer.as_bytes()).await;
+                continue;
+            }
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { continue };
+            while let Some(Ok(message)) = ws.next().await {
+                let Ok(call) = serde_json::from_str::<Value>(message.to_text().unwrap_or("")) else { continue };
+                if call["method"] == "Input.insertText" {
+                    seen.lock().unwrap().push(call["params"]["text"].as_str().unwrap_or("").to_string());
+                }
+                let asks_origin = call["params"]["expression"] == "window.location.origin";
+                let value = if asks_origin { json!(origin) } else { json!(true) };
+                let answer = json!({"id": call["id"], "result": {"result": {"value": value}}}).to_string();
+                let _ = ws.send(tokio_tungstenite::tungstenite::Message::Text(answer.into())).await;
+            }
+        }
+    });
+    (format!("http://{base}"), typed)
+}
+
+/// Review of 21/12, point 7: `browser_vault fill` wrote the person's address and phone into a site that never had them,
+/// without the card of 10/12 (contact_sites.rs). It types nothing any more; the 2FA code of a saved key still goes in, on
+/// its own site only.
+#[tokio::test]
+async fn browser_vault_never_fills_the_persons_details_nor_a_login() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "other");
+    let vault = crate::vault::Vault::new(&std::path::PathBuf::from(cfg.data_dir()).join("vault").to_string_lossy());
+    let details = json!({"id": "h1", "kind": "address", "label": "Domicile", "secret": {
+        "full_name": "Camille Essai", "address_line1": "12 rue des Exemples", "city": "Testville", "postal_code": "00100"}});
+    assert_eq!(vault.import_hermes_items(&cfg, "bip", &[details]).unwrap(), (1, 0));
+    let mut profile = load_profile(&cfg, &agent);
+    let ask = |action: &str, handle: &str| json!({"action": action, "handle": handle}).as_object().unwrap().clone();
+    let http = reqwest::Client::new();
+    let (page, typed) = listening_page("https://jamais-vu.example").await;
+    profile.browser_cdp_url = Some(page);
+    let said = super::browser_vault::exec_browser_vault(&http, &cfg, &profile, &ask("fill", "Domicile")).await;
+    assert!(typed.lock().unwrap().is_empty(), "typed into a new site with no card: {:?}", typed.lock().unwrap());
+    let said = said.unwrap_err();
+    assert!(said.contains("vault_login") && said.contains("vault_contact_details"), "{said}");
+}
+
+/// `enter_code` types the code of a saved key on that login's own site; nowhere for an item that names no site.
+#[tokio::test]
+async fn browser_vault_types_a_saved_keys_code_on_its_own_site_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
+    let mut profile = load_profile(&cfg, &agent);
+    let vault = profile.profile_dir.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    let key = fernet::Fernet::generate_key();
+    let secret = json!({"password": "invented", "otp_secret": "JBSWY3DPEHPK3PXP"});
+    let items = json!({"items": [
+        {"id": "own", "label": "Boutique", "kind": "login", "origin": "https://boutique.example", "secret": secret},
+        {"id": "none", "label": "Sans site", "kind": "login", "secret": secret},
+        {"id": "plain", "label": "Sans clé", "kind": "login", "origin": "https://boutique.example", "secret": {"password": "x"}},
+    ]});
+    std::fs::write(vault.join("vault.json.enc"), fernet::Fernet::new(&key).unwrap().encrypt(items.to_string().as_bytes())).unwrap();
+    std::fs::write(vault.join("vault.key"), key).unwrap();
+    let http = reqwest::Client::new();
+    let ask = |handle: &str| json!({"action": "enter_code", "handle": handle}).as_object().unwrap().clone();
+    let (elsewhere, wrong) = listening_page("https://autre.example").await;
+    profile.browser_cdp_url = Some(elsewhere);
+    let said = super::browser_vault::exec_browser_vault(&http, &cfg, &profile, &ask("own")).await.unwrap_err();
+    assert!(said.contains("Origin mismatch") && wrong.lock().unwrap().is_empty(), "{said}");
+    let (page, typed) = listening_page("https://www.boutique.example").await;
+    profile.browser_cdp_url = Some(page);
+    let none = super::browser_vault::exec_browser_vault(&http, &cfg, &profile, &ask("none")).await.unwrap_err();
+    let plain = super::browser_vault::exec_browser_vault(&http, &cfg, &profile, &ask("plain")).await.unwrap_err();
+    assert!(typed.lock().unwrap().is_empty() && none.contains("no site"), "{none}");
+    assert!(plain.contains("« Prendre la main »"), "{plain}");
+    super::browser_vault::exec_browser_vault(&http, &cfg, &profile, &ask("own")).await.unwrap();
+    let typed = typed.lock().unwrap().clone();
+    assert!(typed.len() == 1 && typed[0].len() == 6 && typed[0].chars().all(|c| c.is_ascii_digit()), "{typed:?}");
+}
