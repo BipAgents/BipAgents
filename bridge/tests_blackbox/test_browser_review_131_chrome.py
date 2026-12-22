@@ -141,6 +141,20 @@ def test_enter_in_a_booking_form_sends_it_once_after_a_yes(shop, how):
     assert shop.page("window.sent || 0") == 1 and "confirm_booking" in said, said
 
 
+def test_a_key_goes_to_the_control_it_names(shop):
+    """It went to whatever had the focus: Enter in a field nothing had been typed in did nothing, « Pressed Enter. »."""
+    page(shop, """<h1 id=title>Réserver</h1><label>Prénom <input id=n></label><ul role=listbox tabindex=0 id=list></ul>
+        <label>Numéro de carte <input id=cc autocomplete=cc-number></label>""")
+    shop.page("""var got = []; for (const id of ['n', 'list']) document.getElementById(id).onkeydown = e => got.push(id + ':' + e.key)""")
+    shop.tool("press_key", selector="#n", key="A")
+    shop.tool("press_key", selector="#list", key="ArrowDown")
+    assert shop.page("got") == ["n:A", "list:ArrowDown"] and shop.page("n.value") == "A"
+    # a title takes no key: the one that has the focus is read before a character goes to it
+    shop.page("cc.focus()")
+    said = shop.tool("press_key", selector="#title", key="4")
+    assert shop.page("cc.value") == "" and "Pressed" not in said, said
+
+
 # Each costs or commits, in words, pictures or places a list of words would miss: never pressed on the page's own word.
 COMMITS = {
     "absence": FREE + "<p>En cas d'absence, la totalité du menu vous sera demandée.</p>",

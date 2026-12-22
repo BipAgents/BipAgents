@@ -6812,7 +6812,28 @@ impl Proxy {
         let (key, code, vk, text) = cdp_key_spec(raw_key, mods);
         let submits = presses_enter(args) || presses_space(args);
         let mut slot = self.acquire_call_cdp(instance).await?;
-        let session = slot.session.clone();
+        let mut session = slot.session.clone();
+        // The key goes to what has the focus: the control asked for takes it first, as the person's click on it would.
+        // Without, « Pressed Enter. » in a field nothing had been typed in did nothing (22/12).
+        let selector = args.get("selector").and_then(Value::as_str).unwrap_or("");
+        if !selector.is_empty() {
+            let focus = format!(
+                "(() => {{ let el = null; try {{ el = document.querySelector({}); }} catch (e) {{}} if (!el) return false; \
+                 if (!el.contains(document.activeElement)) el.focus(); return document.activeElement === el; }})()",
+                json!(selector)
+            );
+            let took = slot.cdp.evaluate(&session, slot.guard_ctx, &focus).await;
+            // The guards read the control asked for: a character that goes elsewhere (a card's field) is read there too.
+            // Enter and Space already are (`guard`, `dispatch_verified_key`).
+            if presses_a_character(args) && !submits && !matches!(took, Ok(Value::Bool(true))) {
+                self.release_call_cdp(slot);
+                if let Some(reason) = Box::pin(self.guard_target("press_key", args, instance, before, "")).await {
+                    return Some(reason);
+                }
+                slot = self.acquire_call_cdp(instance).await?;
+                session = slot.session.clone();
+            }
+        }
         let prev = if submits {
             slot.cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok()
         } else {
