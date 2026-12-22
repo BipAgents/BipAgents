@@ -2806,6 +2806,8 @@ instance the text around a word you look for, in place of `word`: {AROUND_A_WORD
 
 const CONSENT_JS: &str = include_str!("../assets/browser_consent.js");
 const ACTION_STATE: &str = include_str!("../assets/browser_state.js");
+/// The frames a person sees on the page, told to the agent (what they hold is not in what it reads).
+const FRAMES_JS: &str = include_str!("../assets/browser_frames.js");
 const COOKIE_HINT: &str = "A cookie banner may be blocking this page. Dismiss it first: reject optional cookies or \
 choose necessary only in settings. Never accept terms or a purchase.";
 // Autocomplete widgets often replace the entire list after each keystroke. A
@@ -3163,6 +3165,8 @@ pub fn with_page_text(response: &mut Dict, text: &str) {
 /// `[role=main]` or `article` when it holds at least 30 % of the page's text), else the whole body, spaces folded,
 /// from `start` for `limit` characters; on the first slice, the visible links and buttons too. It only reads.
 pub fn readable_script(start: usize, limit: usize) -> String {
+    // read on from further down, the script is in the agent's answer: kept short, the frames were told already
+    let frames = if start == 0 { format!("b ? ({FRAMES_JS})(b) : []") } else { "[]".into() };
     format!(
         "(() => {{ const f = s => (s || '').replace(/[ \\t\\u00a0]+/g, ' ').replace(/ *\\n */g, '\\n')\
 .replace(/\\n{{3,}}/g, '\\n\\n').trim(); const b = document.body; const all = b ? f(b.innerText) : ''; \
@@ -3194,7 +3198,7 @@ if (!lbl) continue; \
 const sel = e.id ? '#' + CSS.escape(e.id) : (e.getAttribute('title') ? e.tagName.toLowerCase() + '[title=\"' + e.getAttribute('title').replace(/\"/g, '') + '\"]' : ''); \
 const key = (sel || lbl).toLowerCase(); if (aseen.has(key)) continue; aseen.add(key); \
 actions.push(sel ? (isRadio ? sel + ' (radio, ' + lbl + ')' : sel + ' (' + lbl + ')') : lbl); }} }} }} return JSON.stringify({{title: document.title, url: location.href, \
-total: t.length, text: t.slice({start}, {end}), main, links, fields, actions}}); }})()",
+total: t.length, text: t.slice({start}, {end}), main, links, fields, actions, frames: {frames}}}); }})()",
         end = start + limit
     )
 }
@@ -3256,6 +3260,9 @@ a word, in place of `word`: {AROUND_A_WORD}]",
     if !actions.is_empty() {
         out.push_str("\n\nActions: ");
         out.push_str(&actions.join(" | "));
+    }
+    for frame in page["frames"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        out.push_str(&format!("\n\n{frame}"));
     }
     Some(out)
 }
@@ -8097,7 +8104,7 @@ impl Proxy {
     /// Attach `Current controls (page data):` (and login blocker metadata if present) to an answer using the open `CallCdp`.
     fn state_script(report: bool) -> String {
         let screen = screen_script(json!({"capture":true}));
-        format!("(() => {{ const state = {ACTION_STATE}({report}); return {{...state, ...{screen}}}; }})()")
+        format!("(() => {{ const state = {ACTION_STATE}({report}, {FRAMES_JS}); return {{...state, ...{screen}}}; }})()")
     }
 
     // A decision (including a new instruction), or expiry, retires this
