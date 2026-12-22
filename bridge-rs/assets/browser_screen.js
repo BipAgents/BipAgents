@@ -74,7 +74,19 @@
     } catch {}
   }
   if (active && !targets.size && document.activeElement) targets.add(document.activeElement);
+  // Who travels and where they live, by the control's own name: what surrounds it (« Passager 1 · Adulte ») makes it
+  // no change of the order. Not when its choices name a fare or a price.
+  const personal = /^(?:(?:civilite|salutation|anrede|tratamiento|aanhef|gender|genre|sexe|geslacht|geschlecht|title|titre|pays|country|nationality|nationalite|nacionalidad|nationalitat|nationaliteit|pais|land)(?: (?:de |du |de la |of |of the )?(?:passager|passagere|voyageur|passenger|traveller|traveler|residence|naissance|birth))?(?: \d+)?|(?:pays|country) ?\/ ?region|mr|mme|mrs|ms|miss|mlle|mx|monsieur|madame|herr|frau|sra?|senora?|dhr|mevr)\.?$/;
+  const isPersonal = e => {
+    const label = e.labels?.[0] || e.closest('label');
+    const name = clean(e.getAttribute('aria-label') || (label === e ? e.innerText : label?.textContent.replace(e.textContent,'')))
+      .replace(/ ?(?:[*:]|\((?:obligatoire|required)\))$/,'');
+    // « M » alone is also a size.
+    return (personal.test(name) || (/^m\.?$/.test(name) && /civil|title|salut|gender|sexe|honorific/i.test(e.name))) &&
+      !/[€$£]|\b(?:eur|usd|gbp|chf|adulte?s?|enfants?|child(?:ren)?|seniors?|tarifs?|fares?|bag(?:age)?s?|sieges?|seats?)\b/.test(clean(e.textContent));
+  };
   const changesOrder = e => {
+    if (isPersonal(e)) return false;
     const words = clean([e.id,e.name,e.getAttribute('aria-label'),e.title,e.placeholder,e.innerText?.slice(0,160),
       e.labels?.[0]?.innerText,e.closest('label')?.innerText,e.getAttribute('data-testid')].join(' ')).replace(/[_-]/g,' ');
     if (/\bcookies?\b|carte bancaire|pay by card|payment method|mode de paiement/.test(words)) return false;
