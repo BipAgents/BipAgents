@@ -178,12 +178,15 @@ fn ensure_managed(cfg: &Config) -> Result<()> {
 fn lock(cfg: &Config, exclusive: bool) -> Result<File> {
     let source = Path::new(cfg.source_path.as_deref().context("missing configuration")?);
     let file = File::open(source.parent().context("missing place")?)?;
-    if exclusive {
-        file.try_lock().context("stop the bridge before changing conversation mode")?;
-    } else {
-        file.try_lock_shared().context("conversation migration in progress")?;
+    // A program being started here holds a copy of every open file until it runs: a lock just let go may last that
+    // long. Wait for it, a real holder still refuses.
+    for _ in 0..25 {
+        if (if exclusive { file.try_lock() } else { file.try_lock_shared() }).is_ok() {
+            return Ok(file);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    Ok(file)
+    bail!(if exclusive { "stop the bridge before changing conversation mode" } else { "conversation migration in progress" })
 }
 
 fn current(db: &Connection) -> Result<Status> {
@@ -883,6 +886,29 @@ mod tests {
         rollback(&cfg, &mut db).unwrap();
         assert_eq!(current(&db).unwrap().state, "rolled_back");
         assert!(allow_engine_rollback(&cfg).is_ok());
+    }
+
+    /// 22/12, battery: the shared lock let go, a program starting in another thread still held it, « stop the bridge ».
+    #[test]
+    fn a_program_starting_beside_never_refuses_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let (cfg, _db) = place(root.path());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::process::Command::new("true").status().unwrap();
+                    }
+                });
+            }
+            let refused = (0..300).filter(|_| {
+                drop(lock(&cfg, false).unwrap());
+                lock(&cfg, true).is_err()
+            }).count();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(refused, 0);
+        });
     }
 
     #[test]
