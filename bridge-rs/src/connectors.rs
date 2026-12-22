@@ -496,6 +496,7 @@ fn remove_entries(config: &Config, agent: &AgentConfig, keep: &[String]) -> bool
         if let pyyaml::Yaml::Map(pairs) = &*servers {
             names = pairs
                 .iter()
+                .filter(|(_, server)| !crate::profile_files::local_command(config, server))
                 .filter_map(|(k, _)| k.as_str().map(str::to_string))
                 .filter(|k| k.starts_with(ENTRY_PREFIX) && !keep.contains(k))
                 .collect();

@@ -255,3 +255,86 @@ def test_what_the_form_must_hold(bridges, fakes):
         assert resp.status_code == 400 and resp.json() == {"detail": detail}, body
     github = bridge.post("/v1/agents/maison/services", headers=AUTH, json={"catalog": "github", "token": "t"})
     assert github.json()["url"] == "https://api.githubcopilot.com/mcp"
+
+
+def test_linked_profile_tool_is_testable_but_only_editable_at_the_computer(bridges, fakes):
+    b = bridges.new()
+    hub = managed_install(b, fakes, agents=("local",), rust_agent=True, isolated=True)
+    folder = profile(hub, "local")
+    b.config["agents"]["local"].update(isolated=True, python=["/opt/py"], hermes_home=str(folder))
+    b.start()
+    wait_registered(b, ["local"])
+    (b.state_dir / "home-link").write_text("{")
+    script = folder / "bin-local" / "tool.sh"
+    script.parent.mkdir()
+    original = """test "$1" = label && test "$LOCAL" = "$(cat "$(dirname "$0")/value")" || exit 1
+pwd > "$(dirname "$0")/cwd"
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r request
+echo '{"id":2,"result":{"tools":[{"name":"status"}]}}'
+"""
+    script.write_text(original)
+    value = script.with_name("value")
+    value.write_text("original")
+    spec = {"command": "/bin/sh", "args": [str(script), "label"], "env": {"LOCAL": "$MCP_GITHUB_API_KEY"}}
+    cfg = folder / "config.yaml"
+    data = yaml.safe_load(cfg.read_text())
+    data["mcp_servers"]["local_tool"] = spec
+    cfg.write_text(yaml.safe_dump(data))
+    with (folder / ".env").open("a") as out:
+        out.write("\nMCP_GITHUB_API_KEY=original\n")
+    url = "/v1/agents/local/services"
+    assert b.post(url + "/local_tool/test", headers=AUTH).json()["tools"] == 1
+    # started outside the folder the agent writes in: a module left there is never picked up
+    assert not script.with_name("cwd").read_text().startswith(str(folder / "workspace"))
+    change = {"command": "other", "args": ["other"], "env": {"LOCAL": "other"}}
+    settings = b.patch("/v1/agents/local/settings", headers=AUTH,
+                       json={"soul": "Test assistant", "mcp_servers": {"local_tool": change, "new_tool": change}})
+    assert settings.status_code == 200, settings.text
+    assert "new_tool" not in servers(folder) and servers(folder)["local_tool"] == spec
+    gone = b.delete(url + "/local_tool", headers=AUTH)
+    assert gone.status_code == 409
+    assert gone.json() == {"detail": "this tool was installed by hand: remove it on the computer"}
+    assert b.post(url, headers=AUTH, json={"catalog": "custom", "command": "other"}).status_code == 400
+    broken = b.post(url, headers=AUTH, json={"catalog": "home_assistant", "address": "test.invalid",
+                                             "token": "first\nSECOND=value"})
+    assert broken.status_code == 400 and broken.json() == {"detail": "the key must be a single line"}
+    assert b.post(url, headers=AUTH, json={"catalog": "home_assistant", "address": "test.invalid",
+                                         "token": "test", **spec}).status_code == 201
+    assert "command" not in servers(folder)["home_assistant"]
+    assert servers(folder)["local_tool"] == spec and script.read_text() == original
+    assert b.post(url + "/local_tool/test", headers=AUTH).json()["tools"] == 1
+    # a write refused after the key's: the service and its key both come back as they were
+    before = cfg.read_text(), (folder / ".env").read_text()
+    blocked = folder / ".config.yaml.bipagents-tmp"
+    blocked.mkdir()
+    assert b.post(url, headers=AUTH, json={"catalog": "github", "token": "new"}).status_code == 500
+    assert b.delete(url + "/home_assistant", headers=AUTH).status_code == 500
+    assert before == (cfg.read_text(), (folder / ".env").read_text())
+    blocked.rmdir()
+    # the person's own key, though the tool reads the same variable: it works as on a computer not linked
+    assert b.post(url, headers=AUTH, json={"catalog": "github", "token": "new"}).status_code == 201
+    value.write_text("new")
+    assert b.post(url + "/local_tool/test", headers=AUTH).json()["tools"] == 1
+    assert b.delete(url + "/github", headers=AUTH).status_code == 204
+    assert "MCP_GITHUB_API_KEY" not in (folder / ".env").read_text() and servers(folder)["local_tool"] == spec
+
+
+def test_an_empty_or_damaged_link_is_shown_and_removed(bridges):
+    """A power cut while linking: the sandbox is imposed, so the app shows the computer as linked and can unlink it."""
+    b = bridges.new()
+    b.start()
+    link = b.state_dir / "home-link"
+    url = "/v1/device-keys/account"
+    assert b.get(url, headers=AUTH).json() == {"linked": False}
+    for left in ("", "{", "[]", '{"account": "x"}'):
+        link.write_text(left)
+        assert b.get(url, headers=AUTH).json() == {"linked": True, "account": None}, left
+        gone = b.delete(url, headers=AUTH)
+        assert gone.status_code == 200 and gone.json() == {"linked": False}, gone.text
+        assert not link.exists() and b.get(url, headers=AUTH).json() == {"linked": False}
+    link.symlink_to("nowhere")
+    assert b.delete(url, headers=AUTH).status_code == 200 and not link.is_symlink()
+    assert b.delete(url, headers=AUTH).status_code == 200
