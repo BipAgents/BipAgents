@@ -623,7 +623,9 @@ impl Briefs {
         state.insert("points".into(), json!(pystr::head(&points, 4000)));
         state.insert("points_at".into(), json!(py::time_time()));
         state.insert("upto".into(), json!(messages.len()));
-        state.insert("upto_row".into(), json!(messages.iter().filter_map(row).max()));
+        if let Some(last) = messages.iter().filter_map(row).max() {
+            state.insert("upto_row".into(), json!(last));
+        }
         state.insert("count".into(), json!(count.unwrap_or(messages.len() as i64)));
         self.save(&agent.name, session, &state)?;
         tracing::info!(agent = %agent.name, chars = pystr::len(&points), "live brief points");
