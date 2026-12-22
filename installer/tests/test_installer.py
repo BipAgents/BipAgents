@@ -232,6 +232,44 @@ def test_uninstall_undoes_the_install(tmp_path, monkeypatch):
     assert f"remove {tmp_path}/.hermes" in "\n".join(runner.log)
 
 
+def test_uninstall_stops_the_read_only_shares(tmp_path, monkeypatch):
+    import http.server
+    import threading
+    from bipinstall import uninstall
+    got, answers = [], {"live": [503, 200], "waiting": [404], "refused": [503, 503, 503]}
+
+    class Guichet(http.server.BaseHTTPRequestHandler):
+        def do_DELETE(self):
+            name = self.path.rsplit("/", 1)[1]
+            got.append((self.path, self.headers["Authorization"]))
+            self.send_response(answers[name].pop(0))
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Guichet)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    share = {"guichet": f"http://127.0.0.1:{server.server_port}/", "writer": "w", "ends": 9e9}
+    kept = {"shares": {"live": share}, "stopping": {"waiting": share}}
+    try:
+        (tmp_path / "read-shares.json").write_text(json.dumps(kept))
+        notes = []
+        uninstall.stop_shares(tmp_path, hermes.Runner(dry=True), notes)
+        assert got == [] and notes == []
+        uninstall.stop_shares(tmp_path, hermes.Runner(), notes)
+        assert got == [("/v1/rshares/live", "Bearer w")] * 2 + [("/v1/rshares/waiting", "Bearer w")] and notes == []
+        (tmp_path / "read-shares.json").write_text(json.dumps({"shares": {"refused": share}}))
+        uninstall.stop_shares(tmp_path, hermes.Runner(), notes)
+        assert len(notes) == 1 and notes[0].startswith("1 conversation(s)")
+        (tmp_path / "read-shares.json").write_text("not json")
+        uninstall.stop_shares(tmp_path, hermes.Runner(), notes)
+        assert len(notes) == 1
+    finally:
+        server.shutdown()
+
+
 def test_hermes_is_pinned_and_patched(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     monkeypatch.setenv("HOME", str(tmp_path))   # no Hermes installed there

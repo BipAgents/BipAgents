@@ -273,8 +273,10 @@ le bridge, et envoie ce texte chiffré au guichet. Chaque téléphone invité fa
 lui scelle la clé du contenu (le paquet ci-dessus) seulement après avoir vérifié la preuve faite avec le secret du
 lien : le guichet ne peut ni lire la conversation ni se donner une clé. Ce que le guichet voit : le compte de la
 personne, les prénoms qu’elle a tapés pour ses invités et le prénom qui leur est montré, qui a rejoint et quand, des
-tailles et des heures, la date de fin. Tout est supprimé à la date de fin, quand la personne arrête le partage, ou
-quand son compte est effacé. Une capture d’écran sur le téléphone d’un invité ne peut pas être empêchée, et l’écran de
+tailles et des heures, la date de fin, et de quelle place de l’offre elle vient (l’empreinte du jeton de sauvegarde de
+la place ; rien depuis un ordinateur). Tout est supprimé à la date de fin, quand la personne arrête le partage,
+supprime la conversation ou son agent, quand la place est remise à zéro ou s’arrête, ou quand la personne demande la
+suppression de son compte ; les téléphones des invités effacent alors leur copie. Une capture d’écran sur le téléphone d’un invité ne peut pas être empêchée, et l’écran de
 partage le dit.
 
 **Code de comparaison d’un nouvel appareil** (`AccountCrypto.deviceCode`) : l’appareil en attente affiche un code de

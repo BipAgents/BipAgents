@@ -192,6 +192,13 @@ fn fill_conversation(data: &Data, a: &str, c: &str, n: usize) {
     data.store("card-places.json", json!({format!("card-{id}"): {"agent": a, "session": s, "text": w("card-places")}}));
     data.line("pay-lines.jsonl", json!({"at": 1.0, "agent": a, "session": s, "run": "r", "text": w("pay-lines")}));
     data.line("vault-fills.jsonl", json!({"at": 1.0, "agent": a, "session": s, "run": "r", "text": w("vault-fills")}));
+    // its shares: the conversation's own, and for the main one the agent's whole thread's
+    for thread in [false, true].into_iter().filter(|whole| !whole || c == "main") {
+        let id = format!("share-{a}-{c}-{thread}");
+        data.store("read-shares.json", json!({"shares": {id.clone(): {"id": id, "agent": a, "session": s, "thread": thread,
+            "title": w("read-shares"), "guichet": "http://127.0.0.1:1", "writer": format!("writer-{id}"), "created": 1.0,
+            "ends": 9e9, "key": "k", "invites": {"h": {"name": w("invited")}}}}}));
+    }
     data.store(
         &format!("queue/{a}.json"),
         json!({"version": 1, "items": [{"id": id, "session_id": s, "text": w("queue"), "created_at": BEFORE}],
@@ -582,6 +589,105 @@ async fn a_routines_run_deleted_leaves_its_report_in_the_main_conversation() {
     let after = words(root.path());
     assert!(after.contains(&word("rose", "routine", "outbox")));
     assert!(!after.contains(&word("rose", "routine", "live-calls")));
+}
+
+// -- its shares (read_shares.rs) ---------------------------------------------------------------------------------------------
+
+/// A guichet that answers `status`, and the stop orders it got (« path writer »).
+async fn guichet(status: std::sync::Arc<std::sync::atomic::AtomicU16>) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+    let got = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let orders = got.clone();
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let (orders, status) = (orders.clone(), status.clone());
+        async move {
+            let writer = request.headers()["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_string();
+            orders.lock().unwrap().push(format!("{} {} {writer}", request.method(), request.uri().path()));
+            axum::http::StatusCode::from_u16(status.load(std::sync::atomic::Ordering::SeqCst)).unwrap()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, got)
+}
+
+fn kept(root: &Path, part: &str) -> BTreeSet<String> {
+    let all: Value = serde_json::from_slice(&std::fs::read(root.join("read-shares.json")).unwrap()).unwrap();
+    all[part].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default()
+}
+
+/// Deleting what it shows ends a share at once here, and at the guichet as soon as it answers: not reached the first
+/// time, then the bridge started again. The others go on.
+async fn its_shares_end(path: &str, over: &[&str]) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let root = tempfile::tempdir().unwrap();
+    let config = place(root.path(), false);
+    fill(root.path(), false);
+    let status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(503));
+    let (url, got) = guichet(status.clone()).await;
+    let file = root.path().join("read-shares.json");
+    std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace("http://127.0.0.1:1", &url)).unwrap();
+    let before = kept(root.path(), "shares");
+    let over: BTreeSet<String> = over.iter().map(|id| format!("share-{id}")).collect();
+    assert!(over.is_subset(&before) && before.len() == 8, "{before:?}");
+
+    let state = started(&config);
+    assert_eq!(delete(&state, path).await, 204);
+    let left: BTreeSet<String> = before.difference(&over).cloned().collect();
+    assert_eq!(kept(root.path(), "shares"), left, "over here at once");
+    assert_eq!(kept(root.path(), "stopping"), over, "the guichet couldn't take it: kept");
+    for _ in 0..200 {
+        if got.lock().unwrap().len() >= over.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let orders: BTreeSet<String> = over.iter().map(|id| format!("DELETE /v1/rshares/{id} writer-{id}")).collect();
+    assert_eq!(got.lock().unwrap().iter().cloned().collect::<BTreeSet<_>>(), orders, "asked at once, not a round later");
+    assert_eq!(kept(root.path(), "stopping"), over);
+
+    drop(state);
+    let again = started(&config);
+    got.lock().unwrap().clear();
+    status.store(200, SeqCst);
+    crate::read_shares::tell_stopped(&again).await;
+    assert_eq!(got.lock().unwrap().iter().cloned().collect::<BTreeSet<_>>(), orders);
+    assert_eq!((kept(root.path(), "stopping"), kept(root.path(), "shares")), (BTreeSet::new(), left));
+    got.lock().unwrap().clear();
+    crate::read_shares::tell_stopped(&again).await;
+    assert!(got.lock().unwrap().is_empty(), "told once");
+}
+
+#[tokio::test]
+async fn a_conversation_deleted_ends_its_share() {
+    its_shares_end(&format!("/threads/{}?agent=rose", thread("rose", "side")), &["rose-side-false"]).await;
+}
+
+#[tokio::test]
+async fn the_main_conversation_deleted_ends_the_whole_threads_share_too() {
+    its_shares_end(&format!("/threads/{}?agent=rose", thread("rose", "main")), &["rose-main-false", "rose-main-true"]).await;
+}
+
+#[tokio::test]
+async fn an_agent_deleted_ends_all_its_shares() {
+    let all = ["rose-main-false", "rose-main-true", "rose-side-false", "rose-routine-false"];
+    its_shares_end("/agents/rose", &all).await;
+}
+
+/// What is not a deletion of it leaves a share: another agent's session of the same name, a whole thread shared since
+/// its main conversation started again (the deletion taken up again after a stop).
+#[test]
+fn a_share_made_since_or_of_another_stays() {
+    let root = tempfile::tempdir().unwrap();
+    let config = place(root.path(), false);
+    fill(root.path(), false);
+    let mut of = Conversation { thread: "t".into(), kind: "main".into(), sessions: vec![session("lilas", "side")] };
+    let before = kept(root.path(), "shares");
+    crate::read_shares::erase(&config, &Gone { agent: "rose".into(), of: Some(of.clone()), at: 0.5 }).unwrap();
+    assert_eq!(kept(root.path(), "shares"), before);
+    of.kind = "routine".into();
+    crate::read_shares::erase(&config, &Gone::conversation("rose", of)).unwrap();
+    assert_eq!(kept(root.path(), "shares"), before);
 }
 
 // -- a stop in the middle -------------------------------------------------------------------------------------------------

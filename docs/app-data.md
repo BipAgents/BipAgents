@@ -255,8 +255,10 @@ under a random key that never leaves the bridge, and sends that ciphertext to th
 P-256 key for that share; the bridge seals the content key for it (the box above) only after checking the proof made
 with the link's secret, so the guichet cannot read the conversation nor give itself a key. What the guichet does see:
 the owner's account, the names the owner typed for the people invited and the first name shown to them, who joined
-and when, sizes and times, the end date. Everything is deleted at the end date, when the owner stops sharing, or when
-the owner's account is erased. A screenshot on a viewer's phone can't be prevented, and the share screen says so.
+and when, sizes and times, the end date, and which place of the offer it comes from (the hash of the place's backup
+token; nothing from a computer). Everything is deleted at the end date, when the owner stops sharing, deletes the
+conversation or its agent, when the place is reset or ends, or when the owner asks for their account to be deleted; the
+viewers' phones then delete their copy. A screenshot on a viewer's phone can't be prevented, and the share screen says so.
 
 **Comparison code for a new device** (`AccountCrypto.deviceCode`): the waiting device shows a 12-digit code from its own
 public key; the device that approves it shows the code of the key the guichet handed it, in the alert and next to
