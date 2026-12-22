@@ -89,9 +89,9 @@ fn past_pages(history: &[StoredMessage], mut cut: HashMap<usize, String>) -> Vec
                 calls.insert(id, url);
             }
         }
-        let short = cut.remove(&i);
-        let whole = short.is_none();
-        let Some(text) = short.or_else(|| row.api_content.clone().or(row.content.clone())).filter(|_| row.role == "tool") else { continue };
+        let full = cut.remove(&i);
+        let whole = full.is_none();
+        let Some(text) = full.or_else(|| row.api_content.clone().or(row.content.clone())).filter(|_| row.role == "tool") else { continue };
         let asked = row.tool_call_id.as_deref().and_then(|id| calls.get(id));
         let Some(at) = address(&text).map(plain).or_else(|| asked.cloned()) else { continue };
         if let Some(asked) = asked {
@@ -99,7 +99,7 @@ fn past_pages(history: &[StoredMessage], mut cut: HashMap<usize, String>) -> Vec
         }
         if text.contains(NO_LONGER) {
             // given back already: the request holds it, unless that is cut too
-            pages.retain(|p| !(whole && p.addresses.contains(&at)));
+            pages.retain(|p| !(whole && p.addresses.iter().any(|a| *a == at || Some(a) == asked)));
         } else if text.len() > PAGE_KEPT + PAGE_CUT.len()
             && !(text.contains(SUMMARY_CLIPPED) && pages.iter().any(|p| p.addresses[0] == at))
         {
@@ -314,13 +314,15 @@ mod tests {
         assert_eq!(lost_after(old, json!({"url":billet}), &gone, false), None);
 
         // given back in an earlier turn: held whole while it is one of the last pages, then given again, as first read
-        let mut answer = visit("d", &billet, &billet, "x");
-        answer.truncate(2);
-        answer[1].content = Some(PastPage::given_back(&gone, "mardi", &was));
-        let again = [browsed(), vec![row("user", "Le code ?".into())], answer].concat();
-        assert_eq!(lost_after(again.clone(), json!({"url":billet}), &gone, false), None);
-        let later = [again, visit("e", "http://a.example", "http://a.example/", "A"), visit("f", "http://b.example", "http://b.example/", "B")].concat();
-        assert_eq!(lost_after(later, json!({"url":billet}), &gone, false), Some(was));
+        for came in [&gone, &login] {
+            let mut answer = visit("d", &billet, &billet, "x");
+            answer.truncate(2);
+            answer[1].content = Some(PastPage::given_back(came, "mardi", &was));
+            let again = [browsed(), vec![row("user", "Le code ?".into())], answer].concat();
+            assert_eq!(lost_after(again.clone(), json!({"url":billet}), came, false), None);
+            let later = [again, visit("e", "http://a.example", "http://a.example/", "A"), visit("f", "http://b.example", "http://b.example/", "B")].concat();
+            assert_eq!(lost_after(later, json!({"url":billet}), came, false).as_ref(), Some(&was));
+        }
     }
 
     #[test]
