@@ -8404,6 +8404,8 @@ async fn file_policy_bridge_one_card_and_revision_check() {
     run(change("delete"), Some(answer(true))).await.unwrap();
     assert!(!path.exists());
     run(change("create"), None).await.unwrap();
+    // as long as « new »: only the file's time tells them apart, and it moves by ticks of the kernel's clock
+    std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(&path, "his").unwrap();
     assert!(run(change("delete"), Some(answer(false))).await.is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"his");
