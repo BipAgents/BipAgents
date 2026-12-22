@@ -564,7 +564,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
     }
 
     let hub_cfg = load_yaml_json(&hub_dir.join("config.yaml"));
-    let cfg = load_yaml_json(&profile_dir.join("config.yaml"));
+    let cfg = Value::Object(crate::offer_model::profile_config(config, agent, &profile_dir));
 
     let pick_str = |p: &[&str]| str_at(&cfg, p).or_else(|| str_at(&hub_cfg, p)).map(str::to_string);
 
@@ -613,7 +613,9 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
     // Managed places require a priced route from the current regional catalogue.
     // Before the first successful sync use only the place model.
     let navigation_model = if config.jobs.catalogue.is_some() || crate::handover::on_offer() {
-        crate::task_cost::navigation(config).map(|(name, _)| name.to_owned())
+        // it goes with the offer's model: an agent left on another one browses with its own
+        crate::offer_model::current(config).filter(|o| o.id == model.model)
+            .and_then(|o| o.navigation).map(|(name, _)| name.to_owned())
     } else {
         pick_str(&["model", "navigation_model"])
     };

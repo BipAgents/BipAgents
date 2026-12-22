@@ -2115,7 +2115,9 @@ impl RustAgentRuntime {
             return;
         }
 
-        if let Some((_, prices)) = crate::task_cost::navigation(&cfg).filter(|_| navigation_endpoint.is_some()) {
+        if let Some((_, prices)) = crate::offer_model::current(&cfg).and_then(|o| o.navigation)
+            .filter(|_| navigation_endpoint.is_some())
+        {
             handle.state.lock().unwrap_or_else(|e| e.into_inner()).navigation_usage =
                 Some(crate::task_cost::NavigationUsage::new(prices));
         }

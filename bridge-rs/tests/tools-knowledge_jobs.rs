@@ -567,7 +567,8 @@ async fn a_mixed_task_stops_before_a_fifth_flash_call_and_saves_the_real_bill() 
     limited(&mut config, 0.10);
     config.jobs.catalogue = Some((1.0, json!({
         "default":"nano", "models":[{"id":"nano","input_eur_per_mtok":0.1,"output_eur_per_mtok":0.3}],
-        "navigation_model":{"id":"flash","input_eur_per_mtok":0.2,"output_eur_per_mtok":0.6}
+        "offer_model":{"id":"nano","vision":false,"input_eur_per_mtok":0.1,"output_eur_per_mtok":0.3,
+            "navigation_model":{"id":"flash","input_eur_per_mtok":0.2,"output_eur_per_mtok":0.6}}
     })));
     let flash = json!({"input":0.2,"cached":0.2,"output":0.6});
     let mut events = Vec::new();
