@@ -5187,8 +5187,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the isolated lab bridge"]
     fn native_routine_keeps_literal_deltas() {
+        if crate::test_process::lab() {
+            return;
+        }
         assert!(crate::threads::lab::enabled());
         let sub = Arc::new(RunSubscription::new(AgentConfig { name: "bip".into(), ..Default::default() }, "run_routine_v1_x"));
         lock(&sub.state).unattended = true;

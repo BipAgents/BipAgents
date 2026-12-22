@@ -212,8 +212,10 @@ impl BookScope {
 }
 
 #[test]
-#[ignore = "requires BIPAGENTS_LAB_REFONTE=1"]
 fn durability_guard_uses_its_own_full_writer() {
+    if crate::test_process::lab() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::with_key("test");
     cfg.outbox.db_path = dir.path().join("bridge.db").display().to_string();

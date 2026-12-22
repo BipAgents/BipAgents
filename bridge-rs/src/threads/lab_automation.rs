@@ -119,8 +119,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
     async fn pause_is_local_and_invalid_markers_fail_closed() {
+        if crate::test_process::lab() {
+            return;
+        }
         assert!(enabled());
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::with_key("test");
