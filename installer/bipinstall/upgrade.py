@@ -385,6 +385,9 @@ def main(argv: List[str]) -> int:
 
 def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config) -> int:
     # 1. The repository.
+    if os.environ.get("BIPAGENTS_REFUSED"):   # install.sh can_go: downloaded, but not for this install
+        say(ui.fail(os.environ["BIPAGENTS_REFUSED"]))
+        return 1
     if os.environ.get("BIPAGENTS_PULL_FAILED"):
         say(ui.fail("The update could not be downloaded:"))
         for line in blocked_pull():
