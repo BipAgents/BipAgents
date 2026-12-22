@@ -7,6 +7,7 @@
 
 pub mod browser_vault;
 pub mod builtin_tools;
+mod compaction;
 pub mod llm;
 mod local_time;
 pub mod mcp_bridge;
@@ -45,6 +46,7 @@ use crate::background_turn::lab_delivery::RoutineReport;
 use crate::config::{AgentConfig, Config, SharedConfig};
 use crate::hermes::{EventStream, HermesError, SSEEvent};
 
+use self::compaction::compact_history_if_needed;
 use self::llm::{
     chat_with_resilience_interruptible, generate_title, CallUsage, StreamInterrupt, StreamInterruptHandle,
 };
@@ -59,6 +61,7 @@ use self::tools::{
     parse_args_map, parse_guest_turn, run_tool_describe_multi, run_tool_search_multi, scrub_json_value,
     scrub_vault_secrets, wrap_untrusted_tool_result, ClosedTools, ToolSource,
 };
+pub(crate) use self::compaction::authored;
 
 /// Keep the target and a digest, not a document body or credentials, on
 /// destructive service gates. Never change which writes qualify as plain.
@@ -2670,7 +2673,7 @@ impl RustAgentRuntime {
             }
             let outer = parse_args_map(raw_args);
             // Reject the whole batch before any side effect. A corrected retry must not run a write twice.
-            if let Err(message) = validate_tool_names(&outer) {
+            if let Err(message) = validate_calls(&outer) {
                 return refused(message);
             }
             if let Some(Value::Array(calls)) = outer.get("calls") {
@@ -2840,10 +2843,15 @@ impl RustAgentRuntime {
                     Ok(s) => (s, false, None),
                     Err(e) => builtin_error(e),
                 },
-                "session_search" => match builtin_tools::exec_session_search(db, session_id, &args_map) {
-                    Ok(s) => (s, false, None),
-                    Err(e) => builtin_error(e),
-                },
+                // Up to a second and a half on a big store: off the bridge's one event loop.
+                "session_search" => {
+                    let (db, session, args) = (db.clone(), session_id.to_owned(), args_map.clone());
+                    let search = move || builtin_tools::exec_session_search(&db, &session, &args);
+                    match tokio::task::spawn_blocking(search).await.unwrap_or_else(|e| Err(e.to_string())) {
+                        Ok(s) => (s, false, None),
+                        Err(e) => builtin_error(e),
+                    }
+                }
                 "todo_list" => {
                     let todos = args_map.get("todos").cloned().unwrap_or_else(|| json!([]));
                     ("Todo list updated.".into(), false, Some(ToolExtra::Todos(todos)))
@@ -3283,8 +3291,9 @@ fn stored_to_api_message(m: &state_db::StoredMessage, replay_reasoning: bool) ->
 }
 
 const MISSING_TOOL_NAME: &str = "Retry with a non-empty `name` for the tool or for each entry in `calls`.";
+const ARGUMENTS_NOT_AN_OBJECT: &str = "Retry: `arguments` must be a JSON object, not a string or a list. Nothing ran.";
 
-fn validate_tool_names(outer: &Map<String, Value>) -> Result<(), &'static str> {
+fn validate_calls(outer: &Map<String, Value>) -> Result<(), &'static str> {
     let named = |name: Option<&Value>| name.and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty());
     let valid = match outer.get("calls") {
         None | Some(Value::Null) => named(outer.get("name")),
@@ -3292,7 +3301,16 @@ fn validate_tool_names(outer: &Map<String, Value>) -> Result<(), &'static str> {
             && calls.iter().all(|item| named(item.get("name"))),
         _ => false,
     };
-    if valid { Ok(()) } else { Err(MISSING_TOOL_NAME) }
+    if !valid {
+        return Err(MISSING_TOOL_NAME);
+    }
+    // Left out or null, the tool takes none. Anything else would run it without what the model wrote.
+    let takes = |call: Option<&Value>| call.is_none_or(|args| args.is_null() || args.is_object());
+    match outer.get("calls") {
+        Some(Value::Array(calls)) if !calls.iter().all(|item| takes(item.get("arguments"))) => Err(ARGUMENTS_NOT_AN_OBJECT),
+        None | Some(Value::Null) if !takes(outer.get("arguments")) => Err(ARGUMENTS_NOT_AN_OBJECT),
+        _ => Ok(()),
+    }
 }
 
 // A different random key per run prevents correlating low-entropy arguments across runs.
@@ -3420,67 +3438,6 @@ pub(crate) fn is_engine_http_error(err: &str) -> bool {
         }
     }
     true
-}
-
-/// Automatically compacts older history messages when total serialized length exceeds `max_chars`
-/// (honoring `compression.threshold_tokens` & `compression.protect_last_n` from `config.yaml`),
-/// keeping the most recent turns (never splitting assistant `tool_calls` from `tool` results).
-fn compact_history_if_needed(
-    db: &StateDb,
-    session_id: &str,
-    history: Vec<state_db::StoredMessage>,
-    max_chars: usize,
-    protect_last_n: usize,
-) -> Vec<state_db::StoredMessage> {
-    let keep_tail = protect_last_n.saturating_mul(2).max(4);
-    if history.len() <= keep_tail + 2 {
-        return history;
-    }
-    let total_chars: usize = history
-        .iter()
-        .map(|m| {
-            m.api_content
-                .as_deref()
-                .or(m.content.as_deref())
-                .map_or(0, str::len)
-        })
-        .sum();
-    if total_chars <= max_chars {
-        return history;
-    }
-    // Find a safe cut boundary keeping at least `keep_tail` messages and starting on a `user` turn
-    // (guarantees assistant `tool_calls` and subsequent `tool` results are NEVER split apart!).
-    let mut split_idx = history.len().saturating_sub(keep_tail);
-    while split_idx > 1 && history[split_idx].role != "user" {
-        split_idx -= 1;
-    }
-    if split_idx <= 1 {
-        return history;
-    }
-    let keep_from_id = history[split_idx].id;
-    let mut summary_lines = vec![format!(
-        "[Résumé automatique des {} messages précédents de cette conversation]",
-        split_idx
-    )];
-    for m in &history[..split_idx] {
-        if matches!(m.role.as_str(), "user" | "assistant") {
-            let txt = state_db::strip_bip_now_prefix(m.content.as_deref().unwrap_or(""));
-            if !txt.is_empty() {
-                let clipped: String = txt.chars().take(180).collect();
-                summary_lines.push(format!("- {}: {}", m.role, clipped));
-            }
-        }
-    }
-    let summary_text = summary_lines.join("\n").chars().take(4_000).collect::<String>();
-    match db.compact_old_messages(session_id, keep_from_id, &summary_text)
-        .and_then(|_| db.load_active_messages(session_id))
-    {
-        Ok(compacted) => compacted,
-        Err(error) => {
-            tracing::warn!(%error, "could not load compacted history");
-            history
-        }
-    }
 }
 
 // Keep at most eight deferred or child reads in flight. Refill each slot as
