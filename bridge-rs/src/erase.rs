@@ -180,8 +180,15 @@ pub const FILES: &[(&str, Goes)] = &[
     ("whatsapp-import", WithAgent(crate::whatsapp_import::erase)),
     ("phone-exit.json", Forget(crate::phone_exit::forget)),
     ("backups", WithAgent(before_rust)),
-    // the mails held for its address. The address's own record stays until its mailbox is deleted (`purge_due`)
-    ("agent-email", WithAgent(|c, g| child(c, "agent-email/held", &g.agent))),
+    // the mails held for its address, and its link to a mailbox of the person's own. A Kerfy Studio address keeps its
+    // record until the guichet has deleted it (`mailboxes`), or its mails have aged out (`purge_due`)
+    (
+        "agent-email",
+        WithAgent(|c, g| {
+            crate::agent_email::drop_own(c, &g.agent)?;
+            child(c, "agent-email/held", &g.agent)
+        }),
+    ),
     ("connectors", Forget(crate::connectors::forget)),
     ("agent-tools.json", Forget(crate::agent_tools::forget)),
     ("agent-pages", With("agent-tools.json")),
@@ -681,6 +688,9 @@ struct Journal {
     agents: BTreeMap<String, Leaving>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     conversations: Vec<Unfinished>,
+    /// The agents whose Kerfy Studio address is still to delete at the guichet ([`mailboxes`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    mail: BTreeSet<String>,
     /// When what the agents deleted before had left was erased ([`past`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     past: Option<f64>,
@@ -749,16 +759,40 @@ pub fn left(config: &Config, agent: &str) {
 
 /// The names of agents whose stores are not all erased yet: a new agent must not find them.
 pub fn names(config: &Config) -> Vec<String> {
-    read(config).map(|j| j.agents.into_keys().collect()).unwrap_or_default()
+    read(config).map(|j| j.agents.into_keys().chain(j.mail).collect()).unwrap_or_default()
 }
 
 /// The stores of an agent that has just left. An error is logged and taken up again: the agent is deleted already.
 pub async fn after(state: &AppState, agent: &str) {
+    let config = state.config();
+    if crate::agent_email::may_be_at_guichet(&config, agent) {
+        note(&config, |j| {
+            j.mail.insert(agent.to_string());
+        });
+        tokio::spawn(mailboxes(state.clone())); // beside the deletion: a guichet that doesn't answer never holds it
+    }
     match run(state, &Gone::agent(agent)).await {
         Ok(()) => step(&state.config(), agent, Phase::Swept),
         Err(error) => {
             tracing::warn!(target: "bipbridge::erase", error = %format!("{error:#}"), "a deleted agent's stores not all erased: tried again");
         }
+    }
+}
+
+/// The addresses of deleted agents, at the guichet: one it doesn't delete now is tried again at the next round.
+async fn mailboxes(state: AppState) {
+    let config = state.config();
+    for agent in read(&config).map(|j| j.mail).unwrap_or_default() {
+        // an agent put back by hand since keeps its address
+        if !state.config().agents.contains_key(&agent) {
+            if let Err(error) = crate::agent_email::delete_with_agent(&config, &agent).await {
+                tracing::warn!(target: "bipbridge::erase", error = %error.detail, "a deleted agent's address not deleted yet");
+                continue;
+            }
+        }
+        note(&config, |j| {
+            j.mail.remove(&agent);
+        });
     }
 }
 
@@ -840,6 +874,9 @@ async fn round(state: &AppState, look_back: &mut bool) {
         if let Err(error) = finish(state, name).await {
             tracing::warn!(target: "bipbridge::erase", error = %format!("{error:#}"), "a deletion not finished yet");
         }
+    }
+    if !journal.mail.is_empty() {
+        tokio::spawn(mailboxes(state.clone()));
     }
     for entry in journal.conversations {
         if let Err(error) = finish_conversation(state, entry).await {
