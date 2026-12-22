@@ -186,12 +186,18 @@ fn now() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-fn modified(dir: &Path) -> [Option<SystemTime>; 3] {
-    [BUNDLE, REVOCATIONS, "feed.json"].map(|name| fs::metadata(dir.join(name)).ok()?.modified().ok())
+/// Each file's time and number: two files put in place one after the other can have the same time (a tick of the
+/// kernel's clock), and a route withdrawn by the second would go on.
+type Stamp = Option<(SystemTime, u64)>;
+fn modified(dir: &Path) -> [Stamp; 3] {
+    [BUNDLE, REVOCATIONS, "feed.json"].map(|name| {
+        let meta = fs::metadata(dir.join(name)).ok()?;
+        Some((meta.modified().ok()?, std::os::unix::fs::MetadataExt::ino(&meta)))
+    })
 }
 
 pub(super) struct Catalog {
-    seen: [Option<SystemTime>; 3],
+    seen: [Stamp; 3],
     index: Index,
     manifest: watch::Manifest,
 }

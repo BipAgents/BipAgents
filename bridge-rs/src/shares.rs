@@ -1426,10 +1426,17 @@ mod tests {
         let swapper = {
             let (volume, stop) = (volume.clone(), stop.clone());
             std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
+                for n in 0u32.. {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     beneath::exchange(&volume.join("d"), &volume.join("d.link")).unwrap();
                     std::thread::yield_now();
                     beneath::exchange(&volume.join("d"), &volume.join("d.link")).unwrap();
+                    if n % 16 == 0 {
+                        // left alone at times: on a quick disk no copy ever got through (22/12)
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                 }
             })
         };
