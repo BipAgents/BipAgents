@@ -46,7 +46,7 @@
 //!
 //! Kept here (no words of the person's):
 //!
-//!     <data>/offer_ideas.json (0600)   {agents: {<agent>: {last_pass, passes, cursors, calendar, dates}},
+//!     <data>/offer_ideas.json (0600)   {agents: {<agent>: {last_pass, passes, read_to, calendar, dates}},
 //!                                       spend: {month, eur, passes, model_calls, tokens_in, tokens_out, days},
 //!                                       runs: [numbers], grants: [{agent, offer, schedule, until, count, at, run}]}
 //!
@@ -1229,15 +1229,16 @@ pub struct AgentState {
     /// Its passes of the last two days.
     #[serde(default)]
     pub passes: Vec<f64>,
-    /// Messages seen per conversation (the pass reads what comes after).
+    /// When its conversations were last read (Unix seconds): a pass reads what was said after. 0 before 22/12 (a count
+    /// of messages a conversation then, which its summary made wrong): since its last pass.
     #[serde(default)]
-    pub cursors: BTreeMap<String, usize>,
+    pub read_to: f64,
     /// Prints of the next 7 days of its calendar and of the Carnet's dates: a change is an event.
     #[serde(default)]
     pub calendar: String,
     #[serde(default)]
     pub dates: String,
-    /// The first look made the cursors: nothing before it is ever sent.
+    /// The first look: nothing before it is ever sent.
     #[serde(default)]
     pub started: f64,
 }
@@ -1436,15 +1437,20 @@ fn person_turns(messages: &[Dict]) -> impl Iterator<Item = (&Dict, String)> {
             return None;
         }
         let raw = crate::notebook::tidy::content(m);
-        if ["<!--bip:routine", "<!--bip:task-rules", "<!--bip:trigger", "<!--bip:tell\n"]
-            .iter().any(|marker| raw.contains(marker))
-        {
+        if scheduled(&raw, m.get("display_kind").and_then(Value::as_str)) {
             return None;
         }
         let words = crate::threads::timeline::person_text(&crate::instant_reply::without_note(&raw))?;
         let text = tk::squeeze(&words);
         (!text.is_empty()).then_some((m, text))
     })
+}
+
+/// Whether a `user` row (as stored, `kind`: its display kind) is scheduled work's prompt, not the person's words
+/// (the Carnet's nightly pass too: notebook/tidy.rs).
+pub(crate) fn scheduled(raw: &str, kind: Option<&str>) -> bool {
+    kind.is_some_and(|k| k.starts_with("bip_routine"))
+        || ["<!--bip:routine", "<!--bip:task-rules", "<!--bip:trigger", "<!--bip:tell\n"].iter().any(|m| raw.contains(m))
 }
 
 pub fn new_turns(messages: &[Dict]) -> Vec<String> {
@@ -1656,7 +1662,7 @@ struct Gathered {
     agent: AgentConfig,
     look: Look,
     conversations: Vec<(String, Vec<String>)>,
-    cursors: BTreeMap<String, usize>,
+    last_active: f64,
     events: Vec<String>,
     calendar: String,
     dates: Vec<String>,
@@ -1684,7 +1690,7 @@ async fn gather(state: &AppState, config: &Config, agent: &AgentConfig, now: f64
     let kept = load(config).agents.get(&agent.name).cloned().unwrap_or_default();
     let first = kept.started == 0.0;
     let sessions = state.hermes.list_sessions(agent, 30).await?;
-    let mut cursors = kept.cursors.clone();
+    let since = if kept.read_to > 0.0 { kept.read_to } else { kept.last_pass.max(kept.started) };
     let mut conversations = Vec::new();
     let mut today_turns = Vec::new();
     let mut new = 0;
@@ -1695,7 +1701,7 @@ async fn gather(state: &AppState, config: &Config, agent: &AgentConfig, now: f64
     let mut catch_up = zone.timestamp_opt(now as i64, 0).single().is_some_and(|t| t.hour() >= 7);
     // An agent with « Santé »: none of its conversations goes to a pass (its memory, another conversation, a compacted
     // one may say the figures again), only the calendar and the Carnet's dates — the Carnet's pass's rule
-    // (notebook/tidy.rs). Its turns are counted, the cursors move: nothing of them is read later either.
+    // (notebook/tidy.rs). Its turns are counted and count as read: nothing of them is read later either.
     let health = crate::notebook::health_agent(config, &agent.name);
     for session in sessions.iter().filter(|s| readable(config, &agent.name, s)) {
         let id = tk::str_or_empty(session.get("id"));
@@ -1703,23 +1709,15 @@ async fn gather(state: &AppState, config: &Config, agent: &AgentConfig, now: f64
         if crate::threads::threads_of(state).thread_of(agent, &id).await.is_some_and(|t| t.hidden || t.kind == "routine") {
             continue;
         }
-        let active = crate::live_brief::seconds(session.get("last_active")).unwrap_or(0.0);
-        last_active = last_active.max(active);
-        let count = session.get("message_count").and_then(Value::as_u64).map(|n| n as usize);
-        let before = kept.cursors.get(&id).copied();
-        if first {
-            // the first look: where reading starts, nothing before is sent
-            cursors.insert(id, count.unwrap_or(0));
+        let active = crate::live_brief::last_activity(session);
+        last_active = last_active.max(active.unwrap_or(0.0));
+        // the first look: where reading starts, nothing before is sent
+        if first || active.is_some_and(|at| at <= since) {
             continue;
         }
-        if count.is_some() && count == before {
-            continue;
-        }
-        let messages = state.hermes.session_messages(agent, &id).await?;
-        let start = before.unwrap_or(0).min(messages.len());
-        cursors.insert(id.clone(), messages.len());
+        let messages = state.hermes.session_messages_since(agent, &id, since).await?;
         let mut turns = Vec::new();
-        for (row, text) in person_turns(&messages[start..]) {
+        for (row, text) in person_turns(&messages) {
             if !daily::is_command(&text)
                 && !offers::existing::known_request(config, "routine", &text, now)
                 && !offers::existing::known_request(config, "watchers", &text, now)
@@ -1750,7 +1748,7 @@ async fn gather(state: &AppState, config: &Config, agent: &AgentConfig, now: f64
     if first {
         change(config, |s| {
             let a = s.agents.entry(agent.name.clone()).or_default();
-            a.cursors = cursors;
+            a.read_to = now;
             a.started = now;
             a.calendar = calendar;
             a.dates = dates_print;
@@ -1789,7 +1787,7 @@ async fn gather(state: &AppState, config: &Config, agent: &AgentConfig, now: f64
         new: new + events * 3,
         look,
         conversations,
-        cursors,
+        last_active,
         events: event_lines,
         calendar,
         dates,
@@ -1846,7 +1844,7 @@ pub(crate) async fn look_with_credit(state: &AppState, credit_file: Option<&std:
     let guide = crate::feature_tips::guide_of(&config);
     let mut due_now: Vec<Gathered> = Vec::new();
     for agent in &agents {
-        // Establish the initial cursor even on a night-time install. Later
+        // Establish where reading starts even on a night-time install. Later
         // changes wait for the same two windows as the appointment cards.
         if !window && previous.agents.contains_key(&agent.name) {
             continue;
@@ -1986,7 +1984,7 @@ async fn pass(state: &AppState, config: &Config, g: &mut Gathered, now: f64, zon
     look.first_of_day = review;
     if let Some(why) = due(&look, &config.proactive) {
         record["reason"] = json!(why);
-        // the cursors move only with a pass: what is new waits for it; the prints too
+        // read only with a pass: what is new waits for it; the prints too
         return record;
     }
     let Some((base, name, key, _)) = model.filter(|m| pass_target_ok(&m.0)) else {
@@ -2067,7 +2065,7 @@ async fn pass(state: &AppState, config: &Config, g: &mut Gathered, now: f64, zon
         && crate::plans::sources::may(&fresh, &agent.name)
         && !crate::read_shares::has_live_share(&fresh, &agent.name)
         && gather(state, &fresh, &agent, py::time_time(), zone).await.ok().flatten().is_some_and(|latest| {
-            latest.cursors == g.cursors
+            latest.last_active == g.last_active
                 && latest.calendar == g.calendar
                 && latest.dates_print == g.dates_print
                 && latest.conversations == g.conversations
@@ -2077,8 +2075,8 @@ async fn pass(state: &AppState, config: &Config, g: &mut Gathered, now: f64, zon
     record["eur"] = json!((eur * 1_000_000.0).round() / 1_000_000.0);
     record["local"] = json!(local);
     record["chars"] = json!(INSTRUCTIONS.len() + user.len());
-    // the pass counted (a failed call too: it may have cost), the cursors and prints moved
-    let (cursors, calendar, dates) = (g.cursors.clone(), g.calendar.clone(), g.dates_print.clone());
+    // the pass counted (a failed call too: it may have cost), what it read and the prints moved
+    let (calendar, dates) = (g.calendar.clone(), g.dates_print.clone());
     let name_of = agent.name.clone();
     change(config, |s| {
         let mut spend = spend_of(s, &month);
@@ -2093,7 +2091,7 @@ async fn pass(state: &AppState, config: &Config, g: &mut Gathered, now: f64, zon
         a.last_pass = now;
         a.passes.push(now);
         if unchanged {
-            a.cursors = cursors;
+            a.read_to = now;
             a.calendar = calendar;
             a.dates = dates;
         }
