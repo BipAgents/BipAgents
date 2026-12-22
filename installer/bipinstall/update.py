@@ -429,6 +429,14 @@ def main(argv: List[str]) -> int:
         return 1
     config = find_config(args.config)
     agents = agents_of(config)
+    from . import bridgeconf
+    if bridgeconf.rust_agent_enabled(config):
+        # Since 1.3 the agents run beside this Hermes, not on it: asking it for them failed every time, and what
+        # BipAgents wrote meanwhile went away with the way back (battery 22/12).
+        if not args.undo_move:
+            say(ui.note("BipAgents no longer runs on your Hermes. To update your Hermes: hermes update"))
+            return 0
+        agents = []
     say(ui.bip("busy", "Let's look at your Hermes version."))
     if not args.check:   # Hermes updated itself since (`hermes update`): what our fixes left taken out first
         settled = settle_fixes(hermes.Runner(), Path.home() / ".config" / "bipagents" / RECORD)
