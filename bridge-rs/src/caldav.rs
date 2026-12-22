@@ -1777,7 +1777,7 @@ SUMMARY:Dentiste\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     fn a_redirect_never_leads_from_elsewhere_to_this_machine_nor_takes_the_login_to_another_host() {
         let u = |s: &str| url::Url::parse(s).unwrap();
         for here in ["http://127.0.0.1:8080/", "http://localhost/", "http://[::1]/", "https://10.1.2.3/", "https://172.16.0.1/",
-                     "https://192.168.1.10/", "https://100.91.112.69/", "https://169.254.169.254/", "https://0.0.0.0/",
+                     "https://192.168.1.10/", "https://100.64.0.10/", "https://169.254.169.254/", "https://0.0.0.0/",
                      "https://[fd00::1]/", "https://[fe80::1]/", "https://[::ffff:127.0.0.1]/", "https://nas/",
                      "https://nas.local/", "https://x.localhost/", "https://2130706433/"] {
             assert!(private(&u(here)), "{here}");

@@ -916,13 +916,17 @@ fn extract_mcp_tool_result(val: &Value) -> (String, bool) {
     (serde_json::to_string(result).unwrap_or_default(), is_error)
 }
 
+/// Told only « sign-in required », GLM stopped twice in five on a site whose login the vault kept (lab, 22/12).
+const SIGN_IN: &str = "sign-in required; if you have vault_login, call it before you stop: \
+the vault may keep this login";
+
 /// A masked image from the managed browser only. Never accept a remote URL, an arbitrary
 /// data URI or an image on a refusal. Pixels travel separately from the durable tool text.
 fn browser_result(response: &Value, vision: bool) -> (String, bool, Option<String>) {
     use base64::Engine;
     let (mut text, failed) = extract_mcp_tool_result(response);
     let status = match response["result"]["_meta"]["browser_blocker"].as_str() {
-        Some("login") => Some("sign-in required"),
+        Some("login") => Some(SIGN_IN),
         Some("verification") => Some("human verification required"),
         Some("access_denied") => Some("site refuses this connection"),
         _ => None,
@@ -1014,6 +1018,7 @@ case "$cancel" in *'notifications/cancelled'*'"requestId":3'*) echo '{"id":2,"re
         reply["result"]["_meta"] = json!({"browser_blocker":"login"});
         let (text, failed, _) = browser_result(&reply, false);
         assert!(text.starts_with(crate::browser_mcp::BLOCKER_PREFIX));
+        assert!(text.lines().next().unwrap().contains("call it before you stop"), "{text}");
         assert!(!failed);
     }
 

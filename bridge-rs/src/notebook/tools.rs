@@ -23,6 +23,7 @@
 
 use serde_json::{json, Value};
 
+use super::apart::Fix;
 use super::reads::{self, Turn};
 use super::{lexicon, Part, Who};
 use crate::config::Config;
@@ -99,8 +100,8 @@ at most.",
             "name": WRITE,
             "description": "Write on a Carnet page, by name, nickname or contact (made if missing; several match: ask \
 which). One section a call, one short fact an item, « Label : value » when short (« Pointure : 36 »): a label already \
-there is replaced, nothing is repeated. Close family and friends (close) get a person page; others, a line on their \
-group's area page. fix corrects; forget shows what would be erased (they confirm in the app). ask (not clarify): one \
+there is replaced. Health facts too: kept apart. Close family and friends (close) get a person page; others, a line on their \
+group's area page. fix corrects; forget shows what would be erased, they confirm. ask (not clarify): one \
 question for a fact this page lacks, never health or money unless they raised it. Never passwords, codes or ID numbers.",
             "inputSchema": {"type": "object", "properties": {
                 "page": {"type": "string", "description": "« <First Last> » (person), « Rénovation cuisine » (subject), « Maison » (area)"},
@@ -517,6 +518,65 @@ fn section_lines(body: &str, title: &str) -> String {
 
 // -- write -----------------------------------------------------------------------------------------------------------
 
+/// The pages a correction of `page` is made on: the page, and for an agent that holds the person's health its private
+/// twin too (« Toi » in both parts is one page to it), `part`'s first.
+fn fix_pages(config: &Config, parts: &[Part], part: Part, page: &str) -> Result<Vec<super::Found>, String> {
+    let mut found: Vec<super::Found> =
+        super::candidates(config, parts, page, "").into_iter().filter(|f| reachable(&f.page)).collect();
+    if found.len() > 1 && !super::same_page(&found) {
+        let names: Vec<String> = found.iter().map(|f| f.page.title.clone()).collect();
+        return Err(format!("Several pages: {}. {SEVERAL}", names.join(", ")));
+    }
+    found.sort_by_key(|f| f.part != part);
+    Ok(found)
+}
+
+/// What a removal left, for the agent to say it right: the other lines of the page that hold the passages (« En bref »
+/// is often one), and that only this page was changed. Nothing without a removal.
+fn left(config: &Config, found: &super::Found, removed: &[&str]) -> String {
+    if removed.is_empty() {
+        return String::new();
+    }
+    let text = super::read_page_text(config, found.part, &found.path).unwrap_or_default();
+    let wanted: Vec<String> = removed.iter().map(|old| super::fold(old)).collect();
+    let still: Vec<String> = super::Page::parse(&text, "")
+        .body
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| super::split_attribution(l.trim().trim_start_matches("- ")).0)
+        .filter(|l| wanted.iter().any(|w| super::fold(l).contains(w)))
+        .take(LINES)
+        .map(|l| format!("« {} »", tk::head(&l, 120)))
+        .collect();
+    let still = if still.is_empty() { String::new() } else { format!(" Still on it: {}.", still.join(", ")) };
+    format!("{still} One line taken off this page, not erased everywhere: forget shows the person where else it is.")
+}
+
+/// The answer for passages found on no page the agent can read. The same whether it had filed them apart (then its line
+/// is changed: notebook/apart.rs), another keeps them there, or nobody does: it only depends on what the call says and
+/// on the pages the agent reads.
+fn not_seen(found: Option<&super::Found>, page: &str, fixes: &[&(String, String)]) -> String {
+    let olds: Vec<String> = fixes.iter().map(|(old, _)| format!("« {old} »")).collect();
+    let mut said = match found {
+        Some(f) => format!("Not on {}: {}.", f.page.title, olds.join(", ")),
+        None => format!("Not found: {} (no page « {page} » you can read).", olds.join(", ")),
+    };
+    said.push_str(APART);
+    let (health, plain): (Vec<&String>, Vec<&String>) =
+        fixes.iter().map(|(_, new)| new).filter(|new| !new.is_empty()).partition(|new| lexicon::extracted_health(new));
+    if !health.is_empty() {
+        said.push_str(" The new health text is kept apart.");
+    }
+    if !plain.is_empty() {
+        said.push_str(" The new text is on no page you can read: give it in facts to save it.");
+    }
+    said
+}
+
+/// What the agent is told of what it can't read, always the same words.
+const APART: &str = " If you had filed these words apart (health), that line is changed; what others keep there stays, \
+and you are not told. Don't say it is erased: forget shows the person what is still kept, and they confirm.";
+
 fn write(config: &Config, agent: &str, arguments: &Dict, turn: &Turn, health: bool) -> anyhow::Result<Dict> {
     let page = s(arguments, "page");
     if page.is_empty() {
@@ -637,33 +697,40 @@ fn write(config: &Config, agent: &str, arguments: &Dict, turn: &Turn, health: bo
         }
     }
     if !fixes.is_empty() {
-        let found = match one_page(config, &readable(health), &page, "") {
+        let found = match fix_pages(config, &readable(health), part, &page) {
             Err(several) => return Ok(tool_text(&several, true)),
-            Ok(None) => return Ok(tool_text(&format!("No page « {page} » in the Carnet."), true)),
-            Ok(Some(found)) => found,
+            Ok(found) => found,
         };
-        let mut done = 0;
-        let mut changes: Vec<String> = Vec::new();
-        for (old, new) in &fixes {
-            match super::edit(config, &[found.part], &found.path, old, new, "", None, "", None, &who) {
-                Ok((written, change)) => {
-                    done += 1;
-                    if !change.is_empty() {
-                        changes.push(change);
+        let title = found.first().map_or(page.as_str(), |f| f.page.title.as_str());
+        let mut changes: Vec<Vec<String>> = vec![Vec::new(); found.len()];
+        let mut removed: Vec<(usize, &str)> = Vec::new();
+        let mut unseen: Vec<&(String, String)> = Vec::new();
+        for fix in &fixes {
+            let (old, new) = fix;
+            match super::apart::fix(config, &found, &page, &kind, old, new, &who) {
+                Ok(Fix::On(rank, written, change)) => {
+                    changes[rank].push(change);
+                    if new.is_empty() {
+                        removed.push((rank, old));
                     }
                     if written.apart > 0 {
                         out.push("Health facts saved apart: not in the shared part.".into());
                     }
                 }
+                Ok(Fix::Apart) => unseen.push(fix),
                 Err(err) if err.downcast_ref::<super::NotebookError>().is_some() => {
-                    out.push(format!("Not changed on {}: « {old} » ({err}).", found.page.title));
+                    out.push(format!("Not changed on {title}: « {old} » ({err})."));
                 }
                 Err(err) => return Err(err),
             }
         }
-        if done > 0 {
+        for (rank, (found, changes)) in found.iter().zip(&changes).enumerate().filter(|(_, (_, c))| !c.is_empty()) {
             let told = tell(config, agent, found.part, &found.path, &found.page.title, "", &changes.join(" ; "));
-            out.push(format!("Fixed: {} ({done}).{told}", found.page.title));
+            let olds: Vec<&str> = removed.iter().filter(|(r, _)| *r == rank).map(|(_, old)| *old).collect();
+            out.push(format!("Fixed: {} ({}).{}{told}", found.page.title, changes.len(), left(config, found, &olds)));
+        }
+        if !unseen.is_empty() {
+            out.push(not_seen(found.first(), &page, &unseen));
         }
     }
     if let Some(ask) = ask {
@@ -795,10 +862,18 @@ fn task(config: &Config, agent: &str, arguments: &Dict, turn: &Turn, health: boo
             let told = tell(config, agent, part, &tasks, "", &s(arguments, "page"), &format!("task: {}{due}", task.title));
             Ok(tool_text(&format!("Added [{}]: {}{due}.{apart}{phone}{told}", task.id, task.title), false))
         }
-        "done" => match super::set_task_done(config, &parts, &s(arguments, "id"), true, &who, false)? {
-            Some(task) => Ok(tool_text(&format!("Done: {}.", task.title), false)),
-            None => Ok(tool_text("unknown task id (action list gives them)", true)),
-        },
+        "done" => {
+            let id = s(arguments, "id");
+            let mut parts = parts;
+            // a health task it added itself: it was given its id (another's: unknown, as one that isn't there)
+            if !health && super::apart::own_task(config, agent, &id) {
+                parts.push(Part::Health);
+            }
+            match super::set_task_done(config, &parts, &id, true, &who, false)? {
+                Some(task) => Ok(tool_text(&format!("Done: {}. (Ticked off, not erased.)", task.title), false)),
+                None => Ok(tool_text("Nothing changed: unknown task id (action list gives them)", true)),
+            }
+        }
         _ => Ok(tool_text("action is add, done, list, propose or decline", true)),
     }
 }

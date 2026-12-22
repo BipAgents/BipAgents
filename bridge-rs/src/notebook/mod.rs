@@ -36,6 +36,7 @@
 //! No Python counterpart (owner group: tools-knowledge).
 
 pub mod api;
+mod apart;
 pub mod archive;
 pub mod assign;
 pub mod ask;
@@ -650,7 +651,12 @@ pub fn split_attribution(line: &str) -> (String, Option<(String, String)>) {
 }
 
 pub fn attribution(who: &Who, date: &str) -> String {
-    format!(" — *{}, {date}*", plain_name(&who.name).replace(['*', ','], " ").trim())
+    format!(" — *{}, {date}*", signature(&who.name))
+}
+
+/// A name as a line's attribution writes it.
+fn signature(name: &str) -> String {
+    plain_name(name).replace(['*', ','], " ").trim().to_string()
 }
 
 /// A name as a line of a page takes it: on one line, no control character (a name another household set, for the
@@ -1348,6 +1354,14 @@ pub fn candidates(config: &Config, parts: &[Part], query: &str, kind: &str) -> V
         }
     }
     named
+}
+
+/// Whether several pages found by a name are one page to the person: the shared one and what the private health part
+/// holds under the same name (« Toi » in both parts, « Papa »).
+pub(crate) fn same_page(found: &[Found]) -> bool {
+    let Some(first) = found.first().map(|f| &f.page) else { return false };
+    let alike = |p: &Page| fold(&p.title) == fold(&first.title) || p.named(&first.title) || first.named(&p.title);
+    found.iter().filter(|f| f.part == Part::Main).count() <= 1 && found.iter().all(|f| alike(&f.page))
 }
 
 // -- family shares (phase 2: storage only) --------------------------------------------------------------------------
@@ -2233,6 +2247,25 @@ pub fn edit(
     who: &Who,
 ) -> anyhow::Result<(Written, String)> {
     let _guard = lock();
+    edit_locked(config, parts, query, old, new, section, text, brief, rev_read, who)
+}
+
+/// An agent's new text that says what the person asked to forget: refused with this.
+const NOT_BACK: &str = "the person asked to forget this: not written back";
+
+#[allow(clippy::too_many_arguments)]
+fn edit_locked(
+    config: &Config,
+    parts: &[Part],
+    query: &str,
+    old: &str,
+    new: &str,
+    section: &str,
+    text: Option<&str>,
+    brief: &str,
+    rev_read: Option<&str>,
+    who: &Who,
+) -> anyhow::Result<(Written, String)> {
     let Some(found) = find(config, parts, query) else {
         return refuse(format!("no page « {query} » in the Carnet (search first, or write it with notebook_write)"));
     };
@@ -2253,7 +2286,7 @@ pub fn edit(
     let mut apart: Vec<String> = Vec::new();
     let (new, brief) = if who.agent.is_some() && found.part == Part::Main {
         if !new.trim().is_empty() && forget::is_forgotten(config, new, &page.title) {
-            return refuse("the person asked to forget this: not written back");
+            return refuse(NOT_BACK);
         }
         let brief = if forget::is_forgotten(config, brief, &page.title) { "" } else { brief };
         let new = if !new.trim().is_empty() && lexicon::extracted_health(new) {
@@ -4369,6 +4402,18 @@ pub fn inbox(config: &Config) -> (String, Vec<String>) {
     (path, lines)
 }
 
+/// « À ranger »'s body from `lines`, without the sections left with no line.
+fn without_empty_sections(lines: &[String]) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let filled = || lines[i + 1..].iter().take_while(|l| !l.starts_with("## ")).any(|l| l.starts_with("- "));
+        if !line.starts_with("## ") || filled() {
+            out.push(line);
+        }
+    }
+    out.join("\n").trim_matches('\n').to_string() + "\n"
+}
+
 /// Lines taken out of « À ranger » (sorted by the nightly pass).
 pub(crate) fn inbox_remove_locked(config: &Config, lines: &[String], who: &Who) -> anyhow::Result<()> {
     if lines.is_empty() {
@@ -4378,19 +4423,8 @@ pub(crate) fn inbox_remove_locked(config: &Config, lines: &[String], who: &Who) 
     let path = w.inbox_path();
     let Some(before) = read_page_text(config, Part::Main, &path) else { return Ok(()) };
     let mut page = Page::parse(&before, w.inbox);
-    let kept: Vec<&str> = page.body.lines().filter(|l| !lines.iter().any(|x| x == l)).collect();
-    // sections left empty go too
-    let mut out: Vec<String> = Vec::new();
-    for (i, line) in kept.iter().enumerate() {
-        if line.starts_with("## ") {
-            let next_items = kept[i + 1..].iter().take_while(|l| !l.starts_with("## ")).any(|l| l.starts_with("- "));
-            if !next_items {
-                continue;
-            }
-        }
-        out.push(line.to_string());
-    }
-    page.body = out.join("\n").trim_matches('\n').to_string() + "\n";
+    let kept: Vec<String> = page.body.lines().filter(|l| !lines.iter().any(|x| x == l)).map(str::to_string).collect();
+    page.body = without_empty_sections(&kept);
     page.touch();
     commit(
         config,

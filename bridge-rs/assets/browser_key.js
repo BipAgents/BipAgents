@@ -62,7 +62,7 @@
     controller.abort();
     delete globalThis.__bipKey;
   };
-  const timer = setTimeout(dispose, 3000);
+  const timer = setTimeout(dispose, 15000);  // as browser_click.js
   let blocked = false, down = false, up = false, activated = false;
   const guard = event => {
     if (!event.isTrusted) return;

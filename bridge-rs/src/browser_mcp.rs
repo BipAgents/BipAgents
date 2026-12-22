@@ -3231,6 +3231,13 @@ total: t.length, text: t.slice({start}, {end}), main, links, fields, actions, fr
     )
 }
 
+/// The end of a page's short text (`navigate`, a click), when the page says more.
+pub(crate) const SUMMARY_CLIPPED: &str =
+    "[Summary clipped; use controls below to act, call get_page_content only if details are missing.]";
+
+/// In place of a page's text while it has none.
+pub(crate) const NO_TEXT_YET: &str = "(this page shows no text yet: it may still be loading; read it again in a few seconds)";
+
 /// What the agent reads for `get_page_content`: the page's title and address, its readable text (`readable_script`'s
 /// answer), how to read on when it was cut, and its links and buttons. None when the answer isn't the script's.
 pub fn readable_text(answer: &Value, start: usize, limit: usize) -> Option<String> {
@@ -3243,13 +3250,14 @@ pub fn readable_text(answer: &Value, start: usize, limit: usize) -> Option<Strin
     let total = page.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
     let mut out = format!("{}\n{}\n\n", field("title"), field("url"));
     if text.is_empty() {
-        out.push_str("(this page shows no text yet: it may still be loading; read it again in a few seconds)");
+        out.push_str(NO_TEXT_YET);
     } else {
         out.push_str(text);
     }
     let end = start + text.encode_utf16().count(); // JavaScript counts UTF-16 units
     if total > end && limit < READABLE_CHARS {
-        out.push_str("\n[Summary clipped; use controls below to act, call get_page_content only if details are missing.]");
+        out.push('\n');
+        out.push_str(SUMMARY_CLIPPED);
     } else if total > end {
         out.push_str(&format!(
             "\n\n[{} more characters of this page. To read on, run execute_script with: {} — or only the part around \
@@ -5730,6 +5738,7 @@ impl Proxy {
         guard: FrameActivation<'_>,
         input: Value,
     ) -> Result<(), String> {
+        use crate::card_fill::{PARENT_AGREES_MS, PARENT_HOLD_MS};
         let FrameActivation { frame, world, token, parent_safe, keyboard } = guard;
         let (method, listener, changed) = if keyboard {
             ("Input.dispatchKeyEvent", "__bipKey", KEY_CHANGED)
@@ -5774,12 +5783,12 @@ impl Proxy {
                 cdp.call("Runtime.addBinding", binding, Some(session)).await.map_err(|_| changed.to_string())?;
                 let script = format!(r#"(() => {{
                     if (!({parent_safe})) return;
-                    // The child consumes its decision within 350 ms, even
-                    // under CPU contention. The parent stays in this task
-                    // for another 150 ms if the bridge stalls or disconnects.
+                    // The child must consume its decision by this deadline.
+                    // The parent stays in this task for longer than that,
+                    // even if the bridge stalls or disconnects.
                     const start = performance.now();
-                    __bipParentReady('{token}' + (Date.now() + 350));
-                    while (performance.now() - start < 500) {{}}
+                    __bipParentReady('{token}' + (Date.now() + {PARENT_AGREES_MS}));
+                    while (performance.now() - start < {PARENT_HOLD_MS}) {{}}
                 }})()"#);
                 cdp.parent_click_deadline(session, ctx, script, token).await.ok().flatten()
                     .ok_or_else(|| changed.to_string())?

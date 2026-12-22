@@ -6,4 +6,4 @@ the version of this install »). `scripts/app-version bump` writes both; `script
 differ (testflight.sh and play-upload.py run it before shipping).
 """
 
-VERSION = "1.3"
+VERSION = "1.3.2"

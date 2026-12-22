@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -218,16 +219,20 @@ type Cached = (f64, Arc<Vec<Row>>);
 #[derive(Default)]
 pub struct ApiCache {
     rows: Mutex<HashMap<(String, String), Cached>>,
+    /// How many times something was forgotten: a read begun before is not kept after (it may lack the last rows).
+    forgotten: AtomicU64,
 }
 
 impl ApiCache {
     /// The thread was touched: its tip is read again next time.
     pub fn forget(&self, agent: &str, session: &str) {
+        self.forgotten.fetch_add(1, Ordering::SeqCst);
         self.rows.lock().unwrap_or_else(|e| e.into_inner()).remove(&(agent.to_string(), session.to_string()));
     }
 
     /// Every session of the agent read again next time (its conversations cleared, family_thread.rs).
     pub fn forget_agent(&self, agent: &str) {
+        self.forgotten.fetch_add(1, Ordering::SeqCst);
         self.rows.lock().unwrap_or_else(|e| e.into_inner()).retain(|(a, _), _| a != agent);
     }
 
@@ -237,8 +242,12 @@ impl ApiCache {
         (!tip || crate::py::time_time() - at < TIP_TTL).then(|| kept.clone())
     }
 
-    fn put(&self, agent: &str, session: &str, kept: Arc<Vec<Row>>) {
+    /// `since`: `forgotten` when the read began.
+    fn put(&self, agent: &str, session: &str, kept: Arc<Vec<Row>>, since: u64) {
         let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        if self.forgotten.load(Ordering::SeqCst) != since {
+            return;
+        }
         rows.insert((agent.to_string(), session.to_string()), (crate::py::time_time(), kept));
         while rows.values().map(|(_, r)| r.len()).sum::<usize>() > CACHE_ROWS && rows.len() > 1 {
             let oldest = rows.iter().min_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).map(|(k, _)| k.clone());
@@ -343,13 +352,14 @@ impl Source {
                 if let Some(kept) = cache.get(&agent.name, session, tip) {
                     return Ok(kept);
                 }
+                let since = cache.forgotten.load(Ordering::SeqCst);
                 let rows = match api_rows(hermes, agent, session, false).await {
                     Ok(rows) => rows,
                     Err(crate::hermes::HermesError::Http { status: 404, .. }) => Vec::new(),
                     Err(e) => return Err(e.into()),
                 };
                 let rows = Arc::new(rows);
-                cache.put(&agent.name, session, rows.clone());
+                cache.put(&agent.name, session, rows.clone(), since);
                 Ok(rows)
             }
         }
@@ -729,6 +739,19 @@ mod tests {
             model_config: config.map(str::to_string),
             ..Default::default()
         }
+    }
+
+    /// A read that was on its way when the turn ended lacks its last rows: the next one asks again.
+    #[test]
+    fn a_read_begun_before_a_change_is_not_kept() {
+        let cache = ApiCache::default();
+        let read = |cache: &ApiCache| cache.forgotten.load(Ordering::SeqCst);
+        let before = read(&cache);
+        cache.forget("vie", "s1");
+        cache.put("vie", "s1", Arc::default(), before);
+        assert!(cache.get("vie", "s1", true).is_none());
+        cache.put("vie", "s1", Arc::default(), read(&cache));
+        assert!(cache.get("vie", "s1", true).is_some());
     }
 
     #[test]

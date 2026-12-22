@@ -75,8 +75,9 @@
     controller.abort();
     delete globalThis.__bipClick;
   };
-  // Fallback cleanup if the CDP connection goes away during the gesture.
-  const timer = setTimeout(dispose, 3000);
+  // Fallback cleanup if the CDP connection goes away during the gesture. Long after the bridge itself gives up (10 s for
+  // one answer): on a busy machine the click came after 3 s, on a page that had changed, and nothing checked it any more.
+  const timer = setTimeout(dispose, 15000);
   // An edit or an ambiguous confirmation can become unsafe during
   // pointerup or mouseup. Decide in trusted click capture, after both.
   const parentGuard = !main && (initial.frameEdit || finalPayment(el, true) || finalPayment(sendControl(el), true));

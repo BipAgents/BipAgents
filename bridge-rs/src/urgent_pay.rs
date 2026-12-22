@@ -980,6 +980,7 @@ async fn account_route(State(state): State<AppState>, Path((agent, id)): Path<(S
         // its logins and « Coordonnées » wait for the vault to reopen
         return Err(crate::sealed_keys::http_locked(crate::sealed_keys::Locked::now(&config)));
     }
+    crate::contact_sites::purchase_starts(&config, &agent.name, &purchase.site);
     let email = signup_email(&state, &config, &agent.name);
     let note = account_note(&purchase, email.as_ref().map(|(l, m)| (l.as_str(), m.as_str())));
     let lang = crate::handback::language_of(&config, &agent);
@@ -1006,6 +1007,7 @@ async fn rehearse_route(State(state): State<AppState>, Path((agent, id)): Path<(
     let Some(marked) = Rehearsal::start(&agent.name) else {
         return Err(HttpError::json(409, json!({"code": "rehearsal_running"})));
     };
+    crate::contact_sites::purchase_starts(&config, &agent.name, &purchase.site);
     let lang = crate::handback::language_of(&config, &agent);
     let note = rehearsal_note(&purchase, &lang);
     tokio::spawn(async move {

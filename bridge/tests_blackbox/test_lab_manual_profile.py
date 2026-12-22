@@ -184,8 +184,11 @@ def test_manual_profile_first_send_interrupted(bridges, fakes, monkeypatch, tmp_
             assert db.execute("SELECT id FROM sessions WHERE title='Bot Chat'").fetchall() == [(session,)]
             users = db.execute("SELECT 'm_'||message_uid FROM messages WHERE role='user'").fetchall()
             assert users == [(message,)] if cut == "reserved" else users in ([], [(message,)])
-            replies = db.execute("SELECT 'm_'||message_uid FROM messages WHERE role='assistant'").fetchall()
-            assert replies == ([(status["reply_id"],)] if cut == "reserved" else [])
+            replies = db.execute("SELECT 'm_'||message_uid,content FROM messages WHERE role='assistant'").fetchall()
+            if cut == "reserved":
+                assert [r[0] for r in replies] == [status["reply_id"]]
+            else:  # never replayed: one line says it was cut (1.3.1), whatever the number of restarts
+                assert [r[1] for r in replies] == ["J’ai été interrompu. Renvoie ton message."]
         assert lab.fingerprint(source) == before
     finally:
         release.set()

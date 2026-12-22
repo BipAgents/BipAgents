@@ -25,6 +25,7 @@
 //!   line (` Details given to <site>: email, address.`, after « Approve in the BipAgents app… »), for this purchase's
 //!   sites only (`purchase_sites`, the paid site, a hosted payment's shop), kept until a card is answered yes: that
 //!   yes gives the site (review #15).
+//!   Under way too: a purchase watcher's own turns on its shop (`purchase_starts`), before any button.
 //! - Given up: details typed key by key (`press_key`) or set by a page script are not seen here, nor what a page's own
 //!   script sends; a purchase started with no button of `cart_action` (a timetable's « Choisir ») asks the card beside
 //!   the payment's; details given outside the browser (a terminal, a web fetch, an outside service's tool) are not
@@ -212,6 +213,13 @@ pub fn note_cart(path: &Path, site: &str, now: f64) {
     rows.push(json!({"s": site, "t": now}));
     let rows = &rows[rows.len().saturating_sub(20)..];
     write_private(path, &Value::Array(rows.to_vec()));
+}
+
+/// A purchase the person asked `agent` for starts on `host`: a purchase watcher's account set-up, its rehearsal, its
+/// wake-up to buy. Under way as from a cart click (22/12, the cards lab: the sign-up form came before any cart, and its
+/// card waited for a person who had just tapped « Créer un compte »).
+pub fn purchase_starts(config: &Config, agent: &str, host: &str) {
+    note_cart(&folder(config, agent).join(CART_FILE), &site_of(host), py::time_time());
 }
 
 /// A purchase under way on `site` (`CART_FILE` at `path`): a cart or buy click there within `CART_SECONDS`.

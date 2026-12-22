@@ -151,7 +151,7 @@ fn the_person_s_own_machine_and_network_get_googles_data() {
         "http://192.168.1.123:8888/v1",
         "http://169.254.10.10:8000/v1",
         "http://100.64.0.1:8888/v1",
-        "http://100.91.112.69:8888/v1",
+        "http://100.64.0.10:8888/v1",
         "http://100.127.255.254:8888/v1",
         "http://gx10-0430.local:8888/v1",
         "http://spark.tail1234.ts.net:8888/v1",

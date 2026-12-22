@@ -141,3 +141,16 @@ def test_check_offers_the_move_on_a_foreign_hermes_without_the_record(tmp_path, 
 def test_check_says_nothing_of_the_move_on_bipagents_version(tmp_path, monkeypatch, capsys):
     out = check_run(tmp_path, monkeypatch, capsys, pinned=True)
     assert "--to-bipagents" not in out and "NOT the version" not in out
+
+
+@pytest.mark.parametrize("argv", [["--to-bipagents", "--yes"], ["--yes"], ["--check"], ["--fixes-only"]])
+def test_a_hermes_beside_bipagents_is_left_as_it_is(tmp_path, monkeypatch, capsys, fictional_home, argv):
+    """1.3: the agents no longer run on it. --to-bipagents asked it for them, got nothing, put everything back and said
+    an agent still didn't answer (battery 22/12)."""
+    config = fictional_home / ".config" / "bipagents" / "bridge.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text("[hermes]\nrust_agent = true\n")
+    monkeypatch.setattr(update, "check_agents", lambda *a, **kw: pytest.fail("no agent runs on it"))
+    code, ran = update_run(tmp_path, monkeypatch, argv)
+    assert code == 0 and ran == []
+    assert "hermes update" in capsys.readouterr().out

@@ -195,6 +195,30 @@ fn a_pass_goes_on_from_where_it_stopped() {
     assert_eq!(later.rows, 1);
 }
 
+/// A page first read 31 days ago, given back since: its copy goes with it, the other results of that day stay.
+#[test]
+fn a_page_given_back_goes_with_its_first_reading() {
+    for hermes in [false, true] {
+        let store = store(hermes);
+        let copy = |age: f64, words: &str| store.turn(age, "mcp__stealth__navigate", "{}", &format!("404\n{}mardi]\n{}", crate::agent_runtime::NO_LONGER, long(words)));
+        let late = copy(35.0, "cerise"); // old enough itself: once
+        let first = store.turn(31.0, "mcp__stealth__get_page_content", "{}", &long("quetsche"));
+        let same_day = store.turn(3.0, "web_extract", "{}", &long("neuf"));
+        let (old, recent, other) = (copy(3.0, "quetsche"), copy(2.0, "mirabelle"), store.turn(1.0, "web_extract", "{}", &long("autre")));
+        for (row, age) in [(old, 31.0), (recent, 20.0), (other, 31.0), (late, 40.0)] {
+            store.db.write(|c| given_back(c, row, NOW - age * DAY)).unwrap();
+        }
+        assert_eq!(store.erase().iter().map(|s| s.rows).sum::<usize>(), 3);
+        store.db.write(|c| c.execute("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')", [])).unwrap();
+        assert!(is_gone(&store.content(first)) && is_gone(&store.content(old)));
+        assert!([same_day, recent, other].iter().all(|id| !is_gone(&store.content(*id))));
+        assert_eq!(store.erase(), vec![Step { over: true, ..Default::default() }], "nothing twice");
+        // the pass had nothing else to erase: the copy goes all the same, ten days later
+        assert_eq!(store.db.write(|c| step(c, NOW - 20.0 * DAY + 1.0, NOW)).unwrap().rows, 1);
+        assert!(is_gone(&store.content(recent)));
+    }
+}
+
 #[test]
 fn the_file_gets_smaller_when_the_disk_has_the_room() {
     let store = store(true);

@@ -6,7 +6,7 @@ from bbkit.mcp import call, text_of
 from bbkit.servers import wait_until
 from test_empty_sessions import idle
 from test_notifications_journal import journal
-from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
+from test_rust_agent_122_parity import MockOpenAI, _persistent_messages, _setup_rust_bridge
 from test_threads_send import page, send
 
 
@@ -20,7 +20,7 @@ def test_real_native_task_delivers_file_to_origination(bridges, reject):
     def model(body):
         if not body.get("stream"):
             return {"content": "Le train"}
-        calls.append(body["messages"][-1])
+        calls.append(_persistent_messages(body["messages"])[-1])
         if len(calls) == 1:
             return {"content": "Ta ville de départ est Paris."}
         if len(calls) == 2:

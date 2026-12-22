@@ -54,7 +54,7 @@ pub fn is_group(title: &str) -> bool {
 }
 
 /// Words saying someone is close family (folded), and those saying they are not (they win: « cousin, fils de Martine »).
-const CLOSE: &[&str] = &[
+pub(super) const CLOSE: &[&str] = &[
     "mere",
     "maman",
     "pere",

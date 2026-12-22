@@ -346,7 +346,8 @@ pub async fn follow(config: &Config, http: &reqwest::Client, agent: &AgentConfig
         Err(err) => return Outcome::Failed(format!("the model can't be reached ({err})")),
     };
     let status = resp.status().as_u16();
-    let data: Value = resp.json().await.unwrap_or(Value::Null);
+    let mut data: Value = resp.json().await.unwrap_or(Value::Null);
+    crate::model_route::plain_answer(&mut data);
     if status >= 400 {
         return Outcome::Failed(format!("the model answered {status}"));
     }

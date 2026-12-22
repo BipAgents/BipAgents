@@ -26,6 +26,27 @@ from bbkit.mcp import TOKEN as MCP_TOKEN, give_token
 from bbkit.servers import wait_until
 
 
+BLOCKER_HINT = ("[System: If you cannot complete the request, reply ONLY with what blocks you and what you "
+                "need in one plain sentence under 20 words. No recap or extra details.]")
+
+
+def _persistent_messages(messages):
+    """Without the clock added when the minute turned since the message was written (seen once in 3,300 on 22/12), nor
+    the blocker reminder. Only for position and prefix checks. Keep every request intact for leak checks."""
+    # The optional clock and the exact blocker reminder share one transient user message.
+    tail = messages[-1]
+    content = tail.get("content")
+    if set(tail) != {"role", "content"} or tail["role"] != "user" or not isinstance(content, str):
+        return messages
+    if content == BLOCKER_HINT:
+        return messages[:-1]
+    content = content.removesuffix("\n" + BLOCKER_HINT)
+    if (content.startswith("<!--bip:now ") and " (UTC" in content
+            and content.endswith("-->") and content.count("-->") == 1 and "\n" not in content):
+        return messages[:-1]
+    return messages
+
+
 class MockOpenAI:
     """Minimal local OpenAI-compatible SSE server driving the native Rust agent runtime."""
 
