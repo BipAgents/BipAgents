@@ -657,8 +657,9 @@ fn purchase_rule(purchase: &connectors::Purchase) -> String {
 this conversation shows you have not bought it yet, buy it now, in your own browser, on {} only, without asking first: \
 put it in the cart, fill the delivery from their « Coordonnées », go to the payment page and call pay_with_card at \
 once (they approve it within minutes from an urgent notification; never press the final pay button before their \
-« Oui, payer »). If you may not pay here, prepare the cart up to the payment page and hand_over_payment. Then your \
-message says what you did.\n",
+« Oui, payer »). A payment they did not answer in time, or its « Panier prêt » card, is not a purchase: ask again with \
+pay_with_card; if they said no, don't. If you may not pay here, prepare the cart up to the payment page and \
+hand_over_payment. Then your message says what you did.\n",
         tk::in_note_line(&purchase.what),
         tk::in_note_line(&purchase.site),
         tk::in_note_line(&purchase.site),
@@ -841,6 +842,9 @@ pub(crate) async fn wake(state: &AppState, agent: &AgentConfig, conn: &Connector
     let session = conversation(state, &pipeline, agent, conn).await;
     // the brake's line when it stopped the turn
     let mut stopped = None;
+    if let Some(purchase) = conn.watch.as_ref().and_then(|w| w.purchase.as_ref()) {
+        crate::contact_sites::purchase_starts(&config, &agent.name, &purchase.site);
+    }
     let turn = match &session {
         Some(session) => {
             let mut turn = Turn::new(agent, Kind::Watcher, session, note);
@@ -1503,6 +1507,8 @@ mod tests {
         assert!(note.contains("approved this watcher to BUY « 2 billets Stromae » on shop.example, about 45.00 EUR"), "{note}");
         assert!(note.contains("you have not bought it yet") && note.contains("on shop.example only"));
         assert!(note.contains("call pay_with_card at once") && note.contains("hand_over_payment"));
+        // 22/12, the cards lab: told « your cart is ready » once, it left the next restock to the person
+        assert!(note.contains("did not answer in time, or its « Panier prêt » card, is not a purchase: ask again"));
         assert!(note.starts_with("<!--bip:watch\n") && note.ends_with("\n-->"));
         // a watcher for no purchase: no word of buying
         let plain = Watch { purchase: None, ..watch };
