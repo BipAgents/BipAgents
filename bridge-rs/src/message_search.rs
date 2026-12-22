@@ -13,6 +13,7 @@
 //! tokens; `messages_fts_trigram`) match whole tokens or need three letters per term, and are rebuilt in steps
 //! (high-water marks), so a hit list from them would differ from what the apps match locally: the store is read
 //! read-only and scanned newest first instead, stopping at `limit` hits per agent or at the time cap (`partial`).
+//! An agent's own search (`session_search`, state_db.rs) is the same one, with its `Scope`.
 //! Only what the person and the agent said is searched: no tool outputs, system rows, hidden scaffolding
 //! (`display_kind = 'hidden'`, model-only rows), compression summaries, rewound rows or sub-agent runs; sessions
 //! Bot Mode hides are skipped except the agent's « Bot Chat » (the app's « Discussion »).
@@ -44,7 +45,10 @@ pub const MAX_LIMIT: usize = 100;
 pub const TIME_CAP: Duration = Duration::from_millis(1500);
 /// Characters of a snippet, about.
 const SNIPPET_CHARS: usize = 140;
-const BEFORE_CHARS: usize = 40;
+/// An agent has no other way to read the message again.
+const AGENT_SNIPPET_CHARS: usize = 480;
+/// Rows read between two looks at the clock, whatever they are (tools' results are skipped inside SQLite).
+const WINDOW: i64 = 2000;
 /// A parent ending this way makes its child a reset session the app lists (Hermes' `_RESET_END_REASONS`).
 const RESET_END_REASONS: [&str; 6] =
     ["session_reset", "session_switch", "idle", "daily", "suspended", "resume_pending_expired"];
@@ -159,8 +163,8 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The snippet around the first matched word, cut into plain and matched pieces.
-pub fn snippet(text: &str, words: &[String]) -> (String, Vec<(String, bool)>) {
+/// The snippet around the first matched word (`size` characters, about), cut into plain and matched pieces.
+pub fn snippet(text: &str, words: &[String], size: usize) -> (String, Vec<(String, bool)>) {
     let chars: Vec<char> = one_line(text).chars().collect();
     let (folded, map) = fold_mapped(&chars);
     // every occurrence of every word, as [start, end) in chars
@@ -183,20 +187,20 @@ pub fn snippet(text: &str, words: &[String]) -> (String, Vec<(String, bool)>) {
         }
     }
     let first = merged.first().map(|h| h.0).unwrap_or(0);
-    let mut start = first.saturating_sub(BEFORE_CHARS);
+    let mut start = first.saturating_sub(size * 2 / 7);
     if start > 0 {
         // to the start of a word
         while start < first && !chars[start - 1].is_whitespace() {
             start += 1;
         }
     }
-    let mut end = (start + SNIPPET_CHARS).min(chars.len());
+    let mut end = (start + size).min(chars.len());
     if end < chars.len() {
         let mut back = end;
         while back > first + 1 && !chars[back].is_whitespace() {
             back -= 1;
         }
-        if back > start + SNIPPET_CHARS / 2 {
+        if back > start + size / 2 {
             end = back;
         }
     }
@@ -245,7 +249,7 @@ pub(crate) fn message_text(content: &str) -> String {
     }
 }
 
-fn row_text(content: &str) -> String {
+pub(crate) fn row_text(content: &str) -> String {
     // a row Hermes kept as JSON (`\x00json:`, a photo's data URL inside: source.rs `stored_content`): its parts
     let items = match crate::threads::source::stored_content(content.to_string()) {
         Value::Array(items) => items,
@@ -287,16 +291,26 @@ pub struct Hit {
     /// The thread the message is in (set by the route).
     pub thread: Option<String>,
     pub role: &'static str,
+    /// Who wrote it, for an agent's search, when it is neither the person nor the agent: the frame it came in.
+    pub author: Option<String>,
     pub timestamp: f64,
     pub snippet: String,
     pub parts: Vec<(String, bool)>,
 }
 
 impl Hit {
+    fn date(&self) -> String {
+        chrono::DateTime::from_timestamp_micros((self.timestamp * 1e6) as i64).map(crate::store::iso).unwrap_or_default()
+    }
+
+    /// As the agent reads it.
+    pub fn for_agent(&self) -> Value {
+        json!({"date": self.date(), "from": self.author.as_deref().unwrap_or(self.role),
+               "conversation": self.session_title, "excerpt": self.snippet})
+    }
+
     fn to_json(&self) -> Value {
-        let date = chrono::DateTime::from_timestamp_micros((self.timestamp * 1e6) as i64)
-            .map(crate::store::iso)
-            .unwrap_or_default();
+        let date = self.date();
         json!({
             "agent": self.agent, "session_id": self.session_id, "session_title": self.session_title,
             "message_id": self.message_id, "thread": self.thread, "item": self.item, "role": self.role, "timestamp": self.timestamp, "date": date,
@@ -375,7 +389,18 @@ fn columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
     Ok(names)
 }
 
+/// Whose search it is.
+#[derive(Clone, Copy)]
+pub enum Scope<'a> {
+    /// The person's, in the apps: the conversations they see.
+    Person,
+    /// The agent's: every conversation of its store but the archived ones, without what its model has in front of it
+    /// (the messages still active in the conversation named here), and who wrote each message.
+    Agent(Option<&'a str>),
+}
+
 struct SessionRow {
+    archived: bool,
     parent: Option<String>,
     end_reason: Option<String>,
     title: Option<String>,
@@ -434,17 +459,32 @@ pub fn search_store(
 ) -> anyhow::Result<(Vec<Hit>, bool)> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     conn.busy_timeout(Duration::from_millis(300))?;
-    let scols = columns(&conn, "sessions")?;
-    let mcols = columns(&conn, "messages")?;
+    search_conn(agent, &conn, words, limit, deadline, Scope::Person)
+}
+
+pub fn search_conn(
+    agent: &str,
+    conn: &Connection,
+    words: &[String],
+    limit: usize,
+    deadline: Instant,
+    scope: Scope,
+) -> anyhow::Result<(Vec<Hit>, bool)> {
+    if words.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let scols = columns(conn, "sessions")?;
+    let mcols = columns(conn, "messages")?;
     let has = |cols: &[String], c: &str| cols.iter().any(|x| x == c);
     let scol = |c: &str| if has(&scols, c) { c.to_string() } else { "NULL".to_string() };
     let session_sql = format!(
-        "SELECT id, {}, {}, {}, {}, {} FROM sessions",
+        "SELECT id, {}, {}, {}, {}, {}, {} FROM sessions",
         scol("parent_session_id"),
         scol("end_reason"),
         scol("title"),
         if has(&scols, "hidden") { "hidden" } else { "0" },
         scol("model_config"),
+        if has(&scols, "archived") { "archived" } else { "0" },
     );
     let mut sessions: HashMap<String, SessionRow> = HashMap::new();
     {
@@ -456,6 +496,7 @@ pub fn search_store(
             sessions.insert(
                 id,
                 SessionRow {
+                    archived: row.get::<_, Option<i64>>(6).ok().flatten().unwrap_or(0) != 0,
                     parent: row.get(1).ok().flatten(),
                     end_reason: row.get(2).ok().flatten(),
                     title: row.get(3).ok().flatten(),
@@ -465,103 +506,143 @@ pub fn search_store(
             );
         }
     }
-    let mut filters = vec!["role IN ('user', 'assistant')".to_string(), "content IS NOT NULL".to_string()];
-    if has(&mcols, "active") && has(&mcols, "compacted") {
-        // and a message an in-place compaction folded into its summary (its rows all inactive, the summary holding
-        // its uid): the timeline shows it (threads::timeline::in_place_compaction)
-        let absorbed = if has(&mcols, "message_uid") && has(&mcols, "_compressed_summary") {
-            " OR message_uid IN (SELECT message_uid FROM messages WHERE _compressed_summary = 1 AND message_uid IS NOT NULL)"
-        } else {
-            ""
-        };
-        filters.push(format!("(active = 1 OR compacted = 1{absorbed})"));
-    } else if has(&mcols, "active") {
-        filters.push("active = 1".into());
-    }
+    let mcol = |c: &str, absent: &str| if has(&mcols, c) { c.to_string() } else { absent.to_string() };
+    // The role first: SQLite then skips a tool's result without reading it, however long.
+    let mut filters = vec!["role IN ('user', 'assistant')", "content IS NOT NULL"];
     if has(&mcols, "display_kind") {
-        filters.push("COALESCE(display_kind, '') <> 'hidden'".into());
+        filters.push(match scope {
+            Scope::Person => "COALESCE(display_kind, '') <> 'hidden'",
+            Scope::Agent(_) => "COALESCE(display_kind, '') NOT IN ('hidden', 'failed_turn')",
+        });
     }
-    if has(&mcols, "_compressed_summary") {
-        filters.push("_compressed_summary = 0".into());
-    }
-    let display_metadata = if has(&mcols, "display_metadata") { "display_metadata" } else { "NULL" };
-    let uid = if has(&mcols, "message_uid") { "message_uid" } else { "NULL" };
     let sql = format!(
-        "SELECT id, session_id, role, content, timestamp, {display_metadata}, {uid} FROM messages WHERE {} ORDER BY id DESC",
+        "SELECT id, session_id, role, content, timestamp, {}, {}, {}, {}, {} FROM messages \
+         WHERE id > ?1 AND id <= ?2 AND {} ORDER BY id DESC",
+        mcol("display_metadata", "NULL"),
+        mcol("message_uid", "NULL"),
+        mcol("active", "1"),
+        mcol("compacted", "0"),
+        mcol("_compressed_summary", "0"),
         filters.join(" AND ")
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query([])?;
     let mut listed: HashMap<String, Option<String>> = HashMap::new();
     let mut hits = Vec::new();
     let mut found = std::collections::HashSet::new();
-    let mut seen = 0usize;
-    while let Some(row) = rows.next()? {
-        seen += 1;
-        if seen.is_multiple_of(512) && Instant::now() >= deadline {
-            return Ok((hits, true));
-        }
-        let content: String = match row.get_ref(3)? {
-            rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
-            _ => continue,
-        };
-        // the raw column first (cheap): not for a row Hermes kept as JSON (`\x00json:`), whose words are escaped
-        // there (Python's ensure_ascii: « église » is `\u00e9glise`): its decoded words decide below
-        let raw_parts = content.starts_with(crate::threads::source::CONTENT_JSON_PREFIX);
-        if !raw_parts && !matches_all(&content, words) {
-            continue;
-        }
-        let role: String = row.get(2)?;
-        let text = if role == "user" {
-            // the person's words only (threads/timeline.rs): not the bridge's words to the agent (a continuation's
-            // note quoting the reply, its steers), the app's notes, Hermes' wrapper of words added during a turn, nor a
-            // row Hermes wrote itself (its nudges: hermes_rows.rs, read with the row's notes in)
-            crate::threads::timeline::person_text(&row_text(&content)).unwrap_or_default()
-        } else {
-            message_text(&content)
-        };
-        if role == "assistant" && crate::hermes_rows::empty_reply(&text) {
-            continue; // Hermes' « (empty) » placeholder: no words of the agent's
-        }
-        if !matches_all(&text, words) {
-            continue;
-        }
-        if let Ok(Some(meta)) = row.get::<_, Option<String>>(5) {
-            if meta.contains("model_only") {
-                let model_only = serde_json::from_str::<Value>(&meta)
-                    .ok()
-                    .and_then(|v| v.get("model_only").cloned())
-                    .is_some_and(|v| crate::py::truthy(&v));
-                if model_only {
-                    continue;
+    let mut absorbed = std::collections::HashSet::new();
+    let size = if matches!(scope, Scope::Person) { SNIPPET_CHARS } else { AGENT_SNIPPET_CHARS };
+    let mut last: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
+    while last > 0 {
+        let mut rows = stmt.query([last - WINDOW, last])?;
+        last -= WINDOW;
+        loop {
+            if Instant::now() >= deadline {
+                return Ok((hits, true));
+            }
+            let Some(row) = rows.next()? else { break };
+            let uid: Option<String> = row.get(6)?;
+            let set = |i: usize| row.get::<_, Option<i64>>(i).map(|n| n.unwrap_or(0) != 0);
+            let (active, compacted) = (set(7)?, set(8)?);
+            if set(9)? {
+                // a message an in-place compaction folded into its summary has only inactive rows, and the summary,
+                // written after them, holds its uid: the timeline shows it (threads::timeline::in_place_compaction)
+                absorbed.extend(uid);
+                continue;
+            }
+            if !active && !compacted && !uid.as_ref().is_some_and(|uid| absorbed.contains(uid)) {
+                continue; // taken back
+            }
+            let content: String = match row.get_ref(3)? {
+                rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                _ => continue,
+            };
+            // the raw column first (cheap): not for a row Hermes kept as JSON (`\x00json:`), whose words are escaped
+            // there (Python's ensure_ascii: « église » is `\u00e9glise`): its decoded words decide below
+            let raw_parts = content.starts_with(crate::threads::source::CONTENT_JSON_PREFIX);
+            if !raw_parts && !matches_all(&content, words) {
+                continue;
+            }
+            let role: String = row.get(2)?;
+            let text = if role == "user" {
+                // the person's words only (threads/timeline.rs): not the bridge's words to the agent (a continuation's
+                // note quoting the reply, its steers), the app's notes, Hermes' wrapper of words added during a turn,
+                // nor a row Hermes wrote itself (its nudges: hermes_rows.rs, read with the row's notes in)
+                crate::threads::timeline::person_text(&row_text(&content)).unwrap_or_default()
+            } else {
+                message_text(&content)
+            };
+            if role == "assistant" && crate::hermes_rows::empty_reply(&text) {
+                continue; // Hermes' « (empty) » placeholder: no words of the agent's
+            }
+            // a room's row bundles the messages of several authors: the agent reads each with its own
+            let mut said: Vec<(Option<String>, String)> = Vec::new();
+            if role == "user" && matches!(scope, Scope::Agent(_)) {
+                for (author, line) in crate::agent_runtime::authored(&role, &text) {
+                    let author = Some(author).filter(|a| *a != role);
+                    match said.last_mut() {
+                        Some((last, text)) if *last == author => {
+                            text.push('\n');
+                            text.push_str(&line);
+                        }
+                        _ => said.push((author, line)),
+                    }
+                }
+            } else {
+                said.push((None, text));
+            }
+            said.retain(|(_, text)| matches_all(text, words));
+            if said.is_empty() {
+                continue;
+            }
+            if let Ok(Some(meta)) = row.get::<_, Option<String>>(5) {
+                if meta.contains("model_only") {
+                    let model_only = serde_json::from_str::<Value>(&meta)
+                        .ok()
+                        .and_then(|v| v.get("model_only").cloned())
+                        .is_some_and(|v| crate::py::truthy(&v));
+                    if model_only {
+                        continue;
+                    }
                 }
             }
-        }
-        let session_id: String = row.get(1)?;
-        let shown = listed.entry(session_id.clone()).or_insert_with(|| listed_session(&session_id, &sessions)).clone();
-        let Some(shown) = shown else { continue };
-        let (snippet, parts) = snippet(&text, words);
-        let id: i64 = row.get(0)?;
-        let stored = crate::threads::source::Row { row: id, uid: row.get::<_, Option<String>>(6)?, ..Default::default() };
-        let item = crate::threads::timeline::message_id(agent, &session_id, &stored);
-        if !found.insert(item.clone()) {
-            continue; // a copy Hermes made of it at a compaction: one hit per message
-        }
-        hits.push(Hit {
-            item,
-            segment: session_id.clone(),
-            thread: None,
-            agent: agent.to_string(),
-            session_title: sessions.get(&shown).and_then(|s| s.title.as_deref()).and_then(crate::threads::timeline::title_text),
-            session_id: shown,
-            message_id: id,
-            role: if role == "user" { "person" } else { "agent" },
-            timestamp: row.get::<_, Option<f64>>(4)?.unwrap_or(0.0),
-            snippet,
-            parts,
-        });
-        if hits.len() >= limit {
-            break;
+            let session_id: String = row.get(1)?;
+            let shown = listed
+                .entry(session_id.clone())
+                .or_insert_with(|| match scope {
+                    Scope::Person => listed_session(&session_id, &sessions),
+                    Scope::Agent(_) => sessions.get(&session_id).is_none_or(|s| !s.archived).then(|| session_id.clone()),
+                })
+                .clone();
+            let Some(shown) = shown else { continue };
+            let id: i64 = row.get(0)?;
+            let stored = crate::threads::source::Row { row: id, uid, ..Default::default() };
+            let item = crate::threads::timeline::message_id(agent, &session_id, &stored);
+            if !found.insert(item.clone()) {
+                continue; // a copy Hermes made of it at a compaction: one hit per message
+            }
+            if active && !compacted && matches!(scope, Scope::Agent(Some(reading)) if reading == session_id) {
+                continue;
+            }
+            for (author, text) in said {
+                let (snippet, parts) = snippet(&text, words, size);
+                hits.push(Hit {
+                    item: item.clone(),
+                    segment: session_id.clone(),
+                    thread: None,
+                    agent: agent.to_string(),
+                    session_title: sessions.get(&shown).and_then(|s| s.title.as_deref()).and_then(crate::threads::timeline::title_text),
+                    session_id: shown.clone(),
+                    message_id: id,
+                    role: if role == "user" { "person" } else { "agent" },
+                    author,
+                    timestamp: row.get::<_, Option<f64>>(4)?.unwrap_or(0.0),
+                    snippet,
+                    parts,
+                });
+                if hits.len() >= limit {
+                    return Ok((hits, false));
+                }
+            }
         }
     }
     Ok((hits, false))
@@ -615,7 +696,7 @@ mod tests {
 
     #[test]
     fn snippet_marks_the_words_in_the_original_text() {
-        let (plain, parts) = snippet("La réunion de l'École\nest à 9h", &words("ecole reunion"));
+        let (plain, parts) = snippet("La réunion de l'École\nest à 9h", &words("ecole reunion"), SNIPPET_CHARS);
         assert_eq!(plain, "La réunion de l'École est à 9h");
         assert_eq!(
             parts,
@@ -628,7 +709,7 @@ mod tests {
             ]
         );
         let long = format!("{} piscine {}", "mot ".repeat(40), "fin ".repeat(60));
-        let (plain, parts) = snippet(&long, &words("piscine"));
+        let (plain, parts) = snippet(&long, &words("piscine"), SNIPPET_CHARS);
         assert!(plain.starts_with('…') && plain.ends_with('…'), "{plain}");
         assert!(plain.chars().count() < 200);
         assert!(parts.iter().any(|p| p.1 && p.0 == "piscine"));

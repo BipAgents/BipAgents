@@ -1677,46 +1677,25 @@ impl StateDb {
         })
     }
 
-    /// Searches past messages across sessions (built-in `session_search` tool).
-    pub fn search_messages(&self, query: &str, exclude_session: Option<&str>, limit: usize) -> rusqlite::Result<Vec<Value>> {
+    /// The agent's own search (built-in `session_search` tool): the apps' (message_search.rs), newest first, without
+    /// what the model still has in front of it in `reading`. The hits, and whether the time cap cut it short.
+    pub fn search_messages(
+        &self, query: &str, reading: Option<&str>, limit: usize,
+    ) -> anyhow::Result<(Vec<crate::message_search::Hit>, bool)> {
+        use crate::message_search::{search_conn, words, Scope, TIME_CAP};
         // Cross-session search still sees the same pinned profile. It cannot
         // write through this handle or search another notes run.
         let conn = if self.live_notes.is_some() {
             let file = self.file.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
-            let profile = file.reader().map_err(Self::profile_error)?;
+            let profile = file.reader()?;
             if Self::schema_version(&profile, true)? > MAX_KNOWN_HERMES_SCHEMA_VERSION {
-                return Err(rusqlite::Error::InvalidQuery);
+                return Err(rusqlite::Error::InvalidQuery.into());
             }
             DbConnection::Profile(profile)
         } else {
             self.read_conn()?
         };
-        let pattern = format!("%{}%", query.trim());
-        let mut stmt = conn.prepare(
-            "SELECT m.session_id, COALESCE(s.title, ''), m.role, m.content, m.timestamp
-             FROM messages m
-             LEFT JOIN sessions s ON s.id = m.session_id
-             WHERE m.role IN ('user', 'assistant')
-               AND m.content LIKE ?1
-               AND (?2 IS NULL OR m.session_id != ?2)
-               AND COALESCE(s.archived, 0) = 0
-             ORDER BY m.timestamp DESC
-             LIMIT ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![pattern, exclude_session, limit.clamp(1, 50) as i64], |r| {
-                let content = strip_bip_now_prefix(&r.get::<_, Option<String>>(3)?.unwrap_or_default());
-                let preview: String = content.chars().take(360).collect();
-                Ok(json!({
-                    "session_id": r.get::<_, String>(0)?,
-                    "title": r.get::<_, String>(1)?,
-                    "role": r.get::<_, String>(2)?,
-                    "excerpt": preview,
-                    "timestamp": r.get::<_, f64>(4)?,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        search_conn("", &conn, &words(query), limit, std::time::Instant::now() + TIME_CAP, Scope::Agent(reading))
     }
 
     /// Returns whether a session still needs an automatic LLM-generated title (Claude Re-measurement #8 + C10).
@@ -1889,8 +1868,8 @@ mod durability_tests {
         assert_eq!(first.get_session("same")?.unwrap()["api_call_count"], 1);
         assert!(second.load_active_messages("same")?.is_empty());
         assert!(db.load_active_messages("same")?.is_empty());
-        assert_eq!(first.search_messages("context", Some("same"), 5)?.len(), 1);
-        assert!(db.search_messages("private", None, 5)?.is_empty());
+        assert_eq!(first.search_messages("context", Some("same"), 5).unwrap().0.len(), 1);
+        assert!(db.search_messages("private", None, 5).unwrap().0.is_empty());
         drop(first);
         tracker.cancel_reply("same", "msg_b")?;
         drop(tracker);

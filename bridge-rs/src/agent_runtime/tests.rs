@@ -134,9 +134,9 @@ fn state_db_matches_bridge_schema_and_strips_bip_now() {
     .unwrap();
     assert_eq!(strip_bip_now_prefix("<!--bip:now 2026-12-10 08:00-->Bonjour Alex !"), "Bonjour Alex !");
 
-    let hits = db.search_messages("Bonjour", None, 10).unwrap();
+    let (hits, _) = db.search_messages("Bonjour", None, 10).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0]["excerpt"].as_str(), Some("Bonjour Alex !"));
+    assert_eq!(hits[0].snippet, "Bonjour Alex !");
 }
 
 #[test]
@@ -5983,7 +5983,9 @@ fn model_usage_keeps_the_session_and_logs_a_broken_breakdown() {
     assert_eq!(std::fs::read_to_string(path).unwrap().matches("could not record per-model usage").count(), 1);
 }
 
+mod cut_calls;
 mod local_time;
+mod long_memory;
 mod sse_utf8;
 
 #[tokio::test]
@@ -7533,7 +7535,7 @@ fn navigation_previews_restore_only_the_domain_for_steps_and_live_activities() {
 
 #[test]
 fn null_calls_uses_the_single_tool_name() {
-    let check = |args: Value| super::validate_tool_names(args.as_object().unwrap());
+    let check = |args: Value| super::validate_calls(args.as_object().unwrap());
     assert!(check(json!({"name":"web_search","calls":null})).is_ok());
     assert!(check(json!({"calls":null})).is_err());
 }
@@ -7544,7 +7546,7 @@ fn deferred_calls_require_a_name_before_any_batch_member_runs() {
     assert!(schema.get("oneOf").is_none());
     assert!(!schema.to_string().contains("pattern"));
     assert_eq!(schema["properties"]["calls"]["items"]["required"][0], "name");
-    let check = |args: Value| super::validate_tool_names(args.as_object().unwrap());
+    let check = |args: Value| super::validate_calls(args.as_object().unwrap());
     for bad in [
         json!({"arguments":{"query":"kayak flights search","limit":5}}), json!({"name":" "}),
         json!({"calls":[{"name":"write_file","arguments":{}},{"arguments":{}}]}),

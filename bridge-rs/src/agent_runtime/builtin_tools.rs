@@ -274,7 +274,7 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
     if allowed("session_search") {
         tools.push(ToolDef {
             name: "session_search".into(),
-            description: "Search past conversations of this agent by keyword.".into(),
+            description: "Search your past messages with your person, including older ones of this conversation you no longer see. Every word must match: give one to three key words.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1536,9 +1536,13 @@ pub fn exec_session_search(db: &StateDb, current_session: &str, args: &Map<Strin
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("session_search: missing `query`")?;
-    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
-    let hits = db.search_messages(query, Some(current_session), limit).map_err(|e| e.to_string())?;
-    Ok(serde_json::to_string_pretty(&json!({"results": hits})).unwrap_or_default())
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10).clamp(1, 20) as usize;
+    let (hits, partial) = db.search_messages(query, Some(current_session), limit).map_err(|e| e.to_string())?;
+    let mut found = json!({"results": hits.iter().map(|hit| hit.for_agent()).collect::<Vec<_>>()});
+    if partial {
+        found["note"] = json!("The oldest messages were not reached in time.");
+    }
+    Ok(found.to_string())
 }
 
 pub fn exec_skills_list(profile: &LoadedProfile) -> String {
