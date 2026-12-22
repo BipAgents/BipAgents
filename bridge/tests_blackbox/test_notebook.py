@@ -12,7 +12,10 @@ from bbkit.common import AUTH
 from bbkit.mcp import call, give_token, not_done, rpc, text_of
 from conftest import managed_install, profile
 
-TODAY = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+def today():
+    """Read at each use: a run that starts before midnight UTC ends after it (public run 50869428202, 22/12)."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
 def notebook(bridge):
@@ -43,9 +46,9 @@ def test_an_agent_files_facts_that_read_well_in_obsidian(bridge):
     page = (notebook(bridge) / "carnet" / "Personnes" / "Marc Dupont.md").read_text()
     assert re.fullmatch(
         r"---\nid: p[0-9a-f]{10}\ntype: person\naliases:\n  - Marco\ncontact: C-1\ncategories:\n  - people\n"
-        r"categories_by: auto\nupdated: " + TODAY + r"\n---\n"
+        r"categories_by: auto\nupdated: " + today() + r"\n---\n"
         r"# Marc Dupont\n\n## En bref\nAmi d'enfance\.\n\n## Dates\n- Anniversaire : 14 novembre — \*Wellness, "
-        + TODAY + r"\*\n", page), page
+        + today() + r"\*\n", page), page
     # Found again by a nickname or the contact: the same page, nothing repeated.
     again = call(bridge, "notebook_write", {"page": "Marco", "facts": ["anniversaire: 14 Novembre", "Aime le jazz"]})
     assert text_of(again) == "Saved: Marc Dupont › tastes (1 fact)."
@@ -161,12 +164,12 @@ def test_the_app_reads_searches_edits_and_restores(bridge):
     view = bridge.get("/v1/notebook/page", params={"path": "Personnes/Marc Dupont.md"}, headers=AUTH).json()
     assert view["summary"] == "Ami d'enfance." and view["aliases"] == ["Marco"] and view["contact"] == "C-1"
     # each fact split by the bridge too (Carnet v2 B2: the apps show `label`, `answer`, `when` as they come)
-    day = datetime.strptime(TODAY, "%Y-%m-%d")
+    day = datetime.strptime(today(), "%Y-%m-%d")
     when = f"noté le {day.day} {['janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'][day.month - 1]}"
     assert view["sections"] == [{"id": "dates", "title": "Dates", "facts": [{"text": "Anniversaire : 14 novembre",
                                  "label": "Anniversaire", "answer": "14 novembre", "when": when, "fresh": True,
                                  "noted": f"Noté par Wellness le {when.removeprefix('noté le ')} {day.year}",
-                                 "by": "Wellness", "date": TODAY, "item": True, "links": [],
+                                 "by": "Wellness", "date": today(), "item": True, "links": [],
                                  # its categories (the sommaire, contracts/carnet/sommaire.json: added for the new apps)
                                  "categories": ["people", "dates"]}]}]
     assert [s["id"] for s in view["outline"]] == ["who", "dates", "family", "work", "tastes", "gifts", "agreed",
@@ -243,7 +246,7 @@ def test_tasks_stay_few_and_follow_the_phone_reminders(bridge):
         ("add", "Appeler le plombier Maison", "2026-11-03T09:00")]
     assert queue[0]["args"]["notes"] == f"BipAgents · Carnet ^{task_id}"
     tasks_page = (notebook(bridge) / "carnet" / "Tâches" / "Tâches.md").read_text()
-    assert f"- [ ] Appeler le plombier [[Maison]] 📅 2026-11-03 — *Wellness, {TODAY}* ^{task_id}" in tasks_page
+    assert f"- [ ] Appeler le plombier [[Maison]] 📅 2026-11-03 — *Wellness, {today()}* ^{task_id}" in tasks_page
     # Ticked on the phone: done in the Carnet, nothing sent back.
     bridge.post(f"/v1/reminders/queue/{queue[0]['id']}", json={"done": True}, headers=AUTH)
     snapshot = {"lists": [], "items": [{"id": "r9", "title": "Appeler le plombier", "notes": queue[0]["args"]["notes"],
@@ -483,7 +486,7 @@ def test_the_nightly_pass_files_what_the_agents_missed_and_counts_its_cost(bridg
     sent = chat["body"]["messages"][1]["content"]
     assert "Mon frère Paul arrive le 3 novembre" in sent and "Marc" not in sent and "merci" not in sent
     page = (notebook(bridge) / "carnet" / "Personnes" / "Paul.md").read_text()
-    assert f"## Famille et proches\n- Frère, arrive le 3 novembre — *Wellness, {TODAY}*" in page
+    assert f"## Famille et proches\n- Frère, arrive le 3 novembre — *Wellness, {today()}*" in page
     change = bridge.get("/v1/notebook/history", headers=AUTH).json()["changes"][0]
     assert change["by"] == "nightly" and change["agent"] == "wellness" and change["nightly"] is True
     # The same conversation is not read again.
