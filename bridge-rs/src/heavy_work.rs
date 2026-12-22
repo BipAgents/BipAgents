@@ -195,7 +195,7 @@ pub fn reserve_of(home: &Path) -> u64 {
     }
 }
 
-fn statvfs(path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn statvfs(path: &Path) -> Option<(u64, u64)> {
     let c = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
     // SAFETY: statvfs fills the struct it is given; the path is a valid C string.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
