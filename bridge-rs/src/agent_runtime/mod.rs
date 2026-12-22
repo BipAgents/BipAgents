@@ -2672,7 +2672,7 @@ impl RustAgentRuntime {
             }
             let outer = parse_args_map(raw_args);
             // Reject the whole batch before any side effect. A corrected retry must not run a write twice.
-            if let Err(message) = validate_tool_names(&outer) {
+            if let Err(message) = validate_calls(&outer) {
                 return refused(message);
             }
             if let Some(Value::Array(calls)) = outer.get("calls") {
@@ -3290,8 +3290,9 @@ fn stored_to_api_message(m: &state_db::StoredMessage, replay_reasoning: bool) ->
 }
 
 const MISSING_TOOL_NAME: &str = "Retry with a non-empty `name` for the tool or for each entry in `calls`.";
+const ARGUMENTS_NOT_AN_OBJECT: &str = "Retry: `arguments` must be a JSON object, not a string or a list. Nothing ran.";
 
-fn validate_tool_names(outer: &Map<String, Value>) -> Result<(), &'static str> {
+fn validate_calls(outer: &Map<String, Value>) -> Result<(), &'static str> {
     let named = |name: Option<&Value>| name.and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty());
     let valid = match outer.get("calls") {
         None | Some(Value::Null) => named(outer.get("name")),
@@ -3299,7 +3300,16 @@ fn validate_tool_names(outer: &Map<String, Value>) -> Result<(), &'static str> {
             && calls.iter().all(|item| named(item.get("name"))),
         _ => false,
     };
-    if valid { Ok(()) } else { Err(MISSING_TOOL_NAME) }
+    if !valid {
+        return Err(MISSING_TOOL_NAME);
+    }
+    // Left out or null, the tool takes none. Anything else would run it without what the model wrote.
+    let takes = |call: Option<&Value>| call.is_none_or(|args| args.is_null() || args.is_object());
+    match outer.get("calls") {
+        Some(Value::Array(calls)) if !calls.iter().all(|item| takes(item.get("arguments"))) => Err(ARGUMENTS_NOT_AN_OBJECT),
+        None | Some(Value::Null) if !takes(outer.get("arguments")) => Err(ARGUMENTS_NOT_AN_OBJECT),
+        _ => Ok(()),
+    }
 }
 
 // A different random key per run prevents correlating low-entropy arguments across runs.

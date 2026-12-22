@@ -7402,7 +7402,7 @@ fn navigation_previews_restore_only_the_domain_for_steps_and_live_activities() {
 
 #[test]
 fn null_calls_uses_the_single_tool_name() {
-    let check = |args: Value| super::validate_tool_names(args.as_object().unwrap());
+    let check = |args: Value| super::validate_calls(args.as_object().unwrap());
     assert!(check(json!({"name":"web_search","calls":null})).is_ok());
     assert!(check(json!({"calls":null})).is_err());
 }
@@ -7413,7 +7413,7 @@ fn deferred_calls_require_a_name_before_any_batch_member_runs() {
     assert!(schema.get("oneOf").is_none());
     assert!(!schema.to_string().contains("pattern"));
     assert_eq!(schema["properties"]["calls"]["items"]["required"][0], "name");
-    let check = |args: Value| super::validate_tool_names(args.as_object().unwrap());
+    let check = |args: Value| super::validate_calls(args.as_object().unwrap());
     for bad in [
         json!({"arguments":{"query":"kayak flights search","limit":5}}), json!({"name":" "}),
         json!({"calls":[{"name":"write_file","arguments":{}},{"arguments":{}}]}),
