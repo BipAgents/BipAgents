@@ -876,7 +876,8 @@ pub fn first_copy_within(config: &Config, relative: &str, seconds: u64) -> Optio
     let rel = Path::new(relative);
     let name = rel.file_name()?.to_string_lossy().into_owned();
     let now = std::time::SystemTime::now();
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    // two copies in one tick of the disk's clock: the stamp decides
+    let mut best: Option<((std::time::SystemTime, usize, String), PathBuf)> = None;
     for days_ago in [0, 1] {
         let day = (chrono::Local::now() - chrono::Duration::days(days_ago)).format("%Y-%m-%d").to_string();
         let mut dir = base(config).join("backups").join(day);
@@ -891,8 +892,9 @@ pub fn first_copy_within(config: &Config, relative: &str, seconds: u64) -> Optio
             }
             let Ok(at) = entry.metadata().and_then(|m| m.modified()) else { continue };
             let recent = now.duration_since(at).map_or(true, |d| d.as_secs() <= seconds);
-            if recent && best.as_ref().is_none_or(|(b, _)| at < *b) {
-                best = Some((at, entry.path()));
+            let key = (at, stamp.len(), stamp.to_string());
+            if recent && best.as_ref().is_none_or(|(b, _)| key < *b) {
+                best = Some((key, entry.path()));
             }
         }
     }

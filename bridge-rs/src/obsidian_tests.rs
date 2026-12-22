@@ -292,4 +292,14 @@ fn several_cuts_or_filler_that_empty_a_note_are_a_delete() {
     assert!(any, "against the note's first copy of the hour, the cuts are a delete");
     assert_eq!(first_copy_within(&config, "Projets/Maison.md", EMPTIED_WINDOW_SECONDS).as_deref(), Some(start.as_str()));
     assert!(first_copy_within(&config, "Courses.md", EMPTIED_WINDOW_SECONDS).is_none(), "another note's copies");
+
+    // copies written in one tick of the disk's clock: still the first one, whatever order the folder lists them in
+    let day = data.path().join("obsidian/backups").join(chrono::Local::now().format("%Y-%m-%d").to_string());
+    let at = std::time::SystemTime::now();
+    for (stamp, text) in [("101010.100-10", "e"), ("101010.200", "c"), ("101010.100-2", "b"), ("101010.100", "a")] {
+        let copy = day.join(format!("Loisirs.md.{stamp}"));
+        std::fs::write(&copy, text).unwrap();
+        std::fs::File::options().write(true).open(&copy).unwrap().set_modified(at).unwrap();
+    }
+    assert_eq!(first_copy_within(&config, "Loisirs.md", EMPTIED_WINDOW_SECONDS).as_deref(), Some("a"));
 }
