@@ -49,11 +49,17 @@ pub(super) const CLOSED: &str = "Not done: your browser works in background task
 true, the whole request in instructions, the address in url if you know it, and your sentence to your person in say.";
 
 /// A search or a page read without the browser that gave nothing: what to do instead, beside the failure (lab of 23/12:
-/// « Aucun accès web configuré : impossible de vérifier les horaires », with a browser at hand).
-pub(super) fn instead(tool: &str, failed: bool, answer: &str) -> Option<&'static str> {
+/// « Aucun accès web configuré : impossible de vérifier les horaires », with a browser at hand; Alex, 23/12: « no offer »
+/// told after two shops answered 403). `apart`: the browser works in tasks (`APART`), else this turn has it.
+pub(super) fn instead(tool: &str, failed: bool, answer: &str, apart: bool) -> Option<&'static str> {
     let nothing = failed || ["\"error\": \"", "\"status\": 4", "\"status\": 5"].iter().any(|sign| answer.contains(sign));
     (matches!(tool, "web_search" | "web_extract") && nothing)
-        .then_some("[Your browser can open the site itself: start_task with browser true. Don't answer that you couldn't check.]")
+        .then_some(if apart {
+            "[Your browser can open the site itself: start_task with browser true, one task for the sites that refused. Don't answer that \
+you couldn't check, nor conclude without it.]"
+        } else {
+            "[Open this site in your browser now: it often lets a person's browser in. Never conclude without it.]"
+        })
 }
 
 /// Words that ask for a page of the web, the bridge's notes left out: a guess (a browser warmed, a `browser` the agent
@@ -158,11 +164,13 @@ mod tests {
 
     #[test]
     fn a_search_that_gives_nothing_points_to_the_browser() {
-        assert!(instead("web_search", true, "searxng: HTTP 502").is_some());
-        assert!(instead("web_extract", false, "{\"pages\": [{\"url\": \"https://a.fr\", \"error\": \"HTTP 403\"}]}").is_some());
-        assert!(instead("web_extract", false, "{\"pages\": [{\"url\": \"https://a.fr\", \"status\": 200, \"text\": \"Ouvert\"}]}").is_none());
-        assert!(instead("web_extract", false, "{\"pages\": [{\"url\": \"https://a.fr\", \"status\": 403, \"text\": \"\"}]}").is_some());
-        assert!(instead("read_file", true, "no such file").is_none());
+        assert!(instead("web_search", true, "searxng: HTTP 502", true).is_some());
+        assert!(instead("web_extract", false, "{\"pages\": [{\"url\": \"https://a.fr\", \"error\": \"HTTP 403\"}]}", true).is_some());
+        assert!(instead("web_extract", false, "{\"pages\": [{\"url\": \"https://a.fr\", \"status\": 200, \"text\": \"Ouvert\"}]}", true).is_none());
+        assert!(instead("web_extract", false, "{\"pages\": [{\"url\": \"https://a.fr\", \"status\": 403, \"text\": \"\"}]}", true).is_some());
+        assert!(instead("read_file", true, "no such file", true).is_none());
+        let (task, here) = (instead("web_extract", true, "HTTP 403", true), instead("web_extract", true, "HTTP 403", false));
+        assert!(task.unwrap().contains("start_task") && !here.unwrap().contains("start_task"));
     }
 
     #[test]

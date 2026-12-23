@@ -1841,10 +1841,10 @@ impl RustAgentRuntime {
             let apart = has_browser && theirs && crate::jobs::browses_apart(&config, &owner.name, &session);
             let browses = has_browser && !guest_turn && !apart
                 && (browse || !task && (navigation::asked(&words) || crate::jobs::browses_in(&config, &owner.name, &session)));
-            Ok((profile, db, apart, browses))
+            Ok((profile, db, has_browser, apart, browses))
         })
         .await;
-        let (mut profile, db, apart, browses) = match prepared.map_err(|e| e.to_string()).and_then(|result| result) {
+        let (mut profile, db, has_browser, apart, browses) = match prepared.map_err(|e| e.to_string()).and_then(|result| result) {
             Ok(pair) => pair,
             Err(e) => {
                 self.record_engine_failure(&agent.name);
@@ -2925,7 +2925,7 @@ impl RustAgentRuntime {
                         Some(data) => (output, data),
                         None => finish_tool(&handle, &toolset, tc, &output, is_err, todos, fresh.as_deref().unwrap_or_default()),
                     };
-                    let clean_output = match navigation::instead(&tc.name, is_err, &clean_output).filter(|_| apart) {
+                    let clean_output = match navigation::instead(&tc.name, is_err, &clean_output, apart).filter(|_| has_browser) {
                         Some(hint) => format!("{clean_output}\n{hint}"),
                         None => clean_output,
                     };
