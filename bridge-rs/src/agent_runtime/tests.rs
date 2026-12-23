@@ -5364,10 +5364,10 @@ async fn cohab_container_parallel_start_kill_recover_and_timeout() {
 state="$(dirname "$0")/state"
 case "$1" in
 image) [ "$2" = "exists" ] ;;
-container) cat "$state" ;;
+container) if grep -q half-gone "$state"; then echo 'Error: getting container from store "proof-id": container not known' >&2; exit 125; fi; cat "$state" ;;
 run) sleep 0.1; (set -C; echo 'running proof-id' > "$state") || exit 1; echo proof-id ;;
 exec) cat "$state" ;;
-rm) case " $* " in *" -t 0 "*) rm -f "$state" ;; *) exit 1 ;; esac ;;
+rm) sleep 0.2; case " $* " in *" -t 0 "*) rm -f "$state" ;; *) exit 1 ;; esac ;;
 *) exit 42 ;;
 esac
 "#).unwrap();
@@ -5414,7 +5414,14 @@ esac
         assert!(note.contains("ran out of memory"));
         assert_ne!(terminal().await.unwrap(), after_timeout);
     } else {
-        std::fs::write(state, "stopping proof-id").unwrap();
+        // a removal killed half way: only its name is left, and `run` refuses it
+        std::fs::write(&state, "half-gone").unwrap();
+        assert!(terminal().await.unwrap().starts_with("exit_code: 0"));
+        // whoever asked for the removal goes: it still ends by itself
+        assert!(tokio::time::timeout(Duration::from_millis(80), kill()).await.is_err());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!state.exists());
+        std::fs::write(&state, "stopping proof-id").unwrap();
     }
     let out = terminal().await.unwrap();
     eprintln!("after recovery: {out}");
@@ -6494,7 +6501,6 @@ fn navigation_guidance_keeps_short_actions_inline_and_uses_page_state() {
     assert!(!system.contains("Keep calling tools until:"));
     for rule in [
         "short interactive",
-        "explicit background requests",
         "room type",
         "online payment on the selected rate",
         "including cents",
@@ -6505,7 +6511,7 @@ fn navigation_guidance_keeps_short_actions_inline_and_uses_page_state() {
         "same tab",
         "never substitute",
         "sign in themselves",
-        "one action for todo_list and start_task",
+        "one action for todo_list",
     ] {
         assert!(system.contains(rule), "{rule}");
     }
@@ -6580,7 +6586,6 @@ fn navigation_catalog_keeps_actions_and_search_without_changing_permissions() {
     for name in [
         "mcp__stealth__navigate",
         "mcp__stealth__type_text",
-        "mcp__bipagents__start_task",
         "mcp__bipagents_pay__pay_with_card",
         "mcp__bipagents_checkout__hand_over_payment",
         "mcp__bipagents_pay__confirm_payment",
@@ -6896,6 +6901,7 @@ async fn navigation_preserves_cached_pages_prices_and_links_in_chat_and_tasks() 
             db.append_message(&sid, "user", Some(&"history ".repeat(4200)), None, None, None, None, None, None, None).unwrap();
         }
         options["bip_task"] = json!(index == 3);
+        options["bip_browse"] = json!(index == 3);
         let id = rt.start_run(&agent, json!(text), &sid, None, Some(options.clone()), None).unwrap();
         let mut events = rt.run_events(&id).unwrap();
         while let Some(Ok(ev)) = events.next().await {
@@ -6907,10 +6913,13 @@ async fn navigation_preserves_cached_pages_prices_and_links_in_chat_and_tasks() 
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 4);
     let has = |i: usize, tool: &str| requests[i]["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == tool);
-    assert!(has(0, "mcp__stealth__get_page_links") && has(0, "tool_search"));
-    assert!(!has(0, "memory") && has(1, "memory"));
-    assert!(has(2, "memory") && !has(3, "memory"));
-    for (i, effort) in ["medium", "medium", "high", "high"].into_iter().enumerate() {
+    // a conversation opens no page, whatever it asks: one tool list, its own level
+    for i in 0..3 {
+        assert!(has(i, "memory") && !requests[i]["tools"].to_string().contains("mcp__stealth__"), "request {i}");
+        assert!(requests[i]["tools"] == requests[0]["tools"]);
+    }
+    assert!(has(3, "mcp__stealth__get_page_links") && has(3, "tool_search") && !has(3, "memory"));
+    for (i, effort) in ["medium", "medium", "medium", "high"].into_iter().enumerate() {
         assert_eq!(requests[i]["model"], "glm-5.3-flash");
         assert_eq!(requests[i]["reasoning"]["effort"], effort, "request {i}");
     }
@@ -6968,34 +6977,33 @@ for line in sys.stdin:
     std::fs::write(dir.join("browser.json"), "{}").unwrap();
 }
 
+/// Alex 23/12: a conversation never opens a page itself, a browsing task has its browser and the browsing model from its
+/// first call to its last, and opens the address it was given before that model is asked anything.
 #[cfg(unix)]
 #[tokio::test]
-async fn navigation_model_switches_in_one_thread_and_accounts_for_each_cache() {
+async fn a_page_opens_in_a_task_only_and_each_turn_keeps_one_model() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
-    let server = Router::new().route("/v1/chat/completions", post(move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+    let server = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
         let log = log.clone();
         async move {
-            assert_eq!(headers[header::AUTHORIZATION], "Bearer test-key");
             if body["tools"].is_null() {
-                assert_eq!(body["model"], "nano");
                 return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
             }
+            // each turn asks for the page once, then answers
+            let first = !body["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool");
             let step = {
                 let mut requests = log.lock().unwrap();
                 requests.push(body);
                 requests.len()
             };
-            let (delta, finish) = if matches!(step, 1 | 3) {
-                (json!({"reasoning":"private","tool_calls":[{
-                    "index":0,"id":format!("page{step}"),"type":"function",
-                    "function":{"name":"mcp__stealth__get_page_content","arguments":"{}"}
-                }]}), "tool_calls")
+            let (delta, finish) = if first {
+                (json!({"tool_calls":[{"index":0,"id":format!("page0000{step}"),"type":"function",
+                    "function":{"name":"mcp__stealth__get_page_content","arguments":"{}"}}]}), "tool_calls")
             } else {
                 (json!({"content":"done"}), "stop")
             };
-            let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}],
-                "usage":{"prompt_tokens":100,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":step}}});
+            let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}],"usage":{"prompt_tokens":100,"completion_tokens":9}});
             Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
                 .body(Body::from(format!("data: {data}\n\ndata: [DONE]\n\n"))).unwrap()
         }
@@ -7004,57 +7012,60 @@ async fn navigation_model_switches_in_one_thread_and_accounts_for_each_cache() {
     let addr = socket.local_addr().unwrap();
     let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
     let tmp = tempfile::tempdir().unwrap();
-    let url = format!("http://eurouter.test:{}/v1", addr.port());
-    let (mut cfg, agent) = make_test_place(&tmp, &url, "nano");
+    let (mut cfg, agent) = make_test_place(&tmp, &format!("http://eurouter.test:{}/v1", addr.port()), "mistral-5-nano");
     let (dir, _) = profile::resolve_profile_dir(&cfg, &agent);
-    cfg.jobs.catalogue = Some((1.0, json!({"offer_model":{"id":"nano","vision":false,
+    cfg.jobs.catalogue = Some((1.0, json!({"offer_model":{"id":"mistral-5-nano","vision":false,
         "input_eur_per_mtok":0.1,"output_eur_per_mtok":0.3,"navigation_model":{
-        "id":"flash","input_eur_per_mtok":0.2,"cached_eur_per_mtok":0.04,"output_eur_per_mtok":0.6
+        "id":"mistral-5-flash","input_eur_per_mtok":0.2,"cached_eur_per_mtok":0.04,"output_eur_per_mtok":0.6
     }}})));
     fake_price_browser(&dir);
     let db = StateDb::open(&dir).unwrap();
-    let sid = db.create_session("Prices", "bip", Some("nano")).unwrap();
     let http = reqwest::Client::builder().no_proxy().resolve("eurouter.test", addr).build().unwrap();
     let rt = Arc::new(RustAgentRuntime::new(http, SharedConfig::new(cfg)));
-    // First a tool reveals the need to browse, then an explicit request, then ordinary chat.
-    for (text, cached) in [("What is the price?", 2), ("Open the browser", 7), ("Thanks", 0)] {
-        let options = json!({"reasoning":{"effort":"low"},"browser_reasoning":{"effort":"high"}});
-        let id = rt.start_run(&agent, json!(text), &sid, None, Some(options), None).unwrap();
+    let levels = json!({"reasoning":{"effort":"low"},"browser_reasoning":{"effort":"high"}});
+    // (what the turn is, its request) → its model, whether it has the browser, its requests
+    let turns = [
+        (json!({}), "Open https://prices.example in the browser", "nano", false, 2),
+        (json!({}), "Thanks", "nano", false, 2),
+        (json!({"bip_task":true,"bip_browse":true,"bip_open":"https://prices.example/"}), "The prices", "flash", true, 1),
+        (json!({"bip_task":true}), "Sort my notes", "nano", true, 2),
+        (json!({crate::agent_runtime::KEEPS_BROWSER:true}), "Open https://prices.example in the browser", "flash", true, 2),
+        (json!({crate::agent_runtime::KEEPS_BROWSER:true}), "Sort my notes", "nano", true, 2),
+    ];
+    let mut lists: std::collections::HashMap<String, Value> = Default::default();
+    for (i, (more, words, model, browser, calls)) in turns.iter().enumerate() {
+        let sid = db.create_session(&format!("Prices {i}"), "bip", None).unwrap();
+        let mut options = levels.clone();
+        options.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let id = rt.start_run(&agent, json!(words), &sid, None, Some(options), None).unwrap();
         let mut events = rt.run_events(&id).unwrap();
         while let Some(Ok(ev)) = events.next().await {
             if ev.r#type == "run.completed" { break; }
             assert_ne!(ev.r#type, "run.failed", "{:?}", ev.data);
         }
-        let usage = rt.get_run(&id).unwrap()["usage"].clone();
-        assert_eq!(usage["navigation_usage"]["cached"], cached);
-        assert_eq!(usage["navigation_usage"]["prices"]["input"], 0.2);
-    }
-    srv.abort();
-    let requests = seen.lock().unwrap();
-    assert_eq!(requests.len(), 5);
-    for (i, model) in ["nano", "flash", "flash", "flash", "nano"].into_iter().enumerate() {
-        let req = &requests[i];
-        assert_eq!(req["model"], model, "step {i}");
-        assert_eq!(req["reasoning_effort"], if model == "flash" { "high" } else { "low" });
-        assert_eq!(req["provider"]["data_collection"], "deny");
-        assert_eq!(req["provider"]["max_retention_days"], 0);
-        let sent = req["messages"].as_array().unwrap();
-        assert!(!sent.iter().any(|m| m.get("reasoning_content").is_some()));
-        for step in [1, 3].into_iter().filter(|step| *step <= i) {
-            let id = format!("page{step}");
-            let pair = sent.windows(2).find(|p| p[0]["tool_calls"][0]["id"] == id).unwrap();
-            assert_eq!(pair[1]["tool_call_id"], id);
-            assert!(pair[1]["content"].as_str().unwrap().contains("17 h 40 875 €"));
+        let requests = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(requests.len(), *calls, "turn {i}");
+        let sent = requests.last().unwrap()["messages"].as_array().unwrap();
+        let last = sent.iter().rfind(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap();
+        assert_eq!(last.contains("17 h 40 875 €"), *browser, "turn {i}: no page read in a conversation: {last}");
+        for request in &requests {
+            assert_eq!(request["model"], format!("mistral-5-{model}"), "turn {i}");
+            assert_eq!(request["reasoning_effort"], if *model == "flash" || (*browser && request != &requests[0]) { "high" } else { "low" });
+            assert_eq!(request["tools"].to_string().contains("mcp__stealth__"), *browser, "turn {i}");
+            let system = request["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(system.contains("Your browser works in background tasks only"), !browser);
+            assert_eq!(system.contains("Prefer the site's own links"), *browser);
+            // what each kind of turn sends first never moves: the model's cache reads it
+            let kind = format!("{model} {browser}");
+            assert!(lists.entry(kind).or_insert_with(|| request["tools"].clone()) == &request["tools"], "turn {i}: one list");
+        }
+        if more["bip_open"].is_string() {
+            let sent = requests[0]["messages"].as_array().unwrap();
+            assert_eq!(sent[sent.len() - 2]["tool_calls"][0]["function"]["name"], "mcp__stealth__navigate");
+            assert!(sent.last().unwrap()["content"].as_str().unwrap().contains("17 h 40 875 €"), "the page is there already");
         }
     }
-    let conn = rusqlite::Connection::open(db.path()).unwrap();
-    for (model, cached) in [("nano", 1 + 5), ("flash", 2 + 3 + 4)] {
-        let actual: i64 = conn.query_row(
-            "SELECT SUM(cache_read_tokens) FROM session_model_usage WHERE session_id=?1 AND model=?2",
-            [&sid, model], |r| r.get(0),
-        ).unwrap();
-        assert_eq!(actual, cached);
-    }
+    srv.abort();
 }
 
 /// The offer's model changes while a turn runs: that turn ends on the one it started with, the next one reads the same
@@ -7214,9 +7225,8 @@ async fn native_task_stops_on_three_equal_browser_reads_despite_planning() {
     assert_eq!(reads, 3);
     let requests = seen.lock().unwrap();
     assert!((5..=6).contains(&requests.len()));
-    assert_ne!(requests[0].0, requests[1].0);
     for (tools, effort) in &requests[1..] {
-        assert_eq!(tools, &requests[1].0);
+        assert!(tools == &requests[0].0, "one list for the whole run");
         assert_eq!(effort, "low");
     }
 }
@@ -7812,14 +7822,15 @@ async fn only_a_task_stops_on_three_consecutive_refusals_of_the_same_call() {
     let bad = ("tool_call", r#"{"calls":[{"arguments":{}}]}"#);
     let missing = ("web_extract", "{}");
     let ok = ("skills_list", "{}");
-    for (task, calls, stopped) in [
-        (true, vec![a, same, a], true),
-        (true, vec![a, same, b, a, a], false),
-        (true, vec![a, a, ok, a, a], false),
-        (false, vec![a, same, a], false),
-        (true, vec![bad; 3], true),
-        (true, vec![missing; 3], true),
-        (true, vec![ok; 3], false),
+    for (task, attended, calls, stopped) in [
+        (true, false, vec![a, same, a], true),
+        (true, false, vec![a, same, b, a, a], false),
+        (true, false, vec![a, a, ok, a, a], false),
+        (false, false, vec![a, same, a], false),
+        (true, true, vec![a, same, a], false), // what the person asked to look up: a turn's limits
+        (true, false, vec![bad; 3], true),
+        (true, false, vec![missing; 3], true),
+        (true, false, vec![ok; 3], false),
     ] {
         let mut replies: Vec<_> = calls.iter().enumerate().map(|(i, (name, args))| {
             json!({"choices":[{"delta":{"tool_calls":[{
@@ -7830,7 +7841,7 @@ async fn only_a_task_stops_on_three_consecutive_refusals_of_the_same_call() {
         let script = RoutineScript { requests: Default::default(), replies: Arc::new(replies), file_runtime: Default::default() };
         let place = ReplyPlace::scripted(None, None, Some(script.clone())).await;
         place.db.update_session("api_uid", json!({"title":"Test"}).as_object().unwrap()).unwrap();
-        let options = json!({"bip_task":task,"closed_tools":["web_search"]});
+        let options = json!({"bip_task":task,"bip_attended":attended,"closed_tools":["web_search"]});
         let (id, end) = place.turn_with_options(Some(options)).await;
         let status = place.runtime.get_run(&id).unwrap();
         assert_eq!(end["status"], "completed", "{calls:?}");

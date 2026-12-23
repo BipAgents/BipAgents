@@ -2517,10 +2517,12 @@ async fn mcp_call(
     }
     // the Carnet's tools: the turn's pages, capped, and its session for the line under the answer (notebook/reads.rs)
     let carnet = carnet_turn(&state, &agent.name, turn.as_ref());
+    // what the person asked to look up in a task has a turn's limits (runs.rs `alone`)
+    let counted = turn.clone().map(|t| crate::loop_brake::Turn { background: t.background && !state.hub.attended(&agent.name, &t.run_id), ..t });
     if let Some(refused) = crate::loop_brake::TURNS.check(
         &state.config().brake,
         &agent.name,
-        turn.as_ref(),
+        counted.as_ref(),
         &name,
         &arguments,
         py::time_time(),

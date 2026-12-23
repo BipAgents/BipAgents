@@ -53,7 +53,7 @@ def signed_release(signer, sums: bytes, archive: bytes, asked=None):
         if url.endswith("/SHA256SUMS"):
             return sums
         if url.endswith("/SHA256SUMS.minisig"):
-            return signer.sign(sums)
+            return signer.sign(sums, comment=f"BipAgents {url.split('/')[-2]} built from cccccccccccc")
         return archive
     return opener
 
@@ -183,13 +183,13 @@ def test_a_new_install_takes_the_newest_version_whose_bridge_is_out(tmp_path, mo
         return b""
 
     # the newest whose bridge is out; a bridge shared by two commits is asked about once
+    monkeypatch.setattr(rustbridge, "asset", lambda: "bipbridge-linux-x86_64.tar.gz")
     assert rustbridge.newest_released(repo, opener) == v1
     assert len(asked) == 2
     out.add(keys[v2])
     assert rustbridge.newest_released(repo, opener) == v3
     # before the install: moved back only when HEAD's bridge isn't out, and only an install's clean checkout
     monkeypatch.delenv(rustbridge.BUILD, raising=False)
-    monkeypatch.setattr(rustbridge, "asset", lambda: "bipbridge-linux-x86_64.tar.gz")
     monkeypatch.setattr(checkout, "is_install_clone", lambda repo: True)
     assert rustbridge.pick_released(repo, opener) == "" and git("rev-parse", "HEAD").strip() == v3
     out.discard(keys[v2])
@@ -206,6 +206,158 @@ def test_a_new_install_takes_the_newest_version_whose_bridge_is_out(tmp_path, mo
     # a machine with its own build, or none of ours: never moved
     monkeypatch.setenv(rustbridge.BUILD, "/somewhere")
     assert rustbridge.pick_released(repo, opener) == ""
+
+
+# -- the release's two sides: Linux first, the Mac's build added later (23/12) ---------------------------------------
+
+LINUX, MAC = "bipbridge-linux-x86_64.tar.gz", rustbridge.MACOS
+PROGRAM = {LINUX: archive({"bipbridge": b"\x7fELF linux"}), MAC: archive({"bipbridge": b"mach-o universal"})}
+
+
+def sums(*names):
+    return "".join(f"{hashlib.sha256(PROGRAM[n]).hexdigest()}  {n}\n" for n in names).encode()
+
+
+def release_of(signer, *lists, key="r1"):
+    """An opener on the release `bridge-<key>` holding these (list of sums, the archives it names), each signed."""
+    files = {}
+    for name, archives in lists:
+        files.update({n: PROGRAM[n] for n in archives})
+        files[name] = sums(*archives)
+        files[f"{name}.minisig"] = signer.sign(files[name], comment=f"BipAgents bridge-{key} built from cccccccccccc")
+
+    def opener(url):
+        name = url.rsplit("/", 1)[1]
+        if name not in files:
+            raise OSError("HTTP Error 404: Not Found")
+        return files[name]
+    return files, opener
+
+
+def on(monkeypatch, name):
+    monkeypatch.setattr(rustbridge, "asset", lambda: name)
+
+
+def test_linux_out_alone_serves_linux_and_a_mac_keeps_its_version(tmp_path, monkeypatch, signer):
+    files, opener = release_of(signer, ("SHA256SUMS", [LINUX]))
+    on(monkeypatch, LINUX)
+    assert rustbridge.released("r1", opener)
+    assert rustbridge.fetch(tmp_path, "r1", LINUX, opener).read_bytes() == b"\x7fELF linux"
+    on(monkeypatch, MAC)
+    assert not rustbridge.released("r2", opener)
+    with pytest.raises(rustbridge.RustBridgeError, match="isn't out yet"):   # what keep_in_step waits on, then keeps
+        rustbridge.fetch(tmp_path, "r2", MAC, opener)
+    files[MAC] = PROGRAM[MAC]   # its archive on its way up, its sums not there yet: still not out
+    assert not rustbridge.released("r2", opener)
+    with pytest.raises(rustbridge.RustBridgeError, match="isn't out yet"):
+        rustbridge.fetch(tmp_path, "r2", MAC, opener)
+    assert not rustbridge.binary(tmp_path, "r2").exists()
+
+
+def test_both_sides_out_each_machine_reads_its_own(tmp_path, monkeypatch, signer):
+    _, opener = release_of(signer, ("SHA256SUMS", [LINUX]), ("SHA256SUMS-macos", [MAC]))
+    for name, program in ((LINUX, b"\x7fELF linux"), (MAC, b"mach-o universal")):
+        on(monkeypatch, name)
+        assert rustbridge.released("r1", opener)
+        assert rustbridge.fetch(tmp_path / name, "r1", name, opener).read_bytes() == program
+
+
+def test_a_mac_takes_a_release_up_to_1_3_1_from_its_one_list(tmp_path, monkeypatch, signer):
+    _, opener = release_of(signer, ("SHA256SUMS", [LINUX, MAC]))
+    on(monkeypatch, MAC)
+    assert rustbridge.released("r1", opener)
+    assert rustbridge.fetch(tmp_path, "r1", MAC, opener).read_bytes() == b"mach-o universal"
+
+
+def test_the_mac_side_out_alone_is_not_out_for_linux(tmp_path, monkeypatch, signer):
+    _, opener = release_of(signer, ("SHA256SUMS-macos", [MAC]))
+    on(monkeypatch, LINUX)
+    assert not rustbridge.released("r1", opener)
+    with pytest.raises(rustbridge.RustBridgeError, match="isn't out yet"):
+        rustbridge.fetch(tmp_path, "r1", LINUX, opener)
+
+
+def test_nothing_unsigned_or_of_the_other_side_is_installed(tmp_path, signer):
+    from release_signing import Key
+    both = (("SHA256SUMS", [LINUX]), ("SHA256SUMS-macos", [MAC]))
+
+    def refused(name, why, change):
+        files, opener = release_of(signer, *both)
+        change(files)
+        with pytest.raises(rustbridge.RustBridgeError, match=why):
+            rustbridge.fetch(tmp_path, "r1", name, opener)
+        assert not rustbridge.binary(tmp_path, "r1").exists()
+
+    refused(MAC, "no SHA256SUMS-macos.minisig", lambda f: f.pop("SHA256SUMS-macos.minisig"))
+    refused(MAC, "SHA256SUMS-macos aren't signed",
+            lambda f: f.update({"SHA256SUMS-macos.minisig": Key().sign(f["SHA256SUMS-macos"])}))
+    refused(MAC, "SHA256SUMS-macos aren't signed",   # its own sums, the Linux list's signature
+            lambda f: f.update({"SHA256SUMS-macos.minisig": f["SHA256SUMS.minisig"]}))
+
+    def swap(one, other):
+        return lambda f: f.update({one: f[other], f"{one}.minisig": f[f"{other}.minisig"]})
+    # the other side's list, signed by the right key: it doesn't name this machine's archive
+    refused(MAC, "doesn't match the release's SHA256SUMS-macos", swap("SHA256SUMS-macos", "SHA256SUMS"))
+    refused(LINUX, "doesn't match the release's SHA256SUMS", swap("SHA256SUMS", "SHA256SUMS-macos"))
+    # another archive under the right name (the Linux one, whose hash is in the other list)
+    refused(MAC, "doesn't match", lambda f: f.update({MAC: PROGRAM[LINUX]}))
+    refused(LINUX, "doesn't match", lambda f: f.update({LINUX: PROGRAM[MAC]}))
+
+
+@pytest.mark.parametrize("name", [LINUX, MAC])
+def test_an_older_signed_release_put_back_under_a_new_key_is_refused(tmp_path, signer, name):
+    """Review of 23/12: whoever can write to the releases could serve an old bridge, its signature and all."""
+    for lists in ((("SHA256SUMS", [LINUX]), ("SHA256SUMS-macos", [MAC])), (("SHA256SUMS", [LINUX, MAC]),)):
+        _, opener = release_of(signer, *lists, key="old")
+        assert rustbridge.fetch(tmp_path / "old", "old", name, opener).exists()
+        with pytest.raises(rustbridge.RustBridgeError, match="signed for another release than bridge-new"):
+            rustbridge.fetch(tmp_path, "new", name, opener)
+        assert not rustbridge.binary(tmp_path, "new").exists()
+
+
+def test_a_new_mac_install_finds_the_last_version_built_for_it_far_behind(tmp_path, monkeypatch):
+    """Review of 23/12: twelve bridges published for Linux before one was for the Mac, the search stopped at eight."""
+    repo = tmp_path / "BipAgents"
+    (repo / "bridge-rs").mkdir(parents=True)
+    git = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", *a],
+                                    check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q", "-b", "main")
+    for n in range(13):
+        (repo / "bridge-rs" / "main.rs").write_text(f"v{n}")
+        git("add", ".")
+        git("commit", "-qm", f"v{n}")
+    first = git("rev-list", "--max-parents=0", "HEAD")
+    old = rustbridge.key_at(repo, first)
+
+    def opener(url):
+        if url.endswith(f"bridge-{old}/SHA256SUMS"):
+            return sums(LINUX, MAC)
+        if url.endswith("/SHA256SUMS"):
+            return sums(LINUX)
+        raise OSError("404")
+    on(monkeypatch, MAC)
+    assert rustbridge.newest_released(repo, opener) == first
+
+
+def test_a_new_mac_install_takes_the_version_whose_mac_build_is_out(tmp_path, monkeypatch):
+    from bipinstall import checkout
+    repo, (v1, v2, v3), git = history(tmp_path)
+    old, new = rustbridge.key_at(repo, v1), rustbridge.key_at(repo, v3)
+
+    def opener(url):   # the one before in the old form, the newest with Linux only
+        if url.endswith(f"bridge-{old}/SHA256SUMS"):
+            return sums(LINUX, MAC)
+        if url.endswith(f"bridge-{new}/SHA256SUMS"):
+            return sums(LINUX)
+        raise OSError("404")
+    monkeypatch.delenv(rustbridge.BUILD, raising=False)
+    monkeypatch.setattr(checkout, "is_install_clone", lambda repo: True)
+    on(monkeypatch, LINUX)
+    assert rustbridge.newest_released(repo, opener) == v3 and rustbridge.pick_released(repo, opener) == ""
+    on(monkeypatch, MAC)
+    assert rustbridge.newest_released(repo, opener) == v1
+    assert "installing the one before" in rustbridge.pick_released(repo, opener)
+    assert git("rev-parse", "HEAD").strip() == v1
 
 
 def test_an_update_keeps_the_current_bridge_or_waits_for_the_new_one(tmp_path, monkeypatch):

@@ -643,7 +643,8 @@ impl McpBridge {
                 eprintln!("browser_execution_us {a} {b}");
             }
         }
-        Ok(browser_result(&v, vision))
+        let (text, failed, image) = browser_result(&v, vision);
+        Ok((bounded(text), failed, image))
     }
 
     /// Drops any idle stealth stdio child process for an agent (called when idle or resetting).
@@ -920,6 +921,17 @@ fn extract_mcp_tool_result(val: &Value) -> (String, bool) {
 const SIGN_IN: &str = "sign-in required; if you have vault_login, call it before you stop: \
 the vault may keep this login";
 
+/// A browser's answer kept short enough to be read again at every step of its task: a page read whole is about half this.
+/// A script that returned a shop's whole data cost 275,000 tokens, more than all the rest of that task (lab of 23/12).
+fn bounded(text: String) -> String {
+    const MOST: usize = 60_000;
+    if text.len() <= MOST {
+        return text;
+    }
+    format!("{}\n[Cut here: the whole answer is {} characters. Ask for less: one element, the lines you need.]",
+        &text[..text.floor_char_boundary(MOST)], text.chars().count())
+}
+
 /// A masked image from the managed browser only. Never accept a remote URL, an arbitrary
 /// data URI or an image on a refusal. Pixels travel separately from the durable tool text.
 fn browser_result(response: &Value, vision: bool) -> (String, bool, Option<String>) {
@@ -1009,6 +1021,13 @@ case "$cancel" in *'notifications/cancelled'*'"requestId":3'*) echo '{"id":2,"re
         let result = browser_rpc(&slot, &spec, json!({"tab":"slow"}), Duration::from_millis(25)).await;
         assert!(result.unwrap_err().contains("timeout"));
         assert_eq!(other.wait(Duration::from_secs(3)).await.unwrap()["result"], "ready");
+    }
+
+    #[test]
+    fn a_huge_browser_answer_is_cut_and_says_so() {
+        assert_eq!(bounded("é".repeat(30_000)), "é".repeat(30_000));
+        let cut = bounded("é".repeat(600_000));
+        assert!(cut.len() < 61_000 && cut.contains("the whole answer is 600000 characters"));
     }
 
     #[test]

@@ -77,7 +77,8 @@ def bridge_release(key, signed=True, sign_what=None):
     sums = f"{hashlib.sha256(good).hexdigest()}  {name}\n".encode()
     files = {"SHA256SUMS": sums, name: good}
     if signed:
-        files["SHA256SUMS.minisig"] = key.sign(sign_what if sign_what is not None else sums)
+        files["SHA256SUMS.minisig"] = key.sign(sign_what if sign_what is not None else sums,
+                                               comment="BipAgents bridge-000000000001 built from cccccccccccc")
 
     def opener(url):
         asset = url.rsplit("/", 1)[1]

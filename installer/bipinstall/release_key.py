@@ -1,9 +1,8 @@
 """BipAgents' release key: the SHA256SUMS of a release are trusted only once their minisign signature checks out.
 
 The release workflows (.github/workflows/bridge-release.yml, hermes-prebuilt.yml) and scripts/sign-release-sums.sh
-sign each release's SHA256SUMS with minisign (Ed25519) and publish ``SHA256SUMS.minisig`` beside it. The installer
-checks that signature against the public key pinned below, in the checkout it runs from, BEFORE it trusts any sum:
-whoever can change a release's files (a leaked workflow token) can't swap an archive and its sum together any more.
+sign each release's SHA256SUMS with minisign (Ed25519) and publish ``SHA256SUMS.minisig`` beside it (the bridge's Mac
+build, added after Linux's, has its own: ``SHA256SUMS-macos`` and its ``.minisig``). The installer checks that signature against the public key pinned below, in the checkout it runs from, BEFORE it trusts any sum: whoever can change a release's files (a leaked workflow token) can't swap an archive and its sum together any more.
 
 Checked here in plain Python (RFC 8032), on purpose: the shared Hermes is fetched by root's system Python on a fresh
 server, where neither the minisign program nor the ``cryptography`` package can be assumed. Only public data is
@@ -18,7 +17,8 @@ import hashlib
 import sys
 from typing import Callable, Optional
 
-SIGNATURE = "SHA256SUMS.minisig"
+SUMS = "SHA256SUMS"
+SIGNATURE = f"{SUMS}.minisig"
 PLACEHOLDER = "PLACEHOLDER"
 # The second line of bipagents-release.pub (minisign -G), « RW… ». Until then: the placeholder, checks skipped.
 # Made by Alex 2026-11-11: key id f054eb0f5518d52e as stored, which minisign prints as 2ED518550FEB54F0.
@@ -39,22 +39,26 @@ def _warn(text: str) -> None:
 
 
 def check(sums: bytes, signature: Optional[bytes], *, key: Optional[str] = None,
-          warn: Callable[[str], None] = _warn) -> None:
-    """Raises ReleaseSignatureError unless `signature` (a SHA256SUMS.minisig, None when the release has none) is the
-    pinned key's signature of `sums`. With the placeholder key: a warning only."""
+          warn: Callable[[str], None] = _warn, name: str = SUMS, about: str = "") -> None:
+    """Raises ReleaseSignatureError unless `signature` (the .minisig of `name`, None when the release has none) is the
+    pinned key's signature of `sums`. With the placeholder key: a warning only. `about`: the release they must be for, a
+    word of the signed comment (« bridge-<key> »): an older release, signed too, put back under a new name is refused.
+    Which machine they are for, the caller sees: its own archive's name is in them."""
     key = PUBLIC_KEY if key is None else key
     if not pinned(key):
         warn("Warning: no release key pinned in this checkout yet (installer/bipinstall/release_key.py): "
-             "the release's SHA256SUMS are used without a signature check.")
+             f"the release's {name} are used without a signature check.")
         return
     if not signature:
-        raise ReleaseSignatureError(f"the release has no {SIGNATURE}: not installed")
+        raise ReleaseSignatureError(f"the release has no {name}.minisig: not installed")
     try:
         ok = minisign_verify(key, sums, signature)
     except ValueError as exc:
-        raise ReleaseSignatureError(f"the release's {SIGNATURE} can't be read ({exc}): not installed") from exc
+        raise ReleaseSignatureError(f"the release's {name}.minisig can't be read ({exc}): not installed") from exc
     if not ok:
-        raise ReleaseSignatureError("the release's SHA256SUMS aren't signed by BipAgents' release key: not installed")
+        raise ReleaseSignatureError(f"the release's {name} aren't signed by BipAgents' release key: not installed")
+    if about and about not in signature.decode().splitlines()[2].split():
+        raise ReleaseSignatureError(f"the release's {name} were signed for another release than {about}: not installed")
 
 
 # --- minisign ------------------------------------------------------------------------------------------------------

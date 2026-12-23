@@ -115,16 +115,20 @@ pub fn title_of(text: &str) -> String {
 }
 
 /// The conversation's `pending.background`: its tasks at work (from jobs.rs `launched_all`), then its sub-agents;
-/// oldest first. `line`: always null since 09/12 (design « Tâches sans sous-conversation »: the working line says the
-/// agent's usual words, never the work's title — no header, no « task » label); the raw title never goes on the wire.
-pub fn entries(tasks: &[Dict], subagents: &[Subagent], agent: &str, now: f64) -> Vec<Value> {
+/// oldest first. `line`: what a task browsing now does on its page, as a turn's own line said it (Alex 23/12: browsing
+/// moved to tasks, « visible »; `browsing`: runs.rs `browsing_line` by agent and run); null else: the agent's usual
+/// words. Never the work's title (design « Tâches sans sous-conversation », 09/12): it never goes on the wire.
+pub fn entries(
+    tasks: &[Dict], subagents: &[Subagent], agent: &str, now: f64, browsing: impl Fn(&str, &str) -> Option<String>,
+) -> Vec<Value> {
     let mut out: Vec<(f64, Value)> = Vec::new();
     for job in tasks.iter().filter(|j| crate::jobs::at_work_now(j, now)) {
         let started = ["started", "created"].iter().find_map(|k| job.get(*k).and_then(Value::as_f64)).unwrap_or(now);
+        let by = tk::str_or_empty(job.get("agent"));
+        let line = browsing(&by, &tk::str_or_empty(job.get("run_id")));
         out.push((
             started,
-            json!({"id": tk::str_or_empty(job.get("id")), "kind": "task", "agent": tk::str_or_empty(job.get("agent")),
-                   "started": started, "line": Value::Null}),
+            json!({"id": tk::str_or_empty(job.get("id")), "kind": "task", "agent": by, "started": started, "line": line}),
         ));
     }
     for sub in subagents {
@@ -245,13 +249,25 @@ mod tests {
         assert!(t.ends_with('…') && t.chars().count() <= TITLE_CHARS && long.starts_with(t.trim_end_matches('…')));
     }
 
+    fn none(_: &str, _: &str) -> Option<String> {
+        None
+    }
+
+    /// Alex 23/12: browsing moved to tasks, and shows as it did in his conversation.
+    #[test]
+    fn the_working_line_says_the_page_a_task_is_on() {
+        let working = job("running", json!({"run_id": "run_1"}));
+        let on = |agent: &str, run: &str| (agent == "vie" && run == "run_1").then(|| "Sur sncf-connect.com : je clique".to_string());
+        assert_eq!(entries(&[working], &[], "vie", 400.0, on)[0]["line"], "Sur sncf-connect.com : je clique");
+    }
+
     #[test]
     fn the_working_line_never_carries_the_works_title() {
         // 09/12: the agent's usual working words, no task title, no header
-        let e = entries(&[job("running", json!({}))], &[], "vie", 400.0);
+        let e = entries(&[job("running", json!({}))], &[], "vie", 400.0, none);
         assert!(e[0]["line"].is_null(), "{e:?}");
         let sub = Subagent { id: "d1".into(), title: "Comparer".into(), started: 1.0 };
-        assert!(entries(&[], &[sub], "vie", 400.0)[0]["line"].is_null());
+        assert!(entries(&[], &[sub], "vie", 400.0, none)[0]["line"].is_null());
     }
 
     fn job(state: &str, extra: Value) -> Dict {
@@ -266,22 +282,22 @@ mod tests {
     #[test]
     fn a_task_at_work_until_its_message_is_written() {
         let running = job("running", json!({}));
-        let e = entries(&[running], &[], "vie", 400.0);
+        let e = entries(&[running], &[], "vie", 400.0, none);
         assert_eq!(e.len(), 1);
         assert_eq!((e[0]["kind"].as_str(), e[0]["agent"].as_str()), (Some("task"), Some("vie")));
         assert_eq!(e[0]["started"], 110.0);
         // over, its message not written yet: still at work; written: no more
         let over = job("done", json!({"finished": 300.0}));
-        assert_eq!(entries(std::slice::from_ref(&over), &[], "vie", 400.0).len(), 1);
-        assert!(entries(&[over], &[], "vie", 300.0 + crate::jobs::LINE_HANDBACK_MAX + 1.0).is_empty());
+        assert_eq!(entries(std::slice::from_ref(&over), &[], "vie", 400.0, none).len(), 1);
+        assert!(entries(&[over], &[], "vie", 300.0 + crate::jobs::LINE_HANDBACK_MAX + 1.0, none).is_empty());
         let told = job("done", json!({"finished": 300.0, "handed_back": {"by_agent": true}}));
-        assert!(entries(&[told], &[], "vie", 400.0).is_empty());
+        assert!(entries(&[told], &[], "vie", 400.0, none).is_empty());
         // over without a result (it failed, the person's stop): no more either
         let failed = job("failed", json!({"finished": 300.0}));
         let stopped = job("done", json!({"finished": 300.0, "reason": "stopped"}));
-        assert!(entries(&[failed, stopped], &[], "vie", 400.0).is_empty());
+        assert!(entries(&[failed, stopped], &[], "vie", 400.0, none).is_empty());
         // waiting its turn (room): at work
-        assert_eq!(entries(&[job("paused", json!({"reason": "memory"}))], &[], "vie", 400.0).len(), 1);
+        assert_eq!(entries(&[job("paused", json!({"reason": "memory"}))], &[], "vie", 400.0, none).len(), 1);
         assert!(e[0].get("title").is_none(), "no raw title on the wire");
     }
 
@@ -289,7 +305,7 @@ mod tests {
     /// room only until the person is told it goes once there is room (`WAIT_TOLD_AFTER`); a move while it lasts.
     #[test]
     fn a_long_wait_does_not_keep_the_line_spinning() {
-        let at = |extra: Value, now: f64| entries(&[job("paused", extra)], &[], "vie", now).len();
+        let at = |extra: Value, now: f64| entries(&[job("paused", extra)], &[], "vie", now, none).len();
         assert_eq!(at(json!({"reason": "credit"}), 400.0), 0, "the credit's wait has no end");
         assert_eq!(at(json!({"reason": "space", "waiting_since": 300.0}), 400.0), 1, "a short wait for room");
         assert_eq!(at(json!({"reason": "memory", "waiting_since": 300.0, "wait_told": true}), 400.0), 0, "told: no more");
@@ -301,7 +317,7 @@ mod tests {
     #[test]
     fn sub_agents_after_tasks_oldest_first_and_counted_for_the_home() {
         let sub = Subagent { id: "deleg_1".into(), title: "Lire".into(), started: 50.0 };
-        let e = entries(&[job("running", json!({}))], &[sub], "vie", 400.0);
+        let e = entries(&[job("running", json!({}))], &[sub], "vie", 400.0, none);
         assert_eq!(e[0]["kind"], "subagent");
         assert_eq!(e[1]["kind"], "task");
         saw("bgtest", "t_a", 2, 1000.0);

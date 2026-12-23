@@ -67,7 +67,7 @@ use self::tools::{
     scrub_vault_secrets, wrap_untrusted_tool_result, ClosedTools, ToolSource,
 };
 pub(crate) use self::compaction::authored;
-pub(crate) use self::navigation::NO_LONGER;
+pub(crate) use self::navigation::{asked as asks_for_a_page, ATTENDED, KEEPS as KEEPS_BROWSER, NAVIGATE};
 
 /// Keep the target and a digest, not a document body or credentials, on
 /// destructive service gates. Never change which writes qualify as plain.
@@ -158,7 +158,6 @@ struct RunState {
     routine_model: Option<String>,
     estimated: (usize, usize),
     usage: CallUsage,
-    navigation_usage: Option<crate::task_cost::NavigationUsage>,
     task_refusals: bool,
     loop_tool: Option<String>,
 }
@@ -173,9 +172,6 @@ impl RunState {
             "cache_write_tokens": self.usage.cache_write_tokens,
             "reasoning_tokens": self.usage.reasoning_tokens,
         });
-        if let Some(nav) = self.navigation_usage {
-            usage["navigation_usage"] = json!(nav);
-        }
         if self.task_refusals {
             usage["bip_task_refusals"] = json!(true);
         }
@@ -755,7 +751,6 @@ struct RunUsageTracker {
     handle: Arc<RunHandle>,
     db: StateDb,
     session_id: String,
-    navigation_model: Option<String>,
 }
 
 impl RunUsageTracker {
@@ -777,14 +772,6 @@ impl RunUsageTracker {
         let mut st = self.handle.state.lock().unwrap_or_else(|e| e.into_inner());
         st.model_calls += 1;
         st.usage.add(call_u);
-        if self.navigation_model.as_deref() == Some(model) {
-            if let Some(nav) = &mut st.navigation_usage {
-                nav.input += call_u.input_tokens;
-                nav.cached += call_u.cache_read_tokens;
-                nav.output += call_u.output_tokens;
-                nav.last_input = call_u.input_tokens;
-            }
-        }
         let mut d = Map::new();
         d.insert("call".into(), json!(st.model_calls));
         d.insert("input_tokens".into(), json!(call_u.input_tokens));
@@ -991,7 +978,6 @@ impl RustAgentRuntime {
                 routine_model: None,
                 estimated: (0, 0),
                 usage: CallUsage::default(),
-                navigation_usage: None,
                 task_refusals: false,
                 loop_tool: None,
             }),
@@ -1621,7 +1607,6 @@ impl RustAgentRuntime {
                 routine_model: None,
                 estimated: (0, 0),
                 usage: CallUsage::default(),
-                navigation_usage: None,
                 task_refusals: false,
                 loop_tool: None,
             }),
@@ -1825,6 +1810,13 @@ impl RustAgentRuntime {
         // including a turn in an existing session (no create_session on that path).
         let (config, owner) = (cfg.clone(), agent.clone());
         let notes_session = live_notes.then(|| session_id.clone());
+        let option = |name: &str| model_options.as_ref().is_some_and(|o| o[name] == true);
+        let task = option("bip_task");
+        let guest_turn = guest_allow.is_some();
+        // the person's own turns: those of a task, of an automation or for someone else keep the browser they have
+        let theirs = !task && !guest_turn && !routine && !live_notes && automation.is_none() && !option(navigation::KEEPS);
+        let (session, words) = (session_id.clone(), format_user_input(&input, &[]).0);
+        let browse = option("bip_browse");
         let prepared = tokio::task::spawn_blocking(move || {
             if notes_session.is_some()
                 && (config.agent(Some(&owner.name)) != Some(&owner)
@@ -1843,10 +1835,16 @@ impl RustAgentRuntime {
                     .map_err(|e| e.to_string())?,
                 None => db,
             };
-            Ok((profile, db))
+            // The browser works in tasks only (Alex 23/12): a turn of a conversation starts one, with all its tools from
+            // the first step, and is never cut in the middle. Which model a turn runs on is settled here, once.
+            let has_browser = profile.mcp_servers.iter().any(|s| s.name == crate::tool_diet::BROWSER_SERVER);
+            let apart = has_browser && theirs && crate::jobs::browses_apart(&config, &owner.name, &session);
+            let browses = has_browser && !guest_turn && !apart
+                && (browse || !task && (navigation::asked(&words) || crate::jobs::browses_in(&config, &owner.name, &session)));
+            Ok((profile, db, apart, browses))
         })
         .await;
-        let (mut profile, db) = match prepared.map_err(|e| e.to_string()).and_then(|result| result) {
+        let (mut profile, db, apart, browses) = match prepared.map_err(|e| e.to_string()).and_then(|result| result) {
             Ok(pair) => pair,
             Err(e) => {
                 self.record_engine_failure(&agent.name);
@@ -1863,18 +1861,17 @@ impl RustAgentRuntime {
             &profile.model.api_key,
         )
         .await;
-        // Clone only after token refresh. Tool history belongs to the thread,
-        // while provider routing and usage are specific to the model on this step.
-        let navigation_endpoint = profile.navigation_model.as_ref().map(|name| {
-            let mut endpoint = profile.model.clone();
-            endpoint.model.clone_from(name);
-            endpoint.extra_body.remove("model");
-            if let Some(route) = crate::model_route::routing(&cfg.model_provider_order, &endpoint.base_url, name) {
-                endpoint.extra_body.insert("provider".into(), route);
+        if let Some(name) = profile.navigation_model.take().filter(|_| browses) {
+            profile.model.extra_body.remove("model");
+            if let Some(route) = crate::model_route::routing(&cfg.model_provider_order, &profile.model.base_url, &name) {
+                profile.model.extra_body.insert("provider".into(), route);
             }
-            endpoint
-        });
-        let guest_turn = guest_allow.is_some();
+            profile.model.model = name;
+        }
+        if apart {
+            profile.mcp_servers.retain(|s| !navigation::PAGE_SERVERS.contains(&s.name.as_str()));
+            profile.browser_vault_only = false;
+        }
         let closed_tools = ClosedTools::from_model_options(model_options.as_ref());
         if routine && (guest_turn || !crate::threads::lab::enabled() || profile.coexist_hermes
             || crate::profile_files::hands_off(&profile.profile_dir) || crate::agent_restart::existing_hermes(&cfg)
@@ -1998,18 +1995,11 @@ impl RustAgentRuntime {
             handle.set_terminal("failed", String::new(), Some("reading_unavailable".into()));
             return;
         }
-        let task = model_options.as_ref().is_some_and(|o| o["bip_task"] == true);
         let rescue = model_options.as_ref().is_some_and(|o| o["bip_loop_rescue"] == true);
-        // Mistral 5 reads its tools before the conversation: a list that changes makes it pay the whole prompt again. So
-        // each of the two models keeps one list, whatever the conversation's length: all the tools to answer, the
-        // browser's to browse.
+        // Mistral 5 reads its tools before the conversation: a list that changes makes it pay the whole prompt again.
         let mistral = llm::is_mistral5(&profile.model.model);
-        let two_caches = mistral && navigation_endpoint.is_some();
-        let allow_small = !reading && !rescue && !guest_turn && !routine
-            && (task || two_caches || navigation::short_history(&history));
-        // Prior messages have no model tag. In a mixed thread preserve tool calls
-        // and results, but only replay private reasoning within the current turn.
-        let replay_reasoning = navigation_endpoint.is_none() && llm::is_deepseek_flash(&profile.model.model);
+        let small = browses && !reading && !rescue && !routine;
+        let replay_reasoning = llm::is_deepseek_flash(&profile.model.model);
         let reasoning_chars = if replay_reasoning {
             history.iter().filter_map(|m| m.reasoning.as_ref()).map(String::len).sum()
         } else {
@@ -2027,13 +2017,6 @@ impl RustAgentRuntime {
                 profile.compression_protect_last_n,
             )
         };
-        let mut past_pages = Vec::new();
-        if two_caches && !task {
-            past_pages = navigation::shorten_pages(&mut history, &format_user_input(&input, &[]).0);
-        }
-        if guest_turn {
-            past_pages.clear();
-        }
         if rescue {
             // A scheduled run has its own session. If its prompt reached this history anyway,
             // omit that entire exchange from the rescue request only, preserving tool/result pairs.
@@ -2104,6 +2087,10 @@ impl RustAgentRuntime {
                 built.system_prompt.push_str("\n\n");
                 built.system_prompt.push_str(prompt::terminal_advice(&profile, guest_turn, &lang));
             }
+            if apart {
+                built.system_prompt.push_str("\n\n");
+                built.system_prompt.push_str(navigation::APART);
+            }
 
             // 1.3 Cohabitation Guardrail #3 (B5 + C3 — strict 10/12 card rule):
             // ONLY when genuine external Hermes-written memory entries or external Hermes conversations (Telegram,
@@ -2170,18 +2157,13 @@ impl RustAgentRuntime {
         if !rescue {
             all_tools = builtin_tools::builtin_tool_defs(&profile);
             all_tools.extend(self.mcp.list_tools(&self.http, &profile).await);
+            all_tools.retain(|tool| !apart || !navigation::on_page(&tool.name));
         }
         if !rescue && !guest_turn && !routine {
             let search = sources::Search::new(&crate::site_memory::directory(&cfg), &display_user_text, task);
             handle.state.lock().unwrap_or_else(|e| e.into_inner()).search = search;
         }
-        let mut browsing = !guest_turn && !routine && crate::turn_thinking::browser_request(&display_user_text);
-        // the browser's list goes with the model that browses
-        let initial_browser = if two_caches { browsing } else {
-            !guest_turn && !routine && navigation::starts_browsing(&display_user_text, &history)
-        };
-        let small = allow_small && initial_browser;
-        let mut may_switch = allow_small && !small;
+        let mut browsing = browses;
         let mut toolset = tools::resolve_for_turn(
             &profile, all_tools, scope.as_ref().or(guest_allow.as_ref()), &history_called_tools, small,
         );
@@ -2204,7 +2186,6 @@ impl RustAgentRuntime {
             toolset.direct_schemas.clear();
             toolset.expanded_schemas.clear();
             toolset.all_names.clear();
-            may_switch = false;
         }
         let mut bubbles = None;
         if !example_only
@@ -2295,15 +2276,8 @@ impl RustAgentRuntime {
             return;
         }
 
-        if let Some((_, prices)) = crate::offer_model::current(&cfg).and_then(|o| o.navigation)
-            .filter(|_| navigation_endpoint.is_some())
-        {
-            handle.state.lock().unwrap_or_else(|e| e.into_inner()).navigation_usage =
-                Some(crate::task_cost::NavigationUsage::new(prices));
-        }
         let usage_tracker = Arc::new(RunUsageTracker {
             handle: handle.clone(), db: db.clone(), session_id: session_id.clone(),
-            navigation_model: profile.navigation_model.clone(),
         });
 
         // A title has its own lifetime. Its request never holds the session lease or delays Stop.
@@ -2434,6 +2408,9 @@ impl RustAgentRuntime {
         let long = automation.is_some_and(Kind::long);
         let limits = (automation.is_some() && cfg.brake.enabled).then(|| cfg.brake.limits(long));
         let mut frame_index = None;
+        // the address the conversation's turn already knew: opened now, not after a model call to say so
+        let mut open = model_options.as_ref().and_then(|o| o["bip_open"].as_str()).map(str::to_owned)
+            .filter(|_| browses && toolset.by_name.contains_key(navigation::NAVIGATE));
         for _step in 0..profile.model.max_turns {
             if handle.cancelled.load(Ordering::SeqCst) {
                 handle.set_terminal("cancelled", final_output, None);
@@ -2454,18 +2431,8 @@ impl RustAgentRuntime {
                 memory_context::project_tools(&mut messages, &built.live, &mut removed);
             }
 
-            let browser_step = navigation::browser_step(&messages[prefix_len..], initial_browser);
-            // Once selected, the prefix is stable even if the agent updates its plan or looks up another tool.
-            if browser_step && may_switch {
-                may_switch = false;
-                // Recreate the search helpers with the shorter catalogue, reusing the original definitions.
-                let defs = toolset.by_name.into_values().filter(|tool| {
-                    !matches!(tool.name.as_str(), "tool_search" | "tool_describe" | "tool_call")
-                }).collect();
-                toolset = tools::resolve_for_turn(&profile, defs, guest_allow.as_ref(), &history_called_tools, true);
-            }
             let reasoning = navigation::step_reasoning(
-                &mut browsing, navigation::browser_step(&messages[prefix_len..], false), model_options.as_ref(), base_reasoning.as_ref(),
+                &mut browsing, !apart && navigation::browser_step(&messages[prefix_len..]), model_options.as_ref(), base_reasoning.as_ref(),
             );
             if browsing && reasoning.is_some_and(|r| r["effort"] == "high")
                 && model_options.as_ref().is_some_and(|o| o["browser_reasoning"]["effort"] == "high")
@@ -2475,7 +2442,7 @@ impl RustAgentRuntime {
             }
             let h_delta = handle.clone();
             let tracker_step = usage_tracker.clone();
-            let endpoint = navigation_endpoint.as_ref().filter(|_| browsing).unwrap_or(&profile.model);
+            let endpoint = &profile.model;
             if automation == Some(Kind::Routine) {
                 // Use the actual destination of this call. Never copy a URL or credentials to the routine registry.
                 use sha2::{Digest, Sha256};
@@ -2515,7 +2482,9 @@ impl RustAgentRuntime {
             };
             let source_hint = handle.state.lock().unwrap_or_else(|e| e.into_inner())
                 .search.as_mut().and_then(sources::Search::next_hint);
-            let response = if reading {
+            let response = if let Some(url) = open.take() {
+                Ok(navigation::opens(&url))
+            } else if reading {
                 let schemas = if _step == 0 && !local_choice { toolset.direct_schemas.as_slice() } else { &[] };
                 let result = llm::chat_once(&self.http, endpoint, &messages, schemas,
                     &llm::CallOptions {
@@ -2825,6 +2794,8 @@ impl RustAgentRuntime {
                 if crate::vault_line::wrapped_call(&tc.name, &tc.arguments).0.strip_prefix("mcp__bipagents__")
                     == Some(crate::plans::offers::daily::TOOL));
             let mut step_failed = false;
+            // The work goes on in a task: the sentence that came with the call ends this turn, without a model call.
+            let said = apart.then(|| navigation::said(&resp.tool_calls, &resp.content)).flatten();
             // Persist assistant tool-calling turn.
             let tc_json: Vec<Value> = resp
                 .tool_calls
@@ -2841,7 +2812,7 @@ impl RustAgentRuntime {
             let stored = db.append_message(
                 &session_id,
                 "assistant",
-                (!preference && !resp.content.is_empty()).then_some(resp.content.as_str()),
+                (!preference && said.is_none() && !resp.content.is_empty()).then_some(resp.content.as_str()),
                 None,
                 None,
                 Some(&tc_arr),
@@ -2882,7 +2853,8 @@ impl RustAgentRuntime {
                 let mut starts = Vec::with_capacity(batch.len());
                 for tc in batch {
                     let start_d = tool_start_data(tc, &call_hash, &pre_secrets);
-                    if task || automation.is_some() {
+                    // (what the person asked to look up is stopped where their turn is: runs.rs `alone`)
+                    if task && !option(navigation::ATTENDED) || automation.is_some() {
                         signatures.push(loop_brake::event_signature(&start_d));
                     }
                     if let Some(limits) = limits {
@@ -2953,12 +2925,8 @@ impl RustAgentRuntime {
                         Some(data) => (output, data),
                         None => finish_tool(&handle, &toolset, tc, &output, is_err, todos, fresh.as_deref().unwrap_or_default()),
                     };
-                    let page = navigation::lost(&mut past_pages, &tc.name, &tc.arguments, &clean_output, is_err);
-                    let clean_output = match &page {
-                        Some(page) => navigation::PastPage::given_back(
-                            &clean_output, &local_time::when(&cfg, &profile, page.at),
-                            &scrub_vault_secrets(&page.text, fresh.as_deref().unwrap_or_default()),
-                        ),
+                    let clean_output = match navigation::instead(&tc.name, is_err, &clean_output).filter(|_| apart) {
+                        Some(hint) => format!("{clean_output}\n{hint}"),
                         None => clean_output,
                     };
                     if let Some(signature) = signatures.next().filter(|_| stopped.is_none()) {
@@ -2980,11 +2948,6 @@ impl RustAgentRuntime {
                         None,
                         None,
                     );
-                    if let (Some(page), Ok(row)) = (page, &stored) {
-                        if let Err(error) = db.write(|conn| crate::old_results::given_back(conn, *row, page.at)) {
-                            tracing::warn!(%error, "could not date a page given back");
-                        }
-                    }
                     if !handle.tool_stored(stored, "tool_result_storage_failed") {
                         return;
                     }
@@ -3049,6 +3012,22 @@ impl RustAgentRuntime {
                 let stored = db.append_reply(&session_id, reply_uid(), line, Some("stop"), None, None);
                 self.record_real_turn_ok(&agent.name);
                 handle.finish_reply(stored.map(Some), line.into(), None);
+                return;
+            }
+            // (words of theirs that came meanwhile: the turn goes on with them)
+            let more = handle.state.lock().unwrap_or_else(|e| e.into_inner()).steer_queue.iter()
+                .any(|(words, _)| crate::threads::timeline::person_text(words).is_some());
+            let taken = || matches!(resp.tool_calls.as_slice(), [call] if messages.last()
+                .is_some_and(|m| navigation::taken(&call.name, m["content"].as_str().unwrap_or_default())));
+            if let Some(line) = said.filter(|_| !step_failed && !more && taken()) {
+                if resp.content.trim().is_empty() {
+                    let mut d = Map::new();
+                    d.insert("delta".into(), json!(line));
+                    handle.emit("message.delta", d);
+                }
+                let stored = db.append_reply(&session_id, reply_uid(), &line, Some("stop"), None, None);
+                self.record_real_turn_ok(&agent.name);
+                handle.finish_reply(stored.map(Some), line, None);
                 return;
             }
 
@@ -3195,7 +3174,11 @@ impl RustAgentRuntime {
 
         // Fail-closed lookup: tool must exist in resolved scope (guest_turn allowlist enforced here too, patch 0018).
         let Some(def) = toolset.by_name.get(&effective_name) else {
-            return refused(format!("Tool `{effective_name}` is not available for this turn."));
+            return refused(if navigation::on_page(&effective_name) && toolset.by_name.contains_key(navigation::START) {
+                navigation::CLOSED.into()
+            } else {
+                format!("Tool `{effective_name}` is not available for this turn.")
+            });
         };
 
         if matches!(&def.source, ToolSource::Builtin)

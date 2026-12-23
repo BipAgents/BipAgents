@@ -5,20 +5,29 @@
 #   Linux x86_64    servers, PCs, and Windows (BipAgents runs there in WSL2)
 #   Linux aarch64   ARM servers (Hetzner CAX, Netcup…), Raspberry Pi, Windows on ARM
 #   macOS           one universal binary (Apple Silicon and Intel)
+# Two sides, each published as soon as it is ready (23/12: people's places, all Linux, waited two hours for a Mac):
+#   Linux   the tests, the relay, both architectures, then the release: about 50 min after the push. The places, their
+#           pre-test and « stable » wait for this side only (scripts/release.py).
+#   macOS   one job, one runner (GitHub gives this account one at a time, and cancels a job left 15 min without one):
+#           both architectures one after the other, joined, then added to the release with its own SHA256SUMS-macos.
+#           Its failure leaves the run red and Linux out; a Mac keeps its version until its side is there.
+# A side already out is never built nor published again: run this workflow again (or « Re-run failed jobs », which keeps
+# what was built) and only the missing side is made. .github/scripts/bridge-publish.sh says which, signs and publishes.
 # Linux builds target glibc 2.28 (cargo-zigbuild), so they run on every distribution of the last years.
 name: Bridge binaries (Rust)
 
 on:
   push:
     branches: [main, rust-bridge, pre-test]   # pre-test: each publication (stable only ever takes a pre-tested commit)
-    paths: ["bridge-rs/**", ".github/workflows/bridge-release.yml"]
+    paths: ["bridge-rs/**", ".github/workflows/bridge-release.yml", ".github/scripts/bridge-publish.sh"]
   workflow_dispatch:
 
 permissions:
-  contents: read   # the release job alone may write (it publishes)
+  contents: read   # the two release jobs alone may write (they publish)
 
+# By commit: a fix pushed while the Mac's build of the version before still runs doesn't wait for it.
 concurrency:
-  group: bridge-release-${{ github.ref }}
+  group: bridge-release-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -28,7 +37,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       key: ${{ steps.key.outputs.key }}
-      exists: ${{ steps.exists.outputs.exists }}
+      linux: ${{ steps.sides.outputs.linux }}   # 'true': that side is out already
+      macos: ${{ steps.sides.outputs.macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7
         with:
@@ -37,20 +47,16 @@ jobs:
         run: |
           test -d bridge-rs || { echo "key=" >> "$GITHUB_OUTPUT"; exit 0; }
           echo "key=$(printf '%s' "$(git rev-parse HEAD:bridge-rs)" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-      - id: exists
+      - id: sides
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ -z "${{ steps.key.outputs.key }}" ] || gh release view "bridge-${{ steps.key.outputs.key }}" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
+          KEY: ${{ steps.key.outputs.key }}
+        run: bash .github/scripts/bridge-publish.sh sides "$KEY" >> "$GITHUB_OUTPUT"
 
   test:
     name: Tests
     needs: key
-    if: needs.key.outputs.exists == 'false'
+    if: needs.key.outputs.linux == 'false'   # Linux out: these sources passed them
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -73,6 +79,10 @@ jobs:
   egress:
     name: Linux container relay
     needs: [key, test]
+    # after the tests, or without them when only the Mac's side is missing
+    if: >-
+      ${{ !cancelled() && needs.key.result == 'success' && (needs.test.result == 'success'
+      || (needs.key.outputs.linux == 'true' && needs.key.outputs.macos == 'false')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7
@@ -90,6 +100,7 @@ jobs:
   linux:
     name: Linux ${{ matrix.arch }}
     needs: [key, test, egress]
+    if: needs.key.outputs.linux == 'false'
     env:
       BIP_EGRESS_DIR: ${{ github.workspace }}/container-relay
     runs-on: ubuntu-latest
@@ -122,17 +133,19 @@ jobs:
           name: linux-${{ matrix.arch }}
           path: bipbridge-linux-${{ matrix.arch }}.tar.gz
 
-  # One architecture a job, at once (one after the other they took 90 minutes, 20/12), then joined. The halves are not
-  # named bipbridge-*.tar.gz: the release job signs and publishes only those.
-  macos-build:
-    name: macOS ${{ matrix.arch }}
+  # One runner for the whole Mac side: each architecture (45 to 55 min, 23/12), then both joined.
+  macos:
+    name: macOS (universal)
     needs: [key, test, egress]
+    if: ${{ !cancelled() && needs.egress.result == 'success' && needs.key.outputs.macos == 'false' }}
     env:
       BIP_EGRESS_DIR: ${{ github.workspace }}/container-relay
     runs-on: macos-latest
-    strategy:
-      matrix:
-        arch: [aarch64, x86_64]
+    timeout-minutes: 150   # 74 to 91 min when one job did both (19 and 20/12), 99 to 105 min for the two of 23/12
+    # A second version's Mac build waits here, before it asks for a runner, instead of being cancelled for lack of one.
+    concurrency:
+      group: bridge-release-macos
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7
         with:
@@ -141,36 +154,22 @@ jobs:
         with:
           name: container-relay
           path: container-relay
-      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add ${{ matrix.arch }}-apple-darwin
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0   # v2
         with:
           workspaces: bridge-rs
-          key: ${{ matrix.arch }}
-      - name: Build
+          cache-on-failure: true   # the next try starts from the dependencies this one built
+      - name: Build aarch64
         working-directory: bridge-rs
-        run: cargo build -p bipbridge --release --locked --target ${{ matrix.arch }}-apple-darwin
-      - run: tar -C bridge-rs/target/${{ matrix.arch }}-apple-darwin/release -cf part-macos-${{ matrix.arch }}.tar bipbridge bip-browser-mcp
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
-        with:
-          name: part-macos-${{ matrix.arch }}
-          path: part-macos-${{ matrix.arch }}.tar
-          retention-days: 3
-
-  macos:
-    name: macOS (universal)
-    needs: macos-build
-    runs-on: macos-latest
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8
-        with:
-          pattern: part-macos-*
-          merge-multiple: true
+        run: cargo build -p bipbridge --release --locked --target aarch64-apple-darwin
+      - name: Build x86_64
+        working-directory: bridge-rs
+        run: cargo build -p bipbridge --release --locked --target x86_64-apple-darwin
       - name: Join them
         run: |
-          mkdir -p aarch64 x86_64 universal
-          for arch in aarch64 x86_64; do tar -C $arch -xf part-macos-$arch.tar; done
+          mkdir universal
           for bin in bipbridge bip-browser-mcp; do
-            lipo -create -output universal/$bin aarch64/$bin x86_64/$bin
+            lipo -create -output "universal/$bin" bridge-rs/target/{aarch64,x86_64}-apple-darwin/release/"$bin"
           done
           tar -C universal -czf bipbridge-macos-universal.tar.gz bipbridge bip-browser-mcp
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
@@ -178,49 +177,76 @@ jobs:
           name: macos
           path: bipbridge-macos-universal.tar.gz
 
+  # The two jobs below are the only ones that may write to the repository, and the only ones given the release key (the
+  # environment's secrets): they run none of the build's code, only bridge-publish.sh (sha256sum, minisign and gh).
+  # Each list of sums is signed with BipAgents' release key (installer/bipinstall/release_key.py checks it against the
+  # key pinned in the checkout): a token that can change a release can't swap an archive and its sum together.
   release:
     name: Release bridge-${{ needs.key.outputs.key }}
-    needs: [key, linux, macos]
+    needs: [key, linux]
     runs-on: ubuntu-latest
-    # The only job that may write to the repository, and the only one given the release key (the environment's
-    # secrets): it runs none of the build's code, only sha256sum, minisign and gh.
     permissions:
       contents: write
     environment: release
+    env:
+      KEY: ${{ needs.key.outputs.key }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8
         with:
+          pattern: linux-*   # this side's only
+          path: out
           merge-multiple: true
-      # SHA256SUMS signed with BipAgents' release key (installer/bipinstall/release_key.py checks it against the key
-      # pinned in the checkout): a token that can change a release can't swap an archive and its sum together.
       - name: Sign
+        working-directory: out
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
-          # each one carries the Linux relay, the agents' only way out (« embedded_egress », its own words in the program)
-          for archive in bipbridge-*.tar.gz; do
-            tar -xzOf "$archive" bipbridge | grep -ac "agents' proxy on :" >/dev/null || { echo "::error::$archive holds no relay"; exit 1; }
-          done
-          sha256sum bipbridge-*.tar.gz > SHA256SUMS
-          # Unsigned, nothing is published: installs refuse a release without SHA256SUMS.minisig, and a published one
-          # isn't built again; while it is missing, new installs take the version before and updates keep their own.
-          if [ -z "$MINISIGN_SECRET_KEY" ]; then
-            echo "::error::No MINISIGN_SECRET_KEY secret: not published (installs refuse an unsigned release). Set it, then re-run this job."
-            exit 1
-          fi
           sudo apt-get update -q >/dev/null && sudo apt-get install -y -q minisign >/dev/null
-          umask 077
-          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/release.key"
-          printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -s "$RUNNER_TEMP/release.key" -m SHA256SUMS \
-            -t "BipAgents bridge-${{ needs.key.outputs.key }} built from ${GITHUB_SHA::12}"
-          rm -f "$RUNNER_TEMP/release.key"
-          test -s SHA256SUMS.minisig
+          bash ../.github/scripts/bridge-publish.sh sign linux "$KEY"
       - name: Publish
+        working-directory: out
         env:
           GH_TOKEN: ${{ github.token }}
+        run: bash ../.github/scripts/bridge-publish.sh publish linux "$KEY"
+
+  release-macos:
+    name: Release bridge-${{ needs.key.outputs.key }} (macOS)
+    needs: [key, macos, release]
+    # added to the Linux release, made just before or already out; never alone
+    if: >-
+      ${{ !cancelled() && needs.macos.result == 'success'
+      && (needs.release.result == 'success' || needs.key.outputs.linux == 'true') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    environment: release
+    env:
+      KEY: ${{ needs.key.outputs.key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8
+        with:
+          pattern: macos   # this side's only
+          path: out
+          merge-multiple: true
+      - name: Sign
+        working-directory: out
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
-          gh release create "bridge-${{ needs.key.outputs.key }}" bipbridge-*.tar.gz SHA256SUMS SHA256SUMS.minisig \
-            -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "Bridge ${{ needs.key.outputs.key }}" \
-            --notes "The bridge in Rust, built from ${GITHUB_SHA::12} (${GITHUB_REF_NAME}). Installs of this version fetch it by themselves (\`bipagents update\`, \`bipagents bridge rust\` again)."
+          sudo apt-get update -q >/dev/null && sudo apt-get install -y -q minisign >/dev/null
+          bash ../.github/scripts/bridge-publish.sh sign macos "$KEY"
+      - name: Publish
+        working-directory: out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ../.github/scripts/bridge-publish.sh publish macos "$KEY"

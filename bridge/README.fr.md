@@ -32,8 +32,8 @@ l'installateur l'a posé, `~/.config/hermes-ios/` par défaut à la main.
 
 L'installateur (`install.sh`, `installer/bipinstall/rustbridge.py`) télécharge les binaires de la version du dépôt
 depuis la release GitHub `bridge-<clé>` (clé : les 12 premiers caractères du SHA-256 de
-`git rev-parse HEAD:bridge-rs`), les vérifie avec son `SHA256SUMS` et les lance en service ; `bipagents update` les
-tient à jour. Il existe des binaires pour Linux x86_64 et aarch64 (glibc ≥ 2.28 ; Windows via WSL2) et macOS
+`git rev-parse HEAD:bridge-rs`), les vérifie avec son `SHA256SUMS` signé (`SHA256SUMS-macos` sur
+un Mac) et les lance en service ; `bipagents update` les tient à jour. Il existe des binaires pour Linux x86_64 et aarch64 (glibc ≥ 2.28 ; Windows via WSL2) et macOS
 (universel). À la main, prérequis : Pocket sur `:8098`, api_server Hermes sur `:8642`
 (wellness) et `:8644` (vie).
 
