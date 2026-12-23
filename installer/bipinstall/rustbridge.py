@@ -261,7 +261,8 @@ def local_build(home: Path, release: str, folder: Path) -> Path:
         raise RustBridgeError(f"{folder} holds no bipbridge program ({BUILD})")
     target = binary(home, release)
     target.parent.mkdir(parents=True, exist_ok=True)
-    for name in PROGRAMS:
+    # Releases embed the Linux relay. A local workspace build places it beside the bridge.
+    for name in (*PROGRAMS, "bip-egress"):
         if (folder / name).is_file():
             shutil.copy2(folder / name, target.parent / name)
             (target.parent / name).chmod(0o755)

@@ -169,7 +169,10 @@ def test_an_isolated_sandbox_mounts_no_folder_and_reaches_only_the_registries(br
     allow = next(a for a in run if a.startswith("BIP_ALLOW="))
     assert "pypi.org" in allow and "files.pythonhosted.org" in allow and "registry.npmjs.org" in allow
     assert "github.com" not in allow
-    assert run[run.index("--entrypoint") + 1] == "python3" and "docker.io/nousresearch/hermes-sandbox:desktop" in run
+    assert run[run.index("--entrypoint") + 1] == "/bip/policy/bip-egress" and "docker.io/nousresearch/hermes-sandbox:desktop" in run
+    relay = bridge.state_dir / "sandbox-proxy" / "policy" / "bip-egress"
+    assert os.access(relay, os.X_OK) and relay.read_bytes()[:4] == b"\x7fELF"
+    assert "bipagents.egress=" + hashlib.sha256(relay.read_bytes()).hexdigest() in run
     assert run[run.index("--user") + 1] == "0:0"
     # its own resolv.conf: this machine's resolvers, never a loopback stub nor the internal networks' (aibox 2026-10-28)
     resolv = bridge.state_dir / "sandbox-proxy" / "resolv.conf"
@@ -262,6 +265,13 @@ def test_an_existing_hermes_keeps_its_profiles_terminals(bridges, fakes):
     assert not (folder / "skills" / "docs-styles").exists() and not (folder / "skills" / "slides-styles").exists()
 
 
+def proxy_warnings(bridge):
+    # The warning text and retry interval changed when browsers joined the proxy watch.
+    # Both versions log the actual failure as a structured reason.
+    return [entry["reason"] for entry in bridge.logs(every_run=True)
+            if entry.get("logger") == "bipbridge.sandbox" and entry.get("level") == "warning" and "reason" in entry]
+
+
 def test_without_the_registries_proxy_the_sandbox_gets_no_network_at_all(bridges, fakes):
     bridge, hub, _ = isolated(bridges, fakes, agents=("vie",), proxy_ok=False)
     started(bridge, hub, ["vie"])
@@ -272,7 +282,8 @@ def test_without_the_registries_proxy_the_sandbox_gets_no_network_at_all(bridges
     assert not any(k.lower().endswith("proxy") for k in vie.get("docker_env", {}))
     assert vie["docker_volumes"][-3:] == ["bipagents-files-vie:/fichiers:ro", "bipagents-envoi-vie:/envoi",
                                           "bipagents-share-vie:/partage"]
-    assert wait_until(lambda: "egress unavailable for browsers and sandboxes" in bridge.log_tail(2000), timeout=10)
+    assert wait_until(lambda: any(reason.startswith("registries' proxy not started:") for reason in proxy_warnings(bridge)),
+                      timeout=10), bridge.log_tail()
 
 
 def test_a_proxy_left_half_stopped_by_the_last_stop_is_removed_and_started_again(bridges, fakes):
@@ -287,7 +298,7 @@ def test_a_proxy_left_half_stopped_by_the_last_stop_is_removed_and_started_again
     calls = [a for a in bridge.commands.of("podman") if a[:1] in (["run"], ["rm"])]
     runs = [i for i, a in enumerate(calls) if a[:5] == ["run", "-d", "--replace", "--name", "bipagents-egress"]]
     assert len(runs) == 2 and calls[runs[0] + 1] == ["rm", "-f", "--ignore", "bipagents-egress"], calls
-    assert "egress unavailable for browsers and sandboxes" not in bridge.log_tail(4000)
+    assert not proxy_warnings(bridge)
 
 
 def test_all_three_orphan_relay_leases_are_released_in_one_repair(bridges, fakes):
@@ -343,7 +354,7 @@ def test_a_bridge_restart_keeps_the_proxy_started_out_of_its_unit(bridges, fakes
     assert not any(a[:1] in (["run"], ["rm"]) and "bipagents-egress" in a for a in bridge.commands.of("podman"))
     assert wait_until(lambda: terminal(hub, "vie").get("docker_env", {}).get("HTTPS_PROXY", "").endswith(":3128"),
                       timeout=15)
-    assert "egress unavailable for browsers and sandboxes" not in bridge.log_tail(4000)
+    assert not proxy_warnings(bridge)
 
 
 def test_the_shared_folders_are_volumes_and_the_file_tools_follow_the_links(bridges, fakes):
@@ -666,6 +677,15 @@ asyncio.run(proxy.main())
 """
 
 
+def local_proxy(env):
+    # The Rust test executable has the same local stand-in as LOCAL_SITES. The production
+    # binary never accepts a test destination or a private DNS answer.
+    if driver := os.environ.get("EGRESS_TEST_BIN"):
+        env["EGRESS_FIXTURE"] = "1"
+        return [driver, "--exact", "tests::python_driver", "--nocapture"]
+    return [sys.executable, "-I", "-u", "-c", LOCAL_SITES, str(PROXY_SCRIPT)]
+
+
 class Site(threading.Thread):
     """A site: reads what comes (counted), answers a GET with `serve` bytes."""
 
@@ -756,7 +776,7 @@ def test_the_real_proxy_passes_any_upload_with_no_card_and_refuses_a_known_bad_s
     digest = lambda n: int.from_bytes(hashlib.sha256(n.encode()).digest()[:8], "big")  # noqa: E731
     (proxy_dir / "policy" / "danger.bin").write_bytes(b"".join(d.to_bytes(8, "big") for d in sorted(
         digest(n) for n in ("paypa1-login.example", "scam.example.net"))))
-    proc = subprocess.Popen([sys.executable, "-I", "-u", "-c", LOCAL_SITES, str(PROXY_SCRIPT)], env=env,
+    proc = subprocess.Popen(local_proxy(env), env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         def up():
@@ -782,7 +802,7 @@ def test_the_real_proxy_passes_any_upload_with_no_card_and_refuses_a_known_bad_s
         proc.kill()
         proc.wait()
         env["TEST_SITE_PORT"] = str(reader.port)
-        proc = subprocess.Popen([sys.executable, "-I", "-u", "-c", LOCAL_SITES, str(PROXY_SCRIPT)], env=env,
+        proc = subprocess.Popen(local_proxy(env), env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         assert wait_until(up, timeout=10)
         status, got = through(port, "files.example.net", token, hello + record(23, 300), wait_answer=5 * 1024 * 1024)
@@ -817,7 +837,7 @@ def test_a_sandbox_the_proxy_does_not_know_yet_is_asked_about_and_an_old_token_o
     env = {"BIP_POLICY": str(proxy_dir / "policy" / "sites.json"), "BIP_REPORTS": str(proxy_dir / "reports" / "sends.jsonl"),
            "BIP_PORT": str(port), "BIP_ALLOW": "pypi.org", "TEST_SITE_PORT": str(site.port), "PATH": "/usr/bin:/bin",
            "BIP_SANDBOXES": "127.0.0.1", "BIP_WHO_WAIT": "1"}
-    proc = subprocess.Popen([sys.executable, "-I", "-u", "-c", LOCAL_SITES, str(PROXY_SCRIPT)], env=env,
+    proc = subprocess.Popen(local_proxy(env), env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         def up():
@@ -838,7 +858,7 @@ def test_a_sandbox_the_proxy_does_not_know_yet_is_asked_about_and_an_old_token_o
         env["BIP_WHO_WAIT"] = "15"
         proc.kill()
         proc.wait()
-        proc = subprocess.Popen([sys.executable, "-I", "-u", "-c", LOCAL_SITES, str(PROXY_SCRIPT)], env=env,
+        proc = subprocess.Popen(local_proxy(env), env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         assert wait_until(up, timeout=10)
         status, _ = through(port, "www.example-news.fr", None, hello)

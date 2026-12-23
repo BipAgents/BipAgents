@@ -127,8 +127,7 @@ pub(super) async fn attach_browser_relay(run: &Run, podman: &str, ip: &str) -> R
         .map_err(|_| "browser relay interface not restored")?;
     // Reattaching the interface also changes its MAC, without running the proxy's
     // startup hook. Run just that hook before checking clients with cached ARP.
-    let refresh = format!("__name__ = 'egress_proxy'\n{}\nrefresh_browser_neighbors()", super::PROXY_SCRIPT);
-    if run(args(&[podman, "exec", PROXY, "python3", "-S", "-c", &refresh]), BTreeMap::new()).await.is_err() {
+    if run(args(&[podman, "exec", PROXY, super::RELAY_PATH, "neighbors"]), BTreeMap::new()).await.is_err() {
         tracing::warn!(target: "bipbridge::sandbox", "browser neighbor refresh failed");
     }
     Ok(())
@@ -272,8 +271,7 @@ mod tests {
                 ["network", "connect", "--ip", "10.233.82.2", BROWSER_NETWORK, PROXY]
             );
             let refresh = calls.last().unwrap();
-            assert_eq!(refresh[1..6], ["exec", PROXY, "python3", "-S", "-c"]);
-            assert!(refresh[6].ends_with("\nrefresh_browser_neighbors()"));
+            assert_eq!(refresh[1..], ["exec", PROXY, super::super::RELAY_PATH, "neighbors"]);
         }
     }
 

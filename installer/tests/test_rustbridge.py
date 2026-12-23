@@ -123,9 +123,11 @@ def test_ensure_fetches_or_says_why_not(tmp_path, monkeypatch):
     built.mkdir(parents=True)
     (built / "bipbridge").write_bytes(b"bridge")
     (built / "bip-browser-mcp").write_bytes(b"mcp")
+    (built / "bip-egress").write_bytes(b"egress")
     monkeypatch.setenv(rustbridge.BUILD, str(built))   # a machine with no build of ours: one made on it
     path = rustbridge.ensure(tmp_path, tmp_path)
     assert path.read_bytes() == b"bridge" and (path.parent / "bip-browser-mcp").read_bytes() == b"mcp"
+    assert (path.parent / "bip-egress").read_bytes() == b"egress"
     monkeypatch.setattr(rustbridge, "key", lambda repo=None: None)
     with pytest.raises(rustbridge.RustBridgeError, match="git checkout"):
         rustbridge.ensure(tmp_path, tmp_path)

@@ -167,3 +167,8 @@ lto = "off"
 codegen-units = 256
 incremental = true
 strip = "debuginfo"
+
+[workspace]
+members = ["egress"]
+default-members = [".", "egress"]
+resolver = "2"

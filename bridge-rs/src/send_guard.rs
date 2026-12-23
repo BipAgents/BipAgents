@@ -1,5 +1,5 @@
 //! Open to every site (owner decision 09/12/2026: no card for any site, send_check.rs): the limits the agents' proxy
-//! (`assets/sandbox/egress_proxy.py`) applies, written in its policy file by sandbox_sites.rs; the offer's abuse
+//! (`egress/src/policy.rs`) applies, written in its policy file by sandbox_sites.rs; the offer's abuse
 //! limits; the piracy and torrent trackers' blocklist; the public phishing and scam lists (`refresh_danger`); the
 //! visible browser's way through the same proxy.
 //!
@@ -16,7 +16,7 @@
 //!   (fail open: a list is a courtesy to the host, not the wall).
 //! - **The browser** (browsers.rs): on a place whose sandboxes are isolated with podman, each agent's Chrome joins
 //!   `bipagents-browsers` with an address of its own (from its ports) and goes through the proxy (`--proxy-server`),
-//!   which knows it by that address: CONNECT only, no TLS interception, WebRTC kept to proxied traffic.
+//!   which knows it by that address: CONNECT and absolute HTTP, no TLS interception, WebRTC kept to proxied traffic.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -44,8 +44,8 @@ pub const OFFER_CONNECTIONS_PER_MINUTE: u64 = 300;
 pub const OFFER_CPUS: f64 = 1.5;
 
 /// The limits in the proxy's policy file (bytes; 0: none for the download and connection limits, nothing passes for
-/// the registries'). The registries' only when bridge.toml sets them (else the proxy's own defaults, egress_proxy.py
-/// `LIMITS`: 6 MB an hour and 24 MB a day).
+/// the registries'). The registries' only when bridge.toml sets them (else the proxy's own defaults, egress/src/policy.rs
+/// `Config::limit`: 6 MB an hour and 24 MB a day).
 pub fn limits(config: &Config) -> Value {
     let s = &config.sandbox;
     let offer = |set: Option<u64>, default: u64| set.unwrap_or(if config.cloud { default } else { 0 });

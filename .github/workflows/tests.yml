@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+env:   # the relay the suites start themselves: the Rust one (« Build the bridge » below)
+  BIP_EGRESS_BIN: ${{ github.workspace }}/bridge-rs/target/release/bip-egress
+  EGRESS_TEST_BIN: ${{ github.workspace }}/bridge-rs/target/release/bip-egress-tests
+
 jobs:
   # The bridge (bridge-rs/) and Kerfy's relay, built once, at the places the tests look for them; their own unit tests
   # and clippy run in bridge-release.yml and below. The release build: what passes here is what people get.
@@ -28,7 +32,16 @@ jobs:
         working-directory: relay
       - run: cargo build --release --locked
         working-directory: bridge-rs
-      - run: tar -cf bridge.tar bridge-rs/target/release/{bipbridge,bip-browser-mcp} relay/target/release/bipagents-relay
+      # The agents' way out (bridge-rs/egress), held to the assertions of the Python one it replaced; its test program,
+      # which alone accepts a local stand-in site, goes to the suites too (EGRESS_TEST_BIN).
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r bridge/tests_blackbox/requirements.txt
+      - name: Compare both egress relays
+        working-directory: bridge-rs
+        run: bash egress/parity.sh target/release/bip-egress-tests
+      - run: tar -cf bridge.tar bridge-rs/target/release/{bipbridge,bip-browser-mcp,bip-egress,bip-egress-tests} relay/target/release/bipagents-relay
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
         with:
           name: bridge

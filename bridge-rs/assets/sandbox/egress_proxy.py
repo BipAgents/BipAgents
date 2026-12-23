@@ -63,7 +63,7 @@ abuse complaint can be traced to an agent.
   still open the other way are closed (`switch_tunnels`, every second): Chrome reuses an open connection, which
   would otherwise keep showing the datacenter's challenge after the person accepted (lab, 6/11).
 
-Run by the bridge with `python3 -u -c <this file>`: standard library only.
+Reference for parity tests and benchmarks only. The bridge now runs bip-egress (bridge-rs/egress).
 """
 import array
 import asyncio

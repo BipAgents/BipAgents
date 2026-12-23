@@ -278,7 +278,7 @@ pub fn routes_for(config: &Config, agent: &str) -> Vec<Value> {
     store.routes(agent).into_iter().map(|(site, minimal)| json!({"site": site, "minimal": minimal})).collect()
 }
 
-/// The proxy's decision for a host (mirrors egress_proxy.py `phone_route`): through the phone or direct.
+/// The proxy's decision for a host (mirrors egress/src/policy.rs `phone`): through the phone or direct.
 pub fn routed(routes: &[(String, bool)], host: &str) -> bool {
     routes.iter().any(|(site, minimal)| covers(site, host) && !(*minimal && is_static(site, host)))
 }

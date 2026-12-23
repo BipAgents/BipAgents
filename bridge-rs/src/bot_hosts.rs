@@ -7,8 +7,8 @@
 //!
 //! - **never validated**: the `sites` of `connector_register` / `connector_update` refuse them (a `*.` covering one
 //!   too), and the proxy's file never lists them (no site card exists since 09/12/2026);
-//! - **the proxy** (assets/sandbox/egress_proxy.py `NEVER_CHECKS`, `NEVER_SOLVERS`, the same lists: a test reads them
-//!   there) refuses them to the sandboxes' programs and to the connectors, with a reason that says what to do. The
+//! - **the proxy** (egress/src/main.rs imports this module; the reference Python lists are checked below)
+//!   refuses them to the sandboxes' programs and to the connectors, with a reason that says what to do. The
 //!   agent's visible browser still reaches the checks' hosts (Alex, 22/11: the browser gets past a check by itself
 //!   when it can; one that still blocks is handed to the person, browser_mcp.rs), never a solving service;
 //! - the benches' approvers never say yes to them (scripts/token-lab/labkit/never.py reads the proxy's lists).

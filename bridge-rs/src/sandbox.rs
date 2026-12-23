@@ -27,10 +27,10 @@
 //!   descriptors, one name at a time and never through a link (beneath.rs; security audit 2026-10-27, H1): the
 //!   sandbox writes in them and can swap a folder for a link at any moment.
 //! - **the network**: the sandbox joins `bipagents-sandbox`, a podman network without a route out (`--internal`), with
-//!   no DNS server. Its only way out is a small proxy (`bipagents-egress`, `assets/sandbox/egress_proxy.py`, in the
-//!   sandbox image), on that network and the ordinary one, which lets through the registries of `[sandbox]
-//!   registries` and, since 2026-10-23, the sites the person allowed that agent (sandbox_sites.rs; a send it cuts
-//!   becomes a card for the person); pip, npm, uv, cargo, go and apt find it through the usual proxy variables,
+//!   no DNS server. Its only way out is a small proxy (`bipagents-egress`, `egress/src/main.rs`, in the
+//!   sandbox image), on that network and the ordinary one. Known agents reach public HTTPS sites; anonymous
+//!   clients reach the package registries only. The relay enforces the blocklists and usage limits without
+//!   decrypting TLS. pip, npm, uv, cargo, go and apt find it through the usual proxy variables,
 //!   `http://10.233.80.2:3128`, with no credentials in them (22/11, enquete-antibot: until then they carried the
 //!   agent's own, which its commands and scripts could read and copy): the proxy knows each sandbox by its address on
 //!   that network (podman's, `sandbox_sites::refresh_sandboxes`), which a sandbox can't change (Hermes drops every
@@ -179,7 +179,29 @@ pub const PROXY_ENV: [&str; 8] = [
     "npm_config_https_proxy",
 ];
 
-static PROXY_SCRIPT: &str = include_str!("../assets/sandbox/egress_proxy.py");
+/// The relay's program in its container: the policy folder's, mounted there read-only.
+const RELAY_PATH: &str = "/bip/policy/bip-egress";
+
+// Even macOS releases carry a static Linux program for Podman's VM.
+// Local workspace builds use the sibling binary. Stage it before replacing a live proxy.
+fn install_relay(config: &Config) -> std::io::Result<()> {
+    #[cfg(embedded_egress)]
+    let binary: &[u8] = include_bytes!(env!("BIP_EGRESS_BINARY"));
+    #[cfg(all(not(embedded_egress), test))]
+    let binary: &[u8] = b"unit test relay";
+    #[cfg(not(any(embedded_egress, test)))]
+    let binary = &std::fs::read(std::env::current_exe()?.with_file_name("bip-egress"))?[..];
+    if !cfg!(test) && !binary.starts_with(b"\x7fELF") {
+        return Err(std::io::Error::other("bip-egress must be built for Linux"));
+    }
+    let path = crate::sandbox_sites::policy_dir(config).join("bip-egress");
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o777 == 0o700)
+        && std::fs::read(&path).is_ok_and(|b| b == binary)
+    {
+        return Ok(());
+    }
+    crate::sandbox_sites::write_private(&path, binary, 0o700)
+}
 
 /// The tools' skill for an agent that shares or reads (`skills/shared-data/SKILL.tools.md`, embedded).
 pub fn skill() -> &'static str {
@@ -495,9 +517,12 @@ pub fn proxy_command(config: &Config, podman: &str) -> Vec<String> {
     if resolv.is_file() {
         command.extend(["-v".to_string(), format!("{}:/etc/resolv.conf:ro,z", resolv.display())]);
     }
-    command.extend(args(&["--entrypoint", "python3"]));
+    // Stable across bridge-only upgrades, different whenever the relay itself changes.
+    use sha2::{Digest, Sha256};
+    let binary = std::fs::read(crate::sandbox_sites::policy_dir(config).join("bip-egress")).unwrap_or_default();
+    let digest = hex::encode(Sha256::digest(binary));
+    command.extend(args(&["--label", &format!("bipagents.egress={digest}"), "--entrypoint", RELAY_PATH]));
     command.push(proxy_image(config));
-    command.extend(args(&["-u", "-c", PROXY_SCRIPT]));
     // what it was started with, on it: the next bridge keeps a running proxy started the same way (proxy_kept)
     let spec = proxy_spec(&command);
     let at = command.iter().position(|a| a == "--entrypoint").unwrap_or(command.len());
@@ -508,7 +533,7 @@ pub fn proxy_command(config: &Config, podman: &str) -> Vec<String> {
 /// The label holding what the proxy was started with ([`proxy_spec`]).
 pub const SPEC_LABEL: &str = "bipagents.spec";
 
-/// A short digest of the proxy's `podman run` (its script, image, networks, mounts and settings).
+/// A short digest of the proxy's `podman run` (its binary, image, networks, mounts and settings).
 pub fn proxy_spec(command: &[String]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -710,6 +735,7 @@ async fn set_up_network(
     // the offer's blocklist fetched now if it is due (the proxy reads it when it appears; never waited for)
     let c = config.clone();
     tokio::spawn(async move { crate::send_guard::refresh_blocklist(&c).await });
+    install_relay(config).map_err(|e| format!("the Linux egress relay could not be installed: {e}"))?;
     let command = proxy_command(config, podman);
     let label = format!("{SPEC_LABEL}=");
     let spec = command.iter().find_map(|a| a.strip_prefix(&label)).unwrap_or_default().to_string();
