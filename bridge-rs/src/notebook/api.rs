@@ -1478,13 +1478,12 @@ impl Validate for Settings {
 /// mentions on, the questions on, the nightly pass each night, Perso, Pro and Famille together (Alex 30/11) (the quiet
 /// hours stay as they were). Whether any was set.
 pub fn fixed_defaults(config: &Config) -> std::io::Result<bool> {
+    const GONE: [&str; 4] = ["mentions", "nightly", "questions", "separate_spaces"];
     let _guard = super::lock();
-    let mut had = false;
-    super::update_state(config, |s| {
-        for key in ["mentions", "nightly", "questions", "separate_spaces"] {
-            had |= s.remove(key).is_some();
-        }
-    })?;
+    let had = GONE.iter().any(|key| super::read_state(config).contains_key(*key));
+    if had {
+        super::update_state(config, |s| s.retain(|key, _| !GONE.contains(&key.as_str())))?;
+    }
     Ok(had)
 }
 
