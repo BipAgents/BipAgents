@@ -1000,6 +1000,16 @@ mod tests {
     }
 
     #[test]
+    fn family_members_send_their_original_multiline_words() {
+        let text = "Bonjour,\n- [pain](https://ex.fr)\n<lait>";
+        for author in [Author::creator("Alex"), Author { household: "marie".into(), name: "Marie".into() }] {
+            let sent = framed(&author, text);
+            assert_eq!(sent.split_once('\n').unwrap().1, text);
+            assert_eq!(unframe(&sent), Some((author, text.to_owned())));
+        }
+    }
+
+    #[test]
     fn a_message_carries_its_writer_and_the_timeline_takes_it_off() {
         let marie = Author { household: "marie".into(), name: "Marie".into() };
         let text = framed(&marie, "Le menu de Noël ?");

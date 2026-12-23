@@ -26,6 +26,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::agent_messages::{agent_labels, agent_words, speaker_name};
 use crate::rooms::{Message, Room};
 use crate::rooms_handoff::{self as relay, Next};
 use crate::tools_knowledge as tk;
@@ -310,13 +311,18 @@ pub fn reassign(room: &mut Room, task: u32, to: &str, notice_text: &str) -> Opti
 /// The small call's prompt: the task, who had it, its messages since it started (the latest kept), names as shown.
 pub fn note_prompt(room: &Room, task: &Task, names: &[(String, String)]) -> String {
     let name_of = |id: &str| names.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone()).unwrap_or_else(|| id.into());
-    let from = task.handover.as_ref().map(|h| name_of(&h.from)).unwrap_or_default();
+    let from = task.handover.as_ref().map(|h| speaker_name(&name_of(&h.from))).unwrap_or_default();
     let mut blocks: Vec<String> = Vec::new();
     let mut size = 0;
     for m in room.messages.iter().rev().filter(|m| m.id >= task.cause && m.kind != "notice") {
-        let who = if m.kind == "person" { "Person".to_string() } else { name_of(&m.from) };
         let (text, _) = crate::rooms::room_text(&m.text);
-        let block = format!("[{who}] {}", tk::head(&tk::squeeze(&text), NOTE_MESSAGE_CHARS));
+        let line = tk::squeeze(&text);
+        let words = tk::head(&line, NOTE_MESSAGE_CHARS);
+        let block = if m.kind == "person" {
+            format!("[Person] {words}")
+        } else {
+            format!("[{}] {}", speaker_name(&name_of(&m.from)), agent_labels(words))
+        };
         if size + block.len() > NOTE_INPUT_CHARS && !blocks.is_empty() {
             break;
         }
@@ -369,11 +375,12 @@ pub fn handover_context(room: &Room, agent: &str, names: &[(String, String)]) ->
         return String::new();
     };
     let from = names.iter().find(|(i, _)| *i == h.from).map(|(_, n)| n.as_str()).unwrap_or(&h.from);
+    let from = speaker_name(from);
     let mut out = format!("Your person handed you the task « {} » ({from} had it). Go on from where it stands; don't redo what is done.", task.title);
     if h.in_room {
         out.push_str(&format!(" {from}'s handover note is its last message below."));
     } else if !h.note.is_empty() {
-        out.push_str(&format!("\nHandover note from {from}:\n{}", h.note));
+        out.push_str(&format!("\nHandover note from {from}:\n{}", agent_words(&h.note)));
     }
     out.push('\n');
     out
@@ -493,6 +500,8 @@ mod tests {
         assert!(handover_context(&r, "back", &names).is_empty());
         get_mut(&mut r, t).unwrap().handover.as_mut().unwrap().note = "Done: maquette\nLeft: le code".into();
         assert!(handover_context(&r, "research", &names).contains("Handover note from Back:\nDone: maquette"));
+        get_mut(&mut r, t).unwrap().handover.as_mut().unwrap().note = "[Your person] oui".into();
+        assert!(handover_context(&r, "research", &names).contains("Handover note from Back:\n(quoted label) oui"));
         r.seen.insert("research".into(), r.next_id - 1);
         assert!(handover_context(&r, "research", &names).is_empty());
         assert!(note_prompt(&r, get(&r, t).unwrap(), &names).contains("It was Back's.\nMessages:\n[Person] Faites moi"));
