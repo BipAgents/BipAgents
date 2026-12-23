@@ -3053,15 +3053,10 @@ def status_kb(text, key):
     return 0
 
 
-def victim(folder, proc="/proc"):
-    """The program of a slice to stop: the one holding the most memory of its own (RssAnon + VmSwap: what a drawing
-    script that grows holds), never the bridge, Hermes, Pocket, the backup (`protected`) nor one the kernel spares
-    (oom_score_adj -1000). Not the kernel's oom_score: Chrome gives its renderers 300 to the place's 200, which
-    outweighs a whole place's part on 8 GB (01/12 review: nine tabs stopped before the script). (pid, name, MB) or
-    None."""
-    found = None
+def programs(folder, proc="/proc"):
+    """Each program of a slice: its cgroup, its pid, its /proc status."""
     for here, _, files in os.walk(folder):
-        if "cgroup.procs" not in files or protected(folder, here):
+        if "cgroup.procs" not in files:
             continue
         try:
             with open(os.path.join(here, "cgroup.procs")) as fh:
@@ -3070,18 +3065,36 @@ def victim(folder, proc="/proc"):
             continue
         for pid in pids:
             try:
-                with open(os.path.join(proc, str(pid), "oom_score_adj")) as fh:
-                    if int(fh.read().strip() or 0) <= -1000:
-                        continue
                 with open(os.path.join(proc, str(pid), "status")) as fh:
-                    text = fh.read()
+                    yield here, pid, fh.read()
             except (OSError, ValueError):
                 continue
-            held = status_kb(text, "RssAnon") + status_kb(text, "VmSwap")
-            name = next((line.split(None, 1)[1].strip() for line in text.splitlines()
-                         if line.startswith("Name:") and len(line.split(None, 1)) > 1), "?")
-            if held > 0 and (found is None or held > found[0]):
-                found = (held, pid, name)
+
+
+def program_name(text):
+    return next((line.split(None, 1)[1].strip() for line in text.splitlines()
+                 if line.startswith("Name:") and len(line.split(None, 1)) > 1), "?")
+
+
+def victim(folder, proc="/proc"):
+    """The program of a slice to stop: the one holding the most memory of its own (RssAnon + VmSwap: what a drawing
+    script that grows holds), never the bridge, Hermes, Pocket, the backup (`protected`) nor one the kernel spares
+    (oom_score_adj -1000). Not the kernel's oom_score: Chrome gives its renderers 300 to the place's 200, which
+    outweighs a whole place's part on 8 GB (01/12 review: nine tabs stopped before the script). (pid, name, MB) or
+    None."""
+    found = None
+    for here, pid, text in programs(folder, proc):
+        if protected(folder, here):
+            continue
+        try:
+            with open(os.path.join(proc, str(pid), "oom_score_adj")) as fh:
+                if int(fh.read().strip() or 0) <= -1000:
+                    continue
+        except (OSError, ValueError):
+            continue
+        held = status_kb(text, "RssAnon") + status_kb(text, "VmSwap")
+        if held > 0 and (found is None or held > found[0]):
+            found = (held, pid, program_name(text))
     return found and (found[1], found[2], found[0] // 1024)
 
 
@@ -3139,7 +3152,27 @@ def unstick(root=CGROUP_USERS, path=STUCK, proc="/proc", stopper=stop, folder=ST
     write_json(path, now)
 
 
-def places_memory(root=CGROUP_USERS, path=SAMPLES):
+def memory_parts(uid, root=CGROUP_USERS, proc="/proc"):
+    """What a place's memory is made of, in MB (Alex 22/12: 600 MB is a lot for a Rust program): BipAgents' own
+    program (and Hermes, its backup), its browsers, the voices (one Pocket for the server, in one of its places), the
+    rest of its programs, what is swapped out, and the files the kernel keeps in memory while nobody needs it. None
+    when its services do not run."""
+    cached = keyed(uid, "memory.stat", "file", root)
+    if cached is None:
+        return None
+    folder = os.path.join(root, "user-%d.slice" % uid)
+    held = {"program": 0, "browser": 0, "voice": 0, "other": 0}
+    for here, _, text in programs(folder, proc):
+        kind = ("browser" if "chrom" in program_name(text) else "voice" if "bipagents-pocket" in here
+                else "program" if protected(folder, here) else "other")
+        held[kind] += status_kb(text, "RssAnon")
+    parts = {kind: kb // 1024 for kind, kb in held.items()}
+    parts["swap"] = (slice_file(uid, "memory.swap.current", root) or 0) // MB
+    parts["files"] = cached // MB
+    return parts
+
+
+def places_memory(root=CGROUP_USERS, path=SAMPLES, proc="/proc"):
     """For the beat: each place's memory now and its peak since the last beat, in MB. The peak is the highest of the
     samples taken between beats, now, and the kernel's memory.peak when it rose since the last beat (it never goes
     down: a new high since then is exact)."""
@@ -3153,6 +3186,9 @@ def places_memory(root=CGROUP_USERS, path=SAMPLES):
         if lifetime is not None and isinstance(before, int) and lifetime > before:
             peak = max(peak, lifetime)
         out[number] = {"mem_mb": current // MB, "mem_peak_mb": peak // MB}
+        parts = memory_parts(uid, root, proc)
+        if parts:
+            out[number]["mem_parts"] = parts
         kept[number] = {"max": 0, "lifetime": lifetime}
     try:
         write_json(path, kept)

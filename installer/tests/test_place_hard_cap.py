@@ -293,6 +293,15 @@ def test_a_stuck_place_loses_its_runaway_script_not_chrome_s_tabs_nor_its_bridge
     assert "unstick()" in source[source.index("def sample("):source.index("def places_memory(")]
 
 
+def test_the_beat_says_what_a_place_s_memory_is_made_of(tmp_path, monkeypatch):
+    """Alex 22/12: « 600 Mo, c'est beaucoup pour du Rust »: the files the kernel keeps count in that number too."""
+    agent, root, proc, _ = _stuck_place(tmp_path, monkeypatch)
+    beat = agent.places_memory(str(root), str(tmp_path / "memory.json"), str(proc))
+    assert beat["1"]["mem_mb"] == 891
+    assert beat["1"]["mem_parts"] == {"program": 340, "browser": 63, "voice": 683, "other": 634, "swap": 512, "files": 30}
+    assert beat["2"]["mem_parts"]["program"] == 0 and beat["2"]["mem_parts"]["files"] == 30
+
+
 def test_a_stuck_place_never_loses_its_backup(tmp_path, monkeypatch):
     """02/12 (server 1, places 1 and 2): restic's daily thinning died at the place's ceiling and its lock refused every
     backup after it. The backup (restic under bipagents-backup.service, the app's button, or
