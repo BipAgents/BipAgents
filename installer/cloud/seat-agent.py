@@ -3154,10 +3154,10 @@ def unstick(root=CGROUP_USERS, path=STUCK, proc="/proc", stopper=stop, folder=ST
 
 def memory_parts(uid, root=CGROUP_USERS, proc="/proc"):
     """What a place's memory is made of, in MB (Alex 22/12: 600 MB is a lot for a Rust program): BipAgents' own
-    program (and Hermes, its backup), its browsers, the voices (one Pocket for the server, in one of its places), the
-    rest of its programs, what is swapped out, and the files the kernel keeps in memory while nobody needs it. None
-    when its services do not run."""
-    cached = keyed(uid, "memory.stat", "file", root)
+    service with what it starts (and Hermes, the backup), its browsers, the voices (one Pocket for the server, in one
+    of its places), the rest of its programs, what is swapped out, what programs share (Chrome mostly), and the files
+    the kernel keeps in memory while nobody needs it. None when its services do not run."""
+    cached, shared = (keyed(uid, "memory.stat", key, root) for key in ("file", "shmem"))
     if cached is None:
         return None
     folder = os.path.join(root, "user-%d.slice" % uid)
@@ -3168,7 +3168,8 @@ def memory_parts(uid, root=CGROUP_USERS, proc="/proc"):
         held[kind] += status_kb(text, "RssAnon")
     parts = {kind: kb // 1024 for kind, kb in held.items()}
     parts["swap"] = (slice_file(uid, "memory.swap.current", root) or 0) // MB
-    parts["files"] = cached // MB
+    parts["shared"] = (shared or 0) // MB
+    parts["files"] = max(0, cached - (shared or 0)) // MB   # "file" counts what programs share too
     return parts
 
 

@@ -295,10 +295,12 @@ def test_a_stuck_place_loses_its_runaway_script_not_chrome_s_tabs_nor_its_bridge
 
 def test_the_beat_says_what_a_place_s_memory_is_made_of(tmp_path, monkeypatch):
     """Alex 22/12: « 600 Mo, c'est beaucoup pour du Rust »: the files the kernel keeps count in that number too."""
-    agent, root, proc, _ = _stuck_place(tmp_path, monkeypatch)
+    agent, root, proc, one = _stuck_place(tmp_path, monkeypatch)
+    (one / "memory.stat").write_text("anon %d\nfile %d\nshmem %d\n" % (852 * MB, 30 * MB, 8 * MB))
     beat = agent.places_memory(str(root), str(tmp_path / "memory.json"), str(proc))
     assert beat["1"]["mem_mb"] == 891
-    assert beat["1"]["mem_parts"] == {"program": 340, "browser": 63, "voice": 683, "other": 634, "swap": 512, "files": 30}
+    assert beat["1"]["mem_parts"] == {"program": 340, "browser": 63, "voice": 683, "other": 634, "swap": 512,
+                                       "shared": 8, "files": 22}
     assert beat["2"]["mem_parts"]["program"] == 0 and beat["2"]["mem_parts"]["files"] == 30
 
 
