@@ -47,7 +47,8 @@ fn check_journals(path: &Path, fresh: bool) -> Result<[Option<Id>; 3]> {
     for (id, suffix) in ids.iter_mut().zip(["-wal", "-shm", "-journal"]) {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
-        if let Some(m) = optional(fs::symlink_metadata(name))? {
+        // no link: SQLite deletes it while we look (another connection's commit or close), it is gone
+        if let Some(m) = optional(fs::symlink_metadata(name))?.filter(|m| m.nlink() > 0) {
             ensure!(!fresh && m.is_file() && m.nlink() == 1, "unsafe lab journal");
             *id = Some((m.dev(), m.ino()));
         }
@@ -1291,5 +1292,29 @@ mod tests {
         assert_eq!(verified.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         finish_published(&cfg, &agent).unwrap();
         assert!(!mark.exists());
+    }
+    /// 23/12, public CI: « unsafe lab journal » lost a task's answer. SQLite deletes its journals all the time, and a file
+    /// deleted between its lookup and its status has no link left.
+    #[test]
+    fn a_journal_deleted_while_we_look_is_only_gone() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let (path, journal, over) = (dir.path().join("state.db"), dir.path().join("state.db-journal"), AtomicBool::new(false));
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while !over.load(Ordering::Relaxed) {
+                    fs::write(&journal, "").unwrap();
+                    fs::remove_file(&journal).unwrap();
+                }
+            });
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            let seen = std::iter::repeat_with(|| check_journals(&path, false)).take_while(|_| std::time::Instant::now() < until);
+            let refused = seen.filter(|ids| ids.is_err()).count();
+            over.store(true, Ordering::Relaxed);
+            assert_eq!(refused, 0);
+        });
+        fs::write(&journal, "").unwrap();
+        fs::hard_link(&journal, dir.path().join("elsewhere")).unwrap();
+        assert!(check_journals(&path, false).is_err(), "a second name is still refused");
     }
 }
