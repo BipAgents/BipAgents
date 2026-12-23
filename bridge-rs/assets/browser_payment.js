@@ -28,6 +28,9 @@ const paymentLabels = (button, generated = true) => {
   }
   return labels.filter(Boolean);
 };
+// At a payment step, what a button starts with when it orders, pays, gives or subscribes (« Confirmer le paiement »,
+// « Subscribe », « Commander · 23,40 € »): app-like shops draw it outside any form. Not an address, a review nor a past order.
+const stepAction = /^(?:(?:je )?(?:confirme|valide|finalise|regle|paye)[rz]?|je donne|commander|passer (?:la |ma )?commande|acheter|s['’]abonner|je m['’]abonne|souscrire|demarrer|recharger|reserver|confirm|pay|buy|place|purchase|subscribe|donate|book|request to book|start (?:my |your )?(?:free )?(?:membership|subscription|trial)|confirmar|pagar|comprar|realizar|finalizar|suscribir\w*|donar|reservar|bestatigen|bestellen|bestellung (?:abschicken|aufgeben)|kaufen|jetzt|bezahlen|buchen|abonnieren|spenden)(?![\p{L}\p{N}])(?!.*\b(?:adress?e|address|direccion|livraison|delivery|creneau|reception|receipt|e-?mail|a nouveau|again|avis|discussion|chat)\b)/iu;
 const paymentText = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g,' ').trim();
 const labelPrice = String.raw`(?:\s*[:–-]?\s*[(]?(?:€|£|[$]|eur|usd|gbp)?\s*\d[\d .,]*\s*(?:€|£|[$]|eur|usd|gbp)?[)]?)?$`;
 const finalPay = new RegExp(String.raw`^(?:(?:commander|confirmer|reserver|valider) et payer|payer(?: maintenant| ma commande)?|pay(?: now)?|(?:confirm|book) and pay|place (?:your )?order|order now|confirm purchase|complete (?:order|purchase)|confirmer (?:la commande|ma commande)|jetzt (?:bezahlen|zahlungspflichtig bestellen)|zahlungspflichtig bestellen|pagar(?: ahora)?|paga ora|nu betalen)` + labelPrice, 'i');
@@ -36,7 +39,7 @@ const finalBooking = new RegExp(String.raw`^(?:confirm (?:your )?(?:booking|rese
 // Words about paying are on ordinary pages too: « Moyens de paiement » closes SNCF Connect, Zalando or Nike (23/12: its
 // dates could not be confirmed there nor a train chosen). Only what the page's own part says counts, never its footer,
 // its menus nor a link to another page: 'card' one kept there, 'one' a method to give, 'many' methods in general.
-const cardOnFile = /\b(?:visa|mastercard|amex|card|carte)\s+(?:(?:ending in|se terminant par)\s+|[*•·x]{2,}\s*)\d{4}\b/i;
+const cardOnFile = /\b(?:visa|mastercard|amex|card|carte)\s+(?:(?:ending in|se terminant par)\s+|[*•·x]{2,}\s*)\d{4}\b|\bpaypal\W{1,3}[^\s@()]+@[^\s@]+\.\w/i;
 const savedCards = /\b(?:(?:saved|stored) cards?|cartes?\s+(?:bancaires?\s+)?enregistr[eé]es?)\b/gi;
 const oneMethod = /\b(?:(?:mode|moyen)\s+de\s+paiement|payment\s+method)\b/gi;
 const someMethods = /\b(?:modes|moyens)\s+de\s+paiement(?!\s+(?:accept|propos))|(?<!accepted\s+)\bpayment\s+methods\b(?!\s+(?:we\s+)?accept)/gi;
@@ -47,15 +50,20 @@ const paymentSaid = body => {
   if (!kinds.length) return '';
   const outside = ':not(main *,section *,article *,form *)';
   const aside = `footer${outside},[role=contentinfo],nav,[role=navigation],a[href]`;
-  // A link which opens nothing else, or changes the method kept here, is the step's own; so is a bar with the price due.
-  const own = e => e.matches('a[href]') ? !/^https?:$/.test(e.protocol) || e.href.split('#')[0] === document.URL.split('#')[0] ||
-    /^(?:modifier|changer|change|edit)\b/i.test(e.innerText.trim()) : amountDue(e.innerText || '');
-  const others = [...document.querySelectorAll(aside)].filter(e => kinds.some(([, words]) => said(e.textContent, words)) &&
+  // A link which opens nothing else, changes the method kept here or is one of the steps, is the step's own; so are a
+  // bar with the price due and the list of the steps. Their words can touch in textContent (« AideMoyens de paiement »).
+  const own = e => e.matches('a[href]') ? !!e.closest('ol') || !/^https?:$/.test(e.protocol) || e.href.split('#')[0] === document.URL.split('#')[0] ||
+    /^(?:modifier|changer|change|edit)\b/i.test(e.innerText.trim()) : !!e.querySelector('ol,[aria-current=step]') || amountDue(e.innerText || '');
+  const others = [...document.querySelectorAll(aside)].filter(e => /pa(?:ie|y)ment|cards?|cartes?/i.test(e.textContent) &&
     !e.parentElement?.closest(aside) && e.checkVisibility({visibilityProperty:true}) && !own(e)).map(e => e.innerText || '');
   return kinds.find(([, words]) => said(body, words) > others.reduce((n, text) => n + said(text, words), 0))?.[0] || '';
 };
 // 'one' as a title or a label (« Mode de paiement »), not in a sentence (« aucuns frais pour le mode de paiement. »).
-const methodLabel = body => body.split('\n').some(line => line.trim().length <= 80 && !/[.?!…]\s*$/.test(line) && line.search(oneMethod) >= 0);
+const methodLabel = body => body.split('\n').some(line => line.trim().length <= 80 && line.search(oneMethod) >= 0 &&
+  (!/[.?!…]\s*$/.test(line) || /^\W*(?:veuillez |merci de |please )?(?:choisi(?:r|ssez)|s[eé]lectionne[rz]|select|choose)\b(?!.*(?:suivante|next))/i.test(line)));
+// The step's own title and a method named on an order, when its price is folded away.
+const methodTitle = body => body.split('\n').some(line => /^\W*(?:\d\W+)?(?:(?:choisissez |s[eé]lectionnez )?(?:votre |un )?(?:mode|moyen) de paiement|(?:(?:choose|select) )?(?:your |a )?payment method)\W*$/i.test(line)) &&
+  paymentChoice.test(paymentText(body.replace(oneMethod, ''))) && /\b(?:commande|order|checkout|abonnement|subscription)\b/i.test(body);
 const paymentChoice = /payment[-_ ]?method|\b(?:(?:mode|moyen)s? de paiement|carte (?:bancaire|bleue|de credit)|(?:credit|debit) card|paypal|visa|mastercard|apple ?pay|google ?pay|klarna|bancontact|twint|virement|sepa)\b/i;
 const moneySign = String.raw`(?:\p{Sc}|zł|\b(?:eur|euros?|usd|gbp|chf|cad|aud|nzd|sgd|hkd|sek|nok|dkk|isk|pln|czk|huf|ron|lei|bgn|rsd|jpy|yen|cny|rmb|krw|twd|thb|baht|vnd|idr|myr|php|inr|ils|aed|sar|qar|tl|mad|dhs?|dirhams?|tnd|dzd|egp|zar|xof|xaf|fcfa|brl|reais|mxn|ars|clp|pesos?|rub|uah|kr|dollars?|pounds?|francs?)\b)`;
 const moneyNumber = String.raw`(?:\d{1,3}(?:[ .,'’]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?!\d)`;
@@ -65,7 +73,7 @@ const dueBefore = new RegExp(String.raw`\b${dueWords}\b.{0,45}$`, 'i');
 const dueAfter = new RegExp(String.raw`^.{0,20}\b${dueWords}\b`, 'i');
 const amounts = text => [...text.matchAll(new RegExp(moneyAmount, 'giu'))].filter(m => /[1-9]/.test(m[0]));
 const priced = text => amounts(paymentText(text)).length > 0;
-const dueNear = new RegExp(String.raw`\b(?:${dueWords.slice(3,-1)}|a donner|charged)\b.{0,90}$`, 'i');
+const dueNear = new RegExp(String.raw`\b(?:${dueWords.slice(3,-1)}|a donner|charged|you pay|vous payez)\b.{0,90}$`, 'i');
 const amountDue = text => { const t = paymentText(text); return amounts(t).some(m => dueNear.test(t.slice(Math.max(0, m.index - 110), m.index)) ||
   dueAfter.test(t.slice(m.index + m[0].length, m.index + m[0].length + 40))); };
 // « Total : 120 » in a money not known here: said to the person.
@@ -157,8 +165,8 @@ const finalPayment = (e, paymentStep = false, axName = '', scanning = false) => 
   if (!paymentStep) return false;
   // Ambiguous submitters and icon-only actions at the payment step need confirmation.
   // Keep explicit navigation to the next step and order edits under their own guards.
-  if (names.some(s => /^(?:continue to payment|continuer vers le paiement|passer au paiement|back|retour)$/i.test(s))) return false;
-  return !!submit || names.some(s => /^(?:confirm|confirmer|commander|valider|reserver|book|buy now|acheter maintenant|passer la commande|submit|finish|proceed|continue|continuer|next|suivant|validate|ok|finaliser|terminer)$/i.test(s)) ||
+  if (names.some(s => /^(?:continue to payment|continuer vers le paiement|passer au paiement|back|retour|rechercher|search|suchen|buscar|filtrer|filter)$/i.test(s))) return false;
+  return !!submit || names.some(s => /^(?:confirm|confirmer|commander|valider|reserver|book|buy now|acheter maintenant|passer la commande|submit|finish|proceed|continue|continuer|next|suivant|validate|ok|finaliser|terminer)$/i.test(s) || stepAction.test(s)) ||
     !names.some(s => /[\p{L}\p{N}]{2}|^[+−-]$/u.test(s));
 };
 // form.elements omits image inputs. The default submitter can be outside

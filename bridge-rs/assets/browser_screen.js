@@ -35,10 +35,15 @@
   // Methods named beside what a checkout asks: who pays (more than a newsletter's e-mail field), or what is due. A cart's
   // « Moyens de paiement » are its shop's; one method to give and a price are a step whatever the price's words.
   const said = paymentSaid(body);
-  const inCart = headings.some(h => /^(?:(?:mon|votre|your|my|shopping) )?(?:panier|cart|basket)\b/.test(h));
+  const inCart = headings.some(h => /^(?:(?:mon|votre|your|my|shopping) )?(?:panier|cart|basket)\b/.test(h)) ||
+    /\b(?:panier|cart|basket|bag|sac|warenkorb|carrito|cesta)\b/.test(title);
+  // A page that still offers to put its article in the cart is the shop, whatever it says of its payment methods.
+  const inShop = () => [...document.querySelectorAll(paymentSelector)].some(e => visible(e) &&
+    /^(?:ajouter (?:au|a mon) panier|add to (?:cart|bag|basket)|in den warenkorb|anadir (?:al carrito|a la cesta))\b/i.test(paymentText(e.innerText || e.value || '')));
   const paymentStep = payment || said === 'card' ||
     (said && (contactStep || contactFields.filter(isContact).length > 1)) ||
-    (said === 'one' && methodLabel(body) && priced(body)) || (said === 'many' && !inCart && amountDue(body)) ||
+    (said === 'one' && (methodTitle(body) || (methodLabel(body) && priced(body) && !inShop()))) ||
+    (said === 'many' && !inCart && amountDue(body) && !inShop()) ||
     [...document.querySelectorAll('input,select,textarea,iframe,frame')].some(e => isPaymentField(e) && visible(e)) ||
     [...document.querySelectorAll('[role=radio],input[type=radio],select')].some(e => {
       const label = e.localName !== 'select' && (e.labels?.[0] || e).innerText || '';
