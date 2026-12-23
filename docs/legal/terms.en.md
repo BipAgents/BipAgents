@@ -2,7 +2,10 @@ English · [Français](terms.fr.md) · [Deutsch](terms.de.md) · [Español](term
 
 # BipAgents terms of use
 
-> Last updated: 22 December 2026.
+> Last updated: 23 December 2026.
+
+Section 9 is changing. For people already using the app, it applies on [date]. In short: an agent can fill in a form,
+accept a site's terms, create an account there and run commands in its isolated space without asking you.
 
 ## 1. Purpose
 
@@ -116,29 +119,31 @@ agents ([terms of the offer](offer.en.md)).
 - Depending on the tools you give them, your agents can **act**: send emails, browse and fill in forms, handle
   files, control your smart home, run commands on your server.
 - Before a sensitive action, the agent **asks for your approval**, in the app or from the notification, with the
-  buttons of the card it shows you (for example "Yes, go ahead", "Yes, for this conversation" or "No").
-- For an agent, you can choose "Always let …" only for minor actions: sorting, archiving or marking your emails,
-  writing to a service you connected, handling files in the agent's space. Never for paying, sending something on your
-  behalf, deleting, sending data to a new site, creating a routine or running a command: those always ask you. You
-  remove an "Always let …" in the agent's settings. An action done with "Always let …" counts as approved by you.
-- For sending data to a new site, "Decline" applies this once and "Always decline" blocks that site until you unblock
-  it in the agent's settings.
+  buttons of the card it shows you: to pay, when it recognises a payment, to delete an email, an event or a shared
+  file, to send or delete something in a service you connected and, outside a purchase, to type on a new site the
+  email, phone number or address kept in your "Contact details".
+- Other actions happen **without asking you**: for example sorting your emails, writing in your notes, creating a
+  routine you ask it for, filling in and sending a form on a site, accepting the site's terms or creating an account
+  there with a password kept in your vault. Those terms and that account may bind you.
+- Your own server (or your server with the offer) blocks the phishing and scam sites found on public lists, and the card
+  numbers and secret keys it recognises in what the agent types on a site. This check doesn't catch everything.
 - When an agent asks for something while you're away (a night routine, for example), the request waits for your
   answer as a card. If you don't answer, it is dropped after 24 hours, or at the routine's next run, which may ask you
-  again. Nothing is done without your approval.
-- On a family agent, each card is approved by the person who made the request, never by the creator on their behalf,
-  and "Always let …" is not available.
-- When BipAgents installs Hermes Agent, risky commands always ask for your approval (a Hermes Agent you already had
-  keeps its own settings). **You decide: read the request before accepting.** You are responsible for what you
+  again. What a card asks is not done without your answer.
+- On a family agent, each card is approved by the person who made the request, never by the creator on their behalf.
+- In its isolated space (always, with the all-included offer), the agent runs its commands without asking you. On your
+  own computer without that isolation, it asks you before a command it recognises as risky. A Hermes Agent you already
+  had keeps its own settings. **You decide: read the request before accepting.** You are responsible for what you
   approve.
-- Depending on your Hermes Agent configuration and installed tools, some actions may happen without an approval
-  request. What your agents read (web pages, emails, files) may contain hidden instructions meant to hijack them: keep
-  approvals on and give each agent only the access it needs.
+- Depending on your configuration and installed tools, other actions may happen without an approval request. What your
+  agents read (web pages, emails, files) may contain hidden instructions meant to hijack them: give each agent only the
+  access it needs.
 - The emails and messages your agents send to other people state by default that they were written by an AI agent,
   and on whose behalf. Do not remove this statement to make people believe a human wrote them.
-- **Payments by your agents** (off by default, experimental during the beta on the all-included offer): an agent pays
-  only with a virtual card with a cap you gave it, on the sites you allow, and each payment asks you. Since you approve
-  it, your bank may refuse to refund it as fraud. Never use your main card.
+- **Payments by your agents** (off by default, experimental during the beta on the all-included offer): you can give
+  an agent a virtual card with a cap; it uses it only on the sites you allow, and asks you every time. It may miss
+  some payment buttons: do not leave a card saved on a site where it uses your account. Since you approve these
+  payments, your bank may refuse to refund them as fraud. Never use your main card.
 
 ## 10. Acceptable use
 

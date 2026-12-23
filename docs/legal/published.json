@@ -1,19 +1,19 @@
 {
   "branch": "site-live-1-3",
-  "commit": "5a3976e6e500e13159a0f4c6ecfbbda252032460",
+  "commit": "b8a332954f3f7a868dfe24a0008f4d9789842436",
   "texts": {
-    "privacy.fr.md": "752d2e6b16522ab811b05a98503fc04d1269a7c984d50297c3b427c72b263313",
-    "privacy.en.md": "e8c4661b312f212a679d789c58b66b81da41e75542352a8f50b21e5beff15f2a",
-    "privacy.de.md": "04286103acaddc45cd005af12cd55961b42471249c76f9027a2b42cc4a673aa0",
-    "privacy.es.md": "02bc144f1d95ac19b0ad4bbd826aa0d6969e9464c260c93d58c6e528073f825c",
+    "privacy.fr.md": "d25f7f19b89972dbf513fe0d9f8f12ade90a87adcfa6d16444efd8e0793513e6",
+    "privacy.en.md": "1404ddd1cd203e08f3ff88ac9250fa9f6ffbf02b78dad5eab1d72f65d1ce8ad3",
+    "privacy.de.md": "cadbb316f5cab5a75176f35e4dc38000f74f0a0c209ebca48e07d26609275ec1",
+    "privacy.es.md": "4f7aabd098921a478931d9c19926fac97171da8a5186d80e66f493d25382cb31",
     "offer.fr.md": "08f66bdfe65caa78508cdf92336a631e1bb18f5b2676f3948df04dad6c5f916b",
     "offer.en.md": "0e407e1b21ebfe0f51c201588f3cc25bcde79099e3d7361bd8b3239a561859fb",
     "offer.de.md": "5e0139d66d5ce25ef0bfeda8dfd220c8ba161cc0722575691b7c63d0d265ff9c",
     "offer.es.md": "0a8bcb10ee1fea34d53e34a45fb9e5d3f9982a86f7091517c3ec763ab638cd8a",
-    "terms.fr.md": "45ec7bc15b6309d3e7744216a4d9494bda3cce1679e1e3725a64b0c1bdb6c3f5",
-    "terms.en.md": "371e9f78ed2a16afc9125104e73fae19650ff060d32f7a4b65f4871a4da10308",
-    "terms.de.md": "c36003b7f6e9699040a466af6410068682bca7563eae1a7b52f22e8807a31a94",
-    "terms.es.md": "e91c9b87a7545c4f875dd50f989e37727644232d29a60c7008f24bc13b62a422",
+    "terms.fr.md": "a97399b11d49db672c3927219d02a8402d7aeb3c36bbf83241d77e998566ab07",
+    "terms.en.md": "65cf4f3dae52f5df0ff83c1b41d70e84f2792aad9014bc94f6e69782c3de8b3d",
+    "terms.de.md": "29beae3b75e12259ebbae9f82cf9f613fcf70e7be1ea3b4fcc986a192cf28096",
+    "terms.es.md": "3d7ea8387f32afc92e7774d835a7f7541a90e524ae83eb4fe37cf9d1873f6441",
     "beta.fr.md": "d0fdd885c486631393d687445d9e929bc19f89d27b1fe863e7e8567f6a6a20df",
     "beta.en.md": "d328329902aaed3cc036030481531e3cb870418b554ba77b9babbb2d0cb46da9",
     "beta.de.md": "a4f3dfb4871da957aab595d94f63d1b4d22d795b0c4e29bf4ee7e825a95a00fa",
@@ -22,6 +22,6 @@
     "acceptable-use.en.md": "b0f45db9d797bdde074cd0a53c4bca851983540a4d9b6f288386a81ce48c0ac8",
     "acceptable-use.de.md": "fd62f288b977646f65337192943cc10d7ea4464f76fadcfc359704edd11bfeb0",
     "acceptable-use.es.md": "47df1283f99c4e36f1802e9ff6f2bbafbb580b21a011d9e905885158fed7d2ce",
-    "mentions-legales.fr.md": "16d1ae596338732470aa19c4118de79b30640f5e6956187ca07a5c3b5d1f9ec0"
+    "mentions-legales.fr.md": "583ade2e6ea714ba3e1189bd4b3d81d17d302028ee1664668ab776f1007341ae"
   }
 }

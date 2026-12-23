@@ -2,7 +2,7 @@
 
 # Política de privacidad de BipAgents
 
-> Última actualización: 22 de diciembre de 2026.
+> Última actualización: 23 de diciembre de 2026.
 
 ## En resumen
 
@@ -10,11 +10,11 @@
   con la **oferta todo incluido**, en **tu servidor**, una cuenta en una máquina que Kerfy Studio alquila a un
   proveedor de alojamiento socio. Tus conversaciones, tus archivos, tu voz y la memoria de tus agentes se quedan en
   ese servidor y en el proveedor de modelos de IA que les responde. **Kerfy Studio, el editor de la app, no los lee.**
-- Sin publicidad, sin rastreo entre apps o sitios. Solo contamos de dónde vienen nuestros suscriptores, por campaña y
-  por semana (sección 5.11), y, con la oferta todo incluido, algunas mediciones de los primeros días de un servidor, sin
-  ningún contenido (sección 5.12). En Android, los servicios de Google integrados en la app (mapas, escáner de documentos)
-  envían a Google sus propios datos técnicos (sección 7). Sin cuenta con tu propio servidor; una cuenta para la oferta
-  todo incluido.
+- Sin publicidad, sin rastreo entre apps o sitios. Contamos de dónde vienen nuestros suscriptores, por campaña y por
+  semana (sección 5.11). Con la oferta todo incluido, también medimos cómo van los primeros días de un servidor y qué
+  funciones se usan cada semana, sin ningún contenido (secciones 5.12 y 5.13). En Android, los servicios de Google
+  integrados en la app (mapas, escáner de documentos) envían a Google sus propios datos técnicos (sección 7). Sin
+  cuenta con tu propio servidor; una cuenta para la oferta todo incluido.
 - Con tu propio servidor, Kerfy Studio solo puede recibir cinco cosas:
   1. lo necesario para entregar tus **notificaciones** a través de su relé: un token de dispositivo sellado, nunca el
      texto de tus mensajes en claro;
@@ -116,7 +116,7 @@ rutinas que hace llegan a esa conversación.
 - **Quién decide.** La persona que crea el agente elige sus miembros y sus herramientas, y puede retirar a un miembro.
   En su propio servidor, es responsable frente a los demás miembros.
 - **Durante la beta**, lo que los miembros escriben al agente cuenta como uso del servidor que lo aloja. Si ese servidor se
-  libera de todos modos (sección 5.14), la conversación común, guardada en casa de la persona que creó el agente, se
+  libera de todos modos (sección 5.15), la conversación común, guardada en casa de la persona que creó el agente, se
   detiene para todos los miembros hasta que recupere su servidor; lo mismo vale para los usos compartidos en lectura de
   sus agentes.
 
@@ -383,8 +383,7 @@ hablan directamente.
   más abajo); si no, no podemos responderte. No se envía nada hasta que pulsas «Enviar». El relé ve de paso la
   dirección IP de tu teléfono y solo la usa para limitar abusos (sección 4.1).
 - **Denunciar este mensaje** (mantener pulsado el mensaje de otra persona, en un agente de la familia o un agente
-  compartido, sección 2 bis) envía la denuncia a través del relé de Kerfy Studio. El guichet la envía por correo
-  solo a Kerfy Studio a través de Scaleway TEM (Francia, sección 5.9). Contiene el motivo, tus
+  compartido, sección 2 bis) envía la denuncia al guichet de Kerfy Studio a través de su relé. Contiene el motivo, tus
   precisiones opcionales, **el texto del mensaje, el nombre de pila que se muestra de su autor y el nombre del agente**.
   Ni tu nombre; tu dirección de correo solo si rellenas el mismo campo opcional o si la envías por correo (más
   abajo). Al autor no se le avisa de tu denuncia. Kerfy Studio no lee la conversación y no puede borrar ese mensaje.
@@ -404,12 +403,8 @@ en las precisiones solo lo que sea útil. Borramos lo que no sirve para tramitar
 **Bases jurídicas.** Responder a tus mensajes y tramitar tus denuncias: interés legítimo de Kerfy Studio en
 responderte y hacer la app más segura (artículo 6.1.f del RGPD). Responder a una solicitud de ejercicio de tus
 derechos: obligación legal (artículo 6.1.c; artículos 12 a 22 del RGPD).
-**Plazo.** Soporte: 2 años después del último intercambio; código de ayuda (oferta): mientras dure la suscripción.
-Denuncia de una respuesta: 1 año después de su tramitación. Denuncia de un mensaje de otra persona: su contenido,
-incluido el correo recibido en Proton, se borra en cuanto se tramita, y como muy tarde 6 meses después de recibirlo;
-después solo se guarda una ficha sin el mensaje (fecha, motivo, decisión y sus motivos) durante 1 año después de la
-tramitación, más tiempo si un litigio o una autoridad lo exige.
-**Destinatarios.** Kerfy Studio y sus encargados del tratamiento: Scaleway TEM (Francia) para el envío, Proton AG (Suiza) para la recepción y el proveedor de alojamiento del relé y del guichet, por los que pasan las denuncias y los mensajes enviados desde la app.
+**Plazo.** Guardamos los mensajes de soporte 2 años tras el último intercambio y el código de ayuda mientras dure la suscripción. En ambos tipos de denuncia borramos el contenido y la dirección de respuesta al tramitarla, como máximo 6 meses después de recibirla. Guardamos una ficha sin el mensaje (fechas, motivo, decisión y justificación) durante un año tras la tramitación, salvo que se exija un plazo mayor.
+**Destinatarios.** OVHcloud aloja el relé y el guichet en Francia. El guichet guarda tu denuncia. Solo enviamos por correo un aviso de «Nueva denuncia». Nuestro buzón en Proton recibe íntegros los mensajes de soporte y las denuncias que envías directamente por correo en caso de fallo. Scaleway envía los correos automáticos del guichet.
 
 ### 4.3 Los informes de fallos
 
@@ -489,7 +484,7 @@ la has solicitado. Ni tu foto, nunca las claves de tu servidor.
 **Finalidades.** Iniciar tu sesión, vincular tu suscripción y tus servidores, aprobar tus dispositivos, recuperar tu
 cuenta, enviarte los códigos de inicio de sesión, los avisos de seguridad (dispositivo nuevo, recuperación en curso),
 la confirmación de tu compra, el acuse de recibo de un desistimiento, los avisos de eliminación, el aviso del 5.º día
-de un servidor beta al que nadie escribe (sección 5.14) y el aviso de fin de la beta, gestionar las invitaciones. Ningún correo publicitario: un mensaje comercial solo se enviaría si das tu acuerdo marcando una casilla.
+de un servidor beta al que nadie escribe (sección 5.15) y el aviso de fin de la beta, gestionar las invitaciones. Ningún correo publicitario: un mensaje comercial solo se enviaría si das tu acuerdo marcando una casilla.
 **Base jurídica.** Ejecución del contrato (artículo 6.1.b del RGPD).
 **Plazo.** Mientras exista tu cuenta. Cuando la eliminas, se borra **30 días** después de tu solicitud (tus servidores se
 detienen desde la solicitud, y puedes cambiar de opinión hasta entonces), con sus servidores y sus copias de seguridad,
@@ -629,7 +624,7 @@ luego se borra; en Scaleway, una versión sustituida o borrada de un archivo se 
 defecto conserva algunas copias más tiempo: lo que borras o pides a un agente que olvide puede seguir en ellas hasta que
 se borre tu servidor. Lo estamos corrigiendo. Los datos se quedan en la Unión Europea.
 
-**Las copias de seguridad del guichet.** El guichet (tu cuenta, tu suscripción, los datos técnicos de los servidores) también se guarda en Scaleway, en copias que Kerfy Studio cifra antes de enviarlas. Las copias habituales se borran a los 30 días. Para restaurar la base de datos en cualquier momento de los últimos 32 días, Kerfy Studio conserva también la última copia completa anterior a ese período y los registros de cambios posteriores, todo cifrado. Por eso, esa copia puede tener más de 32 días.
+**Las copias de seguridad del guichet.** El guichet (tu cuenta, tu suscripción, las denuncias y los datos técnicos de los servidores) también se guarda en Scaleway, en copias que Kerfy Studio cifra antes de enviarlas. Las copias habituales se borran a los 30 días. Para restaurar la base de datos en cualquier momento de los últimos 32 días, Kerfy Studio conserva también la última copia completa anterior a ese período y los registros de cambios posteriores, todo cifrado. Por eso, esa copia puede tener más de 32 días.
 
 **La imagen diaria de OVHcloud.** En sus máquinas, OVHcloud hace además una imagen diaria de la máquina entera, que
 guarda en sus instalaciones: un punto de restauración por día, no cifrado por Kerfy Studio. Cuando un servidor se
@@ -725,7 +720,7 @@ no borra nada en él y Kerfy Studio no guarda nada de él.
 | Proveedores de alojamiento de los modelos, socios de EUrouter | Hacen funcionar el modelo (hoy GLM-5.3 Flash) | Mensajes enviados al modelo, con los archivos y las fotos que ve | Unión Europea, según EUrouter |
 | Scaleway SAS (París, Francia) | Almacenamiento de objetos de las copias de seguridad (región fr-par, París) | Copias de seguridad cifradas de los servidores, ilegibles para él y para Kerfy Studio; copias cifradas de la base de datos del guichet; una versión sustituida o borrada se guarda 1 día | Unión Europea (Francia) |
 | Scaleway SAS (París, Francia) | Servicio de claves de la caja fuerte (keys.bipagents.com): guarda una mitad de la clave de la caja fuerte de cada servidor cuya caja fuerte está sellada; la otra mitad se queda en el servidor, y ninguna de las dos abre la caja fuerte por sí sola | Para cada servidor sellado: su mitad de la clave, una huella de su token, la dirección IP de su máquina y el registro de sus solicitudes (hora, dirección, resultado), guardado 90 días; el nombre de un servidor borrado y la huella de su token se quedan, para rechazar cualquier nueva solicitud | Unión Europea (Países Bajos) |
-| OVHcloud (OVH SAS, Roubaix, Francia) | Aloja el guichet y el relé, en un VPS en Francia | Cuenta, suscripción, datos técnicos; tokens sellados y los registros del relé (secciones 4.1 y 5.6) | Francia |
+| OVHcloud (OVH SAS, Roubaix, Francia) | Aloja el guichet y el relé, en un VPS en Francia | Cuenta, suscripción, denuncias, datos técnicos, tokens sellados y los registros del relé (secciones 4.1 y 5.6) | Francia |
 | Scaleway SAS (TEM, Francia) | Correos del guichet con códigos, invitaciones, confirmaciones, avisos, soporte y alertas | El contenido se borra al entregarse o rechazarse definitivamente, tras 36 horas de intentos fallidos, a las 72 horas para el correo no deseado o a los 15 días para dominios bloqueados. Las copias cifradas duran 7 días. Direcciones, asunto, IP de envío, fechas, resultados y registros se guardan mientras el dominio de envío esté activo. | Francia |
 | Proton AG (Ginebra, Suiza) | Buzones de contacto y soporte | Direcciones, mensajes recibidos y respuestas | Suiza (sección 11) |
 | Stripe Payments Europe, Ltd. (Dublín, Irlanda) | Pago de las compras en el sitio bipagents.com, cálculo de impuestos, controles contra el fraude, facturas | Dirección de correo, dirección o país de facturación, datos de tarjeta, dirección IP | Unión Europea; posiblemente fuera de la Unión (sección 11) |
@@ -799,7 +794,25 @@ sin las horas: solo si escribiste al día siguiente y una semana después. Esto 
 solo sumadas a los totales del día, en los que no aparece nadie, guardados 2 años. Borradas en el acto cuando el servidor
 se reinstala, se retira o se da a otra persona.
 
-### 5.13 Pedir un código beta en el sitio
+### 5.13 Las funciones que se usan cada semana
+
+Una vez por semana, tu servidor envía al guichet diez respuestas, **sí o no**, junto con los datos de la supervisión
+técnica (sección 5.6). ¿Has abierto el Cuaderno o escrito en él? ¿Has usado un agente de la familia, un agente
+compartido o una conversación compartida? ¿Te ha mostrado la app una propuesta? ¿Has aceptado alguna? ¿Se ha
+ejecutado alguna rutina? ¿Ha usado un agente su navegador? ¿Has aprobado un pago con la caja fuerte? ¿Has enviado
+una nota de voz o iniciado una llamada Live? ¿Has enviado o recibido un archivo? ¿Has abierto una página creada por
+un agente?
+
+Estas respuestas se envían **sin ningún contenido**. Ni nombres, ni textos, ni sitios web, ni importes, ni número
+de mensajes. Esto solo se aplica a los servidores de la oferta (código beta, semana gratis, suscripción de pago).
+Con tu propio servidor, nada de esto sale.
+
+**Base jurídica.** Interés legítimo de Kerfy Studio en saber qué funciones se usan (artículo 6.1.f del RGPD).
+**Plazo.** El guichet guarda las respuestas **por servidor** hasta el recuento semanal (8 días como máximo). Las borra
+en el acto si el servidor se reinstala, se retira o se da a otra persona. Tras el recuento, solo guarda los totales
+de la semana, en los que no aparece nadie, durante 13 semanas.
+
+### 5.14 Pedir un código beta en el sitio
 
 En bipagents.com, «Obtener un código» te pide tu dirección de correo y hace que tu navegador haga un pequeño cálculo
 contra los robots (ALTCHA, servido y verificado por Kerfy Studio, que no deja nada en tu dispositivo: ni cookie, ni
@@ -811,7 +824,7 @@ dirección, calculada con una clave secreta, para comprobar que una dirección r
 red y el cálculo contra los robots: interés legítimo de Kerfy Studio en prevenir los abusos y repartir de forma justa las
 plazas de la beta (artículo 6.1.f). **Plazo.** La huella de la dirección, hasta el final de la beta, como muy tarde el 5 de enero de 2027. Si después creas una cuenta, la sección 5.2 se aplica a tu cuenta.
 
-### 5.14 Los servidores beta sin usar
+### 5.15 Los servidores beta sin usar
 
 Para la regla de los 7 días (condiciones de la beta), tu servidor solo envía al guichet la hora de la última vez que
 alguien escribió a tus agentes, nunca su contenido: un mensaje, una nota de voz, una foto o un archivo enviado a un
@@ -838,7 +851,8 @@ cada vez que alguien escribe y se borra con el servidor; la copia cifrada: 30 d�
 
 - Sin publicidad, sin identificador publicitario, sin rastreo entre apps o sitios. Ninguna herramienta de estadísticas
   en la app: solo el recuento de nuestras campañas (sección 5.11) y, con la oferta, las mediciones de los primeros
-  días de un servidor (sección 5.12). Sin cuenta, salvo para la oferta todo incluido.
+  días de un servidor y de las funciones que se usan cada semana (secciones 5.12 y 5.13). Sin cuenta, salvo para la
+  oferta todo incluido.
 - Sin venta ni alquiler de datos.
 - Sin entrenamiento de modelos de IA con tus datos por parte de Kerfy Studio.
 - Sin acceso a tu propio servidor, al contenido de tu servidor de la oferta, a tus conversaciones ni a tus archivos.
@@ -1013,8 +1027,7 @@ Scaleway, en Francia, sin transferencia fuera de la Unión. Puedes pedirnos una 
 | Registros técnicos del relé | 6 meses como máximo |
 | Correos de soporte | 2 años después del último intercambio |
 | Código de ayuda (oferta todo incluido) | Mientras dure la suscripción |
-| Denuncia de una respuesta | 1 año después de su tramitación |
-| Denuncia de un mensaje de otra persona | Contenido: hasta su tramitación, 6 meses como máximo después de recibirlo; ficha sin el mensaje: 1 año después de la tramitación (más si un litigio o una autoridad lo exige) |
+| Denuncia de una respuesta o de un mensaje | Contenido hasta su tramitación, como máximo 6 meses. Ficha sin el mensaje durante un año tras la tramitación, salvo obligación en contrario. Tras su eliminación, los datos pueden permanecer hasta 30 días en las copias cifradas de la base de datos. Los archivos de recuperación cubren por separado 32 días (sección 5.5). |
 | Solicitud de aprobación pendiente, en tu servidor (propio o de la oferta) | 24 horas sin respuesta, y después se borra |
 | Informes de fallos | 1 año después de su recepción (en Kerfy Studio) |
 | Cuenta de la oferta (identificadores, correo, dispositivos, invitaciones, crédito conservado) | Mientras exista la cuenta; se borra 30 días después de una solicitud de eliminación |
@@ -1049,6 +1062,7 @@ Scaleway, en Francia, sin transferencia fuera de la Unión. Puedes pedirnos una 
 | Imagen diaria de OVHcloud | Un punto por día, sustituido en un día aproximadamente después de reinstalar el servidor |
 | Datos técnicos de las máquinas | Los últimos valores; memoria de cada servidor, hora a hora: 7 días |
 | Mediciones de los primeros días de un servidor (sección 5.12) | Por servidor, 11 días como máximo, luego algo más de 32 días en las copias cifradas de la base (sección 5.5); totales por día, sin nadie: 2 años |
+| Funciones que se usan cada semana (sección 5.13) | Por servidor, hasta el recuento (8 días como máximo), luego solo los totales de la semana, en los que no aparece nadie, durante 13 semanas |
 | Registro de eventos del guichet (incluido «código beta usado», con tu cuenta) | 12 meses |
 | Metadatos en EUrouter | Hasta 12 meses, según EUrouter |
 | Correos de tus agentes (oferta todo incluido) | 90 días por correo (puede acortarse); el buzón entero de una vez cuando quitas la dirección o el agente, cuando se borra el servidor o cuando se borra la cuenta |
@@ -1081,7 +1095,8 @@ portabilidad, y dar instrucciones sobre el destino de tus datos después de tu f
 
 **Derecho de oposición.** Puedes oponerte en cualquier momento, por motivos relacionados con tu situación particular,
 a los tratamientos basados en nuestro interés legítimo (limitación de abusos, correos, denuncias, informes de
-fallos, límite de las semanas gratis, medición de nuestras campañas, mediciones de los primeros días de un servidor).
+fallos, límite de las semanas gratis, medición de nuestras campañas, mediciones de los primeros días de un servidor
+y de las funciones que se usan cada semana).
 
 **Retirar tu consentimiento.** Para Salud, Calendario, Contactos, Recordatorios, la ubicación de los recordatorios por
 lugar y el escáner de documentos de Android, retiras tu consentimiento cuando quieras, tan fácilmente como lo diste:
@@ -1092,10 +1107,11 @@ lícito (artículo 7.3 del RGPD).
 Escribe a **privacy@bipagents.com**. Respondemos en el plazo de un mes, prorrogable dos meses para una solicitud
 compleja; podemos pedirte lo necesario para verificar tu identidad.
 
-Con tu propio servidor, como no conservamos nada que relacione un token de notificación o una denuncia con una
+Con tu propio servidor, como no conservamos nada que relacione un token de notificación con una
 persona, en general no podemos encontrar esos datos sobre ti: para dejar de recibir notificaciones, desactívalas o
 desinstala la app. Los datos de tu servidor los gestionas tú; para los de tu proveedor de modelos o tu proveedor de
 alojamiento, dirígete a ellos.
+Si indicaste una dirección de respuesta al denunciar, puedes dárnosla para ayudarnos a localizar tu denuncia mientras la conservemos.
 
 **Con la oferta todo incluido**, tu cuenta vincula esos datos contigo: podemos darte acceso a ellos, rectificarlos o
 borrarlos. Al contenido de tu servidor accedes tú mismo, por la app, y puedes copiarlo en cualquier momento con el botón

@@ -2,7 +2,7 @@ English · [Français](privacy.fr.md) · [Deutsch](privacy.de.md) · [Español](
 
 # BipAgents privacy policy
 
-> Last updated: 22 December 2026.
+> Last updated: 23 December 2026.
 
 ## In short
 
@@ -10,10 +10,11 @@ English · [Français](privacy.fr.md) · [Deutsch](privacy.de.md) · [Español](
   with the **all-included offer**, on **your server**, an account on a machine that Kerfy Studio rents from a hosting
   partner. Your conversations, files, voice and your agents' memory stay on that server and with the AI model provider
   that answers them. **Kerfy Studio, the app's publisher, does not read them.**
-- No ads, no tracking across apps or websites. We only count where our subscribers come from, per campaign and per
-  week (section 5.11), and, with the all-included offer, a few measures of a server's first days, without any content
-  (section 5.12). On Android, the Google services built into the app (maps, document scanner) send Google their
-  own technical data (section 7). No account with your own server; an account for the all-included offer.
+- No ads, no tracking across apps or websites. We count where our subscribers come from, per campaign and per week
+  (section 5.11). With the all-included offer, we also measure a server's first days and which features are used each
+  week, without any content (sections 5.12 and 5.13). On Android, the Google services built into the app (maps,
+  document scanner) send Google their own technical data (section 7). No account with your own server; an account
+  for the all-included offer.
 - With your own server, Kerfy Studio can receive only five things:
   1. what it takes to deliver your **notifications** through its relay: a sealed device token, never the text of your
      messages in clear;
@@ -114,7 +115,7 @@ that conversation.
 - **Who decides.** The agent's creator chooses its members and its tools, and can remove a member. On their own server,
   they are responsible towards the other members.
 - **During the beta**, what the members write to the agent counts as use of the server that hosts it. If that server
-  is freed anyway (section 5.14), the shared conversation, kept with the agent's creator, stops for all members until
+  is freed anyway (section 5.15), the shared conversation, kept with the agent's creator, stops for all members until
   the creator takes their server back; the same goes for the read-only shares of their agents.
 
 **A personal agent shared with your relatives.** You can let them read your conversations with one of your agents
@@ -366,8 +367,7 @@ talk to each other directly.
   answer you. Nothing is sent until you tap "Send". On the way, the relay sees your phone's IP address and only uses it
   to limit abuse (section 4.1).
 - **Report this message** (long press on another person's message, in a family agent or a shared agent, section
-  2 bis) sends your report through Kerfy Studio's relay. The guichet emails it only to Kerfy Studio via
-  Scaleway TEM (France, section 5.9). It
+  2 bis) sends your report to Kerfy Studio's guichet through its relay. It
   contains the reason, any details you add, **the message text, its author's displayed first name and the agent's
   name**. Not your name; your email address only if you fill in the same optional field or you send it by email (below). The
   author isn't told about your report. Kerfy Studio doesn't read the conversation and cannot delete the message.
@@ -387,13 +387,8 @@ only write what is useful in the details. We delete whatever is not needed to ha
 **Legal bases.** Answering your messages and handling your reports: Kerfy Studio's legitimate interest in answering
 you and making the app safer (GDPR article 6(1)(f)). Answering a request to exercise your rights: legal obligation
 (article 6(1)(c); GDPR articles 12 to 22).
-**Retention.** Support: 2 years after the last exchange; help code (offer): as long as the subscription lasts. Report
-of a reply: 1 year after it was handled. Report of another person's message: its content, including the email received
-at Proton, is deleted once handled, and at the latest 6 months after receipt; only a record without the message (date,
-reason, decision and its reasons) is then kept 1 year after handling, longer if a dispute or an authority requires
-it.
-**Recipients.** Kerfy Studio and its processors: Scaleway TEM (France) for sending, Proton AG (Switzerland) for receiving and the hosting provider
-of the relay and the guichet, through which reports and the messages sent from the app travel.
+**Retention.** We keep support messages for 2 years after the last exchange and your help code for the duration of your subscription. For both types of report, we erase the content and reply address as soon as the report is handled, within 6 months of receipt at the latest. We keep a record without the message (dates, reason, decision and rationale) for one year after handling unless longer retention is required.
+**Recipients.** OVHcloud hosts the relay and guichet in France. The guichet stores your report. Only a “New report” alert is emailed. Our support inbox at Proton receives support requests and reports you choose to email directly if the relay is down, including their contents. Scaleway delivers automated guichet emails.
 
 ### 4.3 Crash reports
 
@@ -467,7 +462,7 @@ account deletion date, if you asked for it. Not your photo, never the keys to yo
 **Purposes.** Signing you in, linking your subscription and your servers, approving your devices, recovering your
 account, sending you sign-in codes, security notices (new device, recovery in progress), the confirmation of your
 purchase, the acknowledgement of a withdrawal, the deletion notices, the day-5 notice of a beta server nobody writes
-to (section 5.14) and the end-of-beta notice, handling invitations. No promotional email: a
+to (section 5.15) and the end-of-beta notice, handling invitations. No promotional email: a
 commercial message would only be sent if you ticked a box to agree to it.
 **Legal basis.** Performance of the contract (GDPR article 6(1)(b)).
 **Retention.** As long as your account exists. When you delete it, it is erased **30 days** after your request (your
@@ -606,7 +601,7 @@ erased; at Scaleway, a replaced or deleted version of a file is kept 1 day, then
 backups longer: what you delete or ask an agent to forget may stay in them until your server is erased. We are fixing
 it. The data stays in the European Union.
 
-**The guichet's backups.** The guichet (your account, your subscription, the servers' technical data) is backed up at Scaleway too, in copies Kerfy Studio encrypts before they leave. Routine copies are erased after 30 days. To restore the database to any point in the last 32 days, Kerfy Studio also keeps the last full backup before that period and the subsequent change logs, all encrypted. That backup can therefore be more than 32 days old.
+**The guichet's backups.** The guichet (your account, subscription, submitted reports and the servers' technical data) is backed up at Scaleway too, in copies Kerfy Studio encrypts before they leave. Routine copies are erased after 30 days. To restore the database to any point in the last 32 days, Kerfy Studio also keeps the last full backup before that period and the subsequent change logs, all encrypted. That backup can therefore be more than 32 days old.
 
 **OVHcloud's daily image.** On its machines, OVHcloud also makes a daily image of the whole machine, which it keeps on
 its premises: one restore point per day, not encrypted by Kerfy Studio. When a server is reinstalled for someone else,
@@ -699,7 +694,7 @@ Kerfy Studio keeps nothing of it.
 | Model hosting providers, EUrouter's partners | Run the model (today GLM-5.3 Flash) | Messages sent to the model, with the files and photos it is shown | European Union, according to EUrouter |
 | Scaleway SAS (Paris, France) | Object storage for the backups (region fr-par, Paris) | The servers' encrypted backups, unreadable for it and for Kerfy Studio; encrypted copies of the guichet's database; a replaced or deleted version is kept 1 day | European Union (France) |
 | Scaleway SAS (Paris, France) | The vault's key service (keys.bipagents.com): keeps one half of the vault key of each server whose vault is sealed; the other half stays on the server, and neither half opens the vault on its own | For each sealed server: its half of the key, a fingerprint of its token, its machine's IP address and the log of its requests (time, address, outcome), kept 90 days; a deleted server's name and its token's fingerprint stay, to refuse any new request | European Union (Netherlands) |
-| OVHcloud (OVH SAS, Roubaix, France) | Hosts the guichet and the relay, on a VPS in France | Account, subscription, technical data; sealed tokens and the relay's logs (sections 4.1 and 5.6) | France |
+| OVHcloud (OVH SAS, Roubaix, France) | Hosts the guichet and the relay, on a VPS in France | Account, subscription, reports, technical data, sealed tokens and the relay's logs (sections 4.1 and 5.6) | France |
 | Scaleway SAS (TEM, France) | Guichet emails including codes, invitations, confirmations, notices, support and alerts | Content is erased on delivery or permanent rejection, after 36 hours of failed attempts, after 72 hours for spam or 15 days for a blocked domain. Encrypted backups last 7 days. Addresses, subject, sending IP, times, results and logs remain while the sending domain is active. | France |
 | Proton AG (Geneva, Switzerland) | Contact and support mailboxes | Addresses, incoming messages and replies | Switzerland (section 11) |
 | Stripe Payments Europe, Ltd. (Dublin, Ireland) | Payment of purchases on the bipagents.com website, tax calculation, fraud checks, invoices | Email address, billing address or country, card details, IP address | European Union; possibly outside the Union (section 11) |
@@ -773,7 +768,22 @@ subscription). With your own server, none of this leaves.
 to the day's totals, in which no one appears, kept 2 years. Erased at once when the server is reinstalled, removed or
 given to someone else.
 
-### 5.13 Asking for a beta code on the website
+### 5.13 Features used each week
+
+Once a week, your server sends the guichet ten **yes or no** answers with the technical monitoring (section 5.6).
+Did you open or write in your Notebook? Use a family or shared agent, or a shared conversation? Did the app show
+you a suggestion? Did you accept one? Did a routine run? Did an agent use its browser? Did you approve a payment
+with the vault? Send a voice note or start a Live call? Send or receive a file? Open a page made by an agent?
+
+The answers are sent **without any content**. No names, text, websites, amounts or message counts. This applies only
+to servers of the offer (beta code, free week, paid subscription). With your own server, none of this leaves.
+
+**Legal basis.** Kerfy Studio's legitimate interest in knowing which features are used (GDPR article 6(1)(f)).
+**Retention.** The guichet keeps the answers **per server** until the weekly count (8 days at most). It erases
+them at once if the server is reinstalled, removed or given to someone else. After the count, it keeps only the
+week's totals, in which no one appears, for 13 weeks.
+
+### 5.14 Asking for a beta code on the website
 
 On bipagents.com, "Get a code" asks for your email address and has your browser do a small calculation against bots
 (ALTCHA, served and checked by Kerfy Studio, which stores nothing on your device: no cookie, no storage). An address
@@ -785,7 +795,7 @@ keep a fingerprint of your address, computed with a secret key, to check that an
 and the anti-bot calculation: Kerfy Studio's legitimate interest in preventing abuse and sharing the beta's spots fairly (article 6(1)(f)). **Retention.** The address's fingerprint, until the end of the beta, 5 January 2027 at the
 latest. If you then create an account, section 5.2 applies to your account.
 
-### 5.14 Unused beta servers
+### 5.15 Unused beta servers
 
 For the 7-day rule (beta terms), your server sends the guichet only the time someone last wrote to your agents, never
 its content: a message, a voice note, a photo or a file sent to an agent, a Live call, a card answered, or "Keep my
@@ -808,7 +818,8 @@ someone writes, erased with the server; the encrypted copy: 30 days after the se
 ## 6. What Kerfy Studio does not do
 
 - No ads, no advertising identifier, no tracking across apps or websites. No analytics tool in the app: only the count
-  of our campaigns (section 5.11) and, with the offer, the measures of a server's first days (section 5.12). No account, except for the all-included offer.
+  of our campaigns (section 5.11) and, with the offer, measures of a server's first days and of which features are used each week
+  (sections 5.12 and 5.13). No account, except for the all-included offer.
 - No selling or renting of data.
 - No training of AI models on your data by Kerfy Studio.
 - No access to your own server, to the content of your server with the offer, to your conversations or to your files.
@@ -984,8 +995,7 @@ of the applicable safeguards.
 | Relay technical logs | 6 months at most |
 | Support emails | 2 years after the last exchange |
 | Help code (all-included offer) | As long as the subscription lasts |
-| Report of a reply | 1 year after it was handled |
-| Report of another person's message | Content: until handled, 6 months at most after receipt; record without the message: 1 year after handling (longer if a dispute or an authority requires it) |
+| Report of a reply or another person's message | Content deleted when handled, within 6 months of receipt. Record without the message kept for a year after handling unless required otherwise. After deletion, data may remain in encrypted database copies for up to 30 days. Separate recovery archives cover 32 days (section 5.5). |
 | Pending approval request, on your own server or your server with the offer | 24 hours without an answer, then deleted |
 | Crash reports | 1 year after receipt (at Kerfy Studio) |
 | Account of the offer (identifiers, email, devices, invitations, kept credit) | As long as the account exists; erased 30 days after a deletion request |
@@ -1020,6 +1030,7 @@ of the applicable safeguards.
 | OVHcloud's daily image | One point per day, replaced within about a day after the server is reinstalled |
 | Machines' technical data | Latest values; each server's memory, hour by hour: 7 days |
 | Measures of a server's first days (section 5.12) | Per server, 11 days at most, then a little over 32 days in the encrypted copies of the database (section 5.5); totals per day, with no one in them: 2 years |
+| Features used each week (section 5.13) | Per server, until the weekly count (8 days at most), then only the week's totals, with no one in them, for 13 weeks |
 | The guichet's event log (including "beta code used", with your account) | 12 months |
 | Metadata at EUrouter | Up to 12 months, according to EUrouter |
 | Your agents' e-mail (all-included offer) | 90 days per mail (may be shortened); the whole mailbox at once when you remove the address or the agent, when the server is erased or when the account is erased |
@@ -1052,7 +1063,8 @@ You can ask for access to your data, its correction, its erasure, the restrictio
 portability, and give instructions about your data after your death (French law).
 
 **Right to object.** You can object at any time, on grounds relating to your particular situation, to processing
-based on our legitimate interest (limiting abuse, emails, reports, crash reports, limiting free weeks, measuring our campaigns, measures of a server's first days).
+based on our legitimate interest (limiting abuse, emails, reports, crash reports, limiting free weeks, measuring our
+campaigns, a server's first days and which features are used each week).
 
 **Withdrawing your consent.** For Health, Calendar, Contacts, Reminders, the location of reminders by place and
 Android's document scanner, you withdraw your consent whenever you like, as easily as you gave it: turn the tool off on
@@ -1062,9 +1074,10 @@ is sent, and the copies are deleted as section 3 says. What was done before stay
 Write to **privacy@bipagents.com**. We answer within one month, which can be extended by two months for a complex
 request; we may ask for what we need to check your identity.
 
-With your own server, since we keep nothing that links a notification token or a report to a person, we usually
+With your own server, since we keep nothing that links a notification token to a person, we usually
 cannot find this data about you: to stop notifications, turn them off or uninstall the app. You manage the data on
 your server yourself; for the data held by your model provider or your hosting provider, contact them.
+If you provided a reply address in a report, you can give it to us to help us find that report while we still hold it.
 
 **With the all-included offer**, your account links this data to you: we can give you access to it, correct it or
 erase it. You access the content of your server yourself, through the app, and you can copy it at any time with the

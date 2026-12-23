@@ -2,7 +2,11 @@
 
 # Conditions générales d'utilisation de BipAgents
 
-> Dernière mise à jour : 22 décembre 2026.
+> Dernière mise à jour : 23 décembre 2026.
+
+La section 9 change. Pour les personnes qui utilisent déjà l'app, elle s'applique le [date]. En résumé : un agent peut
+remplir un formulaire, accepter les conditions d'un site, y créer un compte et lancer des commandes dans son espace
+isolé sans te demander.
 
 ## 1. Objet
 
@@ -126,31 +130,33 @@ relies à tes agents ([conditions de l'offre](offer.fr.md)).
 - Selon les outils que tu leur donnes, tes agents peuvent **agir** : envoyer des e-mails, naviguer et remplir des
   formulaires, manipuler des fichiers, piloter ta maison connectée, lancer des commandes sur ton serveur.
 - Avant une action sensible, l'agent te **demande ton accord**, dans l'app ou depuis la notification, avec les boutons
-  de la carte qu'il te montre (par exemple « Oui, vas-y », « Oui, pour cette conversation » ou « Non »).
-- Pour un agent, tu peux choisir « Toujours autoriser » seulement pour des actions sans gravité : ranger, archiver ou marquer tes
-  e-mails, écrire dans un service que tu as connecté, gérer des fichiers dans l'espace de l'agent. Jamais pour payer,
-  envoyer quelque chose en ton nom, supprimer, envoyer des données à un nouveau site, créer une routine ou lancer une
-  commande : ces actions te sont demandées à chaque fois. Tu retires un « Toujours autoriser » dans les réglages de
-  l'agent. Une action faite avec « Toujours autoriser » compte comme approuvée par toi.
-- Pour envoyer des données à un nouveau site, « Refuser » vaut pour cette fois et « Refuser toujours » bloque ce site,
-  jusqu'à ce que tu le débloques dans les réglages de l'agent.
+  de la carte qu'il te montre : pour payer, quand il reconnaît un paiement, pour supprimer un e-mail, un événement ou
+  un fichier partagé, pour envoyer ou supprimer quelque chose dans un service que tu as connecté et, hors d'un achat,
+  pour taper sur un nouveau site l'e-mail, le téléphone ou l'adresse gardés dans tes « Coordonnées ».
+- D'autres actions se font **sans te demander** : par exemple ranger tes e-mails, écrire dans tes notes, créer une
+  routine que tu lui demandes, remplir et envoyer un formulaire sur un site, y accepter les conditions ou y créer un
+  compte avec un mot de passe gardé dans ton coffre. Ces conditions et ce compte peuvent t'engager.
+- Ton serveur (ou ta place) bloque les sites d'hameçonnage et d'arnaque qui figurent sur des listes publiques, et les
+  numéros de carte et clés secrètes qu'il reconnaît dans ce que l'agent tape sur un site. Ce contrôle ne voit pas tout.
 - Quand un agent demande quelque chose en ton absence (une routine de nuit, par exemple), la demande attend ta réponse
   en carte. Sans réponse, elle est abandonnée au bout de 24 h, ou au passage suivant de la routine, qui peut te la
-  redemander. Rien n'est fait sans ton accord.
+  redemander. Ce qu'une carte demande n'est pas fait sans ta réponse.
 - Sur un agent de la famille, chaque carte est validée par la personne qui a fait la demande, jamais par le créateur à
-  sa place, et « Toujours autoriser » n'existe pas.
-- Quand c'est BipAgents qui installe Hermes Agent, les commandes risquées demandent toujours ton accord (un Hermes
-  Agent que tu avais déjà garde ses propres réglages). **C'est toi qui décides : lis la demande avant d'accepter.** Tu
-  es responsable de ce que tu approuves.
-- Selon ta configuration de Hermes Agent et les outils installés, certaines actions peuvent se faire sans demande
-  d'accord. Ce que lisent tes agents (pages web, e-mails, fichiers) peut contenir des instructions cachées destinées
-  à les détourner : garde les demandes d'accord activées et ne donne à chaque agent que les accès dont il a besoin.
+  sa place.
+- Dans son espace isolé (toujours, avec l'offre tout compris), l'agent lance ses commandes sans te demander. Sur ton
+  propre ordinateur sans cet isolement, il te demande avant une commande qu'il reconnaît comme risquée. Un Hermes Agent
+  que tu avais déjà garde ses propres réglages. **C'est toi qui décides : lis la demande avant d'accepter.** Tu es
+  responsable de ce que tu approuves.
+- Selon ta configuration et les outils installés, d'autres actions peuvent se faire sans demande d'accord. Ce que lisent
+  tes agents (pages web, e-mails, fichiers) peut contenir des instructions cachées destinées à les détourner : ne donne
+  à chaque agent que les accès dont il a besoin.
 - Les e-mails et messages que tes agents envoient à d'autres personnes indiquent par défaut qu'ils ont été rédigés
   par un agent IA et pour qui. Ne retire pas cette mention pour faire croire qu'un humain les a écrits.
-- **Paiements par tes agents** (désactivé par défaut, expérimental pendant la bêta sur l'offre tout compris) : un agent
-  ne paie qu'avec une carte virtuelle avec un plafond que tu lui as confiée, sur les sites que tu autorises, et chaque
-  paiement t'est demandé. Comme c'est toi qui le valides, ta banque peut refuser de le rembourser comme une fraude. N'y
-  mets jamais ta carte principale.
+- **Paiements par tes agents** (désactivé par défaut, expérimental pendant la bêta sur l'offre tout compris) : tu peux
+  confier à un agent une carte virtuelle avec un plafond ; il ne l'utilise que sur les sites que tu autorises, et te
+  demande à chaque fois. Certains boutons de paiement peuvent lui échapper : ne laisse pas de carte enregistrée sur un
+  site où il utilise ton compte. Comme c'est toi qui valides ces paiements, ta banque peut refuser de les rembourser
+  comme une fraude. N'utilise jamais ta carte principale.
 
 ## 10. Usage acceptable
 
