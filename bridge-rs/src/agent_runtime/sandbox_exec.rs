@@ -518,9 +518,12 @@ async fn remove_locked(bin: &str, target: &str) -> Result<(), String> {
         // sends KILL immediately with -f and doesn't accept the -t switch.
         cmd.args(["-t", "0"]);
     }
-    let out = tokio::time::timeout(Duration::from_secs(10), cmd.arg(target).output())
+    cmd.arg(target);
+    let removal = tokio::spawn(async move { cmd.output().await }); // of its own: its output is read to the end too
+    let out = tokio::time::timeout(Duration::from_secs(10), removal)
         .await
         .map_err(|_| "sandbox removal timed out".to_string())?
+        .map_err(|e| e.to_string())?
         .map_err(|e| format!("sandbox removal failed: {e}"))?;
     if out.status.success() {
         Ok(())
@@ -835,8 +838,9 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         // A paused or stopping instance cannot accept exec, even on runtimes
         // which still report State.Running=true while it is being stopped.
         remove_locked(bin, id).await?;
-    } else if String::from_utf8_lossy(&inspect.stderr).contains("container not known") {
-        remove_locked(bin, cname).await?; // half removed (`remove_locked`): only its name is left
+    } else if String::from_utf8_lossy(&inspect.stderr).contains("not known") {
+        // half removed (`remove_locked`), only its name is left: « container not known » (Podman 5), « layer not known » (4.9)
+        remove_locked(bin, cname).await?;
     }
 
     let profile_arg = format!("hermes-profile={agent_label}");
