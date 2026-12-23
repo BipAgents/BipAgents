@@ -49,7 +49,8 @@ def test_a_second_payment_the_person_asks_for_reaches_them(bridges, fakes, tmp_p
         if not body.get("stream"):
             return {"content": "Billet"}
         messages = [m for m in body["messages"] if m["role"] == "tool" or m["role"] == "user"
-                    and "[bipagents:brake]" not in str(m["content"]) and not str(m["content"]).startswith("[System:")]
+                    and "[bipagents:brake]" not in str(m["content"]) and not str(m["content"]).startswith("[System:")
+                    and not re.fullmatch(r"<!--bip:now [^\n]*-->", str(m["content"]))]   # (the minute changed during the turn)
         last, text = messages[-1], str(messages[-1]["content"])
         task = "bip:task-rules" in json.dumps(body["messages"])
         seen.append(("task" if task else "chat", last["role"], text[-420:]))
