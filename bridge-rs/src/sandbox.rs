@@ -733,13 +733,19 @@ async fn set_up_network(
                 health.last = Some("ipam");
                 budget.reason = health.last;
             }
+            // held by no container any more: podman's leftover addresses dropped, whatever stopped container is still
+            // on a network (a browser's kept its own from being made again, the lab 23/12); else the network made again
+            if !forgotten && ipam::stranded(run, podman, &why).await {
+                forgotten = true;
+                match ipam::forget_leases(config, run, podman).await {
+                    Ok(()) => continue,
+                    Err(e) => {
+                        tracing::warn!(target: "bipbridge::sandbox", reason = %e, "podman's leftover addresses not forgotten")
+                    }
+                }
+            }
             let network = ipam::blocked(config, run, podman, &why).await;
             let Some(network) = network.filter(|n| rebuilt.insert(*n)) else {
-                if !forgotten && ipam::stranded(run, podman, &why).await {
-                    forgotten = true;
-                    ipam::forget_leases(config, run, podman).await?;
-                    continue;
-                }
                 return Err(format!("registries' proxy not started: {}", crate::agents_admin::tail(&why, 200)));
             };
             ipam::rebuild(config, run, podman, network).await?;
@@ -2284,6 +2290,42 @@ mod tests {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.iter().filter(|a| a[1] == "run").count(), 2);
         assert_eq!(calls.iter().filter(|a| a[1..3] == ["network", "rm"]).count(), 1);
+    }
+
+    /// The lab, 23/12: a stopped browser container kept the browsers' network from being made again, and the repair gave
+    /// up before the leftover addresses, the agents without internet.
+    #[tokio::test]
+    async fn an_address_left_by_a_gone_container_is_freed_though_a_network_can_t_be_made_again() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(32));
+        config.outbox.db_path = dir.path().join("data/bridge.db").to_string_lossy().into_owned();
+        config.sandbox.subnet = "10.233.80.0/24".into();
+        let leases = dir.path().join("networks/ipam.db");
+        std::fs::create_dir(leases.parent().unwrap()).unwrap();
+        std::fs::write(&leases, "leases").unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (seen, file, root) = (calls.clone(), leases.clone(), dir.path().to_string_lossy().into_owned());
+        let run: Run = Arc::new(move |args, _| {
+            let args = args[args.iter().position(|v| v == "podman").unwrap()..].to_vec();
+            seen.lock().unwrap().push(args.clone());
+            let (held, root) = (file.exists(), root.clone());
+            Box::pin(async move {
+                match args[1].as_str() {
+                    "run" if held => anyhow::bail!(
+                        "IPAM error: requested ip address 10.233.82.2 is already allocated to container ID {}",
+                        "b".repeat(64)
+                    ),
+                    "network" if args[2] == "rm" => anyhow::bail!("network is being used"),
+                    "info" => Ok(root),
+                    _ => Ok(String::new()),
+                }
+            })
+        });
+        let mut state = NetState::default();
+        assert!(checked_network(&config, &run, "podman", &mut state, false).await.is_ok());
+        assert!(!leases.exists());
+        assert!(!calls.lock().unwrap().iter().any(|a| a[1..3] == ["network", "rm"]));
     }
 
     #[tokio::test]
