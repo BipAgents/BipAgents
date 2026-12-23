@@ -87,7 +87,11 @@
     let allow = false;
     try {
       if (blocked || !valid(event)) return;
-      if (event.type === 'pointerdown') down = true;
+      if (event.type === 'pointerdown') {
+        // A button can act on the press itself.
+        if (parentGuard && !activation.check()) return;
+        down = true;
+      }
       if (!down) return;
       if (event.type === 'pointerup') up = true;
       if (event.type === 'click') {

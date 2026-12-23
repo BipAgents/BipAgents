@@ -171,7 +171,7 @@ static MENTION: LazyLock<Regex> = LazyLock::new(|| {
 /// Its first group: the words that compare, never those of a total; the others (« pour », « encore »…) can end one.
 static THRESHOLD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:(sup[ée]rieure? [àa]|\bover|\babove|more than|plus de|bestellwert(?: von)?|m[áa]s de|meer dan|\bd[èe]s)|\bpour|\bon orders?(?: of)?|\bspend|\bd[ée]pensez|\bajoutez|\bencore|\bnoch|\bgasta|\bbesteed)\s*[:\-–]?\s*(?:€|\$|£|eur|usd|gbp|chf)?\s*$",
+        r"(?i)(?:(sup[ée]rieure?s? [àa]|superior(?:es)? a|\bover|\babove|more than|plus de|bestellwert(?: von)?|m[áa]s de|meer dan|\bd[èe]s)|\bpour|\bon orders?(?: of)?|\bspend|\bd[ée]pensez|\bajoutez|\bencore|\bnoch|\bgasta|\bbesteed|\bboven)\s*[:\-–]?\s*(?:€|\$|£|eur|usd|gbp|chf)?\s*$",
     )
     .expect("threshold pattern")
 });
@@ -206,6 +206,21 @@ static OF_PURCHASES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*(?:€|eur|euros?)?\s*(?:d['\x{2019}]achats?|[àa] d[ée]penser|[àa] ajouter (?:[àa] votre|au) panier|[àa] ajouter pour)\b")
         .expect("of purchases pattern")
 });
+/// What is missing for free delivery: « Plus que 32,03 € », « Il vous manque », « Only », « Te faltan », « Nog ». They end
+/// a real total too (« Total : plus que 32,87 € »): only first in their sentence, and with `MISSING_FOR` after the amount.
+static MISSING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:^|[.!?¡·•|(])[\s€$£]*(?:il (?:ne )?(?:vous |te )?(?:reste|manque)(?: plus que| seulement)?|plus que|(?:you(?:['\x{2019}]re| are)(?: only| just)?|only|just)|add|spend another|(?:dir|ihnen|es) fehlen(?: nur)?|(?:s[óo]lo )?(?:te |os )?(?:faltan?|quedan?)(?: s[óo]lo)?|(?:(?:je|u) (?:hebt|bent|heeft) |besteed )?nog(?: maar| slechts)?)\s*:?\s*(?:€|\$|£|eur|usd|gbp|chf)?\s*$",
+    )
+    .expect("missing pattern")
+});
+/// The amount's own « pour la livraison offerte », right after it, up to free delivery's words.
+static MISSING_FOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^\s*(?:€|\$|£|eur|euros?|usd|gbp|chf)?\s*(?:(?:de plus|d['\x{2019}]achats?|[àa] d[ée]penser|[àa] ajouter(?: [àa] votre panier| au panier)?|more(?: to your (?:basket|cart|bag|order))?|left|to go|away|mehr|m[áa]s|meer|nodig|te gaan|verwijderd)\s+)?(?:pour|avant|for|from|to|until|before|bis|f[üu]r|zum|para|hasta|voor|tot|van)\s+(?:(?:de|la|les?|une?|vos|votre|b[ée]n[ée]ficier|profiter|obtenir|avoir|d[ée]bloquer|atteindre|get|unlock|qualify|for|reach|enjoy|your|zum|zur|den|die|der|eine[nr]?|ihren?|el|un|tu|su|conseguir|obtener|tener|disfrutar|del|het|je|uw)\s+)*",
+    )
+    .expect("missing for pattern")
+});
 /// Words between « pour » and free delivery that tie it to an order, not to the amount.
 static ORDER_WITH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[.!?;:|()\d]|\b(?:avec|with|mit|con|met|commande|order|articles?|items?|bestellung|artikel|pedido|bestelling)\b")
@@ -221,6 +236,11 @@ fn is_mention(tail: &str, line: &str, after: &str) -> bool {
 /// (livraison offerte) ») makes it one only when the label names nothing owed, or when free delivery is what the amount
 /// is for.
 fn is_threshold(tail: &str, line: &str, after: &str) -> bool {
+    let own = after_last_amount(line).trim();
+    let missing_for = |link: regex::Match| FREE_DELIVERY.find(&after[link.end()..]).is_some_and(|free| free.start() == 0);
+    if !TOTAL.is_match(own) && MISSING.is_match(own) && MISSING_FOR.find(after).is_some_and(missing_for) {
+        return true;
+    }
     let Some(found) = THRESHOLD.captures(tail) else { return false };
     if !FREE_DELIVERY.is_match(line) && !FREE_DELIVERY.is_match(after) {
         return false;
@@ -239,7 +259,6 @@ fn is_threshold(tail: &str, line: &str, after: &str) -> bool {
     if owed_after {
         return false;
     }
-    let own = after_last_amount(line).trim();
     let label = &own[..THRESHOLD.find(own).map_or(own.len(), |m| m.start())];
     let total = TOTAL.is_match(label);
     found.get(1).is_some()
@@ -1922,6 +1941,22 @@ mod correction_13 {
             "Envío gratis. Total pedido, gasta: 32,87 €",
             "Gratis verzending. Totaal besteed: € 32,87",
             "Total pour : 32,87 (livraison offerte)",
+            "Plus que 32,87 € à payer, livraison offerte",
+            "Plus que 32,87 € à payer pour la livraison offerte",
+            "Plus que 32,87 € (livraison offerte)",
+            "Plus que 32,87 € pour le lot, livraison offerte",
+            "Plus que 32,87 € pour votre commande avec livraison offerte",
+            "Total : plus que 32,87 € (livraison offerte)",
+            "Total : plus que 32,87 € pour la livraison offerte de vos 2 articles",
+            "Prix : plus que 32,87 € pour la livraison offerte de vos 2 articles",
+            "Livraison offerte ! Il vous reste 32,87 €",
+            "Only €32.87 for the set, free delivery",
+            "Only €32.87 to pay, free shipping",
+            "You pay only €32.87 for free delivery on Monday",
+            "Te faltan 32,87 € a pagar, envío gratis",
+            "Precio: solo faltan 32,87 € para el envío gratis",
+            "Nog € 32,87 te betalen, gratis verzending",
+            "Totaal nog € 32,87 voor gratis verzending",
         ] {
             for page in [format!("Montant de votre panier : 27,97 €\n{line}"), format!("{line}\nTotal panier 27,97 €")] {
                 assert_ne!(total(&page, 2797), PageTotal::Approved, "{page}");
@@ -1966,6 +2001,25 @@ mod correction_13 {
             "Gasta 32,03 € más para el envío gratis",
             "Envío gratis en pedidos de más de 50 €",
             "Besteed € 32,03 meer voor gratis verzending",
+            "Plus que 32,03 € pour la livraison offerte",
+            "Plus que 32,03 € d'achats pour bénéficier de la livraison offerte !",
+            "Panier 27,97 € Plus que 32,03 € pour la livraison offerte",
+            "Paiement sécurisé · Plus que 32,03 € pour la livraison offerte",
+            "Il ne vous reste plus que 32,03 € pour profiter de la livraison gratuite",
+            "Il vous manque 32,03 € pour obtenir la livraison offerte",
+            "Only €32.03 away from free shipping",
+            "You’re only €32.03 away from free shipping!",
+            "Only €32.03 more to unlock free delivery",
+            "Add €32.03 more to your basket for free shipping",
+            "Spend another €32.03 to get free shipping",
+            "Dir fehlen 32,03 € für den kostenlosen Versand",
+            "Te faltan 32,03 € para el envío gratis",
+            "¡Solo te faltan 32,03 € para conseguir el envío gratis!",
+            "Nog € 32,03 voor gratis verzending",
+            "Je hebt nog € 32,03 nodig voor gratis verzending",
+            "Livraison offerte pour les commandes supérieures à 60 €",
+            "Envío gratis en pedidos superiores a 60 €",
+            "Gratis bezorging bij bestellingen boven € 60",
         ] {
             let page = format!("{line}\nSous-total 27,97 €\nTotal à payer 27,97 €");
             if total(&page, 2797) != PageTotal::Approved {
