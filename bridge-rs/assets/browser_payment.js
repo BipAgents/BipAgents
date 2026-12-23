@@ -39,18 +39,23 @@ const finalBooking = new RegExp(String.raw`^(?:confirm (?:your )?(?:booking|rese
 const cardOnFile = /\b(?:visa|mastercard|amex|card|carte)\s+(?:(?:ending in|se terminant par)\s+|[*•·x]{2,}\s*)\d{4}\b/i;
 const savedCards = /\b(?:(?:saved|stored) cards?|cartes?\s+(?:bancaires?\s+)?enregistr[eé]es?)\b/gi;
 const oneMethod = /\b(?:(?:mode|moyen)\s+de\s+paiement|payment\s+method)\b/gi;
-const someMethods = /\b(?:modes|moyens)\s+de\s+paiement(?!\s+(?:accept|disponible|propos|s[eé]curis))|(?<!accepted\s+)\bpayment\s+methods\b(?!\s+(?:we\s+)?accept)/gi;
+const someMethods = /\b(?:modes|moyens)\s+de\s+paiement(?!\s+(?:accept|propos))|(?<!accepted\s+)\bpayment\s+methods\b(?!\s+(?:we\s+)?accept)/gi;
 const paymentSaid = body => {
   if (cardOnFile.test(body)) return 'card';
   const said = (text, words) => (text.match(words) || []).length;
   const kinds = [['card', savedCards], ['one', oneMethod], ['many', someMethods]].filter(([, words]) => said(body, words));
   if (!kinds.length) return '';
   const outside = ':not(main *,section *,article *,form *)';
-  const aside = `footer${outside},[role=contentinfo],header${outside},[role=banner],nav,[role=navigation],a[href]:not([href^="#"])`;
+  const aside = `footer${outside},[role=contentinfo],nav,[role=navigation],a[href]`;
+  // A link which opens nothing else, or changes the method kept here, is the step's own; so is a bar with the price due.
+  const own = e => e.matches('a[href]') ? !/^https?:$/.test(e.protocol) || e.href.split('#')[0] === document.URL.split('#')[0] ||
+    /^(?:modifier|changer|change|edit)\b/i.test(e.innerText.trim()) : amountDue(e.innerText || '');
   const others = [...document.querySelectorAll(aside)].filter(e => kinds.some(([, words]) => said(e.textContent, words)) &&
-    !e.parentElement?.closest(aside) && e.checkVisibility({visibilityProperty:true})).map(e => e.innerText || '');
+    !e.parentElement?.closest(aside) && e.checkVisibility({visibilityProperty:true}) && !own(e)).map(e => e.innerText || '');
   return kinds.find(([, words]) => said(body, words) > others.reduce((n, text) => n + said(text, words), 0))?.[0] || '';
 };
+// 'one' as a title or a label (« Mode de paiement »), not in a sentence (« aucuns frais pour le mode de paiement. »).
+const methodLabel = body => body.split('\n').some(line => line.trim().length <= 80 && !/[.?!…]\s*$/.test(line) && line.search(oneMethod) >= 0);
 const paymentChoice = /payment[-_ ]?method|\b(?:(?:mode|moyen)s? de paiement|carte (?:bancaire|bleue|de credit)|(?:credit|debit) card|paypal|visa|mastercard|apple ?pay|google ?pay|klarna|bancontact|twint|virement|sepa)\b/i;
 const moneySign = String.raw`(?:\p{Sc}|zł|\b(?:eur|euros?|usd|gbp|chf|cad|aud|nzd|sgd|hkd|sek|nok|dkk|isk|pln|czk|huf|ron|lei|bgn|rsd|jpy|yen|cny|rmb|krw|twd|thb|baht|vnd|idr|myr|php|inr|ils|aed|sar|qar|tl|mad|dhs?|dirhams?|tnd|dzd|egp|zar|xof|xaf|fcfa|brl|reais|mxn|ars|clp|pesos?|rub|uah|kr|dollars?|pounds?|francs?)\b)`;
 const moneyNumber = String.raw`(?:\d{1,3}(?:[ .,'’]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?!\d)`;
@@ -58,6 +63,11 @@ const moneyAmount = `(?:${moneySign} ?${moneyNumber}|${moneyNumber} ?${moneySign
 const dueWords = '(?:total|gesamt|totaal|totale|montant|amount|due|a payer|a regler|to pay|zu zahlen|te betalen|a pagar|importe)';
 const dueBefore = new RegExp(String.raw`\b${dueWords}\b.{0,45}$`, 'i');
 const dueAfter = new RegExp(String.raw`^.{0,20}\b${dueWords}\b`, 'i');
+const amounts = text => [...text.matchAll(new RegExp(moneyAmount, 'giu'))].filter(m => /[1-9]/.test(m[0]));
+const priced = text => amounts(paymentText(text)).length > 0;
+const dueNear = new RegExp(String.raw`\b(?:${dueWords.slice(3,-1)}|a donner|charged)\b.{0,90}$`, 'i');
+const amountDue = text => { const t = paymentText(text); return amounts(t).some(m => dueNear.test(t.slice(Math.max(0, m.index - 110), m.index)) ||
+  dueAfter.test(t.slice(m.index + m[0].length, m.index + m[0].length + 40))); };
 // « Total : 120 » in a money not known here: said to the person.
 const dueNumber = new RegExp(String.raw`\b${dueWords}\b\D{0,15}\d[\d .,]*`, 'gi');
 const freeBooking = /(?<!\b(?:no|not|non|pas|keine?|sans) )\b(?:reservation(?: est| sera)?(?: (?:entierement|totalement|toujours|100 ?%))? gratuite|reserve[rz] gratuitement|(?:booking|reservation) is (?:completely |always )?free|free (?:booking|reservation)|(?:book|reserve) for free|kostenlose? (?:reservier|buch)\w*|reserva(?:cion)? gratuita|reservar gratis|gratis reserver\w*|prenotazione gratuita)\b(?! (?:cancel|change|annul|modif))/i;

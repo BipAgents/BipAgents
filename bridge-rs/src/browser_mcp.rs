@@ -2227,9 +2227,10 @@ fn field_checks_js() -> String {
     let cards = card_js();
     format!("const {{sendOther, paymentField}} = (() => {{ {cards}\
         const stepFrame = f => {{ if (!payFrame(f)) return false; let u; try {{ u = new URL(f.getAttribute('src') || '', location.href); }} catch (x) {{ return true; }} \
+        if (f.name === 'card') return true; \
         if (PROV.some(p => u.hostname === p || u.hostname.endsWith('.' + p))) return !/messag|express-?checkout|payment-request|smart\\/buttons?/i.test(u.pathname); \
         const said = fold([f.name.length > 80 ? '' : f.name, f.title, f.id, typeof f.className === 'string' ? f.className : '', f.getAttribute('aria-label'), u.hostname, u.pathname].filter(Boolean).join(' ')); \
-        return FRAME_WORDS.test(said.replace(/(?<!(?:credit|debit|bank|payment)[-_ ]?)\\bcards?\\b(?![-_ .]*(?:num|holder|cv|code|expir|exp|form|field|input|element|secur|pay|detail|data))/g, '')); }}; \
+        return FRAME_WORDS.test(said.replace(/(?<!(?:credit|debit|bank|payment)[-_ ]?)\\bcards?\\b(?![-_ .]*(?:frame|num|holder|cv|code|expir|exp|form|field|input|element|secur|pay|detail|data))/g, '')); }}; \
         return {{sendOther:otherOf, paymentField:e => e.matches('iframe,frame') ? stepFrame(e) : !!cardOf(e, false)}}; }})();")
 }
 
