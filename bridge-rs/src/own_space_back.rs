@@ -70,7 +70,7 @@ fn comes_back_with(config: &Config, agent: &AgentConfig, sandboxed: bool) -> boo
     if crate::vault::hub_leaving(config) {
         return false; // the hub isn't private now
     }
-    crate::family_agent::is_family(config, &agent.name) || (!config.hermes.python.is_empty() && sandboxed)
+    crate::family_agent::is_family(config, &agent.name) || (crate::vault::reaches_hub(config) && sandboxed)
 }
 
 /// The agents that come back into the shared hub (`comes_back`), in name order.

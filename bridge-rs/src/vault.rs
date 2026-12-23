@@ -3,7 +3,8 @@
 //! The bridge keeps the master copy, encrypted (Fernet) in its data folder, which no agent can reach: agents
 //! run in their own container or sandbox. Each item is then written into the Hermes vault of the agents the
 //! person allowed, and only theirs. Hermes fills the login form itself on the item's exact origin, and the
-//! password never reaches the model, the conversation or the logs (`browser_vault_fill`).
+//! password never reaches the model, the conversation or the logs (`browser_vault_fill`). On the Rust engine nothing is
+//! written anywhere else: its agents' tools read the master copy, for what each was given (`items_for_agent`).
 //!
 //! Write-only: the app never reads a secret back. It replaces or deletes it. One exception: a login an agent created
 //! with a password the vault made (vault_logins.rs), which the person never typed, is shown to them on request.
@@ -33,6 +34,7 @@ use futures::future::BoxFuture;
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 
+use crate::agent_runtime::browser_vault::{read_hermes_vault_items, retain_in_hermes_vault};
 use crate::app::AppState;
 use crate::browsers::pyx;
 use crate::config::{AgentConfig, Config};
@@ -449,9 +451,20 @@ pub fn holds_in_hub(config: &Config, agent: &AgentConfig) -> bool {
     may_hold_in_hub(config, agent) && !hub_leaving(config)
 }
 
+/// Whether the Rust engine serves this install: its agents read what they were given in the bridge's own vault
+/// (`items_for_agent`), and no Hermes is asked for anything here, whether its program is still on the machine or not.
+fn native(config: &Config) -> bool {
+    crate::agent_runtime::is_enabled(Some(config), "")
+}
+
+/// Whether what an agent of the hub is given reaches it: the Rust engine, or the hub's Python writing its Hermes vault.
+pub fn reaches_hub(config: &Config) -> bool {
+    native(config) || !config.hermes.python.is_empty()
+}
+
 /// Whether `agent` holds credentials in the hub once no agent is on its way out of it: the install protects the vault,
-/// the hub's Python can write its items, the agent's tools run in a sandbox of their own (sandbox.rs: connectors need
-/// one) and it doesn't break the hub's privacy itself (`hub_breakers`).
+/// what it is given reaches it (`reaches_hub`), the agent's tools run in a sandbox of their own (sandbox.rs: connectors
+/// need one) and it doesn't break the hub's privacy itself (`hub_breakers`).
 pub fn may_hold_in_hub(config: &Config, agent: &AgentConfig) -> bool {
     hub_may_hold(config, agent) && crate::sandbox::isolates(config, agent)
 }
@@ -461,7 +474,7 @@ fn hub_may_hold(config: &Config, agent: &AgentConfig) -> bool {
     config.hermes.isolated
         && !agent.isolated
         && in_hub(config, agent)
-        && !config.hermes.python.is_empty()
+        && reaches_hub(config)
         && !leaves_hub(config, &agent.name)
 }
 
@@ -505,7 +518,7 @@ pub fn vault_target(config: &Config, agent: &AgentConfig) -> AgentConfig {
 }
 
 fn vault_target_as_written(config: &Config, agent: &AgentConfig) -> AgentConfig {
-    if agent.isolated || !in_hub(config, agent) || config.hermes.python.is_empty() {
+    if agent.isolated || !in_hub(config, agent) || !reaches_hub(config) {
         return agent.clone();
     }
     let mut target = agent.clone();
@@ -537,7 +550,7 @@ pub fn holder(config: &Config, agent: &AgentConfig) -> Option<String> {
     if !agent.isolated {
         // One set up by hand is up to its administrator (its own container, then `isolated`, `python` and
         // `hermes_home` in this file); one of the shared hub never moves for a secret (24/11).
-        let why = if !in_hub(config, agent) || config.hermes.python.is_empty() {
+        let why = if !in_hub(config, agent) || !reaches_hub(config) {
             "not_configured"
         } else if holds_in_hub(config, agent) {
             return None; // one of the person's own agents, in a hub only they use
@@ -553,7 +566,7 @@ pub fn holder(config: &Config, agent: &AgentConfig) -> Option<String> {
         // read its vault on disk.
         return Some("needs_sandbox".into());
     }
-    if agent.python.is_empty() || agent.hermes_home.as_deref().map(str::is_empty).unwrap_or(true) {
+    if !native(config) && (agent.python.is_empty() || agent.hermes_home.as_deref().is_none_or(str::is_empty)) {
         return Some("not_configured".into());
     }
     None
@@ -1228,11 +1241,11 @@ impl Vault {
     /// (Blocker #3: revocations take effect INSTANTLY; a Rust agent can NEVER fill a revoked item!).
     pub fn items_for_agent(&self, agent: &str) -> anyhow::Result<Vec<Value>> {
         let records = self.read()?;
-        let pending_removed_items: std::collections::HashSet<String> = self
+        let pending_removed: std::collections::HashSet<String> = self
             .removals()
             .iter()
             .filter(|r| r.get("agent").and_then(Value::as_str) == Some(agent))
-            .filter_map(|r| r.get("item").and_then(Value::as_str).map(str::to_string))
+            .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
             .collect();
         let mut out = Vec::new();
         for rec in &records {
@@ -1244,7 +1257,8 @@ impl Vault {
                 continue;
             }
             let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
-            if !id.is_empty() && pending_removed_items.contains(id) {
+            // by its handle: changed since, the same item is given again under another one
+            if rec["agents"][agent].as_str().is_some_and(|h| pending_removed.contains(h)) {
                 continue;
             }
             let mut item = Self::to_hermes(rec);
@@ -1387,19 +1401,17 @@ impl Vault {
                 Self::handles(record).insert(agent.name.clone(), json!(CARD_HANDLE));
                 continue;
             }
+            if native(config) {
+                Self::handles(record).insert(agent.name.clone(), json!(CARD_HANDLE));
+                let item = record.get("id").map(crate::py::py_str).unwrap_or_default();
+                tracing::info!(agent = %agent.name, item = %item, "vault item given");
+                continue;
+            }
             if is_address(record) && !browser_on(config, agent) {
                 // « Coordonnées » reach the agent's Hermes vault only for its browser fill: without its browser the
                 // entry stays the bridge's (read with vault_contact_details), and Hermes shows no vault tools for it
                 // (`follow_browser` writes it when the browser is turned on).
                 Self::handles(record).insert(agent.name.clone(), json!(CARD_HANDLE));
-                continue;
-            }
-            // Rust agent runtime reads live credentials directly from the master vault (`items_for_agent`),
-            // so giving/revoking works instantaneously even when Hermes Python is unavailable (Blocker #3).
-            if crate::agent_runtime::is_enabled(Some(config), &agent.name) && Self::hermes_ready(config, agent).is_err() {
-                Self::handles(record).insert(agent.name.clone(), json!(CARD_HANDLE));
-                let item = record.get("id").map(crate::py::py_str).unwrap_or_default();
-                tracing::info!(agent = %agent.name, item = %item, "vault item given (rust native)");
                 continue;
             }
             let answer = match async {
@@ -1451,13 +1463,16 @@ impl Vault {
     }
 
     /// Removes `handle` from `agent_id`'s Hermes vault. Nothing to do for an agent no longer configured (its vault
-    /// went with it) or one with no Hermes to run.
+    /// went with it) or one with no Hermes to run. On the Rust engine, the copy Hermes left is edited here: what was
+    /// changed or taken back never stays in it, whatever runs that agent later.
     async fn remove_from(&self, config: &Config, agent_id: &str, handle: &Value) -> anyhow::Result<()> {
-        let Some(agent) = config.agent(Some(agent_id)).map(|a| vault_target(config, a)) else { return Ok(()) };
-        if agent.python.is_empty() || agent.hermes_home.as_deref().is_none_or(str::is_empty) {
-            return Ok(());
+        let Some(agent) = config.agent(Some(agent_id)) else { return Ok(()) };
+        if native(config) {
+            let copy = crate::agents_admin::profile_folder(config, agent).join(crate::hermes_copies::LINK);
+            return retain_in_hermes_vault(&copy, |i| i.get("id") != Some(handle)).map(|_| ()).map_err(anyhow::Error::msg);
         }
-        if crate::agent_runtime::is_enabled(Some(config), agent_id) && Self::hermes_ready(config, &agent).is_err() {
+        let agent = vault_target(config, agent);
+        if agent.python.is_empty() || agent.hermes_home.as_deref().is_none_or(str::is_empty) {
             return Ok(());
         }
         Self::hermes_ready(config, &agent)?;
@@ -1562,6 +1577,9 @@ impl Vault {
         if crate::sealed_keys::closed(config) {
             return Err(crate::sealed_keys::Locked::now(config).into());
         }
+        if native(config) {
+            return Ok(());
+        }
         let data = PathBuf::from(config.data_dir());
         for agent in config.agents.values() {
             // one that just failed waits for the bridge's own retry: not run again under the lock at each give
@@ -1578,7 +1596,7 @@ impl Vault {
 
     /// `agent`'s copy ready in memory (an agent just moved into its space: its copy rebuilt there).
     pub async fn copies_ready_for(&self, config: &Config, agent: &AgentConfig) -> anyhow::Result<()> {
-        if !crate::hermes_copies::in_memory(config) {
+        if native(config) || !crate::hermes_copies::in_memory(config) {
             return Ok(());
         }
         if crate::sealed_keys::closed(config) {
@@ -1593,6 +1611,9 @@ impl Vault {
     /// copy is read). Elsewhere its Hermes vault came with its profile (as on the way out): each item its listing
     /// misses is written again from the master copy, with a new handle, never twice. Returns how many were written.
     pub async fn held_again(&self, config: &Config, agent: &AgentConfig) -> anyhow::Result<usize> {
+        if native(config) {
+            return Ok(0);
+        }
         if crate::hermes_copies::in_memory(config) {
             self.copies_ready_for(config, agent).await?;
             return Ok(0);
@@ -1652,6 +1673,9 @@ impl Vault {
         if !crate::hermes_copies::in_memory(config) || crate::sealed_keys::closed(config) {
             return report;
         }
+        if native(config) {
+            return self.take_copies_in(config).await;
+        }
         let data = PathBuf::from(config.data_dir());
         let _lock = self.lock.lock().await;
         // an agent deleted (or moved off this place) meanwhile: no longer counted as failing (/health, the retry)
@@ -1682,6 +1706,43 @@ impl Vault {
             let keep = links.iter().filter_map(|l| crate::hermes_copies::current(l, &root)).collect();
             crate::hermes_copies::tidy(&root, &keep);
         }
+        Self::erase_strays(config, &mut report);
+        tracing::info!(target: "bipbridge::vault", checked = ?report.checked, rebuilt = ?report.rebuilt,
+            failed = ?report.failed, erased = report.erased, "vault: the agents' Hermes copies are in memory");
+        report
+    }
+
+    /// A place whose keys are sealed, on the Rust engine: no copy is kept. Those in memory are dropped; what only one on
+    /// the disk holds (a Hermes sent to the place) is taken into the vault, given to its agent, then the copy erased,
+    /// kept when the vault can't take an entry of it. Never on another install: the switch took in what Hermes held, and
+    /// what its copy still has since, the person may have deleted.
+    async fn take_copies_in(&self, config: &Config) -> CopiesReport {
+        use crate::hermes_copies as copies;
+        let mut report = CopiesReport::default();
+        let _lock = self.lock.lock().await;
+        copies::drop_all(std::path::Path::new(&config.data_dir()));
+        for agent in config.agents.values() {
+            let profile = crate::agents_admin::profile_folder(config, agent);
+            let own = Some(profile.join(copies::LINK)).filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()));
+            for disk in own.into_iter().chain(copies::set_aside_in(&profile).into_iter().filter(|p| copies::readable_set_aside(p))) {
+                let settled = match self.take_in(config, &agent.name, &disk) {
+                    Ok(true) => copies::erase(&disk).map(|files| report.erased += files),
+                    Ok(false) => Err(anyhow::anyhow!("an entry the vault can't keep")),
+                    Err(exc) => Err(exc),
+                };
+                if let Err(exc) = settled {
+                    tracing::warn!(target: "bipbridge::vault", agent = %agent.name, error = %format!("{exc:#}"),
+                        "vault: the agent's Hermes copy on the disk kept");
+                    report.failed.push(agent.name.clone());
+                }
+            }
+        }
+        Self::erase_strays(config, &mut report);
+        report
+    }
+
+    /// On a place whose keys are sealed, once every agent's copy is settled: those left on the disk that none uses.
+    fn erase_strays(config: &Config, report: &mut CopiesReport) {
         if report.failed.is_empty() {
             for stray in crate::hermes_copies::strays(config) {
                 match crate::hermes_copies::erase(&stray) {
@@ -1691,9 +1752,34 @@ impl Vault {
                 }
             }
         }
-        tracing::info!(target: "bipbridge::vault", checked = ?report.checked, rebuilt = ?report.rebuilt,
-            failed = ?report.failed, erased = report.erased, "vault: the agents' Hermes copies are in memory");
-        report
+    }
+
+    /// `take_copies_in` for one copy: whether nothing is only there now.
+    fn take_in(&self, config: &Config, agent: &str, disk: &std::path::Path) -> anyhow::Result<bool> {
+        let id = |item: &Value| item.get("id").map(crate::py::py_str).unwrap_or_default();
+        let known: std::collections::HashSet<String> = self
+            .read()?
+            .iter()
+            .filter_map(|r| r.get("agents")?.get(agent)?.as_str().map(str::to_string))
+            .collect();
+        let items = read_hermes_vault_items(disk).map_err(anyhow::Error::msg)?;
+        let fresh: Vec<Value> = items.into_iter().filter(|i| !known.contains(&id(i))).collect();
+        if fresh.is_empty() {
+            return Ok(true);
+        }
+        let (taken, _) = self.import_hermes_items(config, agent, &fresh)?;
+        std::fs::File::open(&self.path)?.sync_all()?; // on the disk before the copy goes: a power cut loses neither
+        let (records, removals) = (self.read()?, self.removals());
+        let left: std::collections::HashSet<String> = fresh
+            .iter()
+            .filter(|i| !matches!(i.get("kind").and_then(Value::as_str), Some("payment" | "card")))
+            .filter(|i| !removals.iter().any(|r| r.get("agent").and_then(Value::as_str) == Some(agent) && r.get("id") == i.get("id")))
+            .filter(|i| !records.iter().any(|r| Self::same_entry(r, i)))
+            .map(id)
+            .collect();
+        retain_in_hermes_vault(disk, |i| known.contains(&id(i)) || left.contains(&id(i))).map_err(anyhow::Error::msg)?;
+        tracing::info!(target: "bipbridge::vault", agent, taken, left = left.len(), "vault: a Hermes copy's own items taken in");
+        Ok(left.is_empty())
     }
 
     /// `agent`'s copy in memory, the lock held: checked once per process (its link to one of this place's folders in
@@ -2295,17 +2381,23 @@ impl Vault {
     /// The « Coordonnées » given to `agent` follow its browser (2026-10-29, model bench: each entry written into its
     /// Hermes vault showed Hermes' five `browser_vault_*` tools, ≈ 1 220 tokens per call, to agents that never
     /// browse): written into its Hermes vault while its browser is on, taken out of it when it is off; the bridge's own
-    /// copy stays (`vault_contact_details`). Logins and cards are left as they are. Whether anything changed.
+    /// copy stays (`vault_contact_details`). A login given while the Rust engine ran is written there too, once back on
+    /// Hermes. Cards are left as they are. Whether anything changed.
     pub async fn follow_browser(&self, config: &Config, agent: &AgentConfig) -> anyhow::Result<bool> {
-        if !self.path.exists() {
+        if native(config) || !self.path.exists() {
             return Ok(false);
         }
-        let on = browser_on(config, agent);
+        let browser = browser_on(config, agent);
         let _lock = self.lock.lock().await;
         self.copies_ready(config).await?;
         let mut records = self.read()?;
         let mut changed = false;
-        for record in records.iter_mut().filter(|r| is_address(r)) {
+        for record in records.iter_mut() {
+            let login = record.get("kind").and_then(Value::as_str) == Some("login");
+            if !login && !is_address(record) {
+                continue;
+            }
+            let on = login || browser;
             let handle = match record.get("agents").and_then(|a| a.get(&agent.name)) {
                 Some(handle) => crate::py::py_str(handle),
                 None => continue,
@@ -2321,11 +2413,11 @@ impl Vault {
                     Ok(answer) => {
                         let Some(id) = answer.get("id").map(crate::py::py_str) else { continue };
                         Self::handles(record).insert(agent.name.clone(), json!(id));
-                        tracing::info!(agent = %agent.name, item = %item, "contact details given to the agent's browser");
+                        tracing::info!(agent = %agent.name, item = %item, "item given to the agent's Hermes vault");
                         changed = true;
                     }
                     Err(exc) => tracing::warn!(agent = %agent.name, item = %item, error = %exc,
-                        "contact details not written into the agent's Hermes vault: its browser won't fill them"),
+                        "item not written into the agent's Hermes vault: its browser won't fill it"),
                 }
             } else if !on && handle != CARD_HANDLE {
                 let mut request = Dict::new();
@@ -2902,6 +2994,191 @@ mod tests {
         assert_eq!(holder(&config, &space), None);
         assert_eq!(vault_target(&config, &space).python, vec![after.clone(), "-I".to_string()]);
         assert_eq!(vault_target(&config, &config.agents["admin-kerfy"]).python, vec![after, "-I".to_string()]);
+    }
+
+    /// Coach on the Rust engine, in a sandboxed space, no Hermes program anywhere: whatever would run one fails.
+    fn on_rust(dir: &std::path::Path) -> (Config, Vault, PathBuf) {
+        let mut config = place(dir, &["coach"]);
+        config.hermes.rust_agent = true;
+        config.hermes.python.clear();
+        let space = dir.join("spaces/coach");
+        let coach = config.agents.get_mut("coach").unwrap();
+        (coach.isolated, coach.sandboxed, coach.space) = (true, true, Some(space.to_string_lossy().into_owned()));
+        let copy = crate::agents_admin::profile_folder(&config, &config.agents["coach"]).join("vault");
+        std::fs::create_dir_all(&copy).unwrap();
+        let folder = PathBuf::from(config.data_dir()).join("vault").to_string_lossy().into_owned();
+        let vault = Vault::with_run(&folder, Arc::new(|_, _| Box::pin(async { anyhow::bail!("Hermes asked") })));
+        (config, vault, copy)
+    }
+
+    /// A Hermes copy on the disk, as Hermes writes it.
+    fn hermes_copy(copy: &std::path::Path, items: Value) {
+        let key = fernet::Fernet::generate_key();
+        std::fs::write(copy.join("vault.key"), &key).unwrap();
+        let text = json!({"items": items}).to_string();
+        std::fs::write(copy.join("vault.json.enc"), fernet::Fernet::new(&key).unwrap().encrypt(text.as_bytes())).unwrap();
+    }
+
+    fn ids_in(copy: &std::path::Path) -> Vec<String> {
+        read_hermes_vault_items(copy).unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn login(site: &str, password: &str) -> Dict {
+        json!({"kind": "login", "label": site, "site": site, "identifier": "a@b.org", "password": password, "agents": ["coach"]})
+            .as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn the_rust_engine_needs_no_hermes_to_hold_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = place(dir.path(), &["coach"]);
+        config.hermes.python.clear();
+        assert!(!may(&config, "coach"));
+        config.hermes.rust_agent = true;
+        assert!(may(&config, "coach"));
+        assert_eq!(holder(&config, &config.agents["coach"]).as_deref(), Some("needs_sandbox")); // that rule stays
+    }
+
+    #[tokio::test]
+    async fn a_vault_filled_through_hermes_is_read_and_changed_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, vault, copy) = on_rust(dir.path());
+        assert_eq!(holder(&config, &config.agents["coach"]), None);
+        let one = vault.create(&config, &login("one.example", "old")).await.unwrap();
+        let two = vault.create(&config, &login("two.example", "two")).await.unwrap();
+        // as the version before left it: Hermes' handles in the vault, Hermes' copy on the disk
+        let mut records = vault.read().unwrap();
+        for (record, handle) in records.iter_mut().zip(["vault_1", "vault_2"]) {
+            Vault::handles(record).insert("coach".into(), json!(handle));
+        }
+        vault.write(&records).unwrap();
+        let secret = |p: &str| json!({"identifier_type": "email", "identifier": "a@b.org", "password": p});
+        hermes_copy(&copy, json!([
+            {"id": "vault_1", "kind": "login", "label": "one.example", "origin": "https://one.example", "secret": secret("old")},
+            {"id": "vault_2", "kind": "login", "label": "two.example", "origin": "https://two.example", "secret": secret("two")},
+        ]));
+        let read = || -> Vec<String> {
+            let items = vault.items_for_agent("coach").unwrap();
+            items.iter().map(|i| i["secret"]["password"].as_str().unwrap().to_string()).collect()
+        };
+        assert!(vault.copies_ready_all(&config).await.failed.is_empty());
+        assert_eq!((read(), ids_in(&copy)), (vec!["old".into(), "two".into()], vec!["vault_1".into(), "vault_2".into()]));
+        // changed: the agent reads the new one at once, and the old one is nowhere
+        vault.update(&config, &one.id, json!({"password": "new"}).as_object().unwrap()).await.unwrap();
+        assert_eq!((read(), ids_in(&copy)), (vec!["new".into(), "two".into()], vec!["vault_2".into()]));
+        // taken back: neither the agent nor Hermes' copy has it
+        vault.update(&config, &two.id, json!({"agents": []}).as_object().unwrap()).await.unwrap();
+        assert_eq!((read(), ids_in(&copy)), (vec!["new".to_string()], vec![]));
+        assert!(vault.removing().is_empty());
+        // a start later, nothing of it comes back
+        vault.copies_ready_all(&config).await;
+        assert_eq!((read(), vault.items().len()), (vec!["new".to_string()], 2));
+    }
+
+    /// What only Hermes held, as the switch of 1.3 and 1.3.1 left it: taken into the vault, and still in Hermes' copy.
+    async fn switched_by_131(dir: &std::path::Path) -> (Config, Vault, PathBuf, String) {
+        let (config, vault, copy) = on_rust(dir);
+        hermes_copy(&copy, json!([shop("h1", "old")]));
+        crate::agent_runtime::migrate::merge_hermes_vault_copies(&config).unwrap();
+        assert_eq!(ids_in(&copy), vec!["h1".to_string()]);
+        let id = vault.items().pop().unwrap().id;
+        (config, vault, copy, id)
+    }
+
+    fn shop(id: &str, password: &str) -> Value {
+        json!({"id": id, "kind": "login", "label": "Shop", "origin": "https://shop.example",
+               "secret": {"identifier_type": "email", "identifier": "a@b.org", "password": password}})
+    }
+
+    /// Review of 23/12: what the person deleted, changed or took back since the switch came back from Hermes' copy.
+    #[tokio::test]
+    async fn what_was_deleted_or_taken_back_since_the_switch_never_comes_back() {
+        for change in [None, Some(json!({"password": "new", "agents": []})), Some(json!({"agents": []})),
+                       Some(json!({"label": "Boutique", "agents": []}))] {
+            let dir = tempfile::tempdir().unwrap();
+            let (config, vault, _, id) = switched_by_131(dir.path()).await;
+            match &change {
+                None => vault.delete(&config, &id).await.unwrap(),
+                Some(body) => drop(vault.update(&config, &id, body.as_object().unwrap()).await.unwrap()),
+            }
+            vault.copies_ready_all(&config).await; // the bridge's next start
+            assert!(vault.items_for_agent("coach").unwrap().is_empty(), "{change:?}");
+            assert_eq!(vault.items().len(), usize::from(change.is_some()), "{change:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_person_s_own_hermes_beside_keeps_its_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, vault, copy, _) = switched_by_131(dir.path()).await;
+        config.hermes.coexist_hermes = true;
+        let before = std::fs::read(copy.join("vault.json.enc")).unwrap();
+        vault.copies_ready_all(&config).await;
+        vault.retry_removals(&config).await;
+        vault.follow_browsers(&config).await;
+        assert_eq!(std::fs::read(copy.join("vault.json.enc")).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_login_changed_beside_an_unreadable_copy_is_still_the_agent_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, vault, copy) = on_rust(dir.path());
+        let one = vault.create(&config, &login("one.example", "old")).await.unwrap();
+        let mut records = vault.read().unwrap();
+        Vault::handles(&mut records[0]).insert("coach".into(), json!("vault_1"));
+        vault.write(&records).unwrap();
+        hermes_copy(&copy, json!([shop("vault_1", "old")]));
+        std::fs::write(copy.join("vault.key"), "broken").unwrap();
+        vault.update(&config, &one.id, json!({"password": "new"}).as_object().unwrap()).await.unwrap();
+        assert_eq!(vault.items_for_agent("coach").unwrap()[0]["secret"]["password"], "new");
+        assert_eq!(vault.removing().len(), 1); // said, and tried again
+    }
+
+    /// The same answer on both engines, whoever talks to the agent and wherever it runs.
+    #[test]
+    fn who_can_hold_credentials_does_not_depend_on_the_engine() {
+        for (file, text) in [("none", ""), ("family-agent.json", r#"{"agent": "fete"}"#),
+            ("agent-shares.json", r#"{"shared": {"fete": ["lea"]}}"#),
+            ("project-agents.json", r#"{"projects": {"fete": {"created": 1.0, "ends": 9999999999.0, "archived": null}}}"#)] {
+            for bits in 0..8 {
+                let (space, isolated, sandboxed) = (bits & 1 > 0, bits & 2 > 0, bits & 4 > 0);
+                let dir = tempfile::tempdir().unwrap();
+                let mut hermes = place(dir.path(), &["coach", "fete"]);
+                hermes.hermes.isolated = isolated;
+                std::fs::write(dir.path().join(file), text).unwrap();
+                if space {
+                    let fete = hermes.agents.get_mut("fete").unwrap();
+                    (fete.isolated, fete.sandboxed) = (true, sandboxed);
+                    fete.space = Some(dir.path().join("spaces/fete").to_string_lossy().into_owned());
+                    (fete.python, fete.hermes_home) = (vec!["python3".into()], Some("/h".into()));
+                }
+                let mut rust = hermes.clone();
+                rust.hermes.rust_agent = true;
+                rust.hermes.python.clear();
+                rust.agents.get_mut("fete").unwrap().python.clear();
+                for agent in ["coach", "fete"] {
+                    let answer = |c: &Config| (holder(c, &c.agents[agent]), may(c, agent));
+                    assert_eq!(answer(&hermes), answer(&rust), "{file} {bits:b} {agent}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn back_on_hermes_a_login_given_meanwhile_is_written_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, vault, _) = on_rust(dir.path());
+        vault.create(&config, &login("one.example", "p")).await.unwrap();
+        config.hermes.rust_agent = false;
+        let coach = config.agents.get_mut("coach").unwrap();
+        (coach.python, coach.hermes_home) = (vec!["python3".into()], Some("/h".into()));
+        let vault = Vault::with_run(&vault.folder.to_string_lossy(), Arc::new(|_, request| Box::pin(async move {
+            assert_eq!((request["op"].as_str(), request["secret"]["password"].as_str()), (Some("add"), Some("p")));
+            Ok(json!({"id": "vault_9"}).as_object().cloned().unwrap())
+        })));
+        assert!(vault.follow_browsers(&config).await);
+        assert_eq!(vault.items()[0].agents["coach"], "vault_9");
+        assert!(!vault.follow_browsers(&config).await);
     }
 
     #[test]
