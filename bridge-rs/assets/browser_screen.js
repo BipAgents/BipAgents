@@ -32,15 +32,20 @@
     if (!fieldCache.has(e)) fieldCache.set(e, paymentField(e));
     return fieldCache.get(e);
   };
-  // Methods named beside what a checkout asks: who pays (more than a newsletter's e-mail field), or a total for one method.
+  // Methods named beside what a checkout asks: who pays (more than a newsletter's e-mail field), or what is due. A cart's
+  // « Moyens de paiement » are its shop's; one method to give and a price are a step whatever the price's words.
   const said = paymentSaid(body);
+  const inCart = headings.some(h => /^(?:(?:mon|votre|your|my|shopping) )?(?:panier|cart|basket)\b/.test(h));
   const paymentStep = payment || said === 'card' ||
-    (said && (contactStep || contactFields.filter(isContact).length > 1 || (said === 'one' &&
-      /\b(?:total|gesamt|totaal|totale)\b.{0,45}(?:[€$£]|\b(?:eur|usd|gbp|chf)\b)/.test(text || clean(body))))) ||
+    (said && (contactStep || contactFields.filter(isContact).length > 1)) ||
+    (said === 'one' && methodLabel(body) && priced(body)) || (said === 'many' && !inCart && amountDue(body)) ||
     [...document.querySelectorAll('input,select,textarea,iframe,frame')].some(e => isPaymentField(e) && visible(e)) ||
-    [...document.querySelectorAll('[role=radio],input[type=radio],select')].some(e =>
-      paymentChoice.test(clean([e.name, e.getAttribute('aria-label'), e.localName !== 'select' && (e.labels?.[0] || e).innerText].join(' '))) &&
-        visible(e));
+    [...document.querySelectorAll('[role=radio],input[type=radio],select')].some(e => {
+      const label = e.localName !== 'select' && (e.labels?.[0] || e).innerText || '';
+      const named = clean([e.name, e.getAttribute('aria-label')].join(' '));
+      return (/payment[-_ ]?method|\b(?:mode|moyen)s? de paiement/.test(named) || (paymentChoice.test(named + ' ' + clean(label)) &&
+        !/\b(?:sans|rembours\w*|refund|without)\b/.test(clean(label)) && priced(body))) && (visible(e) || [...e.labels || []].some(visible));
+    });
   const checkout = paymentStep ||
     (contact && (total || headings.some(h => /checkout|recapitulatif de la commande|order summary|votre panier|your cart/.test(h))) &&
       (headings.some(h => details.test(h)) || !!document.querySelector('[aria-current=step]') ||

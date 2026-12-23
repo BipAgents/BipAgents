@@ -44,7 +44,7 @@ pub const TALK_TOOLS: [&str; 11] = [
 pub const TAIL_CHARS: usize = 400;
 
 /// The continuation followed in the turn's stream this long at most (past 90 s of work the long-work net hands it to a
-/// background task anyway: runs.rs `handoff`); after that it goes on alone, its run adopted by the apps.
+/// background task anyway, unless it browses: runs.rs `handoff`); after that it goes on alone, its run adopted by the apps.
 pub const MAX_SECONDS: f64 = 1800.0;
 
 /// Work announced for later, in the five languages of the agents (lower case; apostrophes made straight first): the

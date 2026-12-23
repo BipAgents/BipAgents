@@ -152,7 +152,7 @@ def test_a_page_the_browser_cant_read_ends_on_a_plain_line_before_hermes_cap(bri
     events = follow_run(bridge, start(bridge, fakes))
     names = [name for name, _ in events]
     at = names.index("bridge.notice")
-    assert [data.get("tool") for name, data in events[:at]].count(read) == 16, "right after the 16th page read"
+    assert [data.get("tool") for name, data in events[:at]].count(read) == 31, "right after the 31st page read"
     notice = events[at][1]
     assert notice["reason"] == "the browser read the page too many times"
     assert failed_rescue(events) in (
@@ -353,7 +353,7 @@ def test_a_rescue_turn_at_its_limit_is_told_to_answer_and_answers(bridges, fakes
 
 def test_the_rescue_turn_of_a_page_it_couldnt_read_gets_no_page_from_the_browser(bridges, fakes):
     """Token lab of 2026-11-07 (GLM-5.3 Flash, the French Wikipedia page of the Eiffel tower, too large to come back
-    whole): stopped after 16 reads, its rescue turn read the page again and waited 120 s. While the rescue turn goes on,
+    whole): stopped at its page reads' limit, its rescue turn read the page again and waited 120 s. While the rescue turn goes on,
     the agent's browser folder holds its deadline (`rescue`, read by bip-browser-mcp: page reads refused at once);
     gone at its end."""
     bridge = bridges.new()
@@ -362,7 +362,7 @@ def test_the_rescue_turn_of_a_page_it_couldnt_read_gets_no_page_from_the_browser
     bridge.config.setdefault("browser", {})["root"] = str(root)
     bridge.start()
     fakes.hermes.runs["run_page"] = (
-        [sse("tool.started", run_id="run_page", tool="mcp_stealth_get_page_content", preview="") for _ in range(16)]
+        [sse("tool.started", run_id="run_page", tool="mcp_stealth_get_page_content", preview="") for _ in range(31)]
         + [sse("run.cancelled", run_id="run_page")])
     gate = threading.Event()
     reply = "Je n'ai pas réussi à lire la page : elle est trop grande pour mon navigateur. Veux-tu que je cherche ailleurs ?"

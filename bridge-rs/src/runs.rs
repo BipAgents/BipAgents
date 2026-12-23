@@ -4374,7 +4374,9 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                     st.recent_tools.pop_front();
                 }
                 st.recent_tools.push_back(tool.to_string());
-                st.browsed |= browser_tool(tool);
+                // (a call through the tool search counts by the calls it wraps)
+                st.browsed |= browser_tool(tool)
+                    || (crate::loop_brake::bare(tool) == "tool_call" && wrapped_names(&event.data).iter().any(|name| browser_tool(name)));
                 // what the conversation read, for the amber line of a tool card asked later in it (review R4)
                 crate::tool_asks::note_read(&sub.agent.name, st.session_id.as_deref(), tool);
                 if handoff_tool(tool) {
@@ -6665,7 +6667,7 @@ mod tests {
         }
         let st = lock(&sub.state);
         assert!(st.braked);
-        assert_eq!(st.turn.page_reads, 16);
+        assert_eq!(st.turn.page_reads, 31);
         let notice = st.backlog.iter().find(|e| e.r#type == NOTICE).unwrap();
         assert_eq!(notice.data["reason"], json!("the browser read the page too many times"));
     }

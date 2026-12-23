@@ -232,7 +232,11 @@ def test_a_browsing_turn_is_never_handed_over(bridges, fakes):
                                   + browsed("run_b", 4) + [sse("run.completed", run_id="run_b", output="ok")])
     fakes.hermes.runs["run_c"] = (tools("run_c", 2) + [PAST] + browsed("run_c", 4)
                                   + [sse("run.completed", run_id="run_c", output="ok")])
-    for run in ("run_b", "run_c"):
+    # a browser tool called through the tool search
+    wrapped = [sse("tool.started", run_id="run_w", tool="tool_call", preview=json.dumps(
+        {"calls": [{"name": "mcp__stealth__press_key", "arguments": {"key": str(n)}}]})) for n in range(4)]
+    fakes.hermes.runs["run_w"] = wrapped[:2] + [PAST] + wrapped[2:] + [sse("run.completed", run_id="run_w", output="ok")]
+    for run in ("run_b", "run_c", "run_w"):
         assert follow(bridge, run)[-1][0] == "run.completed"
     time.sleep(0.5)
     assert fakes.hermes.steers == [] and jobs(bridge) == []
