@@ -154,3 +154,15 @@ def test_a_hermes_beside_bipagents_is_left_as_it_is(tmp_path, monkeypatch, capsy
     code, ran = update_run(tmp_path, monkeypatch, argv)
     assert code == 0 and ran == []
     assert "hermes update" in capsys.readouterr().out
+
+
+def test_a_move_made_before_the_engine_is_no_longer_undone(tmp_path, monkeypatch, capsys, fictional_home):
+    """Its backup is from before 1.3: the databases would go back to that day under the running bridge."""
+    config = fictional_home / ".config" / "bipagents" / "bridge.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text("[hermes]\nrust_agent = true\n")
+    from bipinstall import to_bipagents
+    monkeypatch.setattr(to_bipagents, "undo", lambda *a: pytest.fail("the old data must not come back"))
+    code, ran = update_run(tmp_path, monkeypatch, ["--undo-move", "--yes"])
+    assert code == 1 and ran == []
+    assert "Nothing was changed" in capsys.readouterr().out

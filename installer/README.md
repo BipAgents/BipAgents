@@ -197,7 +197,8 @@ and asks, backs up first (`~/.local/state/bipagents/hermes-move/<time>/`: your c
 skills and settings, Hermes' code and environment as they are), waits for the turns going on, stops the gateways
 (the hub and your agents' spaces), runs that version's own Hermes installer (`--commit`: its dependencies and
 migrations, as a fresh install), puts every patch on, checks your model and settings are unchanged, restarts and
-checks every agent. Any failure puts everything back by itself. `--undo-move` takes a finished update back.
+checks every agent. Any failure puts everything back by itself. `--undo-move` takes a finished update back (not once
+the agents run on BipAgents' own engine, since 1.3: what they wrote meanwhile would be lost).
 
 ## Uninstall
 

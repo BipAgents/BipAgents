@@ -221,7 +221,8 @@ de Hermes et son environnement tels quels), attend les tours en cours, arrête l
 tes agents), lance l'installeur de Hermes de cette version (`--commit` : ses dépendances et ses migrations, comme une
 installation neuve), pose tous les correctifs, vérifie que ton modèle et tes réglages n'ont pas bougé, redémarre et
 vérifie chaque agent. Au moindre échec, tout est remis comme avant tout seul. `--undo-move` défait une mise à jour
-terminée.
+terminée (plus possible une fois les agents sur le moteur de BipAgents, depuis la 1.3 : ce qu'ils ont écrit depuis
+serait perdu).
 
 ## Désinstaller
 

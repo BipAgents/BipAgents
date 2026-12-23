@@ -246,8 +246,8 @@ COMMAND_HELP = """BipAgents, in this account:
   bipagents voice            connect your own voice model (a TTS server on the network)
   bipagents hermes-auto-update on|off
                              whether each update moves Hermes to BipAgents' tested version (on by default)
-  bipagents hermes-update    update Hermes and keep BipAgents working (--to-bipagents: your own Hermes updated
-                             to the version BipAgents is tested on, with every patch; --undo-move: back)
+  bipagents hermes-update    only where the agents still run on Hermes (before 1.3): update it and keep BipAgents
+                             working (--to-bipagents: to the version BipAgents is tested on; --undo-move: back)
   bipagents bridge [CMD …]   which bridge version runs; `bridge rust` fetches it again; `bridge check`, `bridge
                              browser add --all`…: the bridge's own commands
   bipagents family add NAME  prepare a family member's install on this server
