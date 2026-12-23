@@ -212,9 +212,9 @@ that on your own install), and the tasks agents start among themselves from one 
 say) share one such limit. A 1.1 file that had lowered `[jobs] direct_budget_eur` under its 0.20 keeps that lower
 limit. Tasks are counted at `[jobs] price_in` / `price_cached` / `price_out` when set, else at the `[notebook]` prices;
 a token read again from the model's cache counts a tenth of a fresh one unless `price_cached` says otherwise. A
-conversation's turn that has worked `handoff_seconds` (default 90, browsing or not; there is no count of tool calls or
-browser actions) is told once to hand the rest over (`handoff = false` turns this off), when it starts its next tool
-call: a turn writing its answer is never told, however long it took. The bridge logs
+conversation's turn that has worked `handoff_seconds` (default 90) is told once to hand the rest over (`handoff = false`
+turns this off), when it starts its next tool call: a turn writing its answer is never told, however long it took, nor
+one that browses: it finishes in the conversation. The bridge logs
 `long run: handing over to a background task (steer)`. The time the person takes to answer an approval or a question
 does not count. Never while a sub-agent (`delegate_task`) works for that run, and the clock starts again once it is
 done. A run that read the order and still ends without handing over, its last words empty or saying it goes on in

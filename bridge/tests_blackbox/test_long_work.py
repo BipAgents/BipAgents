@@ -2,8 +2,7 @@
 hidden money limit (`[jobs] limit_eur`, 1 € at the `[notebook]` prices, five times that at home), never a budget said
 to the agent; `notebook_fill`; « Remplir mon Carnet » for every agent in turn (`/v1/notebook/fill`); and the bridge's
 safety net, which steers a conversation turn once to hand the rest over after 90 s of work (`[jobs] handoff_seconds`,
-browsing or not: Alex 08/12, it replaced the 15 calls / 15 browser actions), at its next tool call: never while a
-sub-agent works (2026-10-24), never a turn writing its answer; a steered run that stops without handing over gets its
+Alex 08/12), at its next tool call: never a turn that browses (Alex 23/12), never while a sub-agent works (2026-10-24), never a turn writing its answer; a steered run that stops without handing over gets its
 task from the bridge, said in the run (or why it couldn't) unless the agent's words already said it."""
 import itertools
 import json
@@ -223,35 +222,26 @@ def test_a_turn_writing_its_answer_past_the_limit_is_not_steered(bridges, fakes)
     assert jobs(bridge) == []
 
 
-def test_a_fast_checkout_is_never_handed_over(bridges, fakes):
-    """07/12 (speed work): the 15 browser actions cut a fast checkout short. With the default 90 s, twenty quick
-    browser actions stay in the conversation."""
-    bridge = bridges.new().start()
-    fakes.hermes.runs["run_c"] = (browsed("run_c", 4, "mcp_stealth_navigate") + browsed("run_c", 16)
-                                  + [sse("run.completed", run_id="run_c", output="Commande passée.")])
-    bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_c"})
-    time.sleep(2.0)
-    assert fakes.hermes.steers == []
-
-
-def test_a_slow_browsing_turn_is_handed_over_once(bridges, fakes):
+def test_a_browsing_turn_is_never_handed_over(bridges, fakes):
+    """Alex 23/12: a train search cut in the middle by its hand-over, whose task had neither the open page nor what the
+    turn had read. Browsing at any moment before the limit is enough, and so is the first browser call past it."""
     bridge = bridges.new()
     bridge.config["jobs"] = {"handoff_seconds": SECONDS}
     bridge.start()
-    fakes.hermes.runs["run_b"] = browsed("run_b", 3) + [PAST] + browsed("run_b", 6) + [
-        sse("run.completed", run_id="run_b", output="ok")]
-    bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_b"})
-    assert wait_until(lambda: fakes.hermes.steers)
+    fakes.hermes.runs["run_b"] = (browsed("run_b", 3, "mcp_stealth_navigate") + [PAST] + tools("run_b", 2)
+                                  + browsed("run_b", 4) + [sse("run.completed", run_id="run_b", output="ok")])
+    fakes.hermes.runs["run_c"] = (tools("run_c", 2) + [PAST] + browsed("run_c", 4)
+                                  + [sse("run.completed", run_id="run_c", output="ok")])
+    for run in ("run_b", "run_c"):
+        assert follow(bridge, run)[-1][0] == "run.completed"
     time.sleep(0.5)
-    assert [s["run_id"] for s in fakes.hermes.steers] == ["run_b"]
-    logged = bridge.logged("long run: handing over to a background task (steer)")
-    assert len(logged) == 1 and logged[0]["tool_calls"] == 4 and logged[0]["browsing"] is True
+    assert fakes.hermes.steers == [] and jobs(bridge) == []
 
 
 @pytest.mark.slow
 def test_by_default_a_turn_is_handed_over_after_90_seconds(bridges, fakes):
     bridge = bridges.new().start()
-    fakes.hermes.runs["run_t"] = browsed("run_t", 2) + [60] + browsed("run_t", 1) + [31] + browsed("run_t", 3)
+    fakes.hermes.runs["run_t"] = tools("run_t", 2) + [60] + tools("run_t", 1) + [31] + tools("run_t", 3)
     bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_t"})
     handoffs = lambda: [s for s in fakes.hermes.steers if s["body"]["input"].startswith("[bipagents:handoff]")]
     time.sleep(75)
@@ -496,14 +486,14 @@ def test_the_persons_time_on_an_approval_does_not_count(bridges, fakes):
     bridge = bridges.new()
     bridge.config["jobs"] = {"handoff_seconds": SECONDS}
     bridge.start()
-    fakes.hermes.runs["run_p"] = (browsed("run_p", 3)
+    fakes.hermes.runs["run_p"] = (tools("run_p", 3)
                                   + [sse("approval.request", run_id="run_p", kind="approval", prompt_id="p1",
                                          command="pay_with_card", choices=["once", "deny"]), PAST,
                                      sse("approval.settled", run_id="run_p", prompt_id="p1"),
                                      sse("clarify.request", run_id="run_p", kind="clarify", prompt_id="c1",
                                          question="Quelle taille ?", choices=["M", "L"]), PAST,
                                      sse("clarify.settled", run_id="run_p", prompt_id="c1")]
-                                  + browsed("run_p", 4) + [sse("run.completed", run_id="run_p", output="Payé.")])
+                                  + tools("run_p", 4) + [sse("run.completed", run_id="run_p", output="Payé.")])
     bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_p"})
     assert wait_until(lambda: fakes.hermes.seen("/v1/runs/run_p/events"))
     time.sleep(2 * PAST + 1.5)
