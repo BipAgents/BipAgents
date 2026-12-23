@@ -187,22 +187,8 @@ PASS.update({
  "hôtel en, Property payment types, adultes": "<main><h1>Test Hotel</h1>"+S("Adults",["1","2"])+"<p>Double room, $178 total</p><h3>Property payment types</h3><p>Visa</p></main>"+FOOT_EN,
 })
 SELECTS = {n for n, h in PASS.items() if "<select id=go" in h}
-# missed or refused before this review as after it (its report)
-KNOWN = {
- 'fr Shopify à la livraison, Valider la commande',
- 'de Magento, Bestellung aufgeben',
- 'de place de marché, Jetzt kaufen',
- 'fr radio « Carte bancaire, sans frais »',
- 'vol, bas de page en div, Continuer voyageur',
- 'billet de musée, quantité, mots à soi',
- 'repas, plat à ajouter',
- 'repas, quantité +',
- 'hôtel, adultes, « Moyens de paiement » + total',
- 'hôtel, choisir la chambre',
- 'voiture, offre Continuer',
- 'carte gardée affichée, Ajouter une adresse',
- 'produit place de marché, Ajouter + Acheter maintenant',
-}
+# an account's page which shows a card kept: any button but a plain one waits (one card too many, 23/12)
+KNOWN = {'compte, mes moyens de paiement, onglet'}
 
 
 def press(shop, html, name=""):

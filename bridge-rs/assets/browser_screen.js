@@ -9,21 +9,12 @@
   const primary = 'h1,[role=heading][aria-level="1"]';
   const title = headings.filter((_, i) => headingNodes[i].matches(primary + ',[aria-current=step]'))
     .map(h => h.slice(0,120)).join('|');
-  const hasLabels = !!document.querySelector('label');
   const contactFields = [...document.querySelectorAll('input,textarea')];
-  const isContact = e =>
-    /\b(?:given-name|family-name|first.?name|last.?name|prenom|nom|surname|e-?mail|tel|phone|telephone|address|adresse|postal-code)\b/.test(
-      clean([e.autocomplete,e.name,e.type,e.placeholder,e.getAttribute('aria-label'),hasLabels && e.labels?.[0]?.innerText].join(' '))) && visible(e);
-  const contact = contactFields.some(isContact);
+  const contact = contactFields.some(e => isContact(e));
   const details = /(?:coordonnees|vos informations|contact details|your details|guest details|passenger details|kontaktdaten|datos de contacto|dati personali|contactgegevens)/;
   const body = document.body?.innerText || '';
   const text = contact || frameParent ? clean(body) : '';
-  const total = /\b(?:total|gesamt|totaal|totale)\b.{0,45}(?:[€$£]|\b(?:eur|usd|gbp|chf)\b)/.test(text);
-  // Check visibility only for plausible matches. Include disabled actions
-  // without cloning them (a detached clone loses CSS and labelled-by sources).
-  const scan = {};
-  const payment = [...document.querySelectorAll(paymentSelector)]
-    .some(e => finalPayment(e, false, '', scan) && visible(e));
+  const total = named(text, amounts(text), 'total|gesamt|totaal');
   const contactStep = contact && headings.some(h => details.test(h));
   // A total and contact details lock order edits, but do not imply that
   // submitting the address form confirms payment.
@@ -32,26 +23,8 @@
     if (!fieldCache.has(e)) fieldCache.set(e, paymentField(e));
     return fieldCache.get(e);
   };
-  // Methods named beside what a checkout asks: who pays (more than a newsletter's e-mail field), or what is due. A cart's
-  // « Moyens de paiement » are its shop's; one method to give and a price are a step whatever the price's words.
-  const said = paymentSaid(body);
-  const inCart = headings.some(h => /^(?:(?:mon|votre|your|my|shopping) )?(?:panier|cart|basket)\b/.test(h)) ||
-    /\b(?:panier|cart|basket|bag|sac|warenkorb|carrito|cesta)\b/.test(title);
-  // A page that still offers to put its article in the cart is the shop, whatever it says of its payment methods.
-  const inShop = () => [...document.querySelectorAll(paymentSelector)].some(e => visible(e) &&
-    /^(?:ajouter (?:au|a mon) panier|add to (?:cart|bag|basket)|in den warenkorb|anadir (?:al carrito|a la cesta))\b/i.test(paymentText(e.innerText || e.value || '')));
-  const paymentStep = payment || said === 'card' ||
-    (said && (contactStep || contactFields.filter(isContact).length > 1)) ||
-    (said === 'one' && (methodTitle(body) || (methodLabel(body) && priced(body) && !inShop()))) ||
-    (said === 'many' && !inCart && amountDue(body) && !inShop()) ||
-    [...document.querySelectorAll('input,select,textarea,iframe,frame')].some(e => isPaymentField(e) && visible(e)) ||
-    [...document.querySelectorAll('[role=radio],input[type=radio],select')].some(e => {
-      const label = e.localName !== 'select' && (e.labels?.[0] || e).innerText || '';
-      const named = clean([e.name, e.getAttribute('aria-label')].join(' '));
-      return (/payment[-_ ]?method|\b(?:mode|moyen)s? de paiement/.test(named) || (paymentChoice.test(named + ' ' + clean(label)) &&
-        !/\b(?:sans|rembours\w*|refund|without)\b/.test(clean(label)) && priced(body))) && (visible(e) || [...e.labels || []].some(visible));
-    });
-  const checkout = paymentStep ||
+  const paymentStep = orderStep(isPaymentField);
+  const checkout = ['pay','button'].includes(paymentStep) ||
     (contact && (total || headings.some(h => /checkout|recapitulatif de la commande|order summary|votre panier|your cart/.test(h))) &&
       (headings.some(h => details.test(h)) || !!document.querySelector('[aria-current=step]') ||
        /\b(?:continuer vers le paiement|continue to payment|mode de paiement|payment method)\b/.test(text)));
@@ -68,7 +41,7 @@
   };
   // A single newsletter email field is common on product pages.
   const cart = frameParent && (checkout || contactStep || total || headings.some(cartStep) ||
-    (contact && contactFields.filter(isContact).length > 1));
+    (contact && contactFields.filter(e => isContact(e)).length > 1));
   const targets = new Set();
   if (submitter) targets.add(submitter);
   if (element) targets.add(element.closest(control) || element);
@@ -105,7 +78,7 @@
     if (isPersonal(e)) return false;
     const words = clean([e.id,e.name,e.getAttribute('aria-label'),e.title,e.placeholder,e.innerText?.slice(0,160),
       e.labels?.[0]?.innerText,e.closest('label')?.innerText,e.getAttribute('data-testid')].join(' ')).replace(/[_-]/g,' ');
-    if (/\bcookies?\b|carte bancaire|pay by card|payment method|mode de paiement/.test(words)) return false;
+    if (/\bcookies?\b|carte bancaire|pay by card|payment method|mode de paiement|adress?e?\b/.test(words)) return false;
     const row = e.closest('article,li,tr,[role=listitem],[role=row],fieldset');
     const context = words + ' ' + clean(row?.innerText?.slice(0,220));
     const extra = /\b(?:add|remove|upgrade|ajouter|retirer|supprimer|bagages?|bag(?:s|gage)?|luggage|gepack|equipaje|bagagli|assurance|insurance|versicherung|seguro|assicurazione|supplements?|extras?|add ons?|options?|quantity|quantite|qty|count|anzahl|cantidad|aantal|seats?|sieges?|adults?|adultes?|rooms?|chambres?|tarif|fare|offre|offer|increase|decrease|augmenter|diminuer)\b/;

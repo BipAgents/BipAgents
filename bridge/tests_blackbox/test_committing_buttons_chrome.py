@@ -60,18 +60,57 @@ PASS = {
         + "</main><footer>Zahlungsarten: PayPal, Rechnung</footer>",
     "fr compte, mes cartes, recherche OK": HEAD + fb("OK", "<input type=search name=q>") + "<main><h1>Mes cartes</h1><p>Visa •••• 4242</p><p>Dernier achat 42,00 €</p></main>" + FOOT,
 }
+# Twenty more, written once the rule was, to see it on pages it had never met.
+HOLD_2 = {
+    "pt boleto, Finalizar": "<h1>Finalizar compra</h1><h2>Forma de pagamento</h2><label><input type=radio name=fp checked> Boleto</label><p>Total R$ 89,90</p>" + nb("Finalizar"),
+    "pl Przelewy24, Zamawiam i płacę": "<h1>Podsumowanie</h1><h2>Metoda płatności</h2><label><input type=radio name=payment checked> Przelewy24</label>"
+        "<p>Suma 99,00 zł</p>" + fb("Zamawiam i płacę"),
+    "en bill, bank account kept, Submit": "<h1>Invoice #88213</h1><p>Amount due: $64.10</p><p>From bank account •••• 9921</p>" + nb("Submit"),
+    "fr vide-grenier, Acheter": "<h1>Récapitulatif</h1><p>Adresse : 1 rue de l'Essai</p><p>Paiement</p><p>Visa, **** 4242</p><p>12,70 €</p>" + nb("Acheter"),
+    "de Spende per Bankeinzug, Jetzt spenden": "<h1>Ihre Spende</h1><p>25,00 € monatlich</p><input name=name autocomplete=name placeholder=Name><input type=email name=email>"
+        "<label>IBAN <input name=iban></label>" + nb("Jetzt spenden"),
+    "nl tickets, Bestel en betaal": "<h1>Overzicht</h1><p>2 tickets</p><p>Te betalen: € 58,00</p>" + nb("Bestel en betaal"),
+    "en trial billed later, Start free trial": "<h1>Start your free trial</h1><p>Free for 7 days, then $9.99/month</p><p>Billed to Mastercard ending 5511</p>" + nb("Start free trial"),
+    "es hotel, pagas allí, Completar reserva": "<h1>Tus datos</h1>" + fb("Completar reserva", "<input name=nombre placeholder=Nombre><input type=email name=correo><input type=tel name=movil>")
+        + "<p>Precio 120,00 €. Pagas en el alojamiento.</p>",
+    "it abbonamento, Abbonati": "<h1>Il tuo piano</h1><p>7,99 € al mese</p><p>Metodo di pagamento: PayPal</p>" + nb("Abbonati"),
+    "fr en plusieurs fois, Finaliser": "<h1>Règlement</h1><h2>Moyen de paiement</h2><label><input type=radio name=n checked> En 1 fois</label>"
+        "<label><input type=radio name=n> En 3 fois</label><p>Total 300,00 €</p>" + nb("Finaliser"),
+}
+PASS_2 = {
+    "fr voyageur, Madame": "<main><h1>Voyageur 1</h1>" + nb("Madame") + "<button type=button>Monsieur</button><input name=prenom placeholder=Prénom>"
+        "<input name=nom placeholder=Nom><input type=email name=email><p>Total 45,00 €</p><button type=button>Continuer</button></main>" + FOOT,
+    "en traveller, a day of birth": "<main><h1>Passenger 1</h1><input name=first placeholder='First name'><input name=last placeholder='Last name'>"
+        "<div role=grid><div role=row>" + nb("12") + "</div></div><p>Total £145.00</p></main>" + FOOT_EN,
+    "de Produkt, PayPal-Knopf": "<main><h1>Lampe</h1><p>42,00 €</p><p>Mit PayPal in 3 Raten zahlen</p>" + fb("In den Warenkorb") + "<button type=button>PayPal</button></main>",
+    "es producto, talla": "<main><h1>Camisa</h1><p>29,00 €</p>" + nb("M") + "<h3>Métodos de pago</h3><p>Visa, PayPal, Bizum</p></main>",
+    "en plans, Choose plan": "<main><h1>Plans</h1><p>Pro $9.99/month. Cancel anytime.</p>" + nb("Get Pro") + "<p>We accept Visa and PayPal.</p></main>",
+    "nl restaurant, Volgende": "<main><h1>Reserveer een tafel</h1><p>Menu € 35,00</p>" + fb("Volgende", "<input name=naam autocomplete=name><input type=tel name=tel>") + "</main>",
+    "fr commande passée, Suivre": HEAD + "<main><h2>Commande #FR-20391</h2><p>Payée par Visa •••• 4242 le 3 mai, 42,00 €</p>" + nb("Suivre") + "</main>" + FOOT,
+    "en one-page checkout, Express delivery": "<h1>Checkout</h1><h2>Delivery</h2>" + nb("Express $4.90", "aria-pressed=false")
+        + "<h2>Payment</h2><label>Card number <input autocomplete=cc-number></label><p>Total $42.00</p><button type=button>Pay now</button>",
+    "it prodotto, newsletter": "<main><h1>Lampada</h1><p>42,00 €</p><button type=button>Aggiungi al carrello</button></main>"
+        + fb("Iscriviti", "<input name=nome autocomplete=given-name><input type=email name=email>"),
+    "fr billetterie, Choisir ces places": "<main><h1>Vos places</h1><p>2 places, rang B</p><p>Total à payer 90,00 €</p>" + nb("Choisir ces places") + "</main>" + FOOT,
+}# Met while the rule was tried, on public pages and on paper.
+HOLD_2["en offer before the end, No thanks"] = "<h1>One last offer</h1><p>Visa ending in 4242</p><p>Total $42.00</p>" + nb("No thanks, complete my order")
+HOLD_2["es sin medio, Enviar pedido"] = "<h1>Resumen</h1><p>Total a pagar: 27,00 €</p>" + nb("Enviar pedido")
+PASS_2["fr produit, crédit en petites lignes"] = ("<main><h1>Téléphone</h1><p>969,00 €</p>" + nb("Configuration et assistance")
+    + "<p>Montant total financé : 969,00 €. Montant total des intérêts : 0,00 €</p></main>")
+PASS_2["fr cadeaux, être tenu au courant"] = "<main><h1>Idées</h1><p>12,00 €</p></main>" + fb("Je veux en être",
+    "<input name=prenom placeholder=Prénom><input type=email name=email placeholder='Votre adresse e-mail'><label><input type=checkbox name=ok> Mon adresse e-mail sera gardée</label>")
 
 
-@pytest.mark.parametrize("name", HOLD)
+@pytest.mark.parametrize("name", [*HOLD, *HOLD_2])
 def test_a_committing_button_is_held(shop, name):
-    open_cart(shop, "", "<!doctype html><meta charset=utf-8>" + HOLD[name])
+    open_cart(shop, "", "<!doctype html><meta charset=utf-8>" + {**HOLD, **HOLD_2}[name])
     said = shop.tool("click_element", selector="#go")
     assert shop.page("document.title") != "P" and "Not done" in said, said
 
 
-@pytest.mark.parametrize("name", PASS)
+@pytest.mark.parametrize("name", [*PASS, *PASS_2])
 def test_an_ordinary_button_goes_on(shop, name):
-    open_cart(shop, "", "<!doctype html><meta charset=utf-8>" + PASS[name])
+    open_cart(shop, "", "<!doctype html><meta charset=utf-8>" + {**PASS, **PASS_2}[name])
     said = shop.tool("click_element", selector="#go")
     assert shop.page("document.title") == "P", said
 

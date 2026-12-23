@@ -614,7 +614,8 @@ static BOOKING_OK: Mutex<Option<Value>> = Mutex::new(None);
 /// What tells a payment's button, and a booking's that may cost nothing (browser_payment.js).
 fn payment_js() -> String {
     let ok = BOOKING_OK.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or(Value::Null);
-    format!("const bookingOk = {ok};\n{}", include_str!("../assets/browser_payment.js"))
+    let (total, to_pay) = (json!(crate::page_total::TOTAL_WORDS), json!(crate::page_total::TO_PAY_WORDS));
+    format!("const bookingOk = {ok}, totalWords = {total}, toPayWords = {to_pay};\n{}", include_str!("../assets/browser_payment.js"))
 }
 
 const SCREEN_JS: &str = include_str!("../assets/browser_screen.js");
@@ -1560,7 +1561,7 @@ async fn ax_payment(
             .map_err(|_| STALE_SCREEN.to_string())?;
         let name = tree["nodes"][0]["name"]["value"].as_str().unwrap_or("");
         let (fields, payment) = (field_checks_js(), payment_js());
-        let check = format!("function(name) {{ {fields}{payment} return finalPayment(this, false, name); }}");
+        let check = format!("function(name) {{ {fields}{payment} return finalPayment(this, '', name); }}");
         let params = json!({"objectId":obj, "functionDeclaration":check, "arguments":[{"value":name}], "returnByValue":true});
         let reply = cdp.call("Runtime.callFunctionOn", params, Some(session)).await.map_err(|_| STALE_SCREEN.to_string())?;
         reply["result"]["value"].as_bool().ok_or_else(|| STALE_SCREEN.to_string())
