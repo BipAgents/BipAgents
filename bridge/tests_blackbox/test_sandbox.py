@@ -162,7 +162,9 @@ def test_an_isolated_sandbox_mounts_no_folder_and_reaches_only_the_registries(br
     assert token not in json.dumps(policy) and token not in bridge.log_tail(20000)
     assert vie["docker_env"]["NO_PROXY"] == "localhost,127.0.0.1"
     podman = bridge.commands.of("podman")
-    assert ["network", "create", "--internal", "--disable-dns", "--subnet", "10.233.80.0/24", "bipagents-sandbox"] in podman
+    # podman gives the sandboxes the high addresses by itself: never the proxy's
+    assert ["network", "create", "--internal", "--disable-dns", "--subnet", "10.233.80.0/24",
+            "--ip-range", "10.233.80.128/25", "bipagents-sandbox"] in podman
     run = next(args for args in podman if args[:1] == ["run"])
     assert run[run.index("--name") + 1] == "bipagents-egress" and "--replace" in run
     assert "bipagents-sandbox:ip=10.233.80.2" in run and "podman" in run and "--read-only" in run
@@ -310,11 +312,12 @@ def test_all_three_orphan_relay_leases_are_released_in_one_repair(bridges, fakes
         bridge.commands.rule("podman", relay, exit=125, times=1, stderr=(
             f"Error: IPAM error: requested ip address 10.233.{octet}.2 is already allocated to container ID {owner}"))
     for network, member, label, address in [
-        ("bipagents-sandbox", "c" * 64, "hermes-profile", "vie 10.233.80.20"),
-        ("bipagents-connectors", "d" * 64, "bipagents.role", "connector 10.233.81.23"),
+        ("bipagents-sandbox", "c" * 64, "hermes-profile", "vie|1|10.233.80.20"),
+        ("bipagents-connectors", "d" * 64, "bipagents.role", "connector||10.233.81.23"),
     ]:
         bridge.commands.rule("podman", ["ps", "--all", "--no-trunc", "--filter", f"network={network}"], stdout=member)
-        fmt = '{{index .Config.Labels "' + label + '"}} {{(index .NetworkSettings.Networks "' + network + '").IPAddress}}'
+        fmt = ('{{index .Config.Labels "' + label + '"}}|{{index .Config.Labels "hermes-agent"}}|{{(index '
+               '.NetworkSettings.Networks "' + network + '").IPAddress}}')
         bridge.commands.rule("podman", ["container", "inspect", "--format", fmt, member], stdout=address)
     bridge.commands.rule("podman", ["ps", "--all", "--no-trunc", "--filter", f"id={owner}"], stdout="")
     started(bridge, hub, ["vie"])

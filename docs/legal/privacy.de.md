@@ -2,7 +2,7 @@
 
 # Datenschutzerklärung von BipAgents
 
-> Zuletzt aktualisiert: 22. Dezember 2026.
+> Zuletzt aktualisiert: 23. Dezember 2026.
 
 ## Kurz gesagt
 
@@ -11,11 +11,11 @@
   Maschine, die Kerfy Studio bei einem Hosting-Partner mietet. Deine Unterhaltungen, deine Dateien, deine Stimme und
   das Gedächtnis deiner Agenten bleiben auf diesem Server und beim KI-Modellanbieter, der ihnen antwortet. **Kerfy
   Studio, der Herausgeber der App, liest sie nicht.**
-- Keine Werbung, kein Tracking über Apps oder Websites hinweg. Wir zählen nur, woher unsere Abonnenten kommen, pro
-  Kampagne und pro Woche (Abschnitt 5.11), und, mit dem Alles-inklusive-Angebot, einige Messwerte der ersten Tage
-  eines Servers, ohne jeden Inhalt (Abschnitt 5.12). Unter Android senden die in die App eingebauten Google-Dienste (Karten,
-  Dokumentenscanner) Google ihre eigenen technischen Daten (Abschnitt 7). Kein Konto mit deinem eigenen Server; ein
-  Konto für das Alles-inklusive-Angebot.
+- Keine Werbung, kein Tracking über Apps oder Websites hinweg. Wir zählen, woher unsere Abonnenten kommen, pro
+  Kampagne und pro Woche (Abschnitt 5.11). Beim Alles-inklusive-Angebot erfassen wir auch, wie die ersten Tage eines
+  Servers verlaufen und welche Funktionen jede Woche genutzt werden, ohne jeden Inhalt (Abschnitte 5.12 und 5.13).
+  Unter Android senden die in die App eingebauten Google-Dienste (Karten, Dokumentenscanner) Google ihre eigenen
+  technischen Daten (Abschnitt 7). Kein Konto mit deinem eigenen Server; ein Konto für das Alles-inklusive-Angebot.
 - Mit deinem eigenen Server kann Kerfy Studio nur fünf Dinge erhalten:
   1. was nötig ist, um deine **Benachrichtigungen** über sein Relay zuzustellen: ein versiegeltes Gerätetoken, nie
      den Text deiner Nachrichten im Klartext;
@@ -123,7 +123,7 @@ Seiten, Audios und Routinen, die er erstellt, erscheinen in dieser Unterhaltung.
 - **Wer entscheidet.** Die Person, die den Agenten erstellt, wählt seine Mitglieder und seine Werkzeuge und kann ein
   Mitglied entfernen. Auf ihrem eigenen Server ist sie den anderen Mitgliedern gegenüber dafür verantwortlich.
 - **Während der Beta** zählt, was die Mitglieder dem Agenten schreiben, als Nutzung des Servers, der ihn hostet. Wird
-  dieser Server trotzdem freigegeben (Abschnitt 5.14), endet die gemeinsame Unterhaltung, die bei der Person liegt, die
+  dieser Server trotzdem freigegeben (Abschnitt 5.15), endet die gemeinsame Unterhaltung, die bei der Person liegt, die
   den Agenten erstellt hat, für alle Mitglieder, bis sie ihren Server zurückholt; dasselbe gilt für das Teilen ihrer
   Agenten zum Lesen.
 
@@ -411,9 +411,7 @@ danach sprechen ihre Bridges direkt miteinander.
   tippst. Das Relay sieht dabei die IP-Adresse deines Telefons und nutzt sie nur, um Missbrauch zu begrenzen
   (Abschnitt 4.1).
 - **Diese Nachricht melden** (lange auf die Nachricht einer anderen Person drücken, in einem Familienagenten oder einem
-  geteilten Agenten, Abschnitt 2 bis) schickt die Meldung über das Relay von Kerfy Studio. Der Guichet sendet
-  sie per E-Mail über Scaleway TEM (Frankreich, Abschnitt 5.9) nur an Kerfy Studio. Sie enthält den Grund,
-  deine optionalen Angaben, **den Text der Nachricht,
+  geteilten Agenten, Abschnitt 2 bis) schickt die Meldung über das Relay an den Guichet von Kerfy Studio. Sie enthält den Grund, deine optionalen Angaben, **den Text der Nachricht,
   den angezeigten Vornamen ihres Verfassers und den Namen des Agenten**. Nicht deinen Namen; deine E-Mail-Adresse nur,
   wenn du dasselbe freiwillige Feld ausfüllst oder die Meldung per E-Mail schickst (siehe unten). Der
   Verfasser wird über deine Meldung nicht benachrichtigt. Kerfy Studio liest die Unterhaltung nicht und kann diese
@@ -436,13 +434,8 @@ nötig ist.
 **Rechtsgrundlagen.** Auf deine Nachrichten antworten und deine Meldungen bearbeiten: berechtigtes Interesse von Kerfy
 Studio, dir zu antworten und die App sicherer zu machen (Art. 6 Abs. 1 lit. f DSGVO). Auf einen Antrag zur Ausübung
 deiner Rechte antworten: rechtliche Verpflichtung (Art. 6 Abs. 1 lit. c; Art. 12 bis 22 DSGVO).
-**Dauer.** Support: 2 Jahre nach dem letzten Austausch; Hilfecode (Angebot): solange das Abo läuft. Meldung
-einer Antwort: 1 Jahr nach ihrer Bearbeitung. Meldung einer Nachricht einer anderen Person: Ihr Inhalt, auch die bei
-Proton eingegangene E-Mail, wird gelöscht, sobald sie bearbeitet ist, spätestens 6 Monate nach ihrem Eingang; danach wird
-nur ein Eintrag ohne die Nachricht (Datum, Grund, Entscheidung und ihre Gründe) 1 Jahr nach der Bearbeitung aufbewahrt,
-länger, wenn ein Rechtsstreit oder eine Behörde es verlangt.
-**Empfänger.** Kerfy Studio und seine Auftragsverarbeiter: Scaleway TEM (Frankreich) für den Versand, Proton AG (Schweiz) für den Empfang und der
-Hoster des Relays und des Guichets, über die die Meldungen und die aus der App gesendeten Nachrichten laufen.
+**Dauer.** Supportanfragen bewahren wir 2 Jahre nach dem letzten Austausch auf, den Hilfecode während des Abos. Bei beiden Arten von Meldungen löschen wir Inhalt und Antwortadresse nach der Bearbeitung, spätestens 6 Monate nach Eingang. Ein Eintrag ohne die Nachricht (Datum, Grund, Entscheidung und Begründung) bleibt ein Jahr nach der Bearbeitung, sofern keine längere Aufbewahrung vorgeschrieben ist.
+**Empfänger.** OVHcloud hostet das Relay und den Guichet in Frankreich. Der Guichet speichert deine Meldung. Per E-Mail wird nur der Hinweis „Neue Meldung“ verschickt. Supportanfragen und Meldungen, die du bei einem Ausfall direkt per E-Mail sendest, kommen vollständig im Postfach bei Proton an. Scaleway versendet die automatischen E-Mails des Guichets.
 
 ### 4.3 Absturzberichte
 
@@ -528,7 +521,7 @@ Foto, nie die Schlüssel zu deinem Server.
 **Zwecke.** Dich anmelden, dein Abo und deine Server verbinden, deine Geräte freigeben, dein Konto wiederherstellen, dir
 Anmeldecodes, Sicherheitshinweise (neues Gerät, laufende Wiederherstellung), die Bestätigung deines Kaufs, die
 Eingangsbestätigung eines Widerrufs, die Hinweise zur Löschung, den Hinweis am 5. Tag für einen Beta-Server, dem
-niemand schreibt (Abschnitt 5.14), und den Hinweis zum Ende der Beta schicken, die Einladungen verwalten. Keine
+niemand schreibt (Abschnitt 5.15), und den Hinweis zum Ende der Beta schicken, die Einladungen verwalten. Keine
 Werbe-E-Mails: Eine kommerzielle Nachricht würde nur verschickt, wenn du dein Einverständnis angekreuzt hast.
 **Rechtsgrundlage.** Erfüllung des Vertrags (Art. 6 Abs. 1 lit. b DSGVO).
 **Dauer.** Solange dein Konto besteht. Wenn du seine Löschung beantragst, wird es **30 Tage** danach gelöscht (deine
@@ -678,7 +671,7 @@ dann wird es gelöscht; bei Scaleway wird eine ersetzte oder gelöschte Version 
 gelöscht. Derzeit bewahrt ein Fehler manche Sicherungen länger auf: Was du löschst oder einen Agenten vergessen lässt,
 kann darin bleiben, bis dein Server gelöscht wird. Wir beheben das. Die Daten bleiben in der Europäischen Union.
 
-**Die Sicherungen des Guichets.** Der Guichet (dein Konto, dein Abo, die technischen Daten der Server) wird ebenfalls bei Scaleway gesichert, in Kopien, die Kerfy Studio vor dem Versand verschlüsselt. Die regulären Kopien werden nach 30 Tagen gelöscht. Um die Datenbank zu einem beliebigen Zeitpunkt der letzten 32 Tage wiederherzustellen, bewahrt Kerfy Studio zusätzlich die letzte vollständige Sicherung vor diesem Zeitraum und die nachfolgenden Änderungsprotokolle verschlüsselt auf. Diese Sicherung kann daher älter als 32 Tage sein.
+**Die Sicherungen des Guichets.** Der Guichet (dein Konto, dein Abo, deine Meldungen und die technischen Daten der Server) wird ebenfalls bei Scaleway gesichert, in Kopien, die Kerfy Studio vor dem Versand verschlüsselt. Die regulären Kopien werden nach 30 Tagen gelöscht. Um die Datenbank zu einem beliebigen Zeitpunkt der letzten 32 Tage wiederherzustellen, bewahrt Kerfy Studio zusätzlich die letzte vollständige Sicherung vor diesem Zeitraum und die nachfolgenden Änderungsprotokolle verschlüsselt auf. Diese Sicherung kann daher älter als 32 Tage sein.
 
 **Das tägliche Abbild von OVHcloud.** Auf seinen Maschinen erstellt OVHcloud außerdem ein tägliches Abbild der ganzen
 Maschine, das es bei sich aufbewahrt: ein Wiederherstellungspunkt pro Tag, nicht von Kerfy Studio verschlüsselt. Wird
@@ -775,7 +768,7 @@ dieses Anbieters, BipAgents löscht darin nichts, und Kerfy Studio bewahrt nicht
 | Hoster der Modelle, Partner von EUrouter | Betreiben das Modell (heute GLM-5.3 Flash) | An das Modell geschickte Nachrichten, mit den Dateien und Fotos, die es sieht | Europäische Union, laut EUrouter |
 | Scaleway SAS (Paris, Frankreich) | Objektspeicher für die Sicherungen (Region fr-par, Paris) | Verschlüsselte Sicherungen der Server, für ihn und für Kerfy Studio unlesbar; verschlüsselte Kopien der Datenbank des Guichets; eine ersetzte oder gelöschte Version wird 1 Tag aufbewahrt | Europäische Union (Frankreich) |
 | Scaleway SAS (Paris, Frankreich) | Schlüsseldienst des Tresors (keys.bipagents.com): bewahrt eine Hälfte des Tresorschlüssels jedes Servers auf, dessen Tresor versiegelt ist; die andere Hälfte bleibt auf dem Server, und keine der beiden öffnet den Tresor allein | Für jeden versiegelten Server: seine Schlüsselhälfte, ein Fingerabdruck seines Tokens, die IP-Adresse seiner Maschine und das Protokoll seiner Anfragen (Uhrzeit, Adresse, Ergebnis), 90 Tage aufbewahrt; der Name eines gelöschten Servers und der Fingerabdruck seines Tokens bleiben, um jede neue Anfrage abzulehnen | Europäische Union (Niederlande) |
-| OVHcloud (OVH SAS, Roubaix, Frankreich) | Hostet den Guichet und das Relay, auf einem VPS in Frankreich | Konto, Abo, technische Daten; versiegelte Tokens und die Protokolle des Relays (Abschnitte 4.1 und 5.6) | Frankreich |
+| OVHcloud (OVH SAS, Roubaix, Frankreich) | Hostet den Guichet und das Relay, auf einem VPS in Frankreich | Konto, Abo, Meldungen, technische Daten, versiegelte Tokens und die Protokolle des Relays (Abschnitte 4.1 und 5.6) | Frankreich |
 | Scaleway SAS (TEM, Frankreich) | E-Mails des Guichets mit Codes, Einladungen, Bestätigungen, Hinweisen, Supportanfragen und Benachrichtigungen | Löschung des Inhalts bei Zustellung oder endgültiger Ablehnung, nach 36 Stunden erfolgloser Versuche, bei Spam nach 72 Stunden und bei gesperrter Domain nach 15 Tagen. Verschlüsselte Sicherungen bleiben 7 Tage. Adressen, Betreff, Absender-IP, Zeiten, Ergebnisse und Protokolle bleiben, solange die Versanddomain aktiv ist. | Frankreich |
 | Proton AG (Genf, Schweiz) | Kontakt- und Supportpostfächer | Adressen, empfangene Nachrichten und Antworten | Schweiz (Abschnitt 11) |
 | Stripe Payments Europe, Ltd. (Dublin, Irland) | Zahlung der Käufe auf der Website bipagents.com, Steuerberechnung, Betrugsprüfung, Rechnungen | E-Mail-Adresse, Rechnungsadresse oder -land, Kartendaten, IP-Adresse | Europäische Union; möglicherweise außerhalb der Union (Abschnitt 11) |
@@ -855,7 +848,26 @@ Abs. 1 lit. f DSGVO).
 in die Summen des Tages eingerechnet, in denen niemand vorkommt, 2 Jahre aufbewahrt. Sofort gelöscht, wenn der Server
 neu installiert, entfernt oder jemand anderem gegeben wird.
 
-### 5.13 Einen Beta-Code auf der Website anfordern
+### 5.13 Welche Funktionen jede Woche genutzt werden
+
+Einmal pro Woche schickt dein Server dem Guichet zusammen mit den Daten der technischen Überwachung (Abschnitt 5.6)
+zehn Antworten, jeweils **Ja oder Nein**. Hast du das Notizbuch geöffnet oder etwas hineingeschrieben? Hast du einen
+Familienagenten, einen geteilten Agenten oder eine geteilte Unterhaltung genutzt? Hat dir die App einen Vorschlag
+gezeigt? Hast du einen angenommen? Ist eine Routine gelaufen? Hat ein Agent seinen Browser benutzt? Hast du eine
+Zahlung mit dem Tresor freigegeben? Hast du eine Sprachnachricht geschickt oder einen Live-Anruf gestartet? Hast du
+eine Datei geschickt oder erhalten? Hast du eine Seite geöffnet, die ein Agent erstellt hat?
+
+Diese Antworten werden **ohne jeden Inhalt** verschickt. Weder Namen noch Texte, Websites, Beträge oder die Zahl
+der Nachrichten werden mitgeschickt. Das gilt nur für die Server des Angebots (Beta-Code, kostenlose Woche,
+bezahltes Abo). Mit deinem eigenen Server verlässt nichts davon den Server.
+
+**Rechtsgrundlage.** Berechtigtes Interesse von Kerfy Studio daran, zu wissen, welche Funktionen genutzt werden
+(Art. 6 Abs. 1 lit. f DSGVO).
+**Dauer.** Der Guichet bewahrt die Antworten **pro Server** bis zur wöchentlichen Auszählung auf (höchstens 8 Tage).
+Er löscht sie sofort, wenn der Server neu installiert, entfernt oder jemand anderem gegeben wird. Nach der Auszählung
+bewahrt er 13 Wochen lang nur die Wochensummen auf, in denen niemand vorkommt.
+
+### 5.14 Einen Beta-Code auf der Website anfordern
 
 Auf bipagents.com fragt dich „Einen Code holen“ nach deiner E-Mail-Adresse und lässt deinen Browser eine kleine
 Rechenaufgabe gegen Roboter lösen (ALTCHA, bereitgestellt und geprüft von Kerfy Studio, das nichts auf deinem Gerät
@@ -869,7 +881,7 @@ Grenze pro Netz und die Rechenaufgabe gegen Roboter: berechtigtes Interesse von 
 Plätze der Beta fair zu verteilen (Art. 6 Abs. 1 lit. f). **Dauer.** Der Fingerabdruck der Adresse bis zum Ende der Beta, spätestens bis
 zum 5. Januar 2027. Wenn du danach ein Konto erstellst, gilt für dein Konto Abschnitt 5.2.
 
-### 5.14 Ungenutzte Beta-Server
+### 5.15 Ungenutzte Beta-Server
 
 Für die 7-Tage-Regel (Beta-Bedingungen) schickt dein Server dem Guichet nur die Uhrzeit, zu der jemand deinen Agenten
 zuletzt geschrieben hat, nie den Inhalt: eine Nachricht, eine Sprachnachricht, ein Foto oder eine Datei, die einem
@@ -896,8 +908,9 @@ Servers.
 ## 6. Was Kerfy Studio nicht tut
 
 - Keine Werbung, keine Werbe-ID, kein Tracking über Apps oder Websites hinweg. Kein Statistik-Tool in der App: nur die
-  Zählung unserer Kampagnen (Abschnitt 5.11) und, mit dem Angebot, die Messwerte der ersten Tage eines Servers
-  (Abschnitt 5.12). Kein Konto, außer für das Alles-inklusive-Angebot.
+  Zählung unserer Kampagnen (Abschnitt 5.11) und, mit dem Angebot, die Messwerte der ersten Tage eines Servers und
+  Angaben dazu, welche Funktionen jede Woche genutzt werden (Abschnitte 5.12 und 5.13). Kein Konto, außer für das
+  Alles-inklusive-Angebot.
 - Kein Verkauf und keine Vermietung von Daten.
 - Kein Training von KI-Modellen mit deinen Daten durch Kerfy Studio.
 - Kein Zugriff auf deinen eigenen Server, auf den Inhalt deines Servers beim Angebot, auf deine Unterhaltungen oder deine Dateien.
@@ -1078,8 +1091,7 @@ des Guichets und des Relays: OVHcloud, in Frankreich. Hoster der Sicherungen: Sc
 | Technische Protokolle des Relays | Höchstens 6 Monate |
 | Support-E-Mails | 2 Jahre nach dem letzten Austausch |
 | Hilfecode (Alles-inklusive-Angebot) | Solange das Abo läuft |
-| Meldung einer Antwort | 1 Jahr nach ihrer Bearbeitung |
-| Meldung einer Nachricht einer anderen Person | Inhalt: bis zu ihrer Bearbeitung, höchstens 6 Monate nach ihrem Eingang; Eintrag ohne die Nachricht: 1 Jahr nach der Bearbeitung (länger, wenn ein Rechtsstreit oder eine Behörde es verlangt) |
+| Meldung einer Antwort oder Nachricht | Inhalt bis zur Bearbeitung, höchstens 6 Monate. Eintrag ohne die Nachricht für ein Jahr nach Bearbeitung, sofern keine andere Pflicht besteht. Nach dem Löschen können die Daten bis zu 30 Tage in den verschlüsselten Kopien der Datenbank bleiben. Die gesonderten Wiederherstellungsarchive decken 32 Tage ab (Abschnitt 5.5). |
 | Offene Freigabe-Anfrage, auf deinem eigenen Server oder dem des Angebots | 24 Stunden ohne Antwort, dann gelöscht |
 | Absturzberichte | 1 Jahr nach Eingang (bei Kerfy Studio) |
 | Konto des Angebots (Kennungen, E-Mail, Geräte, Einladungen, aufbewahrtes Guthaben) | Solange das Konto besteht; 30 Tage nach einem Löschantrag gelöscht |
@@ -1114,6 +1126,7 @@ des Guichets und des Relays: OVHcloud, in Frankreich. Hoster der Sicherungen: Sc
 | Tägliches Abbild von OVHcloud | Ein Punkt pro Tag, innerhalb von etwa einem Tag nach der Neuinstallation des Servers ersetzt |
 | Technische Daten der Maschinen | Die letzten Werte; Arbeitsspeicher jedes Servers, Stunde für Stunde: 7 Tage |
 | Messwerte der ersten Tage eines Servers (Abschnitt 5.12) | Pro Server höchstens 11 Tage, danach etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5); Summen pro Tag, ohne Personen: 2 Jahre |
+| Wöchentlich genutzte Funktionen (Abschnitt 5.13) | Pro Server bis zur Auszählung (höchstens 8 Tage), danach 13 Wochen lang nur die Wochensummen ohne Angaben zu Personen |
 | Ereignisprotokoll des Guichet (darunter „Beta-Code eingelöst“, mit deinem Konto) | 12 Monate |
 | Metadaten bei EUrouter | Bis zu 12 Monate, laut EUrouter |
 | E-Mails deiner Agenten (Alles-inklusive-Angebot) | 90 Tage pro E-Mail (kann verkürzt werden); das ganze Postfach auf einmal, wenn du die Adresse oder den Agenten entfernst, wenn der Server gelöscht wird oder wenn das Konto gelöscht wird |
@@ -1149,7 +1162,7 @@ Recht).
 **Widerspruchsrecht.** Du kannst jederzeit aus Gründen, die sich aus deiner besonderen Situation ergeben, den
 Verarbeitungen widersprechen, die auf unserem berechtigten Interesse beruhen (Begrenzung von Missbrauch, E-Mails,
 Meldungen, Absturzberichte, Begrenzung der kostenlosen Wochen, Messung unserer Kampagnen, Messwerte der ersten Tage
-eines Servers).
+eines Servers und Angaben dazu, welche Funktionen jede Woche genutzt werden).
 
 **Deine Einwilligung widerrufen.** Für Gesundheit, Kalender, Kontakte, Erinnerungen, den Standort der Erinnerungen an
 Orten und den Dokumentenscanner unter Android widerrufst du deine Einwilligung jederzeit, so einfach, wie du sie
@@ -1160,10 +1173,11 @@ Abschnitt 3 sagt. Was vorher geschehen ist, bleibt rechtmäßig (Art. 7 Abs. 3 D
 Schreib an **privacy@bipagents.com**. Wir antworten innerhalb eines Monats; bei einem komplexen Antrag kann sich die
 Frist um zwei Monate verlängern. Wir können dich um Angaben bitten, um deine Identität zu prüfen.
 
-Mit deinem eigenen Server speichern wir nichts, das ein Benachrichtigungstoken oder eine Meldung mit einer Person
+Mit deinem eigenen Server speichern wir nichts, das ein Benachrichtigungstoken mit einer Person
 verbindet, und können diese Daten über dich daher in der Regel nicht wiederfinden: Um Benachrichtigungen zu beenden,
 schalte sie aus oder deinstalliere die App. Die Daten auf deinem Server verwaltest du selbst; für die Daten bei deinem
 Modellanbieter oder deinem Hoster wende dich an sie.
+Wenn du eine Antwortadresse angegeben hast, kannst du sie uns nennen, damit wir deine Meldung während der Aufbewahrungsfrist finden können.
 
 **Mit dem Alles-inklusive-Angebot** verbindet dein Konto diese Daten mit dir: Wir können dir Auskunft geben, sie
 berichtigen oder löschen. Auf den Inhalt deines Servers greifst du selbst zu, über die App, und du kannst

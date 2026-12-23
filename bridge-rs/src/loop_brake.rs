@@ -45,7 +45,7 @@
 //!
 //!     enabled = true
 //!     same_tool = 10          tool_calls = 60        same_call = 3        same_lookup = 5      writes = 10
-//!     browser_calls = 40      page_reads = 15        discovery_same = 5   discovery_calls = 8  same_failure = 3
+//!     browser_calls = 80      page_reads = 30        discovery_same = 5   discovery_calls = 8  same_failure = 3
 //!     task_same_tool = 40     task_tool_calls = 120  task_same_call = 5   task_same_lookup = 8 task_writes = 40
 //!     task_browser_calls = 80 task_page_reads = 30   task_discovery_same = 5 task_discovery_calls = 15 task_same_failure = 5
 //!     web_searches = 20       task_web_searches = 40 live_web_searches = 6
@@ -191,8 +191,9 @@ impl Default for Settings {
                 same_call: 3,
                 same_lookup: 5,
                 writes: 10,
-                browser_calls: 40,
-                page_reads: 15,
+                // a task's: browsing is never handed over midway (runs.rs `browsed`), it ends in the conversation
+                browser_calls: 80,
+                page_reads: 30,
                 discovery_same: 5,
                 discovery_calls: 8,
                 same_failure: 3,
@@ -2033,7 +2034,7 @@ mod tests {
 
     #[test]
     fn navigation_grouped_form_keeps_hard_limits_without_a_detour_after_five_calls() {
-        let limits = Settings::default().conversation;
+        let limits = Limits { browser_calls: 40, ..Settings::default().conversation };
         let mut turn = TurnCount::default();
         for n in 1..=7 {
             let fields: Vec<_> = (0..5).map(|i| json!({"selector":format!("#input{n}_{i}")})).collect();
@@ -2541,7 +2542,7 @@ mod tests {
         assert_eq!(Settings::from_table(&Value::Null), Settings::default());
         let s = Settings::from_table(&json!({"page_reads": 8, "task_browser_calls": 60, "routine_tool_calls": 12}));
         assert_eq!((s.conversation.page_reads, s.task.browser_calls, s.routine_tool_calls), (8, 60, 12));
-        assert_eq!(s.conversation.browser_calls, 40);
+        assert_eq!(s.conversation.browser_calls, 80);
         // under Hermes' cap of 150 (tool_diet.rs): the brake speaks first
         let d = Settings::default();
         assert!(d.conversation.tool_calls + d.conversation.browser_calls < 150 && d.task.tool_calls < 150);
@@ -2702,8 +2703,8 @@ mod tests {
             // browser's), but the page reads' own limit
             let (at, over) = stopped(&tools, |t| Some(format!("{t} {{}}"))).unwrap();
             assert_eq!(over, Over::PageReads);
-            assert_eq!(tools[..=at].iter().filter(|t| *t == READ_PAGE).count(), 16);
-            assert!(at < 30, "long before Hermes' 150: {at}");
+            assert_eq!(tools[..=at].iter().filter(|t| *t == READ_PAGE).count(), 31);
+            assert!(at < 45, "long before Hermes' 150: {at}");
         }
         for lang in ["fr", "en", "es", "de"] {
             for over in [Over::PageReads, Over::Browser] {
@@ -2713,7 +2714,7 @@ mod tests {
         // browsing that goes on without reading the page: at its own limit, still under Hermes' cap
         let clicks = sequence(&[("mcp__stealth__click_element", 200)]);
         let (at, over) = stopped(&clicks, |_| None).unwrap();
-        assert_eq!((at, over), (40, Over::Browser));
+        assert_eq!((at, over), (80, Over::Browser));
     }
 
     #[test]

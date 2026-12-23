@@ -95,7 +95,8 @@ def test_each_turn_says_the_day_it_was_said(engine, bridges, fakes):
     fakes.hermes.add_session("s1", [
         {"role": "user", "content": "Rappelle-moi demain d'appeler Garcia.", "timestamp": said},
         {"role": "assistant", "content": "D'accord.", "timestamp": said + 5}], last_active=said + 5)
-    assert tidy(bridge)["model_called"] is True
+    run = tidy(bridge)
+    assert run["model_called"] is True, (run, state_of(bridge)["tidy"]["runs"])
     assert f"said {datetime.fromtimestamp(said):%A %Y-%m-%d}]" in sent(fakes)[0], sent(fakes)[0]
 
 

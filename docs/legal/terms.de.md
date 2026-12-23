@@ -2,7 +2,11 @@
 
 # Nutzungsbedingungen von BipAgents
 
-> Zuletzt aktualisiert: 22. Dezember 2026.
+> Zuletzt aktualisiert: 23. Dezember 2026.
+
+Abschnitt 9 ändert sich. Für Personen, die die App bereits nutzen, gilt er ab dem [Datum]. Kurz gesagt: Ein Agent kann
+ein Formular ausfüllen, die Bedingungen einer Website annehmen, dort ein Konto anlegen und in seinem isolierten
+Bereich Befehle ausführen, ohne dich zu fragen.
 
 ## 1. Gegenstand
 
@@ -130,34 +134,37 @@ der Dienste, die du mit deinen Agenten verbindest ([Bedingungen des Angebots](of
 - Je nach den Werkzeugen, die du ihnen gibst, können deine Agenten **handeln**: E-Mails senden, surfen und Formulare
   ausfüllen, Dateien bearbeiten, dein Smart Home steuern, Befehle auf deinem Server ausführen.
 - Vor einer sensiblen Aktion **fragt dich der Agent nach deinem Einverständnis**, in der App oder aus der
-  Benachrichtigung, mit den Knöpfen der Karte, die er dir zeigt (zum Beispiel „Ja, mach nur“, „Ja, für dieses Gespräch“
-  oder „Nein“).
-- Für einen Agenten kannst du „Immer erlauben“ nur für harmlose Aktionen wählen: deine E-Mails ordnen, archivieren oder
-  markieren, in einen Dienst schreiben, den du verbunden hast, Dateien im Bereich des Agenten verwalten. Nie für
-  Bezahlen, etwas in deinem Namen senden, Löschen, Daten an eine neue Website senden, eine Routine erstellen oder einen
-  Befehl ausführen: Bei diesen Aktionen wirst du jedes Mal gefragt. Ein „Immer erlauben“ nimmst du in den Einstellungen
-  des Agenten zurück. Eine mit „Immer erlauben“ ausgeführte Aktion gilt als von dir freigegeben.
-- Beim Senden von Daten an eine neue Website gilt „Ablehnen“ für dieses eine Mal, und „Immer ablehnen“ sperrt diese
-  Website, bis du sie in den Einstellungen des Agenten wieder freigibst.
+  Benachrichtigung, mit den Knöpfen der Karte, die er dir zeigt: um zu bezahlen, wenn er eine Zahlung erkennt, um eine
+  E-Mail, einen Termin oder eine geteilte Datei zu löschen, um in einem Dienst, den du verbunden hast, etwas zu senden
+  oder zu löschen, und außerhalb eines Kaufs, um auf einer neuen Website die E-Mail-Adresse, Telefonnummer oder
+  Anschrift aus deinen „Kontaktdaten“ einzugeben.
+- Andere Aktionen geschehen, **ohne dass er dich fragt**: zum Beispiel deine E-Mails ordnen, in deine Notizen
+  schreiben, eine Routine erstellen, um die du ihn bittest, auf einer Website ein Formular ausfüllen und absenden,
+  dort die Bedingungen annehmen oder ein Konto mit einem Passwort anlegen, das in deinem Tresor liegt. Diese
+  Bedingungen und dieses Konto können dich binden.
+- Dein eigener Server (oder der des Angebots) sperrt Phishing- und Betrugsseiten, die auf öffentlichen Listen stehen, und
+  Kartennummern und geheime Schlüssel, die er in dem erkennt, was der Agent auf einer Website eingibt. Diese Prüfung
+  erkennt nicht alles.
 - Wenn ein Agent etwas fragt, während du nicht da bist (zum Beispiel eine nächtliche Routine), wartet die Anfrage als
   Karte auf deine Antwort. Ohne Antwort wird sie nach 24 Stunden verworfen, oder beim nächsten Lauf der Routine, die
-  dich erneut fragen kann. Nichts geschieht ohne dein Einverständnis.
+  dich erneut fragen kann. Was eine Karte fragt, geschieht nicht ohne deine Antwort.
 - In einem Familienagenten wird jede Karte von der Person freigegeben, die die Anfrage gestellt hat, nie vom Ersteller
-  an ihrer Stelle, und „Immer erlauben“ gibt es dort nicht.
-- Wenn BipAgents Hermes Agent installiert, fragen riskante Befehle immer nach deinem Einverständnis (ein Hermes Agent,
-  den du schon hattest, behält seine eigenen Einstellungen). **Du entscheidest: Lies die Anfrage, bevor du
-  zustimmst.** Du bist für das verantwortlich, was du freigibst.
-- Je nach deiner Konfiguration von Hermes Agent und den installierten Werkzeugen können manche Aktionen ohne
-  Freigabeanfrage geschehen. Was deine Agenten lesen (Webseiten, E-Mails, Dateien), kann versteckte Anweisungen
-  enthalten, die sie missbrauchen sollen: Lass die Freigabeanfragen eingeschaltet und gib jedem Agenten nur die
-  Zugänge, die er braucht.
+  an ihrer Stelle.
+- In seinem isolierten Bereich (beim Alles-inklusive-Angebot immer) führt der Agent seine Befehle aus, ohne dich zu
+  fragen. Auf deinem eigenen Computer ohne diese Isolierung fragt er dich vor einem Befehl, den er als riskant erkennt.
+  Ein Hermes Agent, den du schon hattest, behält seine eigenen Einstellungen. **Du entscheidest: Lies die Anfrage, bevor
+  du zustimmst.** Du bist für das verantwortlich, was du freigibst.
+- Je nach deiner Konfiguration und den installierten Werkzeugen können weitere Aktionen ohne Freigabeanfrage geschehen.
+  Was deine Agenten lesen (Webseiten, E-Mails, Dateien), kann versteckte Anweisungen enthalten, die sie missbrauchen
+  sollen: Gib jedem Agenten nur die Zugänge, die er braucht.
 - Die E-Mails und Nachrichten, die deine Agenten an andere Personen schicken, geben standardmäßig an, dass ein
   KI-Agent sie verfasst hat, und für wen. Entferne diesen Hinweis nicht, um glauben zu machen, ein Mensch habe sie
   geschrieben.
-- **Zahlungen durch deine Agenten** (standardmäßig ausgeschaltet, beim Alles-inklusive-Angebot experimentell während der
-  Beta): Ein Agent bezahlt nur mit einer virtuellen Karte mit Limit, die du ihm anvertraut hast, auf den Websites, die
-  du erlaubst, und jede Zahlung wird dir vorgelegt. Da du sie bestätigst, kann deine Bank eine Erstattung als Betrug
-  verweigern. Nutze nie deine Hauptkarte.
+- **Zahlungen durch deine Agenten** (standardmäßig ausgeschaltet, beim Alles-inklusive-Angebot experimentell während
+  der Beta): Du kannst einem Agenten eine virtuelle Karte mit Limit anvertrauen; er nutzt sie nur auf den Websites,
+  die du erlaubst, und fragt dich jedes Mal. Manche Bezahlknöpfe erkennt er möglicherweise nicht: Lass keine Karte auf
+  einer Website gespeichert, auf der er dein Konto nutzt. Da du diese Zahlungen bestätigst, kann deine Bank eine
+  Erstattung als Betrug verweigern. Nutze nie deine Hauptkarte.
 
 ## 10. Zulässige Nutzung
 

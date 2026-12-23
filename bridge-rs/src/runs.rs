@@ -14,9 +14,9 @@
 //! relay (lan.rs) serves a run's events from the hub and follows the runs started through it, as does a peer's message
 //! (peers.rs), so the brake (loop_brake.rs) counts and stops every turn, not only those the app follows here.
 //!
-//! Long-work safety net (2026-10-22, `[jobs] handoff`): a conversation's turn that has worked 90 seconds (browsing
-//! or not: Alex 08/12, it replaced the 15 tool calls / 15 browser actions, which cut fast checkouts short) is steered
-//! once, when it starts its next tool call, to hand the rest over to a background task (`handoff`). Since 2026-10-24
+//! Long-work safety net (2026-10-22, `[jobs] handoff`): a conversation's turn that has worked 90 seconds (Alex 08/12)
+//! is steered once, when it starts its next tool call, to hand the rest over to a background task (`handoff`); never a
+//! turn that browses (Alex 23/12: it finishes where it began, or starts in the background at once). Since 2026-10-24
 //! (owner's report: a clothes search handed to a sub-agent stopped silently, twice): never while a sub-agent
 //! (`delegate_task`) works for the run, and the clock starts again once it is done; the time the person takes on an
 //! approval or a question does not count (review 08/12). A steered run that still ends
@@ -789,6 +789,8 @@ pub struct SubscriptionState {
     pub tools_open: u32,
     pub handed_off: bool,
     pub steered: bool,
+    /// The turn used its browser: the safety net leaves it alone.
+    pub browsed: bool,
     /// The run's last tool names.
     pub recent_tools: VecDeque<String>,
     /// `delegate_task` calls not answered yet, sub-agents started and not done (no steer meanwhile).
@@ -946,6 +948,7 @@ impl Default for SubscriptionState {
             tools_open: 0,
             handed_off: false,
             steered: false,
+            browsed: false,
             recent_tools: VecDeque::new(),
             delegating: 0,
             subagents: 0,
@@ -4354,8 +4357,9 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
 
     /// The long-work safety net (decided 2026-10-22, independent of the model; one rule since 08/12, Alex « OK après
     /// 90 s »): a run in a person's conversation (not a background task's own, whose watch has no end push) that has
-    /// worked `[jobs] handoff_seconds` (90 s) is steered once to hand the rest over to a background task, browsing or
-    /// not (the 15 browser actions it replaced cut a fast checkout short; one measured 54–61 s, 07/12). The clock runs
+    /// worked `[jobs] handoff_seconds` (90 s) is steered once to hand the rest over to a background task. Never once it
+    /// has browsed (`browsed`; Alex 23/12, a train search on aibox cut in the middle: the task has neither the open page
+    /// nor what the turn read, and its report had nothing): it goes on to its end in the conversation. The clock runs
     /// from the turn's start (`followed_since`), from the end of a sub-agent's work after one. Only when the run starts
     /// a tool call past it: the model chose to go on working, and Hermes reads the steer with that call's result. A
     /// turn writing its answer (no tool call after) is never steered, however long it took: it is about to end. Not
@@ -4379,6 +4383,9 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                     st.recent_tools.pop_front();
                 }
                 st.recent_tools.push_back(tool.to_string());
+                // (a call through the tool search counts by the calls it wraps)
+                st.browsed |= browser_tool(tool)
+                    || (crate::loop_brake::bare(tool) == "tool_call" && wrapped_names(&event.data).iter().any(|name| browser_tool(name)));
                 // what the conversation read, for the amber line of a tool card asked later in it (review R4)
                 crate::tool_asks::note_read(&sub.agent.name, st.session_id.as_deref(), tool);
                 if handoff_tool(tool) {
@@ -4414,7 +4421,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         let held = st.delegating > 0 || st.subagents > 0 || (st.kept && !st.watched && !st.ever_followed);
         // a continuation (go_on) is a person's conversation turn like the one it follows: long work goes to a task
         let conversation = st.end_push || st.go_on_of.is_some() || st.restart_of.is_some();
-        if st.steered || st.braked || st.handed_off || !conversation || st.finished || held {
+        if st.steered || st.braked || st.handed_off || st.browsed || !conversation || st.finished || held {
             return;
         }
         // a new tool call: the turn goes on working (a delegate_task call is held above)
@@ -4432,11 +4439,10 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         }
         st.steered = true;
         let seconds = now - st.followed_since;
-        let browsing = browser_tool(tool);
         let (hermes, agent, run_id, calls, run) =
             (self.hermes.clone(), sub.agent.clone(), sub.run_id.clone(), st.tool_calls, sub.clone());
         tracing::info!(agent = %agent.name, run_id = %run_id, tool_calls = calls, seconds = seconds.round() as i64,
-            waited = waited.round() as i64, browsing = browsing, "long run: handing over to a background task (steer)");
+            waited = waited.round() as i64, "long run: handing over to a background task (steer)");
         self.spawn(async move {
             if let Err(err) = hermes.steer_run(&agent, &run_id, &format!("{HANDOFF_MARK} {HANDOFF_TEXT}")).await {
                 tracing::warn!(agent = %agent.name, run_id = %run_id, error = %err, "long run: steer refused");
@@ -6724,7 +6730,7 @@ mod tests {
         }
         let st = lock(&sub.state);
         assert!(st.braked);
-        assert_eq!(st.turn.page_reads, 16);
+        assert_eq!(st.turn.page_reads, 31);
         let notice = st.backlog.iter().find(|e| e.r#type == NOTICE).unwrap();
         assert_eq!(notice.data["reason"], json!("the browser read the page too many times"));
     }

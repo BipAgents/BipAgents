@@ -693,41 +693,17 @@ async fn set_up_network(
     let ip = proxy_ip(&config.sandbox.subnet).ok_or("no valid [sandbox] subnet")?;
     let none = BTreeMap::new();
     if run(args(&[podman, "network", "exists", NETWORK]), none.clone()).await.is_err() {
-        run(
-            // no resolver of its own: the sandboxes have none (`--dns=127.0.0.1`), the proxy gets this machine's
-            args(&[
-                podman,
-                "network",
-                "create",
-                "--internal",
-                "--disable-dns",
-                "--subnet",
-                &config.sandbox.subnet,
-                NETWORK,
-            ]),
-            none.clone(),
-        )
-        .await
-        .map_err(|e| format!("network not created: {}", crate::agents_admin::tail(&e.to_string(), 200)))?;
+        // no resolver of its own: the sandboxes have none (`--dns=127.0.0.1`), the proxy gets this machine's
+        ipam::create_internal(run, podman, &config.sandbox.subnet, NETWORK)
+            .await
+            .map_err(|e| format!("network not created: {}", crate::agents_admin::tail(&e.to_string(), 200)))?;
         tracing::info!(target: "bipbridge::sandbox", network = NETWORK, subnet = %config.sandbox.subnet, "sandboxes' network created (no route out)");
     }
     let connectors = connector_subnet(&config.sandbox.subnet).ok_or("no valid [sandbox] subnet")?;
     if run(args(&[podman, "network", "exists", CONNECTOR_NETWORK]), none.clone()).await.is_err() {
-        run(
-            args(&[
-                podman,
-                "network",
-                "create",
-                "--internal",
-                "--disable-dns",
-                "--subnet",
-                &connectors,
-                CONNECTOR_NETWORK,
-            ]),
-            none.clone(),
-        )
-        .await
-        .map_err(|e| format!("connectors' network not created: {}", crate::agents_admin::tail(&e.to_string(), 200)))?;
+        ipam::create_internal(run, podman, &connectors, CONNECTOR_NETWORK)
+            .await
+            .map_err(|e| format!("connectors' network not created: {}", crate::agents_admin::tail(&e.to_string(), 200)))?;
         tracing::info!(target: "bipbridge::sandbox", network = CONNECTOR_NETWORK, subnet = %connectors, "connectors' network created (no route out)");
     }
     crate::sandbox_sites::ensure_policy(config).map_err(|e| format!("the agents' sites not written: {e}"))?;
@@ -754,7 +730,7 @@ async fn set_up_network(
     if crate::send_guard::browser_routed(config) {
         ensure_browser_network(config, run, podman).await?;
     }
-    let mut rebuilt = BTreeSet::new();
+    let (mut rebuilt, mut forgotten) = (BTreeSet::new(), false);
     if let Err(first) = run(command.clone(), none.clone()).await {
         // A container left half-stopped (« could not be stopped… conmon exited prematurely », lab 2026-10-29) or
         // half-restarted (« removing mount point … directory not empty », lab 2026-11-12) by an earlier bridge whose
@@ -783,8 +759,13 @@ async fn set_up_network(
                 health.last = Some("ipam");
                 budget.reason = health.last;
             }
-            let network = ipam::orphan(config, run, podman, &why).await;
+            let network = ipam::blocked(config, run, podman, &why).await;
             let Some(network) = network.filter(|n| rebuilt.insert(*n)) else {
+                if !forgotten && ipam::stranded(run, podman, &why).await {
+                    forgotten = true;
+                    ipam::forget_leases(config, run, podman).await?;
+                    continue;
+                }
                 return Err(format!("registries' proxy not started: {}", crate::agents_admin::tail(&why, 200)));
             };
             ipam::rebuild(config, run, podman, network).await?;

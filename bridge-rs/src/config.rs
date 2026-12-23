@@ -576,9 +576,9 @@ impl Default for NotebookConfig {
 /// `[jobs]`: long work handed to background tasks (jobs.rs, decided 2026-10-22), invisible since 1.2 (Alex 28/11). An
 /// agent starts a task for work its person asked for; each task stops at a hidden, hard money limit, `limit_eur`
 /// (counted at the `[notebook]` prices, the bridge's one price list). The bridge's safety net (runs.rs `handoff`)
-/// steers once into a conversation's turn that has worked `handoff_seconds` (90 s, browsing or not: Alex 08/12; it
-/// replaced the 15 tool calls / 15 browser actions), when it starts its next tool call, asking the agent to hand the
-/// rest over, so the conversation is free again. Never while a sub-agent (`delegate_task`) works for the run. A
+/// steers once into a conversation's turn that has worked `handoff_seconds` (90 s: Alex 08/12), when it starts its next
+/// tool call, asking the agent to hand the rest over, so the conversation is free again. Never a turn that browses (Alex
+/// 23/12: it finishes where it began) nor while a sub-agent (`delegate_task`) works for the run. A
 /// steered run that ends without handing over has its task started by the bridge (`handoff_rescue`, 2026-10-24).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct JobsConfig {

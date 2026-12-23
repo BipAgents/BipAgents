@@ -2,7 +2,11 @@
 
 # Condiciones de uso de BipAgents
 
-> Última actualización: 22 de diciembre de 2026.
+> Última actualización: 23 de diciembre de 2026.
+
+La sección 9 cambia. Para quienes ya usan la app, se aplica el [fecha]. En resumen: un agente puede rellenar un
+formulario, aceptar las condiciones de un sitio, crear allí una cuenta y ejecutar comandos en su espacio aislado sin
+preguntarte.
 
 ## 1. Objeto
 
@@ -125,31 +129,31 @@ condiciones de los servicios que conectas a tus agentes ([condiciones de la ofer
 - Según las herramientas que les des, tus agentes pueden **actuar**: enviar correos, navegar y rellenar formularios,
   manejar archivos, controlar tu domótica, ejecutar comandos en tu servidor.
 - Antes de una acción delicada, el agente te **pide tu acuerdo**, en la app o desde la notificación, con los botones
-  de la tarjeta que te muestra (por ejemplo «Sí, adelante», «Sí, para esta conversación» o «No»).
-- Para un agente, puedes elegir «Permitir siempre» solo para acciones sin gravedad: ordenar, archivar o marcar tus
-  correos, escribir en un servicio que has conectado, gestionar archivos en el espacio del agente. Nunca para pagar,
-  enviar algo en tu nombre, borrar, enviar datos a un sitio nuevo, crear una rutina o ejecutar un comando: estas
-  acciones se te piden cada vez. Quitas un «Permitir siempre» en los ajustes del agente. Una acción hecha con «Permitir
-  siempre» cuenta como aprobada por ti.
-- Para enviar datos a un sitio nuevo, «Rechazar» vale para esta vez y «Rechazar siempre» bloquea ese sitio, hasta que
-  lo desbloquees en los ajustes del agente.
+  de la tarjeta que te muestra: para pagar, cuando reconoce un pago, para borrar un correo, un evento o un archivo
+  compartido, para enviar o borrar algo en un servicio que has conectado y, fuera de una compra, para escribir en un
+  sitio nuevo el correo, el teléfono o la dirección guardados en tus «Datos de contacto».
+- Otras acciones se hacen **sin preguntarte**: por ejemplo, ordenar tus correos, escribir en tus notas, crear una
+  rutina que le pides, rellenar y enviar un formulario en un sitio, aceptar allí las condiciones o crear una cuenta
+  con una contraseña guardada en tu caja fuerte. Esas condiciones y esa cuenta pueden obligarte.
+- Tu servidor (propio o de la oferta) bloquea los sitios de phishing y estafa que figuran en listas públicas, y los
+  números de tarjeta y claves secretas que reconoce en lo que el agente escribe en un sitio. Este control no lo ve todo.
 - Cuando un agente pide algo mientras no estás (una rutina nocturna, por ejemplo), la solicitud espera tu respuesta en
   una tarjeta. Sin respuesta, se abandona al cabo de 24 horas, o en la siguiente ejecución de la rutina, que puede
-  volver a pedírtela. No se hace nada sin tu acuerdo.
-- En un agente de la familia, cada tarjeta la valida la persona que hizo la solicitud, nunca el creador en su lugar, y
-  «Permitir siempre» no existe.
-- Cuando es BipAgents quien instala Hermes Agent, los comandos de riesgo siempre piden tu acuerdo (un Hermes Agent que
-  ya tenías conserva sus propios ajustes). **Tú decides: lee la solicitud antes de aceptar.** Eres responsable de lo
-  que apruebas.
-- Según tu configuración de Hermes Agent y las herramientas instaladas, algunas acciones pueden hacerse sin solicitud
-  de aprobación. Lo que leen tus agentes (páginas web, correos, archivos) puede contener instrucciones ocultas
-  destinadas a desviarlos: mantén activadas las solicitudes de aprobación y da a cada agente solo los accesos que
-  necesita.
+  volver a pedírtela. Lo que pide una tarjeta no se hace sin tu respuesta.
+- En un agente de la familia, cada tarjeta la valida la persona que hizo la solicitud, nunca el creador en su lugar.
+- En su espacio aislado (siempre, con la oferta todo incluido), el agente ejecuta sus comandos sin preguntarte. En tu
+  propio ordenador sin ese aislamiento, te pregunta antes de un comando que reconoce como de riesgo. Un Hermes Agent que
+  ya tenías conserva sus propios ajustes. **Tú decides: lee la solicitud antes de aceptar.** Eres responsable de lo que
+  apruebas.
+- Según tu configuración y las herramientas instaladas, otras acciones pueden hacerse sin solicitud de aprobación. Lo que
+  leen tus agentes (páginas web, correos, archivos) puede contener instrucciones ocultas destinadas a desviarlos: da a
+  cada agente solo los accesos que necesita.
 - Los correos y mensajes que tus agentes envían a otras personas indican por defecto que los ha redactado un agente
   de IA, y para quién. No quites esta mención para hacer creer que los ha escrito una persona.
-- **Pagos de tus agentes** (desactivado por defecto, experimental durante la beta en la oferta todo incluido): un agente
-  solo paga con una tarjeta virtual con límite que le hayas confiado, en los sitios que permitas, y cada pago se te
-  pregunta. Como eres tú quien lo aprueba, tu banco puede negarse a reembolsarlo como fraude. No uses nunca tu tarjeta
+- **Pagos de tus agentes** (desactivado por defecto, experimental durante la beta en la oferta todo incluido): puedes
+  confiar a un agente una tarjeta virtual con límite; solo la usa en los sitios que permitas y te pregunta cada vez.
+  Puede no reconocer algunos botones de pago: no dejes una tarjeta guardada en un sitio donde use tu cuenta. Como eres
+  tú quien aprueba estos pagos, tu banco puede negarse a reembolsarlos como fraude. No uses nunca tu tarjeta
   principal.
 
 ## 10. Uso aceptable

@@ -221,9 +221,9 @@ Un fichier de la 1.1 qui avait baissé `[jobs] direct_budget_eur` sous ses 0,20 
 tâches sont comptées aux prix `[jobs] price_in` / `price_cached` / `price_out` s'ils sont donnés, sinon à ceux de
 `[notebook]` ; un jeton relu dans le cache du modèle compte pour un dixième d'un jeton neuf, sauf si `price_cached`
 dit autre chose. Un tour de conversation qui a travaillé
-`handoff_seconds` (90 par défaut, qu'il navigue ou non ; aucun compte d'appels d'outils ni d'actions de navigateur)
-reçoit une fois la consigne de passer la suite en tâche de fond (`handoff = false` le coupe), au moment où il lance son
-appel d'outil suivant : un tour qui écrit sa réponse ne la reçoit jamais, si long qu'il ait été. Le pont écrit
+`handoff_seconds` (90 par défaut) reçoit une fois la consigne de passer la suite en tâche de fond (`handoff = false` le
+coupe), au moment où il lance son appel d'outil suivant : un tour qui écrit sa réponse ne la reçoit jamais, si long
+qu'il ait été, ni un tour qui navigue : il finit dans la conversation. Le pont écrit
 `long run: handing over to a background task (steer)` dans le journal. Le temps que la personne met à répondre à une
 validation ou à une question ne compte pas. Jamais pendant qu'un sous-agent (`delegate_task`) travaille pour ce tour,
 et le compte repart quand il a fini. Un tour qui a lu la consigne et se termine quand même sans passer la main, ses

@@ -32,10 +32,20 @@
     if (!fieldCache.has(e)) fieldCache.set(e, paymentField(e));
     return fieldCache.get(e);
   };
-  const paymentStep = payment || paymentMethod.test(body) ||
+  // Methods named beside what a checkout asks: who pays (more than a newsletter's e-mail field), or what is due. A cart's
+  // « Moyens de paiement » are its shop's; one method to give and a price are a step whatever the price's words.
+  const said = paymentSaid(body);
+  const inCart = headings.some(h => /^(?:(?:mon|votre|your|my|shopping) )?(?:panier|cart|basket)\b/.test(h));
+  const paymentStep = payment || said === 'card' ||
+    (said && (contactStep || contactFields.filter(isContact).length > 1)) ||
+    (said === 'one' && methodLabel(body) && priced(body)) || (said === 'many' && !inCart && amountDue(body)) ||
     [...document.querySelectorAll('input,select,textarea,iframe,frame')].some(e => isPaymentField(e) && visible(e)) ||
-    [...document.querySelectorAll('[role=radio],input[type=radio],select')].some(e =>
-      (paymentMethod.test(e.getAttribute('aria-label')) || /payment[-_ ]?method/i.test(e.name)) && visible(e));
+    [...document.querySelectorAll('[role=radio],input[type=radio],select')].some(e => {
+      const label = e.localName !== 'select' && (e.labels?.[0] || e).innerText || '';
+      const named = clean([e.name, e.getAttribute('aria-label')].join(' '));
+      return (/payment[-_ ]?method|\b(?:mode|moyen)s? de paiement/.test(named) || (paymentChoice.test(named + ' ' + clean(label)) &&
+        !/\b(?:sans|rembours\w*|refund|without)\b/.test(clean(label)) && priced(body))) && (visible(e) || [...e.labels || []].some(visible));
+    });
   const checkout = paymentStep ||
     (contact && (total || headings.some(h => /checkout|recapitulatif de la commande|order summary|votre panier|your cart/.test(h))) &&
       (headings.some(h => details.test(h)) || !!document.querySelector('[aria-current=step]') ||
