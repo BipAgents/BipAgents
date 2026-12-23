@@ -169,16 +169,22 @@ async fn cleanup_overwrites_private_originals_in_read_only_directories_but_spare
 async fn a_cleanup_error_after_the_receipt_does_not_disable_the_space() {
     let _guard = SERIAL.lock().await;
     let h = home();
-    // Linux refuses to open a running executable for writing (ETXTBSY).
+    // Linux refuses to open a running executable for writing (ETXTBSY). bash waiting on its stdin, not sleep: Ubuntu
+    // 26.04's sleep is one multi-call program that picks its job from its file name, so its copy exits at once.
     let executable = h.home.join(".hermes/running");
-    std::fs::copy("/bin/sleep", &executable).unwrap();
-    let mut child = std::process::Command::new(executable).arg("60").spawn().unwrap();
+    std::fs::copy("/bin/bash", &executable).unwrap();
+    let mut child = std::process::Command::new(executable)
+        .args(["-c", "read -r _"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
     let (exec, _) = recorder();
     let report = space::enable(&options(&h, false), &h.space, &*Service::new(), &space::FakeMounter, &exec).await.unwrap();
     assert_eq!(report["state"], "on");
     assert_eq!(report["cleanup_pending"], true);
     let s = Space::load(&h.space).unwrap().unwrap();
     assert!(s.settings.enabled && s.is_open() && s.settings.reopen_proof.is_some());
+    assert!(child.try_wait().unwrap().is_none(), "the program must still have been running");
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(s.rollback_dir().is_dir());
