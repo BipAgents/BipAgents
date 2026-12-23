@@ -44,7 +44,7 @@ Add `--dry-run` to see every step and command without changing anything.
    generated, its local-network door), as services that start on their own: launchd on macOS, systemd user units on
    Linux. Builds exist for Linux x86_64 and ARM64 (Windows runs BipAgents in WSL2) and macOS; on any other machine
    the installer stops before changing anything, and runs a bridge built there with
-   `BIPAGENTS_BRIDGE_BUILD=<folder of bipbridge and bip-browser-mcp>` (`cargo build --release` in `bridge-rs/`).
+   `BIPAGENTS_BRIDGE_BUILD=<folder of bipbridge, bip-browser-mcp and bip-egress>` (`cargo build --release` in `bridge-rs/`).
    `bipagents bridge` says which version runs; `bipagents bridge rust` fetches it again and restarts it.
 7. **Gives each agent its visible browser** (Linux with podman, if you want it): a real Chrome on a desktop of its
    own, which you watch live in the conversation or the « Bureau » and take over from the app (behind Face ID or the

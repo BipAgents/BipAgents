@@ -128,7 +128,8 @@ pub(crate) fn write_private(path: &Path, body: &[u8], mode: u32) -> std::io::Res
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("part");
+    // its own name for each process: an update starts the bridge and `browser add --all` at once
+    let tmp = path.with_extension(format!("{}.part", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
     out.write_all(body)?;

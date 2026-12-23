@@ -118,7 +118,7 @@ key=$(printf '%s' "$(git rev-parse HEAD:bridge-rs)" | sha256sum | cut -c1-12)   
 asset=bipbridge-linux-x86_64.tar.gz    # bipbridge-linux-aarch64.tar.gz (ARM), bipbridge-macos-universal.tar.gz (Mac)
 mkdir -p ~/.local/bin
 curl -fsSL "https://github.com/BipAgents/BipAgents/releases/download/bridge-$key/$asset" | tar -xz -C ~/.local/bin bipbridge bip-browser-mcp
-# Or build it (stable Rust): cd bridge-rs && cargo build --release && cp target/release/{bipbridge,bip-browser-mcp} ~/.local/bin/
+# Or build it (stable Rust): cd bridge-rs && cargo build --release && cp target/release/{bipbridge,bip-browser-mcp,bip-egress} ~/.local/bin/
 mkdir -p ~/.config/hermes-ios && chmod 700 ~/.config/hermes-ios
 cp bridge/bridge.example.toml ~/.config/hermes-ios/bridge.toml && chmod 600 ~/.config/hermes-ios/bridge.toml
 ~/.local/bin/bipbridge genkey      # → bridge_key (also enter it in the app)

@@ -198,6 +198,10 @@ jobs:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
+          # each one carries the Linux relay, the agents' only way out (« embedded_egress », its own words in the program)
+          for archive in bipbridge-*.tar.gz; do
+            tar -xzOf "$archive" bipbridge | grep -ac "agents' proxy on :" >/dev/null || { echo "::error::$archive holds no relay"; exit 1; }
+          done
           sha256sum bipbridge-*.tar.gz > SHA256SUMS
           # Unsigned, nothing is published: installs refuse a release without SHA256SUMS.minisig, and a published one
           # isn't built again; while it is missing, new installs take the version before and updates keep their own.

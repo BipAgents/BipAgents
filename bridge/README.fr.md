@@ -43,7 +43,7 @@ cd <dépôt>
 key=$(printf '%s' "$(git rev-parse HEAD:bridge-rs)" | sha256sum | cut -c1-12)   # macOS : shasum -a 256
 curl -fsSL "https://github.com/BipAgents/BipAgents/releases/download/bridge-$key/bipbridge-linux-x86_64.tar.gz" \
   | tar -xz -C ~/.local/bin bipbridge bip-browser-mcp
-# ou : (cd bridge-rs && cargo build --release && cp target/release/{bipbridge,bip-browser-mcp} ~/.local/bin/)
+# ou : (cd bridge-rs && cargo build --release && cp target/release/{bipbridge,bip-browser-mcp,bip-egress} ~/.local/bin/)
 
 # 2. Configuration
 mkdir -p ~/.config/hermes-ios && chmod 700 ~/.config/hermes-ios

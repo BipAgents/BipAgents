@@ -24,7 +24,7 @@ The Python tests' dependencies: `pip install -r installer/requirements.txt -r br
 installer, the relay and a parse check of `install.ps1` on every pull request.
 
 To try a change for real: install BipAgents on a machine of yours (see the [README](README.md)), then build the
-bridge there and point the installer at it with `BIPAGENTS_BRIDGE_BUILD=<folder of bipbridge and bip-browser-mcp>`
+bridge there and point the installer at it with `BIPAGENTS_BRIDGE_BUILD=<folder of bipbridge, bip-browser-mcp and bip-egress>`
 ([installer](installer/README.md)).
 
 ## A few habits

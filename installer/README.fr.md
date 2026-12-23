@@ -47,7 +47,7 @@ Ajouter `--dry-run` pour voir chaque étape et chaque commande sans rien modifie
    launchd sur macOS, services utilisateur systemd sur Linux. Il existe des binaires pour Linux x86_64 et ARM64
    (Windows fait tourner BipAgents dans WSL2) et macOS ; sur une autre machine, l'installateur s'arrête avant de
    changer quoi que ce soit, et prend un bridge compilé sur place avec
-   `BIPAGENTS_BRIDGE_BUILD=<dossier de bipbridge et bip-browser-mcp>` (`cargo build --release` dans `bridge-rs/`).
+   `BIPAGENTS_BRIDGE_BUILD=<dossier de bipbridge, bip-browser-mcp et bip-egress>` (`cargo build --release` dans `bridge-rs/`).
    `bipagents bridge` dit quelle version tourne ; `bipagents bridge rust` la retélécharge et la redémarre.
 7. **Donne à chaque agent son navigateur visible** (Linux avec podman, si tu le veux) : un vrai Chrome sur un bureau à
    lui, que tu regardes en direct dans la conversation ou le « Bureau » et reprends en main depuis l'app (derrière
