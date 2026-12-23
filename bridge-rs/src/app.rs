@@ -1767,24 +1767,21 @@ async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>
     if kind == "approval" && (value == "session" || value == "always") {
         value = "once".into();
     }
-    let (status, payload) =
-        match state.hermes.answer_prompt(&agent, &run_id, kind, &value, request_id).await {
-            Ok(r) => r,
-            Err(exc) if exc.is_transport() => return Err(HttpError::new(502, "your agent isn't answering right now: try again in a moment")),
-            Err(exc) => return Err(anyhow::anyhow!(exc).into()),
-        };
     let waiting = |p: &Map<String, Value>| {
         p.get("run_id").and_then(Value::as_str) == Some(run_id.as_str())
             && (request_id.is_none() || p.get("request_id").and_then(Value::as_str) == request_id)
     };
-    // a question nothing waits for any more (409: Hermes settled it, its turn moved on) goes from every phone too
+    let asked = state.hub.pending_questions(&agent.name).into_iter().find(waiting);
+    let answered = match kind {
+        "clarify" => state.hub.answer_question(&agent, &run_id, request_id, &value).await,
+        _ => state.hermes.answer_prompt(&agent, &run_id, kind, &value, request_id).await,
+    };
+    let (status, payload) = match answered {
+        Ok(r) => r,
+        Err(exc) if exc.is_transport() => return Err(HttpError::new(502, "your agent isn't answering right now: try again in a moment")),
+        Err(exc) => return Err(anyhow::anyhow!(exc).into()),
+    };
     if ((200..300).contains(&status) || (status == 409 && request_id.is_some())) && kind == "clarify" {
-        if (200..300).contains(&status) {
-            // its run's `clarify.settled` says it, for a screen that draws the run again (runs.rs `with_answer`)
-            state.hub.question_answered(&agent.name, &run_id, request_id, &value);
-        }
-        let asked = state.hub.pending_questions(&agent.name).into_iter().find(waiting);
-        state.hub.forget_approval(&agent.name, &run_id, request_id);
         // answered on one device: gone from the others' (the thread's `pending.questions`)
         let session = asked.and_then(|q| q.get("session_id").and_then(Value::as_str).map(str::to_string));
         crate::threads::threads_of(&state).touch(&agent.name, session.as_deref(), "answered").await;

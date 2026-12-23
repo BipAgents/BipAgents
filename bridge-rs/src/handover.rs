@@ -263,7 +263,7 @@ pub(crate) async fn verify_quote(
 }
 
 async fn hand_over(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &Asker) -> anyhow::Result<Dict> {
-    if crate::jobs::payment::owns_checkout(&state.config(), &agent.name) {
+    if crate::jobs::payment::refuses_another(&state.config(), &agent.name) {
         return Ok(tool_text("A purchase task uses only the app's payment card. Do not send a manual cart.", true));
     }
     let items = cards::quoted(&arg(arguments, "items"), 120);
@@ -294,6 +294,9 @@ async fn hand_over(state: &AppState, agent: &AgentConfig, arguments: &Dict, aske
     answered(&state.config(), &agent.name);
     let way = ways().remove(&id).filter(|(owner, _, _)| owner == &agent.name).map(|(_, way, _)| way);
     let chosen = outcome(accepted, way.as_deref());
+    if chosen != "cancel" {
+        crate::jobs::payment::handed(&state.config(), &agent.name);
+    }
     tracing::info!(agent = %agent.name, site = %host, way = chosen, "payment hand-over answered");
     let amount = if verified { format!("{} {currency}", cards::format_cents(cents)) }
         else { "the amount they must verify on the page".to_string() };

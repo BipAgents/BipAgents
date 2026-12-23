@@ -45,27 +45,6 @@ pub struct Prices {
     pub output: f64,
 }
 
-/// The navigation calls within cumulative usage. Carry the price snapshot with
-/// the counters so a catalogue refresh or an event replay cannot reprice them.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct NavigationUsage {
-    pub prices: Prices,
-    pub input: i64,
-    pub cached: i64,
-    pub output: i64,
-    pub last_input: i64,
-}
-
-impl NavigationUsage {
-    pub fn new(prices: Prices) -> Self {
-        Self { prices, input: 0, cached: 0, output: 0, last_input: 0 }
-    }
-
-    pub fn read(usage: &Dict) -> Option<Self> {
-        serde_json::from_value(usage.get("navigation_usage")?.clone()).ok()
-    }
-}
-
 impl Prices {
     /// What `input` tokens (cache reads included, as Hermes counts them), `cached` of them read from the cache, and
     /// `output` tokens cost.
@@ -77,23 +56,12 @@ impl Prices {
 
     /// A run's calls so far.
     pub fn of_usage(&self, usage: &RunUsage) -> f64 {
-        self.split_cost(usage.input, usage.cached, usage.output, usage.navigation)
-    }
-
-    pub fn split_cost(&self, input: i64, cached: i64, output: i64, navigation: Option<NavigationUsage>) -> f64 {
-        let Some(nav) = navigation else { return self.cost(input, cached, output) };
-        self.cost(input - nav.input, cached - nav.cached, output - nav.output)
-            + nav.prices.cost(nav.input, nav.cached, nav.output)
+        self.cost(usage.input, usage.cached, usage.output)
     }
 
     /// What the run's next call costs at least: it reads what the last one read (from the cache in the same share),
     /// its answer left out.
     pub fn next_call(&self, usage: &RunUsage) -> f64 {
-        if let Some(nav) = usage.navigation.filter(|nav| nav.input > 0) {
-            // A title or a delegated call on the place model must not shrink this forecast.
-            let cached = (nav.last_input as f64 * nav.cached as f64 / nav.input as f64).round() as i64;
-            return nav.prices.cost(nav.last_input, cached, 0);
-        }
         let share = if usage.input > 0 { (usage.cached as f64 / usage.input as f64).clamp(0.0, 1.0) } else { 0.0 };
         let last = usage.last_input.max(0) as f64;
         (last * (1.0 - share) * self.input + last * share * self.cached) / 1e6
@@ -252,9 +220,16 @@ pub(crate) async fn sync(shared: SharedConfig) {
     }
 }
 
-pub(crate) async fn for_task(shared: &SharedConfig, agent: &AgentConfig) -> Prices {
+/// The prices of a task of `agent`: the browsing model's where it `browses` and the offer has one, from its first call
+/// to its last (agent_runtime/navigation.rs).
+pub(crate) async fn for_task(shared: &SharedConfig, agent: &AgentConfig, browses: bool) -> Prices {
     refresh_offer(shared).await;
-    current_prices(&shared.get(), agent)
+    let config = shared.get();
+    let browsing = || {
+        let name = crate::agent_runtime::profile::load_profile(&config, agent).navigation_model?;
+        crate::offer_model::current(&config)?.navigation.filter(|(id, _)| *id == name).map(|(_, prices)| prices)
+    };
+    browses.then(browsing).flatten().unwrap_or_else(|| current_prices(&config, agent))
 }
 
 fn current_prices(config: &Config, agent: &AgentConfig) -> Prices {
@@ -389,7 +364,7 @@ mod tests {
 
     #[test]
     fn the_next_call_at_the_last_ones_cache_share() {
-        let usage = RunUsage { calls: 3, input: 100_000, output: 2_000, cached: 90_000, last_input: 40_000, navigation: None };
+        let usage = RunUsage { calls: 3, input: 100_000, output: 2_000, cached: 90_000, last_input: 40_000 };
         assert!((GLM.of_usage(&usage) - (0.001 + 0.0018 + 0.0007)).abs() < 1e-9);
         assert!((GLM.next_call(&usage) - (4_000.0 * 0.10 + 36_000.0 * 0.02) / 1e6).abs() < 1e-12);
     }

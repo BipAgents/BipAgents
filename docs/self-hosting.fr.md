@@ -215,7 +215,10 @@ Les travaux longs passent en tâche de fond, jamais dans la conversation, et rie
 qu'il a lancé, son résultat revient comme un message de l'agent dans la conversation qui l'a demandé, et le stop de
 cette conversation l'arrête (ce que l'agent a lancé chez un autre agent aussi ; la page de la conversation compte ce
 qui tourne encore, `pending.tasks`). Un agent en lance une pour un travail que la personne a demandé, ou un autre
-agent de la personne la lui lance (`message_agent` avec `start`). Chaque tâche s'arrête à une limite cachée et dure,
+agent de la personne la lui lance (`message_agent` avec `start`). Le navigateur de l'agent ne travaille qu'en tâche :
+une demande qui a besoin d'un site en est une dès son premier pas, dans le navigateur de l'agent, avec
+`navigation_model` si les réglages du modèle en ont un, et la ligne de travail de la conversation dit ce qu'il fait sur
+la page. Chaque tâche s'arrête à une limite cachée et dure,
 `[jobs] limit_eur` (€, 1 par défaut ; cinq fois plus sur ta propre installation), et les tâches que les agents se
 lancent entre eux pour une même demande (depuis leurs rapports, par exemple) se partagent une seule de ces limites.
 Un fichier de la 1.1 qui avait baissé `[jobs] direct_budget_eur` sous ses 0,20 garde cette limite plus basse. Les

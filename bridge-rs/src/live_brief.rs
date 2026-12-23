@@ -1136,6 +1136,7 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
         Some(t) => (threads.segments(&t.id).await.unwrap_or_default().into_iter().map(|s| s.session_id).collect(), t.kind == "main"),
         None => (vec![session.to_string()], false),
     };
+    let asked = state.hub.pending_questions(&agent.name);
     let (agent, session, text, kinds) = (agent.clone(), session.to_string(), text.to_string(), kinds.to_vec());
     // the name the person gave their relatives: a first name already known (first_name.rs)
     let household_name = state.households.name();
@@ -1203,7 +1204,7 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
                     crate::feature_tips::on_message(&config, &agent.name, &session, &text, &kinds, &moment, crate::py::time_time())
                 },
                 // its background tasks under way from here: it routes the person's words (tell_task / stop_task)
-                crate::jobs::under_way_note(&config, &agent.name, &sessions, main, now),
+                crate::jobs::under_way_note(&config, &agent.name, &sessions, main, now, &asked),
                 // a voice message: its reply will be listened to (spoken.rs, the radio rules)
                 kinds.iter().any(|k| k == "voice").then(|| crate::spoken::voice_note(&lang)),
                 // a new agent asked for: Bip's questions, or the card to Bip (agent_create.rs)

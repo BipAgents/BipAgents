@@ -1,219 +1,104 @@
-//! Per-turn browser hints. Keep page results intact so later reads reuse the cached prefix.
-use std::collections::HashMap;
+//! The browser works in tasks (Alex 23/12: « soit on commence direct par une tâche de fond, soit on n'en fait pas »): a
+//! turn of a person's conversation has nothing that opens or acts on a page, it starts a task that has everything from
+//! its first step. So nothing is handed over in the middle of a page, the conversation stays free, and the browser's
+//! schemas cost nothing in its ordinary calls. Turns that can't start one keep their browser (`KEEPS`,
+//! `jobs::browses_apart`): a routine, a watcher, a trigger, after a voice call, a group's, another agent's question.
+//!
+//! One model per turn, from its first call to its last: the place's `navigation_model` where the turn browses
+//! (`asked`), else its main one.
+use std::sync::LazyLock;
 
-use super::state_db::StoredMessage;
-use crate::browser_mcp::{NAVIGATE_READABLE_CHARS, NO_TEXT_YET, SUMMARY_CLIPPED};
-use serde_json::Value;
+use regex::Regex;
+use serde_json::{json, Value};
 
-const SHORT_HISTORY_TOKENS: usize = 10_000;
+use super::llm::{LlmResponse, ToolCall};
 
-/// Use the runtime's three-byte estimate for the original history. A large
-/// conversation already has a cached prefix that a different tool list would invalidate.
-pub(super) fn short_history(history: &[StoredMessage]) -> bool {
-    let mut bytes = 0;
-    for m in history {
-        bytes += m.api_content.as_ref().or(m.content.as_ref()).map_or(0, String::len)
-            + m.reasoning.as_ref().map_or(0, String::len)
-            + m.tool_calls.as_ref().map_or(0, |calls| calls.to_string().len());
-        if bytes.div_ceil(3) >= SHORT_HISTORY_TOKENS {
-            return false;
-        }
-    }
-    true
+pub(crate) const NAVIGATE: &str = "mcp__stealth__navigate";
+pub(super) const START: &str = "mcp__bipagents__start_task";
+/// The turn's option of a turn nobody can take a task's report for: it browses itself.
+pub(crate) const KEEPS: &str = "bip_keeps_browser";
+
+/// The option of a task its person asked to look something up in, and watches (jobs.rs `browses_for_them`).
+pub(crate) const ATTENDED: &str = "bip_attended";
+
+/// The servers whose tools only act on the page the agent's browser shows.
+pub(super) const PAGE_SERVERS: [&str; 4] = [
+    crate::tool_diet::BROWSER_SERVER, crate::card_pay::SERVER_NAME, crate::handover::SERVER_NAME, crate::link_wallet::SERVER_NAME,
+];
+
+/// A tool that opens a page or acts on the one open. The vault's contact details stay: read and kept in a conversation too.
+pub(super) fn on_page(name: &str) -> bool {
+    let Some((server, tool)) = name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) else {
+        return name == "browser_vault";
+    };
+    PAGE_SERVERS.contains(&server)
+        || (server == crate::vault_logins::SERVER_NAME
+            && ![crate::vault_contacts::READ, crate::vault_contacts::SAVE].contains(&tool))
 }
 
-/// A browser reading as the runtime frames it, straight from its tool or through `tool_call`.
-const PAGE: &str = "<untrusted_tool_result source=\"mcp__stealth__";
-/// What stays of a page reading once its turn is over (bytes, its frame's opening included): about 600 tokens, which
-/// half the pages fit in. Less saves little more, and the person's next question then opens the page again.
-const PAGE_KEPT: usize = 2_500;
-/// The last pages of a turn, kept whole: the two offers compared, a booking's summary behind its thank-you page.
-const PAGES_WHOLE: usize = 2;
-const PAGE_CUT: &str = "[The rest of this page is left out here: open it again with the browser if you need it.]\n</untrusted_tool_result>";
+/// The browser's place in the prompt of a conversation's turn, instead of how to use it.
+pub(super) const APART: &str = "Your browser works in background tasks only. To open a website, look something up on it, \
+fill in, book, log in or buy there, call start_task with browser true: it has your browser and everything needed, your \
+person watches the page live, and its result comes back here as your message. Never say you can't browse, and never go \
+round it (terminal, code, delegate_task). A web search, or a link read with web_extract, stays here; when they fail or don't hold the answer, start that task: \
+never answer that you couldn't check. What follows on a \
+browsing task under way or just over (« et le retour ? », « take that one ») goes to it with tell_task.";
 
-/// Where one model browses and another answers, each reads the prompt from a cache of its own, and only when the whole
-/// earlier request is the start of the new one. The pages one of them read are new to the other, at the full price, and
-/// stay in every later call. So once their turn is over they are replayed short. The last [`PAGES_WHOLE`] of a turn stay:
-/// what the person asks next, and a purchase going on, are about them. `words`, this turn's: when they only go on with
-/// the turn before ([`goes_on`]), it isn't over and all its pages stay. The words of both sides, the calls with their
-/// addresses and the short results (a click, a form, a refusal) are never touched, nor what is stored. Each row gives
-/// the same text at every turn: the prompt's cached start doesn't move. What was cut is returned, for an address that
-/// no longer opens ([`lost`]).
-pub(super) fn shorten_pages(history: &mut [StoredMessage], words: &str) -> Vec<PastPage> {
-    let mut cut = HashMap::new();
-    // read from the end: the first pages met in a turn are its last
-    let mut whole = if goes_on(words) { usize::MAX } else { PAGES_WHOLE };
-    for (i, row) in history.iter_mut().enumerate().rev() {
-        if row.role == "user" && !goes_on(row.content.as_deref().unwrap_or_default()) {
-            whole = PAGES_WHOLE;
-        }
-        let Some(page) = row.api_content.as_deref().or(row.content.as_deref())
-            .filter(|text| row.role == "tool" && text.starts_with(PAGE) && text.len() > PAGE_KEPT + PAGE_CUT.len()) else { continue };
-        if whole > 0 {
-            whole -= 1;
-        } else {
-            let short = format!("{}\n{PAGE_CUT}", &page[..page.floor_char_boundary(PAGE_KEPT)]);
-            let whole = row.content.replace(short);
-            cut.extend(row.api_content.take().or(whole).map(|text| (i, text)));
-        }
-    }
-    past_pages(history, cut)
+/// The answer to a browser's tool called in a conversation (an earlier version's history shows some).
+pub(super) const CLOSED: &str = "Not done: your browser works in background tasks only. Call start_task with browser \
+true, the whole request in instructions, the address in url if you know it, and your sentence to your person in say.";
+
+/// A search or a page read without the browser that gave nothing: what to do instead, beside the failure (lab of 23/12:
+/// « Aucun accès web configuré : impossible de vérifier les horaires », with a browser at hand).
+pub(super) fn instead(tool: &str, failed: bool, answer: &str) -> Option<&'static str> {
+    let nothing = failed || ["\"error\": \"", "\"status\": 4", "\"status\": 5"].iter().any(|sign| answer.contains(sign));
+    (matches!(tool, "web_search" | "web_extract") && nothing)
+        .then_some("[Your browser can open the site itself: start_task with browser true. Don't answer that you couldn't check.]")
 }
 
-/// A page the agent read in this conversation, that this request holds cut short.
-pub(super) struct PastPage {
-    /// The address it had, then the one asked for when it was another (a short link, a redirection).
-    addresses: Vec<String>,
-    pub(super) at: f64,
-    /// What the agent read, in its untrusted frame.
-    pub(super) text: String,
+/// Words that ask for a page of the web, the bridge's notes left out: a guess (a browser warmed, a `browser` the agent
+/// forgot to say), never against what it says. An e-mail address or a file is no site.
+pub(crate) fn asked(words: &str) -> bool {
+    static NOT_SITES: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)[\w.+-]+@[\w-]+(?:\.[\w-]+)+|\b[\w-]+(?:\.[\w-]+)*\.(?:pdf|docx?|xlsx?|csv|pptx?|txt|md|zip|jpe?g|png|heic|mp3|mp4|html?|json)\b(?:$|[^/\w])"
+    ).unwrap());
+    let Some(said) = crate::threads::timeline::title_text(words) else { return false };
+    let said = NOT_SITES.replace_all(&said, " ");
+    crate::turn_thinking::browser_request(&said) || crate::browsers::wants_browser(&said)
 }
 
-/// Between a page that no longer opens and what it said ([`PastPage::given_back`]).
-pub(crate) const NO_LONGER: &str = "[This address no longer opens the page you read on ";
-
-/// The pages `cut`, each address with its last full reading. Not those the request still holds whole elsewhere.
-fn past_pages(history: &[StoredMessage], mut cut: HashMap<usize, String>) -> Vec<PastPage> {
-    let mut pages: Vec<PastPage> = Vec::new();
-    if cut.is_empty() {
-        return pages;
-    }
-    let mut calls = HashMap::new();
-    let mut opened = (String::new(), String::new());
-    for (i, row) in history.iter().enumerate() {
-        for call in row.tool_calls.as_ref().and_then(Value::as_array).into_iter().flatten() {
-            let f = &call["function"];
-            if let (Some(id), Some((url, _))) = (call["id"].as_str(),
-                asked(f["name"].as_str().unwrap_or_default(), f["arguments"].as_str().unwrap_or_default()))
-            {
-                calls.insert(id, url);
-            }
-        }
-        let full = cut.remove(&i);
-        let whole = full.is_none();
-        let Some(text) = full.or_else(|| row.api_content.clone().or(row.content.clone())).filter(|_| row.role == "tool") else { continue };
-        let asked = row.tool_call_id.as_deref().and_then(|id| calls.get(id));
-        let Some(at) = address(&text).map(plain).or_else(|| asked.cloned()) else { continue };
-        if let Some(asked) = asked {
-            opened = (asked.clone(), at.clone());
-        }
-        if text.contains(NO_LONGER) {
-            // given back already: the request holds it, unless that is cut too
-            pages.retain(|p| !(whole && p.addresses.iter().any(|a| *a == at || Some(a) == asked)));
-        } else if text.len() > PAGE_KEPT + PAGE_CUT.len()
-            && !(text.contains(SUMMARY_CLIPPED) && pages.iter().any(|p| p.addresses[0] == at))
-        {
-            pages.retain(|p| p.addresses[0] != at);
-            if !whole {
-                let mut addresses = vec![at];
-                if opened.1 == addresses[0] && opened.0 != opened.1 {
-                    addresses.push(opened.0.clone());
-                }
-                pages.push(PastPage { addresses, at: row.timestamp, text });
-            }
-        }
-    }
-    pages
+/// A task's first call, its address known when it started: the page is on its way before its model is asked anything.
+pub(super) fn opens(url: &str) -> LlmResponse {
+    let mut answer = LlmResponse::default();
+    answer.finish_reason = Some("tool_calls".into());
+    answer.tool_calls.push(ToolCall {
+        id: format!("call_{}", uuid::Uuid::new_v4().simple()), name: NAVIGATE.into(), arguments: json!({"url": url}).to_string(),
+    });
+    answer
 }
 
-/// The page `tool` asked for, when it was read before and no longer opens: the call failed or was refused, or another
-/// page came (an error, a sign-in, an empty basket). Each is given once a turn: the request holds it from then on.
-pub(super) fn lost(pages: &mut Vec<PastPage>, tool: &str, args: &str, output: &str, failed: bool) -> Option<PastPage> {
-    // (a click in the same call may have left the page, or been refused on it: that says nothing of the address)
-    let (url, _) = asked(tool, args).filter(|(_, alone)| *alone && !pages.is_empty())?;
-    let i = pages.iter().position(|p| p.addresses[0] == url)
-        .or_else(|| pages.iter().rposition(|p| p.addresses.contains(&url)))?;
-    (failed || !pages[i].opens_in(output)).then(|| pages.remove(i))
-}
-
-impl PastPage {
-    /// `output`, then this page as it was read `when`. `text`: this page's, today's secrets hidden.
-    pub(super) fn given_back(output: &str, when: &str, text: &str) -> String {
-        format!("{output}\n{NO_LONGER}{when}. What it said then (if you use it, tell your person the page no longer opens):]\n{text}")
-    }
-
-    /// Whether `output` (often its first 800 characters only) still shows this page, compared by its letters: a basket,
-    /// a search or a parcel whose figures changed opens, and its old price must not come back beside the new one. It
-    /// does with half the sentences this page opened with, or with its title over at least half as much text.
-    fn opens_in(&self, output: &str) -> bool {
-        let (Some((title, was)), Some((new_title, now))) = (shown(&self.text), shown(output)) else { return true };
-        let letters = |text: &str| text.chars().filter(|c| c.is_alphabetic()).collect::<String>();
-        let (mut from, mut sentences, mut found, new) = (0, 0, 0, letters(now));
-        for line in was.lines() {
-            if from > 600 {
-                break;
-            }
-            let size = line.chars().count();
-            from += size;
-            if size >= 40 {
-                sentences += 1;
-                found += usize::from(new.contains(&letters(&line.chars().take(200).collect::<String>())));
-            }
-        }
-        now.starts_with(NO_TEXT_YET) || sentences > 0 && found * 2 >= sentences
-            || letters(title) == letters(new_title) && now.len() * 2 >= was.len().min(NAVIGATE_READABLE_CHARS)
-    }
-}
-
-/// The address `navigate` is asked for, and whether the call does nothing else on the page.
-fn asked(tool: &str, args: &str) -> Option<(String, bool)> {
-    if super::effective_tool_name(tool, args) != "mcp__stealth__navigate" {
+/// The sentence a turn ends with when all it does is give the work to a task: what it wrote beside the call, else the
+/// call's own `say`.
+pub(super) fn said(calls: &[ToolCall], words: &str) -> Option<String> {
+    let [call] = calls else { return None };
+    let (name, args) = crate::vault_line::wrapped_call(&call.name, &call.arguments);
+    let tool = name.strip_prefix("mcp__bipagents__")?;
+    if ![crate::jobs::START_TASK, crate::jobs::TELL_TASK].contains(&tool) {
         return None;
     }
-    let outer = super::parse_args_map(args);
-    let args = if tool == "tool_call" { outer.get("arguments")?.as_object()? } else { &outer };
-    let alone = crate::browser_mcp::parse_then_click(args).is_none()
-        && ["then_click", "actions"].iter().all(|more| args.get(*more).and_then(Value::as_array).is_none_or(Vec::is_empty));
-    Some((plain(args.get("url")?.as_str()?), alone))
+    let args: Value = serde_json::from_str(&args).ok()?;
+    let say = args["say"].as_str().map(str::trim).filter(|say| !say.is_empty())?;
+    Some(Some(words.trim()).filter(|w| !w.is_empty()).unwrap_or(say).to_owned())
 }
 
-/// The title and the words of the page a reading shows, without its links and controls.
-fn shown(text: &str) -> Option<(&str, &str)> {
-    let (head, words) = text.split_once(&format!("\n{}\n\n", address(text)?))?;
-    let end = ["\n\nLinks and buttons: ", "\nCurrent controls (page data):"].iter().filter_map(|mark| words.find(mark)).min();
-    Some((head.lines().last().unwrap_or_default(), &words[..end.unwrap_or(words.len())]))
-}
-
-/// The address of the page a reading shows: its line under the title, then an empty one (browser_mcp.rs `readable_text`).
-fn address(text: &str) -> Option<&str> {
-    if !["navigate\"", "get_page_content\""].iter().any(|tool| text.strip_prefix(PAGE).is_some_and(|t| t.starts_with(tool))) {
-        return None;
-    }
-    let lines: Vec<&str> = text.lines().take(12).collect();
-    lines.windows(2).find(|l| l[0].starts_with("http") && l[1].is_empty()).map(|l| l[0])
-}
-
-/// An address as compared: without what a site adds or drops by itself.
-fn plain(url: &str) -> String {
-    let url = url.trim();
-    let url = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
-    url.strip_prefix("www.").unwrap_or(url).trim_end_matches('/').to_owned()
-}
-
-/// Whether a user row only goes on with the turn before it: words added while it worked, the turn started again with new
-/// words, or the bridge's own row (a card answered later, a promise to keep).
-fn goes_on(words: &str) -> bool {
-    use crate::threads::timeline::{person_text, STEER_OPEN};
-    words.starts_with(STEER_OPEN) || crate::turn_restart::restarted(words) || person_text(words).is_none()
-}
-
-pub(super) fn starts_browsing(words: &str, history: &[StoredMessage]) -> bool {
-    let words = words.split("<!--bip:task-rules").next().unwrap_or_default();
-    if crate::browsers::wants_browser(words) {
-        return true;
-    }
-    let lower = words.to_lowercase();
-    lower.split(|c: char| !c.is_alphabetic()).any(|s| matches!(s, "link" | "links" | "lien" | "liens" | "url" | "urls"))
-        && (lower.contains("https://")
-            || lower.contains("http://")
-            || history.iter().rev().take_while(|m| m.role != "user").any(|m| {
-                m.role == "tool" && m.tool_name.as_deref().is_some_and(|name| name.starts_with("mcp__stealth__"))
-            }))
+/// The call's answer says a task has the work.
+pub(super) fn taken(name: &str, answer: &str) -> bool {
+    crate::jobs::taken(super::tools::protected_result(name, answer).unwrap_or(answer).trim_start())
 }
 
 /// Reasoning follows actual gestures. Skip a whole bookkeeping batch, including
 /// the assistant row between it and the preceding tools, but never a new user turn.
-pub(super) fn browser_step(current: &[Value], initial: bool) -> bool {
+pub(super) fn browser_step(current: &[Value]) -> bool {
     for m in current.iter().rev() {
         match m["role"].as_str() {
             Some("assistant") if m["tool_calls"].is_array() => continue,
@@ -231,7 +116,7 @@ pub(super) fn browser_step(current: &[Value], initial: bool) -> bool {
             _ => return false,
         }
     }
-    initial
+    false
 }
 
 pub(super) fn step_reasoning<'a>(
@@ -244,159 +129,68 @@ pub(super) fn step_reasoning<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    fn row(role: &str, content: String) -> StoredMessage {
-        StoredMessage {
-            id: 0, session_id: String::new(), role: role.into(), content: Some(content), api_content: None,
-            tool_call_id: None, tool_calls: None, tool_name: None, timestamp: 0.0, finish_reason: None, reasoning: None,
-            active: true, compacted: false, is_summary: false, display_kind: None, message_uid: None,
+    #[test]
+    fn what_acts_on_a_page_is_told_from_the_rest() {
+        for name in [NAVIGATE, "mcp__stealth__click_element", "browser_vault", "mcp__bipagents_vault__vault_login",
+                     "mcp__bipagents_vault__confirm_booking", "mcp__bipagents_pay__pay_with_card",
+                     "mcp__bipagents_checkout__hand_over_payment", "mcp__bipagents_link__pay_with_link"] {
+            assert!(on_page(name), "{name}");
         }
-    }
-
-    const NAVIGATE: &str = "mcp__stealth__navigate";
-    const FROM: &str = "http://www.fete.example";
-
-    fn read(tool: &str, title: &str, url: &str, body: &str) -> String {
-        super::super::wrap_untrusted_tool_result(&format!("mcp__stealth__{tool}"), &format!("{title}\n{url}\n\n{body}"))
-    }
-
-    fn body(of: &str) -> String {
-        (0..40).map(|i| format!("{of}, phrase {i} : la grande halle est chauffée et les portes ouvrent tôt.\n\n")).collect::<String>() + of + " FIN"
-    }
-
-    /// The agent opens `asked`, lands on `shown`, reads it whole.
-    fn visit(id: &str, asked: &str, shown: &str, of: &str) -> Vec<StoredMessage> {
-        let mut call = row("assistant", String::new());
-        call.tool_calls = Some(json!([{"id":id,"type":"function","function":{"name":NAVIGATE,"arguments":json!({"url":asked}).to_string()}}]));
-        let mut summary = row("tool", read("navigate", of, shown, "Un court résumé."));
-        summary.tool_call_id = Some(id.into());
-        let mut whole = row("tool", read("get_page_content", of, shown, &body(of)));
-        whole.timestamp = 7.0;
-        vec![call, summary, whole]
-    }
-
-    /// Three pages read in a turn that is over: the first is cut, the last two stay whole.
-    fn browsed() -> Vec<StoredMessage> {
-        [vec![row("user", "Ouvre ces pages".into())],
-         visit("a", &format!("{FROM}/b"), &format!("{FROM}/billet"), "Billet"),
-         visit("b", &format!("{FROM}/parking"), &format!("{FROM}/parking"), "Parking"),
-         visit("c", &format!("{FROM}/table"), &format!("{FROM}/table"), "Table")].concat()
+        for name in [START, "web_search", "web_extract", "mcp__bipagents_vault__vault_contact_details",
+                     "mcp__bipagents_vault__vault_save_contact_details", "mcp__bipagents_connectors__ask_secret"] {
+            assert!(!on_page(name), "{name}");
+        }
     }
 
     #[test]
-    fn a_page_that_no_longer_opens_gives_back_what_was_read() {
-        let lost_after = |mut history: Vec<StoredMessage>, args: Value, output: &str, failed: bool| {
-            let mut pages = shorten_pages(&mut history, "Et le code ?");
-            let page = lost(&mut pages, NAVIGATE, &args.to_string(), output, failed);
-            assert!(page.is_none() || lost(&mut pages, NAVIGATE, &args.to_string(), output, failed).is_none(), "once a turn");
-            page.map(|p| p.text)
-        };
-        let billet = format!("{FROM}/billet");
-        let was = read("get_page_content", "Billet", &billet, &body("Billet"));
-        let gone = read("navigate", "Page introuvable", &billet, "Erreur 404\n\nCette page n'existe plus.");
-        let login = read("navigate", "Connexion", &format!("{FROM}/login"), &body("Identifie-toi"));
-        let emptied = read("navigate", "Billet", &billet, "Ton panier est vide.");
-        let refused = super::super::wrap_untrusted_tool_result(NAVIGATE, "Not done in time: the page didn't load.");
-        let (refused, unread) = (&refused, super::super::wrap_untrusted_tool_result(NAVIGATE, "{\"success\": true}"));
-        let same = read("navigate", "Billet", &billet, &format!("{}\n{SUMMARY_CLIPPED}", body("Billet").chars().take(800).collect::<String>()));
-        for output in [&gone, &login, &emptied, refused] {
-            for url in [billet.clone(), format!("{FROM}/b"), "https://fete.example/billet/".into()] {
-                let args = json!({"url":url,"then_click":"","actions":[]});
-                assert_eq!(lost_after(browsed(), args, output, output == refused).as_ref(), Some(&was), "{url} {output}");
-            }
-        }
-        // it opens (or nobody knows), another address, a page the request holds whole, or a click in the same call: nothing
-        for (url, more, output) in [(&billet, "", &same), (&billet, "", &unread), (&format!("{FROM}/autre"), "", &gone), (&format!("{FROM}/parking"), "", &gone),
-                                    (&billet, "Payer", &gone)] {
-            assert_eq!(lost_after(browsed(), json!({"url":url,"then_click":more}), output, false), None, "{url} {more}");
-        }
-        // the click refused on the page (a card, a password): the page did open
-        for more in [json!("Payer"), json!(["Payer"])] {
-            assert_eq!(lost_after(browsed(), json!({"url":billet,"then_click":more}), refused, true), None);
-        }
-        let wrapped = json!({"name":NAVIGATE,"arguments":{"url":billet}}).to_string();
-        let mut pages = shorten_pages(&mut browsed(), "Et le code ?");
-        assert!(lost(&mut pages, "mcp__stealth__get_page_content", "{}", &gone, false).is_none());
-        let page = lost(&mut pages, "tool_call", &wrapped, &gone, false).unwrap();
-        assert_eq!((page.at, page.text.as_str()), (7.0, was.as_str()));
+    fn a_turn_ends_on_its_sentence_only_when_the_task_is_all_it_does() {
+        let call = |name: &str, args: Value| ToolCall { id: "c".into(), name: name.into(), arguments: args.to_string() };
+        let start = call(START, json!({"title":"Trains","say":" Je regarde. "}));
+        assert_eq!(said(std::slice::from_ref(&start), "").as_deref(), Some("Je regarde."));
+        assert_eq!(said(std::slice::from_ref(&start), "Je cherche les trains.").as_deref(), Some("Je cherche les trains."));
+        let wrapped = call("tool_call", json!({"name":START,"arguments":{"title":"Trains","say":"Je regarde."}}));
+        assert_eq!(said(&[wrapped], "").as_deref(), Some("Je regarde."));
+        assert_eq!(said(&[start.clone(), call("web_search", json!({}))], ""), None);
+        assert_eq!(said(&[call(START, json!({"title":"Trains"}))], "Je cherche."), None);
+        assert_eq!(said(&[call("web_search", json!({"say":"x"}))], ""), None);
+    }
 
-        // erased after 30 days: nothing left to give
-        let mut old = browsed();
-        old[3].content = Some(crate::old_results::GONE.into());
-        assert_eq!(lost_after(old, json!({"url":billet}), &gone, false), None);
+    #[test]
+    fn a_search_that_gives_nothing_points_to_the_browser() {
+        assert!(instead("web_search", true, "searxng: HTTP 502").is_some());
+        assert!(instead("web_extract", false, "{\"pages\": [{\"url\": \"https://a.fr\", \"error\": \"HTTP 403\"}]}").is_some());
+        assert!(instead("web_extract", false, "{\"pages\": [{\"url\": \"https://a.fr\", \"status\": 200, \"text\": \"Ouvert\"}]}").is_none());
+        assert!(instead("web_extract", false, "{\"pages\": [{\"url\": \"https://a.fr\", \"status\": 403, \"text\": \"\"}]}").is_some());
+        assert!(instead("read_file", true, "no such file").is_none());
+    }
 
-        // given back in an earlier turn: held whole while it is one of the last pages, then given again, as first read
-        for came in [&gone, &login] {
-            let mut answer = visit("d", &billet, &billet, "x");
-            answer.truncate(2);
-            answer[1].content = Some(PastPage::given_back(came, "mardi", &was));
-            let again = [browsed(), vec![row("user", "Le code ?".into())], answer].concat();
-            assert_eq!(lost_after(again.clone(), json!({"url":billet}), came, false), None);
-            let later = [again, visit("e", "http://a.example", "http://a.example/", "A"), visit("f", "http://b.example", "http://b.example/", "B")].concat();
-            assert_eq!(lost_after(later, json!({"url":billet}), came, false).as_ref(), Some(&was));
+    #[test]
+    fn a_page_asked_for_is_read_in_the_persons_words_only() {
+        for words in ["Regarde les prix sur decathlon.fr", "Trouve-moi un train Paris–Lyon samedi", "<!--bip:now 9 h-->\nOuvre le site du Louvre"] {
+            assert!(asked(words), "{words}");
+        }
+        for words in ["Merci", "Note que j'ai payé la cantine", "Fais le point\n<!--bip:routine Never open a site-->"] {
+            assert!(!asked(words), "{words}");
         }
     }
 
-    /// A page whose figures or words changed still opens: its old price never comes back beside the new one.
+    /// Review of 23/12: « Range les mails de factures@edf.fr » became a browsing task.
     #[test]
-    fn a_page_that_changed_gives_nothing_back() {
-        let url = format!("{FROM}/panier");
-        let links = format!("\n\nLinks and buttons: {}", "Continuer mes achats -> http://www.fete.example/boutique | ".repeat(60));
-        let clip = |text: &str| format!("{}\n{SUMMARY_CLIPPED}", text.chars().take(1000).collect::<String>());
-        let basket = |lamp: &str, total: &str| format!("Panier\n\nArticle Quantité Prix\nLampe de chevet en chêne clair, ampoule comprise 1 {lamp} €\n\
-            Tapis rond en laine tissée, 120 cm, bleu nuit 1 {total} €\n\nTotal de la commande, livraison comprise : {total} €\n\nCommander");
-        let parcel = |at: &str| format!("Suivi\n\nTon colis {at}\n\nNuméro 5817, 2 articles");
-        let news = |of: &str| (0..30).map(|i| format!("{of} numéro {i} de la une, avec quelques mots de plus pour la phrase\n\n")).collect::<String>();
-        let many = "Des avis de clients sur cette page, et bien d'autres choses encore à lire.\n\n".repeat(30);
-        for (what, was, now) in [
-            ("basket", basket("39,90", "128,40") + &links, basket("1 049,90", "1 138,40")),
-            ("long basket", basket("39,90", "128,40") + &many, clip(&(basket("44,90", "133,40") + &many))),
-            ("parcel", parcel("est en route, livraison prévue demain avant midi") + &links, parcel("a été remis à ta voisine du premier étage ce matin")),
-            ("news", news("Titre du matin"), clip(&news("Tout autre chose le soir"))),
-            ("loading", basket("39,90", "128,40") + &links, NO_TEXT_YET.to_owned()),
+    fn an_address_is_not_always_a_site_to_open() {
+        for words in [
+            "Range tous les mails de factures@edf.fr dans le dossier EDF", "Écris à contact@boutique-lea.shop pour décaler",
+            "Relis facture.pdf", "Mets l'appli à jour en version 1.3.2",
         ] {
-            let mut history = browsed();
-            history[1].tool_calls = Some(json!([{"id":"a","type":"function","function":{"name":NAVIGATE,"arguments":json!({"url":url}).to_string()}}]));
-            history[2].content = Some(read("navigate", "Mon panier (2)", &url, "Un court résumé."));
-            history[3].content = Some(read("get_page_content", "Mon panier (2)", &url, &was));
-            let args = json!({"url":url,"then_click":""}).to_string();
-            let mut pages = shorten_pages(&mut history, "Et maintenant, combien ?");
-            assert!(pages.iter().any(|p| p.addresses[0] == plain(&url)), "{what}: cut");
-            let output = read("navigate", "Mon panier (3)", &url, &format!("{now}\nCurrent controls (page data):\nPage: Mon panier (3) | {url}"));
-            assert!(lost(&mut pages, NAVIGATE, &args, &output, false).is_none(), "{what}");
-            let emptied = read("navigate", "Mon panier (0)", &url, "Panier\n\nTon panier est vide.\n\nLinks and buttons: Continuer mes achats");
-            assert!(lost(&mut pages, NAVIGATE, &args, &emptied, false).is_some(), "{what}: emptied");
+            assert!(!asked(words), "{words}");
         }
-    }
-
-    #[test]
-    fn only_the_pages_of_past_turns_are_cut_the_same_way_each_time() {
-        let page = |n: usize| row("tool", format!("{PAGE}navigate\">\n{}{n}\n</untrusted_tool_result>", "é".repeat(2000)));
-        let turn = |from: usize| vec![
-            row("user", "Un hôtel, 90 € au plus, ne paie pas".into()), page(from),
-            // words added while it worked: the same turn
-            row("user", format!("{} — x]\nprès de la gare", crate::threads::timeline::STEER_OPEN)), page(from + 1), page(from + 2),
-            row("tool", format!("{PAGE}click_element\">\nDone\n</untrusted_tool_result>")),
-            row("tool", "un fichier ".repeat(500)), row("assistant", "Trouvé.".into()),
-        ];
-        let words = |rows: &[StoredMessage]| rows.iter().map(|r| r.content.clone().unwrap()).collect::<Vec<_>>();
-        let (first, mut one) = (turn(1), turn(1));
-        for going_on in ["<!--bip:card\nNot from the person: they answered\n-->", crate::turn_restart::NOTE, crate::go_on::MARK] {
-            shorten_pages(&mut one, &format!("<!--bip:now 9 h-->\n{going_on}"));
-            assert_eq!(words(&first), words(&one), "{going_on}");
+        for words in [
+            "Regarde sur boulanger.fr et note le prix", "Trouve la facture sur edf.fr et envoie-la à moi@exemple.fr",
+            "Résume https://www.lemonde.fr/article.html", "Les horaires sur « louvre.fr » ?", "Va sur fnac.com",
+            "Quels sites vendent cette lampe ?", "Envoie-moi les prix de ikea.com", "https://www.trains.fr/",
+        ] {
+            assert!(asked(words), "{words}");
         }
-        shorten_pages(&mut one, "Et le parking ?");
-        for (i, (before, after)) in words(&first).iter().zip(words(&one)).enumerate() {
-            if i == 1 {
-                assert!(after.len() < PAGE_KEPT + 200 && after.ends_with(PAGE_CUT) && before.starts_with(&after[..PAGE_KEPT - 2]));
-            } else {
-                assert_eq!(*before, after, "row {i}");
-            }
-        }
-        let mut two = [turn(1), turn(3)].concat();
-        shorten_pages(&mut two, "Merci");
-        assert_eq!(words(&two)[..one.len()], words(&one)[..]);
     }
 
     #[test]
@@ -416,9 +210,9 @@ mod tests {
         for name in ["todo_list", "todo_list", "tool_search"] {
             messages.push(json!({"role":"assistant","tool_calls":[{"function":{"name":name}}]}));
             messages.push(json!({"role":"tool","name":name}));
-            assert!(browser_step(&messages, false));
+            assert!(browser_step(&messages));
         }
         messages.push(json!({"role":"tool","name":"read_file"}));
-        assert!(!browser_step(&messages, true));
+        assert!(!browser_step(&messages));
     }
 }

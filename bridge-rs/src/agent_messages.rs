@@ -397,6 +397,7 @@ approvals; what you find goes to your person in your conversation with them.{goe
         chain: Some(chain),
         launched: Some(launched),
         report_to,
+        ..Default::default()
     };
     let made = jobs.create_launched(&target, &title, tk_head(&prompt), None, &by, tip.as_deref(), launch).await;
     let job = match made {

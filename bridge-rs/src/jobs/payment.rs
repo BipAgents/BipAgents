@@ -71,9 +71,78 @@ fn calling_task(config: &Config, agent: &str) -> Option<Dict> {
     task_of_session(config, agent, &session)
 }
 
-/// A separate manual cart would ask the same person to pay twice.
+/// A separate manual cart would ask the same person to pay twice. Not from a browsing task: it has the agent's browser
+/// and its person's next words, as a turn of the conversation had until 23/12, and leaves the same « Panier prêt ».
 pub(crate) fn owns_checkout(config: &Config, agent: &str) -> bool {
-    calling_task(config, agent).is_some_and(|job| purchase(&job) || job.contains_key("task_payment"))
+    calling_task(config, agent)
+        .is_some_and(|job| !super::browses(&job) && (purchase(&job) || job.contains_key("task_payment")))
+}
+
+/// More for the task (`tell_task`), `over` or under way: what it paid or asked stays on it (`payments`), and one more
+/// payment may be asked when its person `spoke`. Never after one whose result is unknown: that one stays the task's only
+/// payment. A request still under way is left as it is.
+pub(super) fn goes_on(job: &mut Dict, spoke: bool, over: bool) {
+    let settled = |p: &Value| paid(p) || p["block"] == json!(Block::Declined);
+    if !over && !(spoke && job.get("task_payment").is_some_and(settled)) {
+        return;
+    }
+    let Some(mut last) = job.remove("task_payment") else { return };
+    if !last["id"].is_string() && last["handed"] != true {
+        return; // nothing was asked of the person
+    }
+    if spoke && last["block"] != json!(Block::Unconfirmed) {
+        let mut all = job.get("payments").and_then(Value::as_array).cloned().unwrap_or_default();
+        all.push(last);
+        job.insert("payments".into(), Value::Array(all));
+    } else {
+        last["told"] = json!(true);
+        job.insert("task_payment".into(), last);
+    }
+}
+
+/// A payment of the task went through (its button pressed), before this one if it has several.
+fn paid(payment: &Value) -> bool {
+    payment["id"].is_string() && payment["block"].is_null()
+}
+
+fn paid_before(job: &Dict) -> impl Iterator<Item = &Value> {
+    job.get("payments").and_then(Value::as_array).into_iter().flatten().chain(job.get("task_payment")).filter(|p| paid(p))
+}
+
+/// What a task that goes on is told of its payments.
+pub(super) fn told(job: &Dict) -> &'static str {
+    if job.get("task_payment").is_some_and(|p| p["block"] == json!(Block::Unconfirmed)) {
+        "\n\nYou asked for a payment here and its result is unknown: never pay again in this task. If it matters, tell \
+them to check the order with the shop."
+    } else if paid_before(job).next().is_some() {
+        "\n\nYou pressed the pay button for what you bought here: never pay for it again, nor offer to, \
+unless the shop or the bank refused it. Something else they ask for now (the way back, a second one) can be paid."
+    } else {
+        ""
+    }
+}
+
+/// The task's own run asked its person to pay (their approval, or their cart).
+pub(super) fn asked(job: &Dict) -> bool {
+    job.get("task_payment").is_some_and(|p| {
+        p["told"] != true && (p["id"].is_string() || p["handed"] == true || !p["block"].is_null())
+    })
+}
+
+/// The agent asks for another way to pay in a task that already asked its person once, or that never may.
+pub(crate) fn refuses_another(config: &Config, agent: &str) -> bool {
+    owns_checkout(config, agent)
+        || calling_task(config, agent).is_some_and(|job| job.get("task_payment").is_some_and(|p| p["id"].is_string()))
+}
+
+/// The person has the cart of this task (they pay themselves): its report is its own words.
+pub(crate) fn handed(config: &Config, agent: &str) {
+    let Some(job) = calling_task(config, agent) else { return };
+    let _held = writes();
+    if let Some(mut latest) = job.get("id").and_then(Value::as_str).and_then(|id| load(config, id)) {
+        latest.insert("task_payment".into(), json!({"handed": true}));
+        let _ = save(config, &latest);
+    }
 }
 
 /// Only after the bridge pressed the button can the task report the shop's response.
@@ -86,11 +155,18 @@ pub(crate) fn pressed(config: &Config, agent: &str, id: &str) {
 }
 
 pub(super) fn blocked(job: &Dict) -> Option<Block> {
-    serde_json::from_value(job.get("task_payment")?.get("block")?.clone()).ok()
+    serde_json::from_value(job.get("task_payment").filter(|_| asked(job))?.get("block")?.clone()).ok()
+}
+
+/// The line of a payment that didn't go through; after one that did, never « nothing paid ».
+pub(super) fn blocked_line(job: &Dict, lang: &str) -> Option<&'static str> {
+    let line = blocked(job)?.line(lang);
+    let first = line.split_inclusive('.').next().unwrap_or(line);
+    Some(if blocked(job) == Some(Block::Declined) && paid_before(job).next().is_some() { first } else { line })
 }
 
 pub(super) fn controlled_report(job: &Dict) -> bool {
-    (purchase(job) && !job.contains_key("task_payment")) || blocked(job).is_some()
+    (purchase(job) && !job.contains_key("task_payment") && !job.contains_key("payments")) || blocked(job).is_some()
 }
 
 /// Keep the task's findings verbatim, but never relay a claim that the app sent an approval
@@ -139,8 +215,9 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
+    /// In a task that leaves no cart to its person (`owns_checkout`).
     pub fn in_task(&self) -> bool {
-        self.job.is_some()
+        self.job.as_ref().is_some_and(|job| !super::browses(job))
     }
 
     pub fn new(config: &Config, agent: &str) -> Result<Self, &'static str> {

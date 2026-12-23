@@ -71,7 +71,8 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
             content = str(message.get("content", "")).strip()
             if content.startswith("<!--bip:now "):
                 content = content.partition("-->")[2].strip()
-            return message["role"] == "user" and content and not content.startswith("[System:")
+            # (nor the brake's note on the same call made twice: a purchase has a turn's limits)
+            return message["role"] == "user" and content and not content.startswith("[System:") and "[bipagents:brake]" not in content
 
         last = next(m for m in reversed(body["messages"]) if relevant(m))
         calls.append((last["role"], str(last["content"])[-500:] if last["role"] == "tool" else str(last["content"])[:240]))
@@ -112,10 +113,17 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
         if scenario != "no-card":
             assert b.post("/v1/vault", headers=AUTH, json=card).status_code == 201
         root = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
+        if separate:
+            # another task has the agent's own browser: this one gets a second one, which never pays
+            (b.data / "jobs").mkdir(exist_ok=True)
+            (b.data / "jobs" / "tfeedfeed0001.json").write_text(json.dumps({
+                "id": "tfeedfeed0001", "kind": "task", "agent": "wellness", "title": "Autre", "prompt": "Autre", "state": "running",
+                "browser": "agent", "created": 1.0}))
         first = send(b, root, "purchase", f"Bonjour, achète pour moi le billet Stromae à {limit} € maximum avec ma carte Petits achats.")
         assert first.status_code == 200
-        assert wait_until(lambda: tasks(b) and tasks(b)[0].get("run_id"), timeout=15), calls
-        job, = tasks(b)
+        mine = lambda: [t for t in tasks(b) if t["title"] != "Autre"]
+        assert wait_until(lambda: mine() and mine()[0].get("run_id"), timeout=15), calls
+        job, = mine()
         if separate:
             folder = b.data / "browsers" / ("wellness--" + job["id"])
             assert folder.exists()
@@ -139,25 +147,27 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
             return [i.get("text") for i in page(b, root)["items"]]
 
         def delivered():
-            return tasks(b)[0].get("handed_back")
+            return mine()[0].get("handed_back")
 
         def journal():
             return [e["outcome"] for e in b.get("/v1/vault/payments", headers=AUTH).json()["journal"]]
 
         if scenario in findings or scenario in ("separate", "no-card", "no-call", "wrong-total", "no-place"):
             assert wait_until(delivered, timeout=40), str(calls)
-            assert not cards() and not urgent_pushes(fakes)
+            # a total that can't be checked leaves the person the cart to pay themselves (since 23/12 a conversation's
+            # request is a task: what its turn left them, the task does)
+            assert [c["run_id"][:9] for c in cards()] == ["bip-cart-"] * (scenario == "wrong-total") and not urgent_pushes(fakes)
             assert journal().count("asked") == int(scenario == "no-place")
             assert not any(claim in (t or "") or "navigateur principal" in (t or "") for t in texts()), texts()
             assert not any("bip:handover" in call[1] for call in calls), str(calls)
-            report = tasks(b)[0]["report"]
+            report = mine()[0]["report"]
             if scenario in findings or scenario == "no-call":
                 expected = "Je n’ai rien payé, aucune demande de paiement n’est partie."
                 if scenario in findings:
                     expected += "\n\n" + findings[scenario]
                 assert report == expected
                 assert texts().count(expected) == 1, texts()
-                assert "task_payment" not in tasks(b)[0]
+                assert "task_payment" not in mine()[0]
             else:
                 need = {"no-card": "carte utilisable", "wrong-total": "total vérifiable",
                         "no-place": "validation n’a pas pu aboutir", "separate": "page de paiement"}[scenario]
@@ -203,7 +213,8 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
             checked.set()
         assert wait_until(delivered, timeout=45), str(calls) + str(journal())
         assert retry.is_set() and any("already requested a payment" in c[1] for c in calls), str(calls)
-        assert not cards() and len(urgent_pushes(fakes)) == journal().count("asked") == 1
+        assert [c["run_id"][:9] for c in cards()] == ["bip-cart-"] * (scenario == "expired")
+        assert len(urgent_pushes(fakes)) == journal().count("asked") == 1
         if scenario == "expired":
             assert "too_late" in journal()
         assert claim not in texts(), texts()

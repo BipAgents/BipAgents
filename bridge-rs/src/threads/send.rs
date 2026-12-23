@@ -297,7 +297,37 @@ pub fn input_of(notes: Option<&str>, words: &str, attachments: &[Attachment]) ->
     json!([{"role": "user", "content": parts}])
 }
 
+/// A message the person sent (`Threads::last_said`): the app's id for it, its files.
+#[derive(Debug, Clone)]
+pub struct Said {
+    pub client_id: String,
+    pub files: Vec<Attachment>,
+}
+
+/// The photos and documents of a message by their paths, one line each, for an agent that only takes words now.
+pub fn file_lines(files: &[Attachment]) -> String {
+    files.iter().filter_map(|f| Some((f, f.path.as_deref()?))).map(|(file, path)| match file.kind.as_str() {
+        "document" => format!("\n\n{}", input_of(None, "", std::slice::from_ref(file)).as_str().unwrap_or_default()),
+        _ => format!("\n\n[Photo jointe → {path}] (vision_analyze looks at it)"),
+    }).collect()
+}
+
 impl Threads {
+    /// The person's last message in the thread, none that still waits behind a turn.
+    pub async fn last_said(&self, agent: &str, thread: &str) -> Option<Said> {
+        let waiting: Vec<String> = self.queued.get().and_then(std::sync::Weak::upgrade).map_or_else(Vec::new, |q| {
+            q.get(agent).items.into_iter().filter_map(|i| i.client_id).collect()
+        });
+        let sql = "SELECT client_id, attachments FROM thread_sends WHERE agent = ? AND thread_id = ? \
+                   ORDER BY created_at DESC, rowid DESC LIMIT 20";
+        let rows = self.store.run(sql, vec![text(agent), text(thread)]).await.ok()?;
+        let s = |row: &crate::store::Row, k: &str| row.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        rows.iter().find(|r| !waiting.contains(&s(r, "client_id"))).map(|r| Said {
+            client_id: s(r, "client_id"),
+            files: serde_json::from_str(&s(r, "attachments")).unwrap_or_default(),
+        })
+    }
+
     /// The thread's messages sent through the bridge: the items Hermes stored get their `client_id` (and the ones just
     /// stored are matched once, in order: the first person's message since the send holding its words), the others
     /// come as items `s_<client_id>` at the end — except those waiting in the queue (`queued`: `pending.queue` shows
@@ -1180,6 +1210,8 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         && !body.after
         && author.is_none()
         && body.instructions.as_deref().is_none_or(|i| i.trim().is_empty())
+        // (browsing goes to a task at once, whose call brings the agent's own sentence: never two)
+        && !(crate::agent_runtime::asks_for_a_page(&words) && crate::jobs::browses_from(&config, agent))
         && crate::instant_reply::wants_line(&words, !body.attachments.is_empty(), crate::instant_reply::slow_here(&agent.name, &thread.id)))
     .then(|| crate::instant_reply::first_mode(&config, agent, crate::py::time_time()))
     .filter(|m| *m != crate::instant_reply::FirstMode::Off)
