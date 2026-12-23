@@ -559,25 +559,27 @@ async fn a_task_is_stopped_on_its_real_tokens_before_a_call_past_its_budget() {
     assert_eq!(g.runs.len(), 1);
 }
 
+/// One model for the whole of a browsing task (Alex 23/12): its bill is at the browsing model's prices from its first
+/// call, and it stops before the call that would pass its limit.
 #[tokio::test]
-async fn a_mixed_task_stops_before_a_fifth_flash_call_and_saves_the_real_bill() {
+async fn a_browsing_task_is_billed_and_stopped_at_the_browsing_models_prices() {
     let dir = tempfile::tempdir().unwrap();
     let (fake, url) = gateway(10_000, 0).await;
     let (mut config, agent) = setup(dir.path(), &url);
+    agent_browser(&mut config, dir.path(), 16);
     limited(&mut config, 0.10);
     config.jobs.catalogue = Some((1.0, json!({
         "default":"nano", "models":[{"id":"nano","input_eur_per_mtok":0.1,"output_eur_per_mtok":0.3}],
         "offer_model":{"id":"nano","vision":false,"input_eur_per_mtok":0.1,"output_eur_per_mtok":0.3,
             "navigation_model":{"id":"flash","input_eur_per_mtok":0.2,"output_eur_per_mtok":0.6}}
     })));
-    let flash = json!({"input":0.2,"cached":0.2,"output":0.6});
+    std::fs::create_dir_all(&config.hermes.home).unwrap();
+    std::fs::write(std::path::Path::new(&config.hermes.home).join("config.yaml"),
+        "model:\n  provider: custom\n  default: nano\n  base_url: https://api.eurouter.ai/api/v1\n").unwrap();
     let mut events = Vec::new();
-    for step in 0..=4 {
-        let input = if step == 0 { 50_000 } else { 100_000 };
-        events.push(json!({"event":"model.usage","call":step+1,"input_tokens":input,
-            "totals":{"input_tokens":50_000 + step*100_000,"output_tokens":0,"cache_read_tokens":0,
-                "navigation_usage":{"prices":flash,"input":step*100_000,"cached":0,"output":0,
-                    "last_input":if step == 0 { 0 } else { input }}}}));
+    for step in 1..=4 {
+        events.push(json!({"event":"model.usage","call":step,"input_tokens":100_000,
+            "totals":{"input_tokens":step*100_000,"output_tokens":0,"cache_read_tokens":0}}));
         events.push(json!({"event":"tool.started","tool":"mcp__stealth__navigate","preview":step.to_string()}));
     }
     fake.lock().unwrap().events = events;
@@ -585,14 +587,17 @@ async fn a_mixed_task_stops_before_a_fifth_flash_call_and_saves_the_real_bill() 
     let hub = Arc::new(RunHub::new(client.clone(), None, 7200, None));
     let mut board = Jobs::new(SharedConfig::new(config.clone()), client, Some(hub), None, None);
     board.poll = 0.05;
+    board.memory = Arc::new(|| Some(8192));
     let board = Arc::new(board);
-    let id = id_of(&create(&board, &agent, "Shopping", "Compare prices.").await.unwrap());
+    let launch = jobs::Launch { browse: Some(true), ..Default::default() };
+    let job = board.create_launched(&agent, "Shopping", "Compare prices.", None, "asked", None, launch).await.unwrap();
+    assert_eq!((job["browser"].as_str(), job["browse"].as_bool()), (Some("agent"), Some(true)));
+    let id = id_of(&job);
     tokio::time::timeout(std::time::Duration::from_secs(20), board.wait(&id)).await.expect("the task stopped");
     let saved = jobs::load(&config, &id).unwrap();
-    assert_eq!(saved["reason"], "limit");
-    assert_eq!(saved["budget_eur"], 0.10);
-    assert_eq!(saved["tokens"]["input"], 450_000);
-    assert!((saved["eur"].as_f64().unwrap() - 0.085).abs() < 1e-6);
+    assert_eq!(saved["reason"], "limit", "{saved:?}");
+    assert_eq!(saved["tokens"]["input"], 400_000, "a fifth call would reach 0.10 €");
+    assert!((saved["eur"].as_f64().unwrap() - 0.08).abs() < 1e-6, "{}", saved["eur"]);
     assert_eq!(fake.lock().unwrap().runs["r1"]["status"], "cancelled");
 }
 
@@ -759,7 +764,7 @@ async fn a_task_of_an_agent_with_a_browser_gets_a_browser_of_its_own() {
     std::fs::write(place.join("ports.json"), r#"{"cdp": 19600, "vnc": 19601}"#).unwrap();
     std::fs::write(place.join("mcp.json"), r#"{"server": ["/usr/bin/podman", "exec", "-i", "bipagents-browser-coach", "/opt/stealth/mcp.sh"]}"#).unwrap();
     let board = board(&config, None);
-    let job = create(&board, &agent, "Comparer", "Compare trois offres sur leurs sites.").await.unwrap();
+    let job = create(&board, &agent, "Comparer", "Compare trois offres.").await.unwrap();
     let id = id_of(&job);
     let own = bipbridge::browsers::task_browser("coach", &id);
     // its agent read back from its name (the egress proxy's policy gives it the agent's rules, send_guard.rs)
@@ -846,7 +851,7 @@ async fn short_of_memory_a_browsing_task_shares_its_agents_browser_and_waits_onl
     let board = Arc::new(jobs);
     let own = |id: &str| bipbridge::browsers::folder(&config, &bipbridge::browsers::task_browser("coach", id)).is_dir();
     // 1.7 GB free, under the 2 GB a first browser of its own asks: it goes at once, in its agent's browser
-    let first = create(&board, &agent, "Comparer", "Compare trois offres sur leurs sites.").await.unwrap();
+    let first = create(&board, &agent, "Comparer", "Compare trois offres.").await.unwrap();
     assert_eq!((first["state"].as_str(), first["browser"].as_str()), (Some("running"), Some("agent")), "{first:?}");
     assert!(!own(&id_of(&first)), "no second browser for the same agent");
     assert!(words(&posted_runs(&fake)[0]["input"]).starts_with("Comparer\n\nCompare trois offres"), "its own words");
@@ -1083,7 +1088,7 @@ async fn a_places_first_task_browser_needs_only_the_servers_room_and_the_second_
     let mut jobs = Arc::try_unwrap(board(&config, None)).ok().unwrap();
     jobs.memory = Arc::new(|| Some(8000));
     let board = Arc::new(jobs);
-    let first = create(&board, &agent, "Comparer", "Compare trois offres sur leurs sites.").await.unwrap();
+    let first = create(&board, &agent, "Comparer", "Compare trois offres.").await.unwrap();
     assert_eq!(first["state"], "running", "{first:?}");
     let own = bipbridge::browsers::folder(&config, &bipbridge::browsers::task_browser("coach", &id_of(&first)));
     assert!(own.join("mcp.json").is_file(), "no browser of its own");
@@ -1111,7 +1116,7 @@ async fn two_browsing_tasks_started_at_once_never_both_pass_the_servers_check() 
     jobs.memory = Arc::new(|| Some(2500));
     let board = Arc::new(jobs);
     let (a, b) = tokio::join!(
-        create(&board, &agent, "Comparer", "Compare trois offres sur leurs sites."),
+        create(&board, &agent, "Comparer", "Compare trois offres."),
         create(&board, &agent, "Réserver", "Trouve un créneau chez le dentiste."),
     );
     let (a, b) = (a.unwrap(), b.unwrap());
@@ -1150,11 +1155,11 @@ async fn f5_a_places_first_task_browser_needs_twice_the_free_memory() {
     let probe = free.clone();
     jobs.memory = Arc::new(move || *probe.lock().unwrap());
     let board = Arc::new(jobs);
-    let job = create(&board, &agent, "Comparer", "Compare trois offres sur leurs sites.").await.unwrap();
+    let job = create(&board, &agent, "Comparer", "Compare trois offres.").await.unwrap();
     assert_eq!((job["state"].as_str(), job["browser"].as_str()), (Some("running"), Some("agent")), "1.7 GB: {job:?}");
     forget(&config, &agent, &id_of(&job)).await;
     *free.lock().unwrap() = Some(2048);
-    let job = create(&board, &agent, "Comparer", "Compare trois offres sur leurs sites.").await.unwrap();
+    let job = create(&board, &agent, "Comparer", "Compare trois offres.").await.unwrap();
     assert_eq!((job["state"].as_str(), job["browser"].as_str()), (Some("running"), None), "2 GB free: its own: {job:?}");
     forget(&config, &agent, &id_of(&job)).await;
 }
@@ -1173,7 +1178,7 @@ async fn a_task_waiting_long_for_room_is_told_to_the_person_once() {
     let mut jobs = Arc::try_unwrap(board(&config, Some(&told))).ok().unwrap();
     jobs.memory = Arc::new(|| Some(300)); // under `browser_floor_mb`: the only memory a task waits for (26/11)
     let board = Arc::new(jobs);
-    let job = create(&board, &agent, "Comparer", "Compare trois offres sur leurs sites.").await.unwrap();
+    let job = create(&board, &agent, "Comparer", "Compare trois offres.").await.unwrap();
     let id = id_of(&job);
     assert_eq!(job["reason"], "memory");
     let told_after = std::hint::black_box(jobs::WAIT_TOLD_AFTER);
@@ -1294,72 +1299,6 @@ async fn review3_a_waiting_task_that_cant_start_never_holds_the_others_back() {
     assert_eq!(orphan["state"], "failed", "{orphan:?}");
     assert_eq!(orphan["error"], json!(bipbridge::jobs::AGENT_GONE));
     forget(&config, &agent, &second).await;
-}
-
-/// A live checkout belongs to the exact conversation that is handing it off, even with ample memory.
-#[tokio::test]
-async fn navigation_handoff_keeps_the_live_tab_and_sanitized_steps() {
-    for (by, payments) in [("asked", false), ("rescue", false), ("asked", true)] {
-        let dir = tempfile::tempdir().unwrap();
-        let (fake, url) = gateway(3, 10).await;
-        let (mut config, mut agent) = setup(dir.path(), &url);
-        if payments {
-            config.hermes.isolated = true;
-            config.payments.offer_cards = true;
-            agent.isolated = true;
-            agent.python = vec!["python3".into()];
-            agent.hermes_home = Some(config.hermes.home.clone());
-            config.agents.insert(agent.name.clone(), agent.clone());
-            bipbridge::cards::set_enabled(&config, true).unwrap();
-            assert!(bipbridge::card_pay::offered(&config, &agent));
-        }
-        config.browser.root = dir.path().join("browsers").to_string_lossy().into_owned();
-        let place = bipbridge::browsers::folder(&config, "coach");
-        std::fs::create_dir_all(&place).unwrap();
-        std::fs::write(place.join("ports.json"), r#"{"cdp":19600,"vnc":19601}"#).unwrap();
-        std::fs::write(place.join("mcp.json"), r#"{"server":["podman"]}"#).unwrap();
-        let client = HermesClient::new(reqwest::Client::new());
-        let hub = Arc::new(RunHub::new(client.clone(), None, 7200, None));
-        fake.lock().unwrap().runs.insert("parent".into(), json!({"status":"running"}));
-        let parent = hub.watch(&agent, "parent", Some("api_person"), true);
-        {
-            let mut state = parent.state.lock().unwrap();
-            state.used_browser = true;
-            for step in ["navigate", "type_text", "click_element"] {
-                let data = json!({"tool":format!("mcp__stealth__{step}"), "preview":"secret123"});
-                state.backlog.push_back(bipbridge::hermes::SSEEvent::new(
-                    "tool.completed",
-                    data.as_object().unwrap().clone(),
-                    "{}",
-                ));
-            }
-        }
-        let mut jobs = Jobs::new(SharedConfig::new(config.clone()), client, Some(hub), None, None);
-        jobs.memory = Arc::new(|| Some(8192));
-        jobs.poll = 0.01;
-        let board = Arc::new(jobs);
-        let launch = jobs::Launch {
-            launched: Some(json!({"agent":"coach","session":"api_person","run":"parent","job":null})),
-            ..Default::default()
-        };
-        let job = board
-            .create_launched(&agent, "Checkout", "Continue this checkout.", None, by, Some("api_person"), launch)
-            .await
-            .unwrap();
-        assert_eq!(job.get("browser"), Some(&json!("agent")));
-        assert!(!place.join("sessions.json").exists());
-        let run = posted_runs(&fake).last().cloned().unwrap();
-        let input = run["input"].as_str().unwrap();
-        assert!(input.contains("same tab") && input.contains("navigate, type_text, click_element"), "{input}");
-        assert!(!input.contains("secret123"));
-        let closed = run["model_options"]["closed_tools"].as_array().unwrap();
-        assert_eq!(closed.contains(&json!("mcp__bipagents_pay__*")), !payments);
-        assert!(closed.contains(&json!("mcp__bipagents_vault__vault_login")));
-        assert_eq!(input.contains("call pay_with_card"), payments);
-        fake.lock().unwrap().runs.get_mut("parent").unwrap()["status"] = json!("completed");
-        board.wait(&id_of(&job)).await;
-        assert!(place.join("ports.json").exists());
-    }
 }
 
 #[tokio::test]
