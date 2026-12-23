@@ -353,6 +353,74 @@ def test_a_place_filled_by_its_hermes_keeps_its_way_out_and_podman_s_helpers(tmp
         assert agent.victim(str(one), str(proc)) == wanted
 
 
+def test_a_full_place_gets_room_for_its_own_update_then_gives_it_back(tmp_path, monkeypatch):
+    """23/12 (the lab): the guard stopped the update of a full place (3 times out of 3 with 1.2.2's); spared, it
+    waited 15 minutes at its download, the kernel holding everything in the place back. The place gets UPDATE_ROOM_MB
+    more while root's session runs in it, once, nothing stopped; the next round after it puts its share back."""
+    agent, root, proc, one = _stuck_place(tmp_path, monkeypatch)
+    (one / "memory.max").write_text("%d\n" % (1007 * MB))
+    session = one / "session-c20.scope"
+    session.mkdir()
+    (session / "cgroup.procs").write_text("84157\n")
+    _program(proc, 84157, "python", 0, 90000, 0, "")
+    monkeypatch.setattr(agent.pwd, "getpwuid", lambda uid: pwd.struct_passwd(("bip", "x", uid, os.getgid(), "", "/h",
+                                                                              "/bin/sh")))
+    killed, calls, stuck, counts = [], [], tmp_path / "stuck.json", iter(range(1000, 9000, 100))
+
+    def setter(*args):
+        calls.append(args)
+        for name, file in (("MemoryHigh", "memory.high"), ("MemoryMax", "memory.max")):
+            for arg in args:
+                if arg.startswith(name + "="):
+                    (one / file).write_text("%d\n" % (int(arg.split("=")[1][:-1]) * MB))
+
+    def look(free=5000):
+        (one / "memory.events").write_text("high %d\n" % next(counts))
+        agent.unstick(str(root), str(stuck), str(proc), lambda pid, uid: killed.append(pid), str(tmp_path / "s"),
+                      setter, free)
+
+    look()
+    assert (killed, calls) == ([], [])
+    look()
+    room = agent.UPDATE_ROOM_MB
+    given = ("systemctl", "set-property", "--runtime", "user-1000.slice", "MemoryMax=%dM" % (1007 + room),
+             "MemoryHigh=%dM" % (879 + room))
+    assert (killed, calls) == ([], [given])
+    look()   # under its new MemoryHigh: no longer stuck
+    # a round during the update keeps it, one after it puts the place's share back
+    settings = {"memory_high_share": 0.1134, "occupied": [1, 2]}   # 879 MB
+    swaps = tmp_path / "swaps"
+    swaps.write_text(VPS1_SWAPS)
+    agent.ceiling(7757, settings, str(root), setter, str(swaps), lambda *a: None)
+    assert not [c for c in calls[1:] if "user-1000.slice" in c]
+    # an older agent's round, still the one running this update, takes it back: given again
+    (one / "memory.high").write_text("%d\n" % (879 * MB))
+    look(), look()
+    assert killed == [] and calls[-1][3] == "user-1000.slice" and len([c for c in calls if "--runtime" in c]) == 2
+    # full again with its room: the biggest program goes, as ever, never the update
+    (one / "memory.current").write_text("%d\n" % ((879 + room + 5) * MB))
+    (one / "memory.stat").write_text("anon %d\nfile 0\n" % ((879 + room) * MB))
+    look(), look()
+    assert killed == [5895] and len([c for c in calls if "--runtime" in c]) == 2
+    (session / "cgroup.procs").write_text("")
+    agent.ceiling(7757, settings, str(root), setter, str(swaps), lambda *a: None)
+    assert int((one / "memory.high").read_text()) // MB == 879
+
+
+def test_a_server_short_of_memory_gives_no_room_to_an_update(tmp_path, monkeypatch):
+    agent, root, proc, one = _stuck_place(tmp_path, monkeypatch)
+    (one / "session-c20.scope").mkdir()
+    (one / "session-c20.scope" / "cgroup.procs").write_text("84157\n")
+    monkeypatch.setattr(agent.pwd, "getpwuid", lambda uid: pwd.struct_passwd(("bip", "x", uid, os.getgid(), "", "/h",
+                                                                              "/bin/sh")))
+    killed, calls = [], []
+    for count in (1000, 1100):
+        (one / "memory.events").write_text("high %d\n" % count)
+        agent.unstick(str(root), str(tmp_path / "stuck.json"), str(proc), lambda pid, uid: killed.append(pid),
+                      str(tmp_path / "s"), lambda *a: calls.append(a), 2 * agent.UPDATE_ROOM_MB - 1)
+    assert (killed, calls) == ([5895], [])
+
+
 def test_a_place_only_full_is_left_alone(tmp_path, monkeypatch):
     """Review 01/12 (A2): a browser with 7 ordinary pages and Hermes filled a place (swap part full, at its
     MemoryHigh, anon over 90 %) while its bridge answered in 2 ms (PSI full avg10 0.02): a tab was stopped where
