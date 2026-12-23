@@ -461,6 +461,15 @@ def test_a_place_only_full_is_left_alone(tmp_path, monkeypatch):
 
 
 @pytest.mark.linux   # os.pidfd_open is Linux's (the Mac lane failed it, 1/12)
+def test_a_place_gone_between_two_readings_leaves_the_disks_looked_at(tmp_path, monkeypatch):
+    """Review of 23/12: its slice's file read as nothing, « None // MB » ended the whole look, own disks included."""
+    agent, looked = _seat_agent(), []
+    _places(agent, monkeypatch, {})
+    monkeypatch.setattr(agent, "unstick", lambda: None // MB)
+    monkeypatch.setattr(agent, "disk_quick", lambda: looked.append(True))
+    assert agent.sample(str(tmp_path), str(tmp_path / "samples.json")) == 0 and looked
+
+
 def test_a_program_is_stopped_through_a_pidfd_only_while_still_in_its_place(tmp_path):
     """No PID reused between the look and the kill: the pidfd is taken first, then the program is seen in the
     place's slice."""

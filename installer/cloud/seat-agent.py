@@ -3007,7 +3007,7 @@ def sample(root=CGROUP_USERS, path=SAMPLES):
     write_json(path, samples)
     try:
         unstick()
-    except OSError as exc:
+    except (OSError, TypeError) as exc:   # a slice gone between two readings has no number: the disks are still looked at
         log("places held at their ceiling not checked: %s" % exc)
     try:
         disk_quick()   # the own disks too: a reserve given back and a new level told within 15 s
