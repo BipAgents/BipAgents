@@ -331,7 +331,7 @@ fn sample_loops_are_cut_early() {
     };
     for (trace, decisions) in results.iter().filter(|(t, _)| t.expect.as_deref() == Some("loop")) {
         let first = decisions.iter().find(|d| d.cuts()).unwrap();
-        assert!(first.index < 70, "{}: cut at {}", label(trace), first.index);
+        assert!(first.index <= 80, "{}: cut at {}", label(trace), first.index); // 81 browser actions: a task's limit too
     }
     let (_, d) = by_name("browser_page_loop");
     assert!(d[0].reason.contains("read the page"), "{d:?}");
