@@ -32,7 +32,7 @@ const TURN_NOTES: [&str; 2] =
 /// A tool's result kept in an item at most (characters).
 const RESULT_MAX: usize = 2000;
 /// Leading rows of a continuation compared with its parent's last rows (a copied tail is not shown twice).
-pub(super) const TAIL: usize = 40;
+const TAIL: usize = 40;
 
 pub(crate) static NOTES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<!--\s*bip:[\s\S]*?(?:-->|$)").expect("valid regex"));
 static PHOTO_MARK: LazyLock<Regex> = LazyLock::new(|| {
@@ -591,166 +591,20 @@ pub fn segment_items(
     skip: &HashSet<String>,
     turn: &mut String,
 ) -> Vec<Item> {
-    let mut going = Going { root: position, turn: std::mem::take(turn), ..Default::default() };
-    let first = rows.first().map_or(0, |r| r.order);
-    let mut items = segment_part(agent, position, session, rows, &(i64::MIN..i64::MAX), first, skip, &mut going, &mut Stretch::default());
-    mark_parts(&mut items);
-    join_parts(&mut items);
-    *turn = going.turn;
-    items
+    segment_part(agent, position, session, rows, &(i64::MIN..i64::MAX), skip, turn, &mut Stretch::default())
 }
 
-/// The most places of a conversation the folds of one turn take together (its « Étapes », its vault and Carnet lines, its
-/// reply): a longer turn is cut there, each part on its own. A page needs the turns it shows whole, and a turn that never
-/// ends would be the whole conversation again (21/12). The turns people see are far below.
-pub const PART: i64 = if cfg!(test) { 200 } else { 1000 };
-
-/// The bridge's mark (never served) on the first item of a turn's later part (`mark_parts`).
-pub const CUT: &str = "_cut";
-
-/// The bridge's mark (never served) on the items of a turn's later parts: the turn is one without the person.
-const ALONE: &str = "_alone";
-
-/// A turn's later part is folded as the turn `<turn>~<segment>x<part>` (`Going::part`).
-const PART_MARK: char = '~';
-
-/// The message an item's id is made from: what follows a dot, or a later part's mark, left out.
-pub fn message_of(id: &str) -> &str {
-    id.split(['.', PART_MARK]).next().unwrap_or(id)
-}
-
-/// The later part of a long turn an item was made for, from its id: its segment, and how far from the turn's start there
-/// (or the segment's) it starts, in places.
-pub fn part_of(id: &str) -> Option<(u32, i64)> {
-    let (segment, n) = id.split_once(PART_MARK)?.1.split('.').next()?.split_once('x')?;
-    Some((segment.parse().ok()?, n.parse::<i64>().ok()?.saturating_mul(PART)))
-}
-
-/// The mark of the turn's part an item is in; empty: its first.
-fn part_mark(turn: &str) -> &str {
-    turn.find(PART_MARK).map_or("", |at| &turn[at..])
-}
-
-/// Whether each item is the first of a turn's later part.
-fn cuts(items: &[Item]) -> Vec<bool> {
-    let mut last = "";
-    items
-        .iter()
-        .map(|i| {
-            let mark = if i.turn.is_empty() { last } else { part_mark(&i.turn) };
-            let cut = !mark.is_empty() && mark != last;
-            last = mark;
-            cut
-        })
-        .collect()
-}
-
-/// Each later part of a turn starts at the first of its items left once folded.
-pub fn mark_parts(items: &mut [Item]) {
-    for (n, _) in cuts(items).into_iter().enumerate().filter(|(_, cut)| *cut) {
-        items[n].body.insert(CUT.into(), json!(true));
-    }
-}
-
-/// Only the items `keep` takes: a later part of a turn starts at the first of its own that are left.
-pub fn keep_only(items: &mut Vec<Item>, keep: impl Fn(&Item) -> bool) {
-    let mut cut = false;
-    items.retain_mut(|item| {
-        cut |= item.body.contains_key(CUT);
-        let kept = keep(item);
-        if kept && std::mem::take(&mut cut) {
-            item.body.insert(CUT.into(), json!(true));
-        }
-        kept
-    });
-}
-
-/// The items of a turn's later parts served as their turn's.
-pub fn join_parts(items: &mut [Item]) {
-    for item in items.iter_mut() {
-        if let Some(at) = item.turn.find(PART_MARK) {
-            item.turn.truncate(at);
-        }
-    }
-}
-
-/// What the rows before leave to those that follow (`segment_part`).
-#[derive(Debug, Clone, Default)]
-pub struct Going {
-    /// The conversation's first segment.
-    pub root: u32,
-    /// The person's last message (none yet: the first item of all): the turn of what comes after it.
-    pub turn: String,
-    /// Where the person's message that opened the turn stands (one added to the turn opens none).
-    pub opened: Option<(u32, i64)>,
-    /// The mark of the turn's part these rows are in; empty: its first.
-    part: String,
-    rehearsal: bool,
-    /// The turn is one without the person (`OPENS`).
-    background: bool,
-}
-
-impl Going {
-    /// At the start of the conversation whose first segment is `root`.
-    pub fn new(root: u32) -> Going {
-        Going { root, ..Default::default() }
-    }
-
-    /// Which part of the turn a place of segment `position` is in, and where that part starts there. None: it goes on with
-    /// the last part of the segment before. `first`: the segment's first place, where the count starts again.
-    pub fn part_at(&self, position: u32, first: i64, order: i64) -> Option<(i64, i64)> {
-        let (from, here) = match self.opened {
-            Some((segment, at)) if segment == position => (at, true),
-            _ => (first, position == self.root),
-        };
-        let n = ((order - from) / PART).max(0);
-        (here || n > 0).then_some((n, from + n * PART))
-    }
-
-    fn mark(&self, position: u32, first: i64, order: i64) -> String {
-        match self.part_at(position, first, order) {
-            None => self.part.clone(),
-            Some((0, _)) => String::new(),
-            Some((n, _)) => format!("{PART_MARK}{position}x{n}"),
-        }
-    }
-
-    /// The next row starts a part, whichever the rows before were in.
-    pub fn cut_here(&mut self) {
-        self.part = PART_MARK.into();
-    }
-
-    /// Another segment's rows follow.
-    pub fn next_segment(&mut self) {
-        self.rehearsal = false;
-    }
-
-    /// The turn of an item now (`Item::turn`, until `join_parts`); empty before the person's first message.
-    fn turn_now(&self) -> String {
-        if self.turn.is_empty() { String::new() } else { format!("{}{}", self.turn, self.part) }
-    }
-
-    /// Items said before the person's first message: the turn of the first of them.
-    fn name(&mut self, items: &mut [Item]) {
-        let Some(first) = items.iter().find(|i| i.turn.is_empty()).filter(|_| self.turn.is_empty()) else { return };
-        self.turn = first.id.clone();
-        let turn = self.turn_now();
-        items.iter_mut().filter(|i| i.turn.is_empty()).for_each(|i| i.turn = turn.clone());
-    }
-}
-
-/// What a stretch of a conversation shows on its way (`segment_part`): where it can be entered, and its times.
-#[derive(Debug, Default)]
+/// What a part of a conversation shows on its way (`segment_part`).
+#[derive(Default)]
 pub struct Stretch {
-    /// The first items of the turns that owe nothing to what was said before them: from one on, as from a long turn's later
-    /// part (`CUT`), the items are the ones the whole conversation gives, and those before it no longer change.
-    pub edges: Vec<String>,
-    /// Each place that may draw something, in order: its time.
+    /// The messages that start a turn owing nothing to what was said before: from one on, the items are the ones the
+    /// whole conversation gives.
+    pub starts: HashSet<String>,
+    /// Each place that draws something, in order, and its time.
     pub times: Vec<((u32, i64), f64)>,
 }
 
-/// `segment_items` for the messages whose place is in `places`; the other rows are read for what they say of them. `first`:
-/// the segment's first place.
+/// `segment_items` for the messages whose place is in `places` (the other rows: their copies, a compaction's).
 #[allow(clippy::too_many_arguments)]
 pub fn segment_part(
     agent: &str,
@@ -758,23 +612,29 @@ pub fn segment_part(
     session: &str,
     rows: &[Row],
     places: &std::ops::Range<i64>,
-    first: i64,
     skip: &HashSet<String>,
-    going: &mut Going,
+    turn: &mut String,
     seen: &mut Stretch,
 ) -> Vec<Item> {
     // a call's result: its newest shown copy, else its newest copy (one a summary absorbed). Not a compaction's
     // shortened stub of it while the archived original is shown (source.rs `later_tool_copy_sql`, Hermes #144938).
-    let mut results: HashMap<&str, &Row> = HashMap::new();
-    for r in rows.iter().filter(|r| r.role == "tool") {
-        let Some(id) = r.tool_call_id.as_deref() else { continue };
-        if !results.get(id).is_some_and(|kept| kept.shown && !r.shown) {
-            results.insert(id, r);
+    // (by the message that called: a small model names its calls the same at each turn)
+    let mut asked: HashMap<&str, String> = HashMap::new();
+    let mut results: HashMap<(&str, String), &Row> = HashMap::new();
+    for r in rows {
+        for call in r.tool_calls.as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(|c| c["id"].as_str()) {
+            asked.insert(call, message_id(agent, session, r));
+        }
+        let Some(id) = r.tool_call_id.as_deref().filter(|_| r.role == "tool") else { continue };
+        let call = (id, asked.get(id).cloned().unwrap_or_default());
+        if !results.get(&call).is_some_and(|kept| kept.shown && !r.shown) {
+            results.insert(call, r);
         }
     }
     let mut items = Vec::new();
-    // (`going.rehearsal`: in the turn a purchase rehearsal's note started, the agent's verdict lines are the app's, never
-    // shown; review of 14/11: « [REHEARSAL OK] » beside the Boîte's message, the watcher removed or not)
+    // in the turn a purchase rehearsal's note started, the agent's verdict lines are the app's, never shown (review
+    // of 14/11: « [REHEARSAL OK] » beside the Boîte's message, the watcher removed or not)
+    let mut rehearsal = false;
     // where the bridge's note continuing a turn came (runs.rs `go_on`): a restart cuts only what follows it
     let mut continued_at = 0;
     // where a turn opened without the person's words starts (the item it says first gets `OPENS`)
@@ -787,8 +647,6 @@ pub fn segment_part(
     // under the brake's line when the rescue turn says nothing (27/11: 4 of 9 said nothing)
     let mut unanswered: Option<(String, String)> = None;
     let mut replaced_notices = HashSet::new();
-    // where the turn's later part going on starts among the items (0: none here)
-    let mut cut_at = 0;
     for (place, shown) in in_place_compaction(rows) {
         let (row, place) = (&rows[shown], &rows[place]);
         let id = message_id(agent, session, row);
@@ -799,29 +657,6 @@ pub fn segment_part(
             seen.times.push(((position, place.order), place.timestamp));
         }
         let (raw, images) = words_and_images(&row.content);
-        let words = (row.role == "user").then(|| person_words(&raw, true));
-        let added = row.display_kind.as_deref() == Some("steer") || matches!(words, Some(Ok(Some((_, true)))));
-        // the person's message: a new turn
-        let opens = !added && matches!(&words, Some(Ok(found)) if found.is_some() || images > 0);
-        let mark = going.mark(position, first, place.order);
-        if !opens && mark != going.part && matches!(row.role.as_str(), "user" | "assistant") {
-            // a turn gone on for longer than a part: nothing said before changes what follows, nor the other way
-            if let Some((at, then)) = unanswered.take() {
-                said_then(&mut items, &at, &then);
-            }
-            going.name(&mut items);
-            if going.opened.is_none() {
-                going.turn.clear();
-            }
-            going.part = mark;
-            turn_added.clear();
-            stopped_added.clear();
-            opened.retain(|at| *at < items.len());
-            cut_at = items.len();
-        }
-        let turn_now = going.turn_now();
-        let turn = turn_now.as_str();
-        let alone = going.background && !going.part.is_empty();
         let item = |id: String, sub: u32, turn: &str, body: Value| Item {
             id,
             pos: (position, place.order, sub),
@@ -830,12 +665,7 @@ pub fn segment_part(
             segment: session.to_string(),
             row: row.row,
             body: match body {
-                Value::Object(mut m) => {
-                    if alone {
-                        m.insert(ALONE.into(), json!(true));
-                    }
-                    m
-                }
+                Value::Object(m) => m,
                 _ => Map::new(),
             },
         };
@@ -844,18 +674,18 @@ pub fn segment_part(
                 // a rehearsal's note starts its turn; another note, or the person's words, start another (a brake's
                 // steer or a go-on note within it does not)
                 if crate::urgent_pay::rehearsal_note_in(&raw) {
-                    going.rehearsal = true;
+                    rehearsal = true;
                 } else if raw.contains("<!--bip:") {
-                    going.rehearsal = false;
+                    rehearsal = false;
                 }
                 if raw.contains(crate::go_on::MARK) {
                     continued_at = items.len();
                 }
-                let (words, steered) = match words.expect("a person's row") {
+                let (words, steered) = match person_words(&raw, true) {
                     Err(line) => {
                         // Hermes' failed-turn row just before is replaced by this notice, and its own line closing the
                         // turn the brake stopped (« Operation interrupted: … », 27/11) leaves: the bridge stopped it
-                        if items.len() > cut_at && items.last().is_some_and(|i: &Item| {
+                        if items.last().is_some_and(|i: &Item| {
                             i.body.get("notice").and_then(|n| n.get("code")) == Some(&json!("failed_turn"))
                                 || hermes_lines_only(i)
                         }) {
@@ -882,13 +712,15 @@ pub fn segment_part(
                     Ok(None) if images == 0 => {
                         if opens_turn(row, &raw) {
                             opened.push(items.len());
-                            going.background = true;
                         }
                         continue;
                     }
-                    Ok(None) => (String::new(), false),
+                    Ok(None) => {
+                        rehearsal = false;
+                        (String::new(), false)
+                    }
                     Ok(Some(found)) => {
-                        going.rehearsal = false;
+                        rehearsal = false;
                         found
                     }
                 };
@@ -925,24 +757,19 @@ pub fn segment_part(
                 if crate::turn_restart::restarted(&raw) {
                     // the turn before was stopped for these words and started again with them (turn_restart.rs): its
                     // cut answer and Hermes' « not processed » line leave the conversation, one answer comes for both
-                    drop_cut_answer(&mut items, continued_at.max(cut_at));
+                    drop_cut_answer(&mut items, continued_at);
                 }
-                going.turn = id.clone();
-                going.background = false;
-                if opens {
-                    (going.opened, going.part) = (Some((position, place.order)), String::new());
-                    going.rehearsal = false;
-                }
-                let turn = going.turn_now();
+                *turn = id.clone();
                 let mut body = json!({"kind": "message", "role": "person", "text": text, "attachments": attachments});
                 if raw.contains("<!--bip:voice-->") {
                     body["_voice"] = json!(true);
                 }
-                if added {
+                if steered || row.display_kind.as_deref() == Some("steer") {
                     body["added_during_run"] = json!(true);
                     turn_added.push(id.clone());
                 } else if !raw.contains(crate::msg_queue::CARRIED_OPEN) {
                     // a new message: a new turn (a carried one goes on with what the stopped turn left)
+                    seen.starts.insert(id.clone());
                     turn_added.clear();
                     stopped_added.clear();
                 }
@@ -960,14 +787,11 @@ pub fn segment_part(
                 if let Some(old) = carried_from {
                     body[REPLACES] = json!([old]);
                 }
-                // (not words the turn stopped before hands over: they may take that turn's row out)
-                if opens && !raw.contains(crate::msg_queue::CARRIED_OPEN) {
-                    seen.edges.push(id.clone());
-                }
-                items.push(item(id, 0, &turn, body));
+                items.push(item(id, 0, turn, body));
             }
             "assistant" => {
                 let calls = calls_of(row);
+                let answer = |call: &Option<String>| results.get(&(call.as_deref()?, id.clone())).copied();
                 let trimmed = raw.trim();
                 if calls.is_empty()
                     && (row.display_kind.as_deref() == Some("failed_turn")
@@ -984,7 +808,7 @@ pub fn segment_part(
                     continue;
                 }
                 let (text, attachments) = visible(&raw, &id, images);
-                let text = if going.rehearsal { crate::urgent_pay::without_verdict(&text).unwrap_or(text) } else { text };
+                let text = if rehearsal { crate::urgent_pay::without_verdict(&text).unwrap_or(text) } else { text };
                 // Hermes' own line closing a turn it stopped (« Operation interrupted: waiting for model response
                 // (42.6s elapsed). », « [interrupt: …] »: background_turn.rs `hermes_line`) is never the agent's, in
                 // any turn (Terra Moka, 09/12: a bubble of it between two of the agent's; until then only in the
@@ -1019,9 +843,7 @@ pub fn segment_part(
                 for (n, (call_id, name, args)) in calls.into_iter().enumerate() {
                     if crate::steps::is_todo_call(&name, &args) {
                         // the agent's task list: a `steps` item per call, one per turn after `steps::fold` (§6.3b)
-                        let list = call_id
-                            .as_deref()
-                            .and_then(|c| results.get(c))
+                        let list = answer(&call_id)
                             .and_then(|r| crate::steps::of_result(&words_and_images(&r.content).0));
                         if let Some(steps) = list {
                             let body = json!({"kind": "steps", "steps": steps});
@@ -1029,7 +851,7 @@ pub fn segment_part(
                         }
                         continue;
                     }
-                    let answered = call_id.as_deref().and_then(|c| results.get(c));
+                    let answered = answer(&call_id);
                     let raw = answered.map(|r| words_and_images(&r.content).0);
                     let result = raw.as_deref().map(result_words);
                     // the tool that answered: through Hermes' tool search the transcript keeps `tool_call` (review 2)
@@ -1062,17 +884,23 @@ pub fn segment_part(
     // the rescue turn said nothing (stopped too, failed, silent), or is still to come: what the person can do. A rescue
     // turn going on gets it too until its words are stored; then they replace it.
     if let Some((at, then)) = unanswered.take() {
-        if rows.iter().rev().find(|r| places.contains(&r.order)).is_some_and(|r| r.role != "user") {
+        if rows.last().is_some_and(|r| r.role != "user") {
             said_then(&mut items, &at, &then);
         }
     }
     if !replaced_notices.is_empty() {
         items.retain(|i| !replaced_notices.contains(&i.id));
     }
-    going.name(&mut items);
+    if turn.is_empty() {
+        if let Some(first) = items.first().map(|f| f.id.clone()) {
+            for i in items.iter_mut().filter(|i| i.turn.is_empty()) {
+                i.turn = first.clone();
+            }
+            *turn = first;
+        }
+    }
     items
 }
-
 
 /// The second sentence of the brake's line in its rescue row (loop_brake.rs `RESCUE_THEN`).
 static RESCUE_THEN_NOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<!--bip:then ([^\n]*?)-->").expect("valid regex"));
@@ -1116,13 +944,12 @@ pub fn quiet(items: &mut Vec<Item>, main: bool) {
     let mut background = vec![false];
     let groups: Vec<usize> = items
         .iter()
-        .zip(cuts(items))
-        .map(|(i, cut)| {
+        .map(|i| {
             let person = matches!(i.body.get("role").and_then(Value::as_str), Some("person" | "peer"));
             let opens = i.body.get(OPENS) == Some(&json!(true));
-            if person || opens || cut {
+            if person || opens {
                 group += 1;
-                background.push(!person && (opens || i.body.contains_key(ALONE)));
+                background.push(opens && !person);
             }
             group
         })
@@ -1204,79 +1031,27 @@ pub fn copied_tail(agent: &str, session: &str, rows: &[Row], parent: &[Row]) -> 
     out
 }
 
-/// The clock what falls at a time is placed by, among the rows: a row's is never later than those of the rows after it.
-/// So each goes after the last row written by then, even when a clock went back, and the earliest time written after some
-/// rows says all there is to know of what follows them.
-pub struct Clock {
-    /// Each place, its time and its clock.
-    places: Vec<((u32, i64), f64, f64)>,
-    /// A clock went back somewhere here.
-    back: bool,
-}
-
-/// The bridge's mark (never served) of an item's own time while its `at` is its clock.
-const AT: &str = "_at";
-
-impl Clock {
-    /// `until`: the earliest time written after these places.
-    pub fn of(times: &[((u32, i64), f64)], until: f64) -> Clock {
-        let mut earliest = until;
-        let mut back = false;
-        let mut places: Vec<_> = times
-            .iter()
-            .rev()
-            .map(|(place, at)| {
-                // (a row without a time says nothing of the others)
-                earliest = if *at > 0.0 { earliest.min(*at) } else { earliest };
-                back |= earliest != *at;
-                (*place, *at, earliest)
-            })
-            .collect();
-        places.reverse();
-        // (two rows at one place have one clock)
-        back |= places.windows(2).any(|p| p[0].0 == p[1].0);
-        Clock { places, back }
+/// Each item's time no later than those of the rows after it, were a clock set back (without a time: the one before it's):
+/// what falls at a time then goes after the last row written by then, and `until`, the earliest time written after these
+/// rows, says all there is to know of what follows. Returns the first.
+pub fn settle_times(items: &mut [Item], times: &mut [((u32, i64), f64)], until: f64) -> f64 {
+    let mut earliest = until;
+    for (_, at) in times.iter_mut().rev().filter(|t| t.1 > 0.0) {
+        earliest = earliest.min(*at);
+        *at = earliest;
     }
-
-    pub fn first(&self) -> f64 {
-        self.places.first().map_or(f64::INFINITY, |p| p.2)
+    let mut last = 0.0;
+    for (_, at) in times.iter_mut() {
+        last = if *at > 0.0 { *at } else { last };
+        *at = last;
     }
-
-    fn at(&self, item: &Item) -> Option<&((u32, i64), f64, f64)> {
+    for item in items.iter_mut() {
         let place = (item.pos.0, item.pos.1);
-        self.places.get(self.places.partition_point(|p| p.0 < place)).filter(|p| p.0 == place)
-    }
-
-    /// Each item's `at` its place's clock, its own kept aside until `unset`.
-    pub fn set(&self, items: &mut [Item]) {
-        for item in items.iter_mut().filter(|_| self.back) {
-            if let Some((.., clock)) = self.at(item).filter(|p| p.2.is_finite()) {
-                item.body.insert(AT.into(), json!(item.at));
-                item.at = *clock;
-            }
+        if let Some((_, at)) = times.get(times.partition_point(|t| t.0 < place)).filter(|t| t.0 == place) {
+            item.at = *at;
         }
     }
-
-    pub fn unset(&self, items: &mut [Item]) {
-        let mut last = None;
-        for item in items.iter_mut().filter(|_| self.back) {
-            let place = (item.pos.0, item.pos.1);
-            match (item.body.remove(AT).as_ref().and_then(Value::as_f64), &last) {
-                (Some(at), _) => {
-                    last = Some((place, item.at, at));
-                    item.at = at;
-                }
-                // a line made for a turn, at one of its items: that item's
-                (None, Some((of, clock, at))) if *of == place && *clock == item.at && item.id.starts_with("m_") => item.at = *at,
-                (None, _) => {}
-            }
-        }
-    }
-}
-
-/// An item's own time, its `at` set to its clock or not.
-pub fn own_time(item: &Item) -> f64 {
-    item.body.get(AT).and_then(Value::as_f64).unwrap_or(item.at)
+    earliest
 }
 
 /// The Boîte's messages placed among the Hermes items by time (each after the last item not later than it).
@@ -1498,29 +1273,20 @@ fn anchors(item: &Item) -> bool {
 /// once and the agent writes on), and it stays there once the turn is over (22/11, Alex: « Oui, sous la phrase »; at
 /// its time, it jumped up between the call and the sentence when the turn ended). An answered card is an item at its
 /// own time (`kept`), not placed here.
-#[cfg(test)]
 pub fn place_waiting(items: &[Item], rows: &mut [Value]) {
-    place_waiting_among(items, rows, false);
-}
-
-/// `place_waiting` among a part of the items; `before`: the thread has others before them (null then: not known here).
-pub fn place_waiting_among(items: &[Item], rows: &mut [Value], before: bool) {
     let last = items.iter().rev().find(|i| anchors(i)).map(|i| i.id.clone());
-    let timed = items.iter().any(|i| i.at > 0.0);
     for row in rows.iter_mut() {
-        let asked = asked_at(row);
         let Some(fields) = row.as_object_mut() else { continue };
-        let after = match asked {
+        let asked = match fields.get("created_at") {
+            Some(Value::Number(n)) => n.as_f64(),
+            Some(Value::String(s)) => crate::store::parse_since(s).ok().map(|d| d.timestamp_micros() as f64 / 1e6),
+            _ => None,
+        };
+        let after = match asked.filter(|a| *a > 0.0) {
             // in display order: the last drawing item said by then (an item without its time counts as earlier), then
             // the last drawing one of its turn
             Some(at) => {
-                // (a stored message, or one on its way: the bridge's own lines go with the turn they stand in)
-                // (a row without a time says nothing, unless none has one)
-                let said = |i: &Item| anchors(i) && i.at <= at && (i.at > 0.0 || !timed);
-                let k = items.iter()
-                    .rposition(|i| said(i) && (i.row != 0 || i.id.starts_with("s_")))
-                    .or_else(|| items.iter().rposition(said).filter(|_| !before));
-                k.map(|k| items[turn_end(items, k)].id.clone())
+                items.iter().rposition(|i| anchors(i) && i.at <= at).map(|k| items[turn_end(items, k)].id.clone())
             }
             None => last.clone(),
         };
@@ -1528,14 +1294,11 @@ pub fn place_waiting_among(items: &[Item], rows: &mut [Value], before: bool) {
     }
 }
 
-/// When a waiting row was asked.
-pub fn asked_at(row: &Value) -> Option<f64> {
-    let asked = match row.get("created_at") {
-        Some(Value::Number(n)) => n.as_f64(),
-        Some(Value::String(s)) => crate::store::parse_since(s).ok().map(|d| d.timestamp_micros() as f64 / 1e6),
-        _ => None,
-    };
-    asked.filter(|a| *a > 0.0)
+/// A message that starts a turn: the person's or a peer's, not one added to the answer in progress.
+pub fn opens(item: &Item) -> bool {
+    item.kind() == "message"
+        && matches!(item.body.get("role").and_then(Value::as_str), Some("person" | "peer"))
+        && item.body.get("added_during_run") != Some(&json!(true))
 }
 
 /// The last item a card can go after in the turn of item `k`: from `k` up to the next message that starts a turn (the
@@ -1544,10 +1307,7 @@ pub fn asked_at(row: &Value) -> Option<f64> {
 fn turn_end(items: &[Item], k: usize) -> usize {
     let mut end = k;
     for (n, item) in items.iter().enumerate().skip(k + 1) {
-        let person = item.kind() == "message"
-            && matches!(item.body.get("role").and_then(Value::as_str), Some("person" | "peer"))
-            && item.body.get("added_during_run") != Some(&json!(true));
-        if person || item.body.contains_key(OPENS) || item.body.contains_key(CUT) {
+        if opens(item) || item.body.contains_key(OPENS) {
             break;
         }
         if anchors(item) {
@@ -1647,100 +1407,8 @@ pub fn page(items: Vec<Item>, want: &Want) -> Page {
     Page { items, more_before, more_after, anchor, start, reset, joins }
 }
 
-/// Whether the items of a stretch give a page as the whole thread would (`proof`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Proof {
-    /// The page cut from them is the one.
-    Same,
-    /// It can't be told: more on these sides.
-    More { before: bool, after: bool },
-    /// The answer is the thread's latest page, whatever this stretch holds.
-    Latest,
-}
-
-/// Whether the page `want` asks for, cut from `items`, is the one the whole thread gives. `sure`: the items known to be
-/// the thread's own, none missing between them; `before`, `after`: the thread has others on that side.
-pub fn proof(items: &[Item], sure: std::ops::Range<usize>, want: &Want, before: bool, after: bool) -> Proof {
-    let size = |chosen: usize| if want.chosen { chosen } else { want.limit.max(1) };
-    let n = items.len();
-    // lines that may leave the end of the page at the last moment (`lost_lines`)
-    let may_leave = items[sure.clone()].iter().filter(|i| i.id.starts_with("i_")).count();
-    let place = |i: &Item| (i.pos.0, i.pos.1);
-    let role = |i: &Item, wanted: &str| i.kind() == "message" && i.body.get("role").and_then(Value::as_str) == Some(wanted);
-    // the page `start..end`, each end known. Its first item: another is known before it (its day), and what a peer's
-    // message drawn on it (or opening the exchange it starts in) answers, looked for some lines back
-    let page = |start: usize, end: usize| {
-        let from = start.saturating_sub(may_leave);
-        let known = |from: usize| {
-            let dated = items[sure.start..from].iter().any(|i| i.at > 0.0 && draws(i));
-            let opens = |i: &Item| (role(i, "person") || role(i, "peer")) && i.body.get("added_during_run") != Some(&json!(true));
-            let turn = items[..=from].iter().rposition(opens).unwrap_or(0).max(sure.start);
-            let peer = items[turn..end.min(n)].iter().position(|i| role(i, "peer")).map(|k| turn + k);
-            dated && peer.is_none_or(|k| super::layout::far_enough(&items[sure.start..k]))
-        };
-        let starts = !before || (from > sure.start && from < n && known(from));
-        let ends = !after || end <= sure.end;
-        if starts && ends { Proof::Same } else { Proof::More { before: !starts, after: !ends } }
-    };
-    // (a line whose message was lost leaves with it: the answer is then the latest page)
-    let may_go = |i: usize| !after && items.get(i).is_some_and(|i| i.id.starts_with("i_"));
-    let latest = |limit: usize| if after { Proof::Latest } else { page(n.saturating_sub(limit), n) };
-    if let Some(around) = &want.around {
-        let Some(i) = items[sure.clone()].iter().position(|i| is_around(i, around)) else {
-            return if before || after { Proof::More { before, after } } else { Proof::Same };
-        };
-        let i = sure.start + i;
-        if may_go(i) && latest(size(LATEST_PAGE)) != Proof::Same {
-            return latest(size(LATEST_PAGE));
-        }
-        let end = match want.after_count {
-            Some(count) => (i + 1).saturating_add(count),
-            None if after => return Proof::More { before: false, after },
-            None => n,
-        };
-        return page(i.saturating_sub(want.before_count), end.min(if after { usize::MAX } else { n }));
-    }
-    let Some(cursor) = want.after.as_ref().or(want.before.as_ref()) else { return latest(size(LATEST_PAGE)) };
-    // the cursor's place: an item of these is before it, so the first at or after it is the thread's first
-    let pos = cursor_pos(cursor).unwrap_or((0, 0, 0));
-    let (i, found) = at_cursor(items, cursor, want.join_id.as_deref());
-    let certain = !before || items[sure.start..i.clamp(sure.start, sure.end)].iter().any(|k| place(k) < (pos.0, pos.1));
-    let group = items[i.min(n)..].iter().take_while(|k| k.pos == pos).count();
-    let short = after && i + group >= sure.end;
-    if !certain || short {
-        return Proof::More { before: !certain, after: short };
-    }
-    if found && want.chosen && may_go(i) && latest(LATEST_PAGE) != Proof::Same {
-        return latest(LATEST_PAGE);
-    }
-    if want.after.is_some() {
-        let start = if found { at_cursor(items, cursor, None).0 + 1 } else { i };
-        let limit = size(CATCH_UP_PAGE);
-        if want.chosen && !found {
-            return latest(LATEST_PAGE);
-        }
-        if after && sure.end.saturating_sub(start) <= limit {
-            return Proof::More { before: false, after };
-        }
-        if want.chosen && (after || n.saturating_sub(start) > limit) {
-            return latest(LATEST_PAGE);
-        }
-        // the messages being sent, at the thread's end, come again in every catch-up
-        let sending = items.iter().position(|i| i.body.contains_key("sending")).unwrap_or(n);
-        let start = start.min(sending);
-        return if start >= n { Proof::Same } else { page(start, (start + limit).min(if after { usize::MAX } else { n })) };
-    }
-    if want.chosen && !found {
-        return latest(LATEST_PAGE);
-    }
-    let start = i.saturating_sub(size(OLDER_PAGE));
-    if before && start == i { Proof::More { before, after: false } } else { page(start, i) }
-}
-
-/// The item a page is asked around: its id as served, its own, or the message it is a part of.
-pub fn is_around(item: &Item, id: &str) -> bool {
-    item.served_id() == id || item.id == id || item.id.strip_prefix(id).is_some_and(|rest| rest.starts_with('.'))
-}
+/// How many items before a page say all it owes to them: its first day, whom a peer's message answers (layout.rs `asks`).
+pub const BEFORE_A_PAGE: usize = 100;
 
 /// The items a page holds (`page`), as a range of the thread's.
 pub fn range(items: &[Item], want: &Want) -> std::ops::Range<usize> {
@@ -1748,17 +1416,17 @@ pub fn range(items: &[Item], want: &Want) -> std::ops::Range<usize> {
     start..end
 }
 
-type Bounds = (usize, usize, Option<String>, bool, Option<String>);
+pub(super) type Bounds = (usize, usize, Option<String>, bool, Option<String>);
 
 /// Where a page starts and ends among the thread's items, its anchor, whether it is the window, the cursor it joins.
-fn bounds(items: &[Item], want: &Want) -> Bounds {
+pub(super) fn bounds(items: &[Item], want: &Want) -> Bounds {
     let n = items.len();
     let size = |chosen: usize| if want.chosen { chosen } else { want.limit.max(1) };
     let latest = |limit: usize| (n.saturating_sub(limit), n, None, true, None);
     if let Some(around) = &want.around {
         match items
             .iter()
-            .position(|i| is_around(i, around))
+            .position(|i| i.served_id() == around || &i.id == around || i.id.starts_with(&format!("{around}.")))
         {
             Some(i) => {
                 let start = i.saturating_sub(want.before_count);

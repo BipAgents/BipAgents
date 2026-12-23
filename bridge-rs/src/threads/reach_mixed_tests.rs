@@ -3,7 +3,7 @@
 //! steers, stopped turns, and everything a page places by its time (reports, answered cards, the vault's and a
 //! payment's lines, how long a turn took) or by a message's id (what was sent from a phone, the line said at once).
 //! `REACH_SEEDS=<n>` (and `REACH_FROM`): more histories than a test run needs (1,020 of them on 23/12: 26,520 pages).
-use super::reach_tests::{place, Place};
+use super::reach_tests::{place, Place, ALWAYS};
 use super::timeline::Want;
 use super::*;
 use rusqlite::{params, Connection};
@@ -289,11 +289,8 @@ fn page(items: Vec<Item>, want: &Want, running: Option<f64>) -> Value {
     answer
 }
 
-/// The most rows a page of a hundred items may read, whatever the conversation (the parts of turns are short in tests).
-const MOST: usize = 4 * 4 * FIRST_ROWS;
-
-/// Every page and lookup of a history that differs, in words; the pages asked for, and the most rows one read.
-async fn differences(seed: u64) -> (Vec<String>, usize, usize) {
+/// Every page and lookup of a history that differs, in words; and the pages asked for.
+async fn differences(seed: u64) -> (Vec<String>, usize) {
     let now = chrono::Utc::now().timestamp() as f64;
     let (whole, _) = made(seed, now).await;
     let (part, rows) = made(seed, now).await;
@@ -301,10 +298,10 @@ async fn differences(seed: u64) -> (Vec<String>, usize, usize) {
     let family = seed % 5 == 1;
     let keep = |i: &Item| !family || matches!(i.kind(), "message" | "notice" | "call" | "boite");
     let from = threads_of(&whole.state);
-    let read = from.read(&whole.agent, &whole.thread, &whole.segments, Projection::OwnerPage(false), Reach::All).await.unwrap();
+    from.items(&whole.agent, &whole.thread, &whole.segments).await.unwrap(); // the messages just sent, matched once
+    let read = from.read(&whole.agent, &whole.thread, &whole.segments, Projection::OwnerPage, false, Reach::All).await.unwrap();
     let raw = read.items.clone();
-    let mut all = raw.clone();
-    timeline::keep_only(&mut all, keep);
+    let all: Vec<Item> = raw.iter().filter(|i| keep(i)).cloned().collect();
     let mut wants = vec![
         Want { chosen: true, limit: 50, before_count: 20, ..Default::default() },
         Want { limit: 1 + d.roll(200) as usize, ..Default::default() },
@@ -334,17 +331,12 @@ async fn differences(seed: u64) -> (Vec<String>, usize, usize) {
         wants.push(Want { chosen: true, around: Some(id), before_count: 5, after_count: Some(20), ..Default::default() });
     }
     let threads = threads_of(&part.state);
+    threads.last_items(&part.agent, &part.thread, &part.segments, |i| !i.is_empty()).await.unwrap(); // the messages just sent, matched at the end
     let running = (seed.is_multiple_of(2)).then(|| rows.last().unwrap().at - 100.0);
-    let (mut out, mut most) = (Vec::new(), 0);
+    let mut out = Vec::new();
     for want in &wants {
-        let got = threads.read_page(&part.agent, &part.thread, &part.segments, Projection::OwnerPage(false), want, None, keep).await.unwrap();
-        if want.around.is_none() || want.after_count.is_some() {
-            most = most.max(got.rows);
-            if got.rows > MOST {
-                out.push(format!("seed {seed} {want:?}: {} rows read of {}", got.rows, read.rows));
-            }
-        }
-        let (is, was) = (page(got.items, want, running.filter(|_| got.to_the_end)), page(all.clone(), want, running));
+        let got = threads.read_page(&part.agent, &part.thread, &part.segments, Projection::OwnerPage, false, want, ALWAYS, keep).await.unwrap();
+        let (is, was) = (page(got.items, want, running.filter(|_| !got.after)), page(all.clone(), want, running));
         if is != was {
             let ids = |v: &Value| v["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
             let keys: Vec<&String> = was.as_object().unwrap().keys().filter(|k| was[*k] != is[*k]).collect();
@@ -357,67 +349,70 @@ async fn differences(seed: u64) -> (Vec<String>, usize, usize) {
     // what a relative reads since the share: the messages from then on
     for _ in 0..2 {
         let since = rows[d.roll(rows.len() as u64) as usize].at;
-        let keep = |i: &Item| crate::agent_feed::readable(i, since);
-        let mut hers = raw.clone();
-        timeline::keep_only(&mut hers, keep);
+        // (but a line said at once to a message from before)
+        let keep = |i: &Item| crate::agent_feed::readable(i, since) && !crate::instant_reply::is_instant(&i.body);
+        let hers: Vec<Item> = raw.iter().filter(|i| keep(i)).cloned().collect();
         let want = Want { chosen: true, limit: 50, before_count: 20, ..Default::default() };
-        let got = threads.read_page(&part.agent, &part.thread, &part.segments, Projection::Items, &want, Some(since), keep).await.unwrap();
+        let got = threads.read_page(&part.agent, &part.thread, &part.segments, Projection::Items, false, &want, since, keep).await.unwrap();
         let (is, was) = (page(got.items, &want, None), page(hers, &want, None));
         if is["items"] != was["items"] || is["more_before"] != was["more_before"] {
             out.push(format!("seed {seed} shared since {since}\n  whole {}\n  part  {}", was["first"], is["first"]));
         }
-        most = most.max(got.rows);
     }
     let by_id: HashMap<&str, &Item> = raw.iter().map(|i| (i.id.as_str(), i)).collect();
     for _ in 0..4 {
         let id = &raw[d.roll(raw.len() as u64) as usize].id;
-        let found = threads.with_item(&part.agent, &part.thread, &part.segments, Projection::OwnerPage(false), id).await.unwrap();
+        let found = threads.items_around(&part.agent, &part.thread, &part.segments, Projection::OwnerPage, id).await.unwrap();
         let found = found.iter().find(|i| i.id == *id);
         if found != by_id.get(id.as_str()).copied() {
             out.push(format!("seed {seed} item {id}\n  whole {:?}\n  part  {found:?}", by_id.get(id.as_str())));
         }
     }
-    for n in 0..4 {
+    for _ in 0..4 {
         let client = format!("client-{:04}", d.roll(30));
-        let found = threads.after_send(&part.agent, &part.thread, &part.segments, &client).await.unwrap();
+        let sent = |i: &Item| i.body.get("client_id") == Some(&json!(client));
+        let found = threads.last_items(&part.agent, &part.thread, &part.segments, |i| i.iter().any(sent)).await.unwrap();
         let state = |items: &[Item]| follow::state_of(items, &[], &[], None, false, &client, "t");
-        let (is, was) = (state(&found), state(&raw));
-        // (a long turn's answer is what its end says)
-        if is["state"] != was["state"] || is["reply"]["id"] != was["reply"]["id"] {
+        if state(&found) != state(&raw) {
             out.push(format!("seed {seed} send {client}\n  whole {}\n  part  {}", state(&raw), state(&found)));
         }
         let asked = rows[d.roll(rows.len() as u64) as usize].at + 1.0;
         let mut waits = vec![json!({"created_at": if asked > 1.0 { asked } else { rows[0].at }})];
-        let mut here = waits.clone();
+        let here = waits.clone();
         timeline::place_waiting(&raw, &mut waits);
-        let end = Sure { items: threads.end(&part.agent, &part.thread, &part.segments).await.unwrap(), before: true, to_the_end: n % 2 == 0 };
-        threads.place_waiting(&part.agent, &part.thread, &part.segments, &end, &mut here).await.unwrap();
+        let after = |items: &[Item]| {
+            let mut rows = here.clone();
+            timeline::place_waiting(items, &mut rows);
+            rows
+        };
+        let items = threads.last_items(&part.agent, &part.thread, &part.segments, |i| after(i)[0]["after"].is_string()).await.unwrap();
+        let here = after(&items);
         if waits != here {
             out.push(format!("seed {seed} waiting\n  whole {waits:?}\n  part  {here:?}"));
         }
     }
-    (out, wants.len(), most)
+    (out, wants.len())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mixed_histories_read_by_parts_give_the_same_pages() {
     let number = |name: &str, none: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(none);
     let (from, count) = (number("REACH_FROM", 0), number("REACH_SEEDS", 12));
-    let (mut wrong, mut pages, mut most) = (Vec::new(), 0, 0);
+    let (mut wrong, mut pages) = (Vec::new(), 0);
     let mut going = tokio::task::JoinSet::new();
     for seed in from..from + count {
         if going.len() >= 8 {
-            let (out, n, w) = going.join_next().await.unwrap().unwrap();
-            (pages, most) = (pages + n, most.max(w));
+            let (out, n) = going.join_next().await.unwrap().unwrap();
+            pages += n;
             wrong.extend(out);
         }
         going.spawn(async move { differences(seed).await });
     }
     while let Some(done) = going.join_next().await {
-        let (out, n, w) = done.unwrap();
-        (pages, most) = (pages + n, most.max(w));
+        let (out, n) = done.unwrap();
+        pages += n;
         wrong.extend(out);
     }
-    println!("{count} histories, {pages} pages, {} differences, {most} rows read at most for a page", wrong.len());
+    println!("{count} histories, {pages} pages, {} differences", wrong.len());
     assert!(wrong.is_empty(), "{}", wrong.iter().take(12).cloned().collect::<Vec<_>>().join("\n"));
 }

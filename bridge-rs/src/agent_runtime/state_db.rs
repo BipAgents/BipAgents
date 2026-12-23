@@ -605,10 +605,9 @@ impl StateDb {
         if there.unwrap_or(false) { "messages INDEXED BY bip_messages_active" } else { "messages" }
     }
 
-    /// What lets a read take a part of a conversation without going through the rest (threads/source.rs): its rows by
-    /// place, a message by its uid (the conversation clock's own indexes where it is installed, lab_history.sql), a
-    /// call's answers, the person's rows, the places and the times of what draws something, and the rows still active,
-    /// which are the model's context.
+    /// What lets a read take a part of a conversation without going through the rest (threads/source.rs `Reach`): its rows by
+    /// place, a message by its uid (the conversation clock's own indexes where it is installed, lab_history.sql), the times
+    /// of what draws something, and the rows still active, which are the model's context.
     fn index_places(conn: &Connection) -> rusqlite::Result<()> {
         // a store from before one of these columns is read whole, as before
         let columns: i64 = conn.query_row(
@@ -619,19 +618,6 @@ impl StateDb {
         if columns < 3 {
             return Ok(());
         }
-        let places = crate::threads::source::PLACE;
-        conn.execute_batch(&format!(
-            // partial: never taken by a search for archived rows (threads/source.rs, 1.3's and Hermes' own too), which
-            // it would slow down to the whole session for each row
-            "CREATE INDEX IF NOT EXISTS bip_messages_active ON messages(session_id, COALESCE(display_order, id), id)
-             WHERE active = 1 AND compacted = 0;
-             CREATE INDEX IF NOT EXISTS bip_messages_answers ON messages(session_id, tool_call_id) WHERE role = 'tool';
-             CREATE INDEX IF NOT EXISTS bip_messages_said ON messages(session_id, COALESCE(display_order, id)) WHERE role = 'user';
-             CREATE INDEX IF NOT EXISTS bip_messages_places ON messages(session_id, COALESCE(display_order, id), id, timestamp)
-             WHERE {places};
-             CREATE INDEX IF NOT EXISTS bip_messages_times ON messages(session_id, timestamp, COALESCE(display_order, id), id)
-             WHERE {places};"
-        ))?;
         for (theirs, ours) in [
             ("lab_history_order", "bip_messages_order ON messages(session_id, COALESCE(display_order, id))"),
             ("lab_history_uid", "bip_messages_uid ON messages(message_uid)"),
@@ -640,7 +626,15 @@ impl StateDb {
                 conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {ours};"))?;
             }
         }
-        Ok(())
+        conn.execute_batch(&format!(
+            // partial: never taken by a search for archived rows (threads/source.rs, 1.3's and Hermes' own too), which
+            // it would slow down to the whole session for each row. The times last: made, the others are there.
+            "CREATE INDEX IF NOT EXISTS bip_messages_active ON messages(session_id, COALESCE(display_order, id), id)
+             WHERE active = 1 AND compacted = 0;
+             CREATE INDEX IF NOT EXISTS bip_messages_times ON messages(session_id, timestamp, COALESCE(display_order, id), id)
+             WHERE {};",
+            crate::threads::source::PLACED
+        ))
     }
 
     /// Hermes' own index, same name, absent from the stores 1.3 made. Without it the timeline's check for a later copy

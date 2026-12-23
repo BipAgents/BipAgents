@@ -34,6 +34,7 @@ impl Threads {
         Ok(())
     }
 
+    /// The thread's sentences placed among its items.
     /// A first message's line (instant_reply.rs `first`), kept with `by_model` 2: the layout gives its turn no app first
     /// word (threads/layout.rs), which a queued message's line never took (apps before 20/11 keep today's layout).
     pub async fn keep_first(&self, agent: &str, thread: &str, client_id: &str, said: &str) -> anyhow::Result<()> {
@@ -47,41 +48,35 @@ impl Threads {
         Ok(())
     }
 
-    /// The thread's sentences placed among its items; `times`: the items are those between these times only.
-    pub(super) async fn with_instant(
-        &self,
-        agent: &AgentConfig,
-        thread: &Thread,
-        items: &mut Vec<Item>,
-        queued: &[String],
-        times: (f64, f64),
-    ) -> anyhow::Result<()> {
-        let sql = "SELECT client_id, text, created_at, by_model FROM thread_instant WHERE agent = ? AND thread_id = ?";
-        // those of the messages here (each row's own, and those joined to it), and of the messages in the queue
-        let mut ids = Vec::new();
-        for item in items.iter().filter(|i| i.kind() == "message") {
-            let joined = item.body.get("joined").and_then(Value::as_array).into_iter().flatten();
-            ids.extend(item.body.get("client_id").into_iter().chain(joined).filter_map(Value::as_str).map(str::to_string));
+    pub(super) async fn with_instant(&self, agent: &AgentConfig, thread: &Thread, items: &mut Vec<Item>, queued: &[String]) -> anyhow::Result<()> {
+        // those of the messages here, and of the messages in the queue
+        let sent = items.iter().flat_map(|i| i.body.get("client_id").into_iter().chain(i.body.get("joined").and_then(Value::as_array).into_iter().flatten()));
+        let ids = Value::from_iter(sent.cloned().chain(queued.iter().map(|q| json!(q))));
+        let rows = self
+            .store
+            .run(
+                "SELECT client_id, text, created_at, by_model FROM thread_instant WHERE agent = ? AND thread_id = ? \
+                 AND client_id IN (SELECT value FROM json_each(?)) ORDER BY created_at",
+                vec![text(&agent.name), text(&thread.id), text(&ids.to_string())],
+            )
+            .await?;
+        if rows.is_empty() {
+            return Ok(());
         }
-        let here: std::collections::HashSet<String> = ids.iter().cloned().collect();
-        ids.extend(queued.iter().cloned());
-        let mut rows = self.about(sql, [&agent.name, &thread.id], "client_id", ids).await?;
-        rows.sort_by_cached_key(|r| ["created_at", "client_id"].map(|k| r[k].as_str().unwrap_or("").to_string()));
-        let said = rows.iter().map(|r| Said {
-            client_id: r["client_id"].as_str().unwrap_or("").to_string(),
-            text: r["text"].as_str().unwrap_or("").to_string(),
-            at: r["created_at"]
-                .as_str()
-                .and_then(|c| crate::store::parse_since(c).ok())
-                .map(|d| d.timestamp_micros() as f64 / 1e6)
-                .unwrap_or(0.0),
-            first: r["by_model"].as_i64() == Some(2),
-        });
-        // the line of a message that waits in the queue alone is at its own time
-        let said: Vec<Said> = said.filter(|s| here.contains(&s.client_id) || (s.at >= times.0 && s.at < times.1)).collect();
-        if !said.is_empty() {
-            place(items, &said, queued);
-        }
+        let said: Vec<Said> = rows
+            .iter()
+            .map(|r| Said {
+                client_id: r["client_id"].as_str().unwrap_or("").to_string(),
+                text: r["text"].as_str().unwrap_or("").to_string(),
+                at: r["created_at"]
+                    .as_str()
+                    .and_then(|c| crate::store::parse_since(c).ok())
+                    .map(|d| d.timestamp_micros() as f64 / 1e6)
+                    .unwrap_or(0.0),
+                first: r["by_model"].as_i64() == Some(2),
+            })
+            .collect();
+        place(items, &said, queued);
         Ok(())
     }
 }
@@ -125,7 +120,7 @@ pub fn place(items: &mut Vec<Item>, said: &[Said], queued: &[String]) {
                 }
                 // a person's row draws one line (sub 0); the Boîte's messages after it are at 100 and on
                 let sub = if a.id.starts_with("s_") { a.pos.2 + 1 } else { 50 + (after - n - 1) as u32 };
-                when = when.max(super::timeline::own_time(a));
+                when = when.max(a.at);
                 (after, (a.pos.0, a.pos.1, sub), a.turn.clone(), a.segment.clone())
             }
             None if !queued.contains(&s.client_id) => continue,

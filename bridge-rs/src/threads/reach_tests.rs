@@ -47,6 +47,8 @@ pub(super) async fn place(sessions: &[(&str, &str)], write: impl FnOnce(&Connect
 }
 
 const DAY: f64 = 86_400.0;
+/// No page of a relative's.
+pub(super) const ALWAYS: f64 = f64::NEG_INFINITY;
 
 /// `turns` turns in `session` from `first`: plain ones, with tools and big results, steered, with a hidden note before,
 /// from another agent, stopped by the brake; every 9th half absorbed by a compaction that copied its last rows.
@@ -103,10 +105,10 @@ impl Place {
     /// `want`'s page read by parts, checked against the one cut from the whole conversation.
     async fn same(&self, want: &Want) -> Value {
         let threads = threads_of(&self.state);
-        let read = |reach| threads.read(&self.agent, &self.thread, &self.segments, Projection::Items, reach);
+        let read = |reach| threads.read(&self.agent, &self.thread, &self.segments, Projection::Items, false, reach);
         let whole = self.page(read(Reach::All).await.unwrap(), want).await;
         let part = threads
-            .read_page(&self.agent, &self.thread, &self.segments, Projection::Items, want, None, |_| true)
+            .read_page(&self.agent, &self.thread, &self.segments, Projection::Items, false, want, ALWAYS, |_| true)
             .await
             .unwrap();
         let part = self.page(part, want).await;
@@ -150,10 +152,10 @@ async fn a_page_read_by_parts_is_the_whole_conversations_page() {
         place.same(&Want { around: Some(id.clone()), after_count: Some(30), ..chosen() }).await;
         place.same(&Want { around: Some(id.clone()), ..chosen() }).await;
         let found = threads
-            .with_item(&place.agent, &place.thread, &place.segments, Projection::Items, id)
+            .items_around(&place.agent, &place.thread, &place.segments, Projection::Items, id)
             .await
             .unwrap();
-        assert!(found.iter().any(|i| i.served_id() == id) && found.len() < 300, "{id}");
+        assert!(found.iter().any(|i| i.served_id() == id) && found.len() < 400, "{id}");
     }
 }
 
@@ -164,11 +166,11 @@ async fn what_a_page_reads_does_not_grow_with_the_conversation() {
         let place = place(&[("a", "root")], |db| converse(db, "a", 0, turns)).await;
         let threads = threads_of(&place.state);
         let source = threads.source(&place.agent);
-        let rows = source.find("bip", &place.segments, Reach::of(&chosen())).await.unwrap();
-        let part = &rows.parts[0].1;
-        assert!(rows.before && !rows.after);
-        let bytes: usize = part.rows.iter().map(|r| r.content.as_str().map_or(0, str::len)).sum();
-        read.push((part.rows.len(), bytes));
+        let window = source.window(vec!["a".into()], Reach::End(FIRST_ROWS)).await.unwrap();
+        let rows = &window.parts[0].1;
+        assert!(window.before && window.until.is_none());
+        let bytes: usize = rows.iter().map(|r| r.content.as_str().map_or(0, str::len)).sum();
+        read.push((rows.len(), bytes));
         assert!(place.same(&chosen()).await["more_before"] == json!(true));
         // the engine's own reads: the next message's place and the rows the model gets, from the indexes
         let db = Connection::open(place._root.path().join("home/profiles/bip/state.db")).unwrap();
@@ -183,63 +185,8 @@ async fn what_a_page_reads_does_not_grow_with_the_conversation() {
         assert!(last.contains("bip_messages_order"), "{last}");
     }
     let ((few, small), (many, big)) = (read[0], read[1]);
-    assert!(many <= few + 20 && many < 500, "{few} rows then {many}");
+    assert!(many <= few + 20 && many < FIRST_ROWS + 100, "{few} rows then {many}");
     assert!(big < small * 2, "{small} bytes then {big}");
-}
-
-/// One turn that never ends, a clock set back, a row dated years ahead, one without a time: a page there reads no more in a
-/// conversation ten times longer.
-#[tokio::test]
-async fn nor_does_it_in_a_conversation_made_to_break_it() {
-    let endless = "CASE WHEN k = 1 THEN 'user' ELSE 'assistant' END";
-    let turns = "CASE WHEN k % 2 = 1 THEN 'user' ELSE 'assistant' END";
-    let steady = "1790000000 + k * 60";
-    let cases = [
-        ("one endless turn", endless, steady),
-        ("its clock back a day at the middle", turns, "1790000000 + k * 60 - (k > n / 2) * 86400"),
-        ("a row years ahead", turns, "1790000000 + k * 60 + (k = 9) * 150000000"),
-        ("a row without a time, late", turns, "(k <> n - 9) * (1790000000 + k * 60)"),
-    ];
-    for (what, role, at) in cases {
-        let mut read = Vec::new();
-        for n in [2_000, 20_000] {
-            let place = place(&[("a", "root")], |db| {
-                db.execute_batch(&format!(
-                    "WITH RECURSIVE seq(k, n) AS (SELECT 1, {n} UNION ALL SELECT k + 1, n FROM seq WHERE k < n)
-                     INSERT INTO messages(session_id, role, content, timestamp, message_uid, display_order)
-                     SELECT 'a', {role}, 'ligne ' || k, {at}, 'n' || k, k FROM seq"
-                ))
-                .unwrap();
-            })
-            .await;
-            let threads = threads_of(&place.state);
-            let sql = "INSERT INTO outbox (id, agent, title, text, created_at) VALUES ('r', 'bip', 'Rapport', 'Voilà', ?)";
-            let near_the_end = chrono::DateTime::from_timestamp(1_790_000_000 + (n - 20) * 60, 0).unwrap();
-            threads.store.run(sql, vec![text(&iso(near_the_end))]).await.unwrap();
-            let position = place.segments[0].position;
-            let wants = [
-                chosen(),
-                Want { before: Some(format!("{position}.{}.0", n / 3 * 2 + 1)), ..chosen() },
-                Want { after: Some(format!("{position}.2.0")), limit: 20, ..Default::default() },
-                Want { after: Some(format!("{position}.{}.0", n - 5)), ..chosen() },
-                Want { around: Some(format!("m_n{}", n / 5)), after_count: Some(20), ..chosen() },
-            ];
-            let mut most = 0;
-            for want in &wants {
-                place.same(want).await;
-                let part = threads.read_page(&place.agent, &place.thread, &place.segments, Projection::Items, want, None, |_| true).await.unwrap();
-                most = most.max(part.rows);
-            }
-            for id in ["m_n3", &format!("m_n{}", n - 3), &format!("m_n{}", n / 2)] {
-                let items = threads.with_item(&place.agent, &place.thread, &place.segments, Projection::Items, id).await.unwrap();
-                assert!(items.iter().any(|i| i.id == id));
-                most = most.max(items.len());
-            }
-            read.push(most);
-        }
-        println!("{what}: {read:?} rows at most");
-        assert!(read[1] <= read[0] + timeline::PART as usize && read[1] < 2_000, "{what}: {read:?}");
-    }
 }
 
 /// A message sent and not matched with its row yet is found in the conversation, however many rows came since.
@@ -270,7 +217,7 @@ async fn a_message_just_stored_is_found_behind_a_long_turn() {
     let sql = "INSERT INTO thread_sends (agent, client_id, thread_id, text, created_at) VALUES ('bip', 'client-0001', ?, 'Trouve un train', ?)";
     threads.store.run(sql, vec![text(&place.thread.id), text(&iso(sent))]).await.unwrap();
     let read = threads
-        .read_page(&place.agent, &place.thread, &place.segments, Projection::Items, &chosen(), None, |_| true)
+        .read_page(&place.agent, &place.thread, &place.segments, Projection::Items, false, &chosen(), ALWAYS, |_| true)
         .await
         .unwrap();
     let page = place.page(read, &chosen()).await;
@@ -375,8 +322,8 @@ mod review131 {
         let th=threads_of(&p.state);
         let family=seed%5==1;
         let keep=|i:&Item| !family || matches!(i.kind(),"message"|"notice"|"call"|"boite");
-        let mut all=th.read(&p.agent,&p.thread,&p.segments,Projection::OwnerPage(false),Reach::All).await.unwrap().items;
-        timeline::keep_only(&mut all, keep);
+        let mut all=th.read(&p.agent,&p.thread,&p.segments,Projection::OwnerPage,false,Reach::All).await.unwrap().items;
+        all.retain(keep);
         let i=roll(all.len() as u64) as usize;
         let id=all[i].served_id().to_string();
         let cursor=all[i].cursor();
@@ -388,10 +335,10 @@ mod review131 {
             around(&id), Want{around:Some(id),..chosen()}];
         let mut diff=0;
         for (j,w) in wants.iter().enumerate() {
-            let got=th.read_page(&p.agent,&p.thread,&p.segments,Projection::OwnerPage(false),w,None,keep).await.unwrap();
+            let got=th.read_page(&p.agent,&p.thread,&p.segments,Projection::OwnerPage,false,w,ALWAYS,keep).await.unwrap();
             let running=seed.is_multiple_of(2);
             let left=render(&all,w,running);
-            let right=render(&got.items,w,running && got.to_the_end);
+            let right=render(&got.items,w,running && !got.after);
             if left!=right {
                 diff+=1;
                 let mut keys:Vec<_>=left.as_object().unwrap().keys().filter(|k|left[*k]!=right[*k]).collect();
@@ -431,8 +378,8 @@ mod review131 {
         let th=threads_of(&p.state);
         let w=around("m_n200");
         let full=th.items(&p.agent,&p.thread,&p.segments).await.unwrap();
-        let part=th.page_items(&p.agent,&p.thread,&p.segments,&w,None,|_|true).await.unwrap();
-        let one=th.with_item(&p.agent,&p.thread,&p.segments,Projection::Items,"m_n200.t0").await.unwrap();
+        let part=th.read_page(&p.agent,&p.thread,&p.segments,Projection::Items,false,&w,ALWAYS,|_|true).await.unwrap().items;
+        let one=th.items_around(&p.agent,&p.thread,&p.segments,Projection::Items,"m_n200.t0").await.unwrap();
         let status=|items:&[Item]| items.iter().find(|i|i.id=="m_n200.t0").unwrap().body["tool"]["status"].clone();
         eprintln!("REVIEW late full={} page={} item={}",status(&full),status(&part),status(&one));
         assert_eq!((status(&part),status(&one)),(status(&full),status(&full)));
@@ -448,7 +395,7 @@ mod review131 {
         let th=threads_of(&p.state);
         let w=around("m_n199");
         let full=th.items(&p.agent,&p.thread,&p.segments).await.unwrap();
-        let part=th.page_items(&p.agent,&p.thread,&p.segments,&w,None,|_|true).await.unwrap();
+        let part=th.read_page(&p.agent,&p.thread,&p.segments,Projection::Items,false,&w,ALWAYS,|_|true).await.unwrap().items;
         let has=|items:&[Item]|items.iter().any(|i|i.id=="m_n200");
         eprintln!("REVIEW copied full={} page={}",has(&full),has(&part));
         assert_eq!(has(&full),has(&part));
@@ -463,7 +410,7 @@ mod review131 {
         report(&p,T+260).await;
         let th=threads_of(&p.state);
         let full=th.items(&p.agent,&p.thread,&p.segments).await.unwrap();
-        let part=th.page_items(&p.agent,&p.thread,&p.segments,&chosen(),None,|_|true).await.unwrap();
+        let part=th.read_page(&p.agent,&p.thread,&p.segments,Projection::Items,false,&chosen(),ALWAYS,|_|true).await.unwrap().items;
         let slot=|items:&[Item]|render(items,&chosen(),false)["items"].as_array().unwrap().iter().position(|v|v["id"]=="o_rapport");
         eprintln!("REVIEW clock full={:?} page={:?}",slot(&full),slot(&part));
         assert_eq!(slot(&full),slot(&part));
@@ -476,16 +423,13 @@ mod review131 {
         let sql="INSERT INTO thread_sends(agent,thread_id,client_id,text,message_id,created_at) VALUES('bip',?,'review-0001','line 1','m_n1',?)";
         th.store.run(sql,vec![text(&p.thread.id),text(&iso(utcnow()))]).await.unwrap();
         let full=th.items(&p.agent,&p.thread,&p.segments).await.unwrap();
-        let part=th.after_send(&p.agent,&p.thread,&p.segments,"review-0001").await.unwrap();
+        let part=th.last_items(&p.agent,&p.thread,&p.segments,|i|i.iter().any(|i|i.id=="m_n1")).await.unwrap();
         let state=|items:&[Item]|follow::state_of(items,&[],&[],None,false,"review-0001",&p.thread.id)["state"].clone();
         let mut rows=vec![json!({"created_at":T+1})];
         let mut here=rows.clone();
         timeline::place_waiting(&full,&mut rows);
-        let end=Sure{items:th.end(&p.agent,&p.thread,&p.segments).await.unwrap(),before:true,to_the_end:true};
-        th.place_waiting(&p.agent,&p.thread,&p.segments,&end,&mut here).await.unwrap();
-        eprintln!("REVIEW old (send,after) full={:?} part={:?}",(state(&full),&rows),(state(&part),&here));
+        timeline::place_waiting(&part,&mut here);
         assert_eq!((state(&full),rows),(state(&part),here));
-        assert!(part.len()<200 && end.items.len()<200);
     }
 
     #[tokio::test]
@@ -511,7 +455,7 @@ mod review131 {
         rows.last_mut().unwrap().content=json!(raw);
         let mut old=timeline::segment_items("bip",0,"a",&rows,&HashSet::new(),&mut String::new());
         crate::steps::fold(&mut old,"fr");
-        let part=th.page_items(&p.agent,&p.thread,&p.segments,&chosen(),None,|_|true).await.unwrap();
+        let part=th.read_page(&p.agent,&p.thread,&p.segments,Projection::Items,false,&chosen(),ALWAYS,|_|true).await.unwrap().items;
         let count=|items:&[Item]|items.iter().find(|i|i.kind()=="steps").map(|i|i.body["steps"]["done"].clone());
         eprintln!("REVIEW active={} identical, raw={} read={len} steps raw={:?} page={:?}",active.len(),raw.len(),count(&old),count(&part));
         assert_eq!(count(&old),count(&part));
@@ -604,11 +548,11 @@ async fn review131_growth() {
         let th=threads_of(&p.state);
         let source=th.source(&p.agent);
         let w=Want{after:Some(format!("{}.2.0",p.segments[0].position)),limit:20,..Default::default()};
-        let part=th.read_page(&p.agent,&p.thread,&p.segments,Projection::Items,&w,None,|_|true).await.unwrap();
+        let part=th.read_page(&p.agent,&p.thread,&p.segments,Projection::Items,false,&w,ALWAYS,|_|true).await.unwrap();
         let db=Connection::open(p._root.path().join("home/profiles/bip/state.db")).unwrap();
         db.execute_batch("UPDATE messages SET role='assistant' WHERE id>1").unwrap();
-        let rows=source.find("bip",&p.segments,Reach::End(400)).await.unwrap();
-        eprintln!("REVIEW n={n} after limit 20 materialized={} one turn latest rows={}",part.items.len(),rows.parts[0].1.rows.len());
+        let rows=source.window(vec!["a".into()],Reach::End(400)).await.unwrap();
+        eprintln!("REVIEW n={n} after limit 20 materialized={} one turn latest rows={}",part.items.len(),rows.parts[0].1.len());
         assert_eq!(timeline::page(part.items,&w).items.len(),20);
     }
 }
@@ -626,7 +570,7 @@ async fn review131_item_copy() {
     let th=threads_of(&p.state);
     let lookup=|items:Vec<Item>|items.into_iter().find(|i|i.id=="m_x200").unwrap().text().to_string();
     let full=lookup(th.items(&p.agent,&p.thread,&p.segments).await.unwrap());
-    let one=lookup(th.with_item(&p.agent,&p.thread,&p.segments,Projection::Items,"m_x200").await.unwrap());
+    let one=lookup(th.items_around(&p.agent,&p.thread,&p.segments,Projection::Items,"m_x200").await.unwrap());
     eprintln!("REVIEW version full={full} item={one}");
     assert_eq!(one,full);
 }

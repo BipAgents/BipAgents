@@ -1233,13 +1233,6 @@ pub fn card_request(config: &Config, id: &str) -> Option<Request> {
     serde_json::from_value(card.get("request")?.clone()).ok()
 }
 
-/// When the card `id` was made, and in which session.
-pub fn card_at(config: &Config, id: &str) -> Option<(f64, String)> {
-    let state = super::read_state(config);
-    let card = state.get("cards")?.as_array()?.iter().find(|c| c.get("id").and_then(Value::as_str) == Some(id))?;
-    Some((card.get("at")?.as_f64()?, card.get("session")?.as_str()?.to_string()))
-}
-
 /// The `carnet_card` items of `agent`'s turns (contract.md §4), by turn, in the order they were made: « Oublie ça »'s
 /// preview (here), the question of the day (ask.rs, under the answer) and a follow-up (followups.rs, at the head of
 /// the answer: it is made just before the turn starts).

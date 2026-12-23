@@ -995,7 +995,7 @@ pub fn watch_taken(state: &AppState, agent: &AgentConfig, thread: &Thread, run: 
                 continue;
             }
             seen = steps;
-            let Ok(items) = crate::threads::sent_items(&state, &agent, &thread, &client_id).await else { continue };
+            let Ok(items) = crate::threads::last_items(&state, &agent, &thread, |i| !i.is_empty()).await else { continue };
             let stored = items
                 .iter()
                 .any(|i| !i.id.starts_with("s_") && i.body.get("client_id").and_then(Value::as_str) == Some(client_id.as_str()));

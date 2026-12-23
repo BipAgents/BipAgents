@@ -297,129 +297,44 @@ pub fn input_of(notes: Option<&str>, words: &str, attachments: &[Attachment]) ->
     json!([{"role": "user", "content": parts}])
 }
 
-/// What the thread's end shows of the messages sent (`Threads::with_sends`).
-pub(super) struct Sending<'a> {
-    /// The messages waiting in the agent's queue, and those of them drawn among the items.
-    pub queued: &'a [String],
-    pub shown: &'a [String],
-    /// The turn going on.
-    pub active: Option<&'a str>,
-    /// The thread has items before those read.
-    pub before: bool,
-    pub source: &'a super::source::Source,
-}
-
 impl Threads {
-    /// The messages just stored matched once with their row, in order: the first person's message since the send holding its
-    /// words. Looked for among the person's rows written since, wherever the page asked for is. One no row holds two days
-    /// after it was sent (its turn failed before), nor the queue, is looked for no more (`message_id` '').
-    pub(super) async fn match_sends(
-        &self, agent: &AgentConfig, thread: &Thread, segments: &[super::Segment], source: &super::source::Source, queued: &[String],
-    ) -> anyhow::Result<()> {
-        let sql = "SELECT client_id, text, attachments, created_at FROM thread_sends WHERE agent = ? AND thread_id = ? \
-                   AND message_id IS NULL ORDER BY created_at, client_id LIMIT 200";
-        let rows = self.store.run(sql, vec![text(&agent.name), text(&thread.id)]).await?;
-        let s = |row: &crate::store::Row, k: &str| row.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        let since = |row: &crate::store::Row| crate::store::parse_since(&s(row, "created_at")).map_or(0.0, |d| d.timestamp_micros() as f64 / 1e6);
-        let kept = SENDS_KEPT_SECONDS as f64;
-        let now = utcnow().timestamp() as f64;
-        // the old ones each among the two days after it, the others among all that was said since
-        let old = rows.iter().take_while(|r| now - since(r) >= kept).count();
-        let mut asked: Vec<(&[crate::store::Row], f64)> = rows[..old].chunks(1).map(|r| (r, since(&r[0]) + kept)).collect();
-        asked.extend(Some((&rows[old..], f64::MAX)).filter(|(rest, _)| !rest.is_empty()));
-        for (sends, until) in asked {
-            let said = source.said_between(segments, since(&sends[0]) - CLOCK_SLACK, until).await?;
-            let mut going = super::timeline::Going::default();
-            let mut items = Vec::new();
-            for (segment, own) in segments.iter().zip(&said) {
-                items.extend(super::timeline::segment_part(
-                    &agent.name, segment.position, &segment.session_id, own, &(i64::MIN..i64::MAX), 0, &Default::default(), &mut going, &mut Default::default(),
-                ));
-            }
-            let ids = items.iter().map(|i| i.id.clone()).collect();
-            let sql = "SELECT message_id FROM thread_sends WHERE agent = ? AND thread_id = ?";
-            let mut claimed: std::collections::HashSet<String> =
-                self.about(sql, [&agent.name, &thread.id], "message_id", ids).await?.iter().map(|r| s(r, "message_id")).collect();
-            for row in sends {
-                let (client_id, words, at) = (s(row, "client_id"), s(row, "text"), since(row));
-                let words = words.trim();
-                // a launch brief is sent signed as another agent (launch.rs): Hermes stores it as `role: "peer"` with the
-                // sender's signature stripped, so match its words without that header against a stored peer row
-                let peer_words = super::timeline::peer_of(&shown_sending(words));
-                let expected_role = if peer_words.is_some() { "peer" } else { "person" };
-                let sought = sought(peer_words.as_ref().map_or(words, |(_, _, said)| said.as_str()));
-                let holds = |i: &Item| squeezed(i.text()).contains(&sought);
-                let sent_files = Files::sent(&s(row, "attachments"));
-                let role = |i: &Item| i.body.get("role").and_then(Value::as_str) == Some(expected_role);
-                let since = |i: &&Item| i.kind() == "message" && (i.at == 0.0 || i.at >= at - CLOCK_SLACK); // (a row without its time: order only)
-                let found = items.iter().filter(since).find(|i| {
-                    role(i)
-                        && !claimed.contains(&i.id)
-                        // files alone: a row with exactly these files (every person's row has the key, most an empty
-                        // list: a photo sent alone took the row of the words sent just before it, 6/11; three photos took
-                        // an older row of one photo whose send was gone with its deleted conversation, 6/12)
-                        && (if words.is_empty() { Files::stored(i).is_some_and(|f| f == sent_files) } else { holds(i) })
-                });
-                // words steered with others the turn read at once: Hermes stored them in the same row (19/11, review
-                // of instant-ack H1: the second message came back « Pas envoyé », and a tap sent it twice)
-                let joined = || {
-                    items.iter().filter(since).find(|i| {
-                        !words.is_empty()
-                            && i.body.get("role") == Some(&json!("person"))
-                            && i.body.get("added_during_run") == Some(&json!(true))
-                            && claimed.contains(&i.id)
-                            && holds(i)
-                    })
-                };
-                let stored = found.or_else(joined).map(|i| i.id.clone());
-                if let Some(id) = stored.or((until < f64::MAX && !queued.contains(&client_id)).then(String::new)) {
-                    let sql = "UPDATE thread_sends SET message_id = ? WHERE agent = ? AND client_id = ? AND message_id IS NULL";
-                    self.store.run(sql, vec![text(&id), text(&agent.name), text(&client_id)]).await?;
-                    claimed.insert(id);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The kept sends that say something of `items`: those whose stored row is one of them; and at the thread's end those
-    /// no row holds yet, those bound to the turn going on and those of the queue drawn there.
-    async fn sends_about(
-        &self, agent: &AgentConfig, thread: &Thread, items: &[Item], end: Option<&Sending<'_>>,
-    ) -> anyhow::Result<Vec<crate::store::Row>> {
-        let sql = "SELECT client_id, text, attachments, message_id, created_at FROM thread_sends WHERE agent = ? AND thread_id = ?";
-        let who = [agent.name.as_str(), thread.id.as_str()];
-        let mut ids = Vec::new();
-        for item in items.iter().filter(|i| i.id.starts_with("m_")) {
-            let replaced = item.body.get(super::timeline::REPLACES).and_then(Value::as_array).into_iter().flatten();
-            ids.push(item.id.clone());
-            ids.extend(replaced.filter_map(Value::as_str).map(str::to_string));
-        }
-        let mut rows = self.about(sql, who, "message_id", ids).await?;
-        if let Some(end) = end {
-            rows.extend(self.store.run(&format!("{sql} AND message_id IS NULL"), who.map(text).to_vec()).await?);
-            rows.extend(self.about(sql, who, "client_id", end.shown.to_vec()).await?);
-            if let Some(run) = end.active {
-                let bound = format!("{sql} AND client_id IN (SELECT client_id FROM lab_requests WHERE agent = ? AND thread_id = ? AND run_id = ?)");
-                rows.extend(self.store.run(&bound, [who[0], who[1], who[0], who[1], run].map(text).to_vec()).await?);
-            }
-        }
-        rows.sort_by_cached_key(|r| ["created_at", "client_id"].map(|k| r[k].as_str().unwrap_or("").to_string()));
-        rows.dedup_by_key(|r| r["client_id"].as_str().map(str::to_string));
-        Ok(rows)
-    }
-
-    /// The thread's messages sent through the bridge: the items Hermes stored get their `client_id`; `end` (the items go on
-    /// to the thread's end): the others come as items `s_<client_id>` there — except those waiting in the queue
-    /// (`pending.queue` shows them), unless `shown` names them (an app that draws the 👀 on them, eyes.rs): `queued: true`
-    /// then.
+    /// The thread's messages sent through the bridge: the items Hermes stored get their `client_id` (and the ones just
+    /// stored are matched once, in order: the first person's message since the send holding its words), the others
+    /// come as items `s_<client_id>` at the end — except those waiting in the queue (`queued`: `pending.queue` shows
+    /// them), unless `shown` names them (an app that draws the 👀 on them, eyes.rs): `queued: true` then. `items` are the
+    /// thread's last, since `first`: true when the row of one just sent may be further back.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn with_sends(
-        &self, agent: &AgentConfig, thread: &Thread, items: &mut Vec<Item>, end: Option<Sending<'_>>,
-    ) -> anyhow::Result<()> {
-        let rows = self.sends_about(agent, thread, items, end.as_ref()).await?;
+        &self,
+        agent: &AgentConfig,
+        thread: &Thread,
+        items: &mut Vec<Item>,
+        queued: &[String],
+        shown: &[String],
+        active: Option<&str>,
+        first: f64,
+    ) -> anyhow::Result<bool> {
+        // those of the messages here, and all of the last two days (no older one waits for its row)
+        let ids: Vec<&str> = items
+            .iter()
+            .flat_map(|i| {
+                let replaced = i.body.get(super::timeline::REPLACES).and_then(Value::as_array).into_iter().flatten();
+                std::iter::once(i.id.as_str()).chain(replaced.filter_map(Value::as_str))
+            })
+            .collect();
+        let kept = iso(utcnow() - chrono::Duration::seconds(SENDS_KEPT_SECONDS));
+        let who = "SELECT client_id, text, attachments, message_id, created_at FROM thread_sends WHERE agent = ?1 AND thread_id = ?2";
+        let rows = self
+            .store
+            .run(
+                &format!("{who} AND message_id IN (SELECT value FROM json_each(?3)) UNION {who} AND created_at >= ?4 ORDER BY created_at, client_id"),
+                vec![text(&agent.name), text(&thread.id), text(&json!(ids).to_string()), text(&kept)],
+            )
+            .await?;
         if rows.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
+        let mut further = false;
         let s = |row: &crate::store::Row, k: &str| row.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         // a stored row → the first message it holds (Hermes joins the steers held until its next step into one row:
         // the others it holds are noted `joined` on it)
@@ -463,22 +378,11 @@ impl Threads {
         let since = |row: &crate::store::Row| {
             crate::store::parse_since(&s(row, "created_at")).map(|d| d.timestamp_micros() as f64 / 1e6).unwrap_or(0.0)
         };
-        let (queued, shown) = end.as_ref().map_or((&[][..], &[][..]), |e| (e.queued, e.shown));
-        // (in a long turn, a row may be stored before the items read)
-        let mut stored = std::collections::HashSet::new();
-        if let Some(end) = end.as_ref().filter(|e| e.before) {
-            for id in rows.iter().map(|r| s(r, "message_id")).filter(|id| id.starts_with("m_") && !items.iter().any(|i| i.id == *id)) {
-                if matches!(end.source.place_of(&agent.name, &id).await?, super::source::Placed::At(..)) {
-                    stored.insert(id);
-                }
-            }
-        }
-        let written = |items: &[Item], id: &String| stored.contains(id) || items.iter().any(|i| i.id == *id);
         // Native receipts reserve a message id before the turn writes its input. While a tool
         // runs, several clarifications can still be waiting for that write. Only the current
         // attempt may supply a provisional row. Never guess from missing history or match by text.
         let mut pending = std::collections::HashMap::new();
-        if let Some(run) = end.as_ref().and_then(|e| e.active) {
+        if let Some(run) = active {
             let bound = self.store
                 .run(
                     "SELECT r.client_id, r.message_uid, d.target_run FROM lab_requests r
@@ -489,7 +393,7 @@ impl Threads {
                 .await?;
             for row in bound {
                 let id = format!("m_{}", s(&row, "message_uid"));
-                if claimed.get(&id) == Some(&s(&row, "client_id")) && !written(items, &id) {
+                if claimed.get(&id) == Some(&s(&row, "client_id")) && !items.iter().any(|i| i.id == id) {
                     pending.insert(id, row["target_run"].is_string());
                 }
             }
@@ -500,7 +404,7 @@ impl Threads {
             let id = s(row, "message_id");
             if !id.is_empty() {
                 let client_id = s(row, "client_id");
-                let waits = shown.contains(&client_id) && !written(items, &id);
+                let waits = shown.contains(&client_id) && !items.iter().any(|i| i.id == id);
                 match pending.get(&id) {
                     Some(&added) if !queued.contains(&client_id) => {
                         waiting.push((client_id, s(row, "text"), since(row), s(row, "attachments"), added));
@@ -511,8 +415,55 @@ impl Threads {
                 continue;
             }
             let (client_id, words, at) = (s(row, "client_id"), s(row, "text"), since(row));
+            if at - CLOCK_SLACK < first {
+                further = true;
+                continue;
+            }
             let words = words.trim();
-            if shown.contains(&client_id) {
+            // a launch brief is sent signed as another agent (launch.rs): Hermes stores it as `role: "peer"` with the
+            // sender's signature stripped, so match its words without that header against a stored peer row
+            let peer_words = super::timeline::peer_of(&shown_sending(words));
+            let expected_role = if peer_words.is_some() { "peer" } else { "person" };
+            let sought = sought(peer_words.as_ref().map_or(words, |(_, _, said)| said.as_str()));
+            let holds = |i: &Item| squeezed(i.text()).contains(&sought);
+            let sent_files = Files::sent(&s(row, "attachments"));
+            let found = items.iter().find(|i| {
+                i.kind() == "message"
+                    && i.body.get("role").and_then(Value::as_str) == Some(expected_role)
+                    && !claimed.contains_key(&i.id)
+                    && (i.at == 0.0 || i.at >= at - CLOCK_SLACK) // a row without its time (an older store): order only
+                    // files alone: a row with exactly these files (every person's row has the key, most an empty
+                    // list: a photo sent alone took the row of the words sent just before it, 6/11; three photos took
+                    // an older row of one photo whose send was gone with its deleted conversation, 6/12)
+                    && (if words.is_empty() { Files::stored(i).is_some_and(|f| f == sent_files) } else { holds(i) })
+            });
+            if let Some(item) = found {
+                claimed.insert(item.id.clone(), client_id.clone());
+                self.store
+                    .run(
+                        "UPDATE thread_sends SET message_id = ? WHERE agent = ? AND client_id = ?",
+                        vec![text(&item.id), text(&agent.name), text(&client_id)],
+                    )
+                    .await?;
+            } else if let Some(row) = items.iter().find(|i| {
+                // words steered with others the turn read at once: Hermes stored them in the same row (19/11, review
+                // of instant-ack H1: the second message came back « Pas envoyé », and a tap sent it twice)
+                !words.is_empty()
+                    && i.kind() == "message"
+                    && i.body.get("role") == Some(&json!("person"))
+                    && i.body.get("added_during_run") == Some(&json!(true))
+                    && claimed.contains_key(&i.id)
+                    && (i.at == 0.0 || i.at >= at - CLOCK_SLACK)
+                    && holds(i)
+            }) {
+                joined.entry(row.id.clone()).or_default().push(client_id.clone());
+                self.store
+                    .run(
+                        "UPDATE thread_sends SET message_id = ? WHERE agent = ? AND client_id = ?",
+                        vec![text(&row.id), text(&agent.name), text(&client_id)],
+                    )
+                    .await?;
+            } else if shown.contains(&client_id) {
                 waiting.push((client_id, words.to_string(), at, s(row, "attachments"), true));
             } else if now - at < SENDS_KEPT_SECONDS as f64 && !queued.contains(&client_id) {
                 waiting.push((client_id, words.to_string(), at, s(row, "attachments"), false));
@@ -587,7 +538,7 @@ impl Threads {
             let pos = (last.0, last.1, last.2 + 1 + n as u32);
             items.push(Item { id, pos, at, turn: String::new(), segment: String::new(), row: 0, body });
         }
-        Ok(())
+        Ok(further)
     }
 }
 
@@ -792,7 +743,7 @@ async fn known_now(state: &AppState, threads: &Threads, agent: &AgentConfig, cli
     let run = tip.as_deref().filter(|_| !queued).and_then(|t| state.hub.session_run(&agent.name, t));
     if let (Some(t), false, None) = (&found, queued, &run) {
         // nothing runs it and it waits nowhere: stored since (matched by this read), or lost
-        let items = threads.end(agent, t, &segments).await.ok().unwrap_or_default();
+        let items = threads.last_items(agent, t, &segments, |i| !i.is_empty()).await.ok().unwrap_or_default();
         if items.iter().any(|i| i.id == format!("s_{client_id}") && lost(i)) {
             return None;
         }
