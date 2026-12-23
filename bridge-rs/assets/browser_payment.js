@@ -33,7 +33,25 @@ const labelPrice = String.raw`(?:\s*[:–-]?\s*[(]?(?:€|£|[$]|eur|usd|gbp)?\s
 const finalPay = new RegExp(String.raw`^(?:(?:commander|confirmer|reserver|valider) et payer|payer(?: maintenant| ma commande)?|pay(?: now)?|(?:confirm|book) and pay|place (?:your )?order|order now|confirm purchase|complete (?:order|purchase)|confirmer (?:la commande|ma commande)|jetzt (?:bezahlen|zahlungspflichtig bestellen)|zahlungspflichtig bestellen|pagar(?: ahora)?|paga ora|nu betalen)` + labelPrice, 'i');
 // Words that also end a booking with nothing to pay now (a table, a visit): `bookingCost` decides.
 const finalBooking = new RegExp(String.raw`^(?:confirm (?:your )?(?:booking|reservation)|book now|complete booking|confirmer la reservation)` + labelPrice, 'i');
-const paymentMethod = /\b(?:(?:mode|moyen)s? de paiement|payment methods?|(?:saved|stored) cards?|cartes? (?:bancaires? )?enregistr[eé]es?|(?:visa|mastercard|amex|card|carte)\s+(?:(?:ending in|se terminant par)\s+|[*•·x]{2,}\s*)\d{4})\b/i;
+// Words about paying are on ordinary pages too: « Moyens de paiement » closes SNCF Connect, Zalando or Nike (23/12: its
+// dates could not be confirmed there nor a train chosen). Only what the page's own part says counts, never its footer,
+// its menus nor a link to another page: 'card' one kept there, 'one' a method to give, 'many' methods in general.
+const cardOnFile = /\b(?:visa|mastercard|amex|card|carte)\s+(?:(?:ending in|se terminant par)\s+|[*•·x]{2,}\s*)\d{4}\b/i;
+const savedCards = /\b(?:(?:saved|stored) cards?|cartes?\s+(?:bancaires?\s+)?enregistr[eé]es?)\b/gi;
+const oneMethod = /\b(?:(?:mode|moyen)\s+de\s+paiement|payment\s+method)\b/gi;
+const someMethods = /\b(?:modes|moyens)\s+de\s+paiement(?!\s+(?:accept|disponible|propos|s[eé]curis))|(?<!accepted\s+)\bpayment\s+methods\b(?!\s+(?:we\s+)?accept)/gi;
+const paymentSaid = body => {
+  if (cardOnFile.test(body)) return 'card';
+  const said = (text, words) => (text.match(words) || []).length;
+  const kinds = [['card', savedCards], ['one', oneMethod], ['many', someMethods]].filter(([, words]) => said(body, words));
+  if (!kinds.length) return '';
+  const outside = ':not(main *,section *,article *,form *)';
+  const aside = `footer${outside},[role=contentinfo],header${outside},[role=banner],nav,[role=navigation],a[href]:not([href^="#"])`;
+  const others = [...document.querySelectorAll(aside)].filter(e => kinds.some(([, words]) => said(e.textContent, words)) &&
+    !e.parentElement?.closest(aside) && e.checkVisibility({visibilityProperty:true})).map(e => e.innerText || '');
+  return kinds.find(([, words]) => said(body, words) > others.reduce((n, text) => n + said(text, words), 0))?.[0] || '';
+};
+const paymentChoice = /payment[-_ ]?method|\b(?:(?:mode|moyen)s? de paiement|carte (?:bancaire|bleue|de credit)|(?:credit|debit) card|paypal|visa|mastercard|apple ?pay|google ?pay|klarna|bancontact|twint|virement|sepa)\b/i;
 const moneySign = String.raw`(?:\p{Sc}|zł|\b(?:eur|euros?|usd|gbp|chf|cad|aud|nzd|sgd|hkd|sek|nok|dkk|isk|pln|czk|huf|ron|lei|bgn|rsd|jpy|yen|cny|rmb|krw|twd|thb|baht|vnd|idr|myr|php|inr|ils|aed|sar|qar|tl|mad|dhs?|dirhams?|tnd|dzd|egp|zar|xof|xaf|fcfa|brl|reais|mxn|ars|clp|pesos?|rub|uah|kr|dollars?|pounds?|francs?)\b)`;
 const moneyNumber = String.raw`(?:\d{1,3}(?:[ .,'’]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?!\d)`;
 const moneyAmount = `(?:${moneySign} ?${moneyNumber}|${moneyNumber} ?${moneySign})`;
@@ -78,7 +96,7 @@ const bookingCost = (button, names) => {
     .some(h => /^(?:\W*\d+\W*)?(?:paiement|payment|zahlung|pago|betaling|pagamento)\b/i.test(paymentText(h.innerText || '')) && shown(h));
   const free = freeBooking.test(text);
   const prices = [...new Set(found.filter(costs).map(m => m[0]))];
-  if (step || paymentMethod.test(text) || due.some(costs) || (prices.length && !free) ||
+  if (step || cardOnFile.test(text) || paymentSaid(document.body?.innerText || '') || due.some(costs) || (prices.length && !free) ||
       fields.some(e => paymentField(e) && shown(e)) ||
       fields.some(e => /payment[-_ ]?method/i.test(e.name || '') && shown(e)) ||
       [...document.querySelectorAll(paymentSelector)].some(b => finalPay.test(paymentText(b.innerText || b.value || '')) && shown(b))) {

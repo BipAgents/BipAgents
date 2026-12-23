@@ -2219,11 +2219,18 @@ pub fn send_refusal(values: &[String], danger: Option<&Path>) -> Option<String> 
     })
 }
 
-// Use the card guard's field and provider rules for payment-step detection too.
+// Use the card guard's field and provider rules for payment-step detection too. A frame counts by its provider's address
+// (its « pay in 3 » lines and its wallet buttons are on ordinary product pages) or by what names it: not by an
+// advertisement's data in its name or its address' query (every Amazon result page, 23/12), nor by « card » alone, a
+// page's box as often as a payment card.
 fn field_checks_js() -> String {
     let cards = card_js();
-    format!("const {{sendOther, paymentField}} = (() => {{ {cards}return {{sendOther:otherOf, \
-        paymentField:e => e.matches('iframe,frame') ? payFrame(e) : !!cardOf(e, false)}}; }})();")
+    format!("const {{sendOther, paymentField}} = (() => {{ {cards}\
+        const stepFrame = f => {{ if (!payFrame(f)) return false; let u; try {{ u = new URL(f.getAttribute('src') || '', location.href); }} catch (x) {{ return true; }} \
+        if (PROV.some(p => u.hostname === p || u.hostname.endsWith('.' + p))) return !/messag|express-?checkout|payment-request|smart\\/buttons?/i.test(u.pathname); \
+        const said = fold([f.name.length > 80 ? '' : f.name, f.title, f.id, typeof f.className === 'string' ? f.className : '', f.getAttribute('aria-label'), u.hostname, u.pathname].filter(Boolean).join(' ')); \
+        return FRAME_WORDS.test(said.replace(/(?<!(?:credit|debit|bank|payment)[-_ ]?)\\bcards?\\b(?![-_ .]*(?:num|holder|cv|code|expir|exp|form|field|input|element|secur|pay|detail|data))/g, '')); }}; \
+        return {{sendOther:otherOf, paymentField:e => e.matches('iframe,frame') ? stepFrame(e) : !!cardOf(e, false)}}; }})();")
 }
 
 /// The page's side, in `target_script`: where a form sends (`sendTo`, `sendHost`: the host of its button's

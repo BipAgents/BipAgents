@@ -32,10 +32,15 @@
     if (!fieldCache.has(e)) fieldCache.set(e, paymentField(e));
     return fieldCache.get(e);
   };
-  const paymentStep = payment || paymentMethod.test(body) ||
+  // Methods named beside what a checkout asks: who pays (more than a newsletter's e-mail field), or a total for one method.
+  const said = paymentSaid(body);
+  const paymentStep = payment || said === 'card' ||
+    (said && (contactStep || contactFields.filter(isContact).length > 1 || (said === 'one' &&
+      /\b(?:total|gesamt|totaal|totale)\b.{0,45}(?:[€$£]|\b(?:eur|usd|gbp|chf)\b)/.test(text || clean(body))))) ||
     [...document.querySelectorAll('input,select,textarea,iframe,frame')].some(e => isPaymentField(e) && visible(e)) ||
     [...document.querySelectorAll('[role=radio],input[type=radio],select')].some(e =>
-      (paymentMethod.test(e.getAttribute('aria-label')) || /payment[-_ ]?method/i.test(e.name)) && visible(e));
+      paymentChoice.test(clean([e.name, e.getAttribute('aria-label'), e.localName !== 'select' && (e.labels?.[0] || e).innerText].join(' '))) &&
+        visible(e));
   const checkout = paymentStep ||
     (contact && (total || headings.some(h => /checkout|recapitulatif de la commande|order summary|votre panier|your cart/.test(h))) &&
       (headings.some(h => details.test(h)) || !!document.querySelector('[aria-current=step]') ||
