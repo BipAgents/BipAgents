@@ -42,6 +42,7 @@ ASCII only, like user-data.yaml and add-seat.sh (installer/tests/test_cloud_init
 """
 import base64
 import contextlib
+import glob
 import hashlib
 import json
 import os
@@ -2316,6 +2317,12 @@ PROTECTED_PREFIXES = ("hermes-gateway", "bipagents-space-", "bipagents-backup", 
 # from inside its Hermes: the agents' way out (18 MB), then every 30 s fuse-overlayfs, dbus-daemon, slirp4netns,
 # aardvark-dns and podman (0 to 14 MB) were stopped; the agents had no internet left, their network's addresses stranded
 VICTIM_MIN_MB = 64
+# Room for a place's own update, over its MemoryHigh and MemoryMax while root's session runs in it (`updating`): an
+# update nobody stops in a full place still waited on the same memory as everything in it (the lab, 23/12: 15 minutes
+# at its download). Given by the sampler when the place is stuck (`unstick`: the new version's as soon as its tools
+# are there, before the update starts), where the server has twice that free; taken back at the first round after it
+# (`ceiling`). The agents' own MemoryHigh doesn't move.
+UPDATE_ROOM_MB = 512
 ZRAM_TRIED = "/var/lib/bipagents/zram-tried"
 MEMORY_FOR_PLACES = 0.8      # of the server's memory, shared among its places (MemoryHigh)
 MAX_ABOVE_HIGH_MB = 128      # a place's MemoryMax over its MemoryHigh (within its hard part)
@@ -2897,6 +2904,18 @@ def no_door_in(repo):
         return False
 
 
+def updating(uid, root=CGROUP_USERS):
+    """Root's own work runs in the place (`sudo -iu`, its update: logind's session-*.scope, PROTECTED_PREFIXES)."""
+    for path in glob.glob(os.path.join(root, "user-%d.slice" % uid, "session-*.scope", "cgroup.procs")):
+        try:
+            with open(path) as fh:
+                if fh.read().strip():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
 def ceiling_mb(memory_mb, settings, count=1):
     return limits(memory_mb, count, settings)["MemoryHigh"]
 
@@ -2939,6 +2958,8 @@ def ceiling(memory_mb, settings, root=CGROUP_USERS, setter=None, swaps=SWAPS, us
         else:
             no_agents_cap(number, uid, root, user_setter)
         now = slice_now(uid, root)
+        if (now["MemoryHigh"] or 0) > wanted["MemoryHigh"] and updating(uid, root):
+            continue   # its update's room (`give_room`), kept until it ends
         if now == {key: wanted[key] for key in now}:
             continue
         step = stepped(wanted, now, slice_file(uid, "memory.current", root))
@@ -3119,17 +3140,37 @@ def tell_stopped(uid, name, folder=STOPPED, now=None):
         log("what was stopped not told to place uid %d: %s" % (uid, exc))
 
 
-def unstick(root=CGROUP_USERS, path=STUCK, proc="/proc", stopper=stop, folder=STOPPED):
+def give_room(number, uid, root=CGROUP_USERS, setter=None):
+    """UPDATE_ROOM_MB more for a stuck place under its own update, for the running slice only. The MemoryHigh given."""
+    now = slice_now(uid, root)
+    high, most = now["MemoryHigh"] + UPDATE_ROOM_MB, (now["MemoryMax"] or now["MemoryHigh"]) + UPDATE_ROOM_MB
+    log("place %s: stuck at its memory and swap ceiling during its update, %d MB more for its time"
+        % (number, UPDATE_ROOM_MB))
+    (setter or run)("systemctl", "set-property", "--runtime", "user-%d.slice" % uid, "MemoryMax=%dM" % most,
+                    "MemoryHigh=%dM" % high)
+    return high
+
+
+def unstick(root=CGROUP_USERS, path=STUCK, proc="/proc", stopper=stop, folder=STOPPED, setter=None, free_mb=None):
     """--sample: a place really stuck (`held_full`) at two looks in a row, the kernel holding it back in between (its
     `high` count grew), gets the program holding the most memory stopped (`victim`), as the kernel does at its
-    MemoryMax, only sooner (it crawls there for minutes, everything in the place slowed: measured 01/12)."""
+    MemoryMax, only sooner (it crawls there for minutes, everything in the place slowed: measured 01/12). During the
+    place's own update it gets room first (`give_room`), nothing stopped; full again with it, as ever."""
     before, now = read_json(path), {}
     for number, uid in places().items():
-        count = held_full(uid, root)
+        count, roomy = held_full(uid, root), "room %s" % number   # the MemoryHigh its update was given
+        if isinstance(before.get(roomy), int) and updating(uid, root):
+            now[roomy] = before[roomy]
         if count is None:
             continue
         last = before.get(number)
-        found = isinstance(last, int) and count > last and victim(os.path.join(root, "user-%d.slice" % uid), proc)
+        again = isinstance(last, int) and count > last
+        # (given once; again when an older agent's round, still running this update, took it back)
+        if again and updating(uid, root) and slice_file(uid, "memory.high", root) // MB < now.get(roomy, sys.maxsize) \
+                and (free_mb or vitals().get("available_mb") or 0) >= 2 * UPDATE_ROOM_MB:
+            now[roomy] = give_room(number, uid, root, setter)
+            continue
+        found = again and victim(os.path.join(root, "user-%d.slice" % uid), proc)
         if not found:
             now[number] = count
             continue
