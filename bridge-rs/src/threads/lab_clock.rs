@@ -28,6 +28,33 @@ fn install(db: &Connection, tables: &[&str]) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Create it, or replace the one an earlier version or schema left. Recreating it at every
+/// restart would invalidate every schema proof.
+pub(super) fn trigger(db: &Connection, name: &str, sql: &str) -> rusqlite::Result<()> {
+    let sql = sql.trim();
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=? AND sql=?)",
+        [name, sql],
+        |r| r.get(0),
+    )? {
+        return Ok(());
+    }
+    db.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}; {sql};"))
+}
+
+/// Every column of the row but these is unchanged, those a later version adds too.
+pub(super) fn same(db: &Connection, table: &str, but: &[&str]) -> rusqlite::Result<String> {
+    db.query_row(
+        &format!(
+            r#"SELECT 'OLD.rowid IS NEW.rowid AND '||group_concat(printf('OLD."%w" IS NEW."%w"',name,name),' AND ')
+               FROM pragma_table_info('{table}') WHERE name NOT IN ('{}')"#,
+            but.join("','")
+        ),
+        [],
+        |r| r.get(0),
+    )
+}
+
 const OWNER_TABLES: &[&str] = &[
     "threads",
     "thread_segments",
@@ -78,19 +105,21 @@ pub(super) fn bridge(db: &Connection) -> rusqlite::Result<()> {
                 db.execute_batch(&format!("DROP TRIGGER IF EXISTS lab_tick_{table}_{event};"))?;
             }
             if *table == "notifications" && event == "UPDATE" {
-                // Upgrade the original observer once, inside the schema transaction.
-                // Recreating it on every restart would invalidate every schema proof.
-                let sql = include_str!("lab_read.sql").trim();
-                let installed: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger'
-                     AND name='lab_owner_tick_notifications_UPDATE' AND sql=?)",
-                    [sql],
-                    |r| r.get(0),
-                )?;
-                if !installed {
-                    db.execute_batch("DROP TRIGGER IF EXISTS lab_owner_tick_notifications_UPDATE;")?;
-                    db.execute_batch(sql)?;
-                }
+                // A reply's first read changes the badge, never the private timeline.
+                // Mixed updates and moves must still tick every owner.
+                let quiet = same(db, table, &["read_at"])?;
+                let sql = format!(
+                    "CREATE TRIGGER lab_owner_tick_notifications_UPDATE AFTER UPDATE ON notifications
+                     WHEN NOT (OLD.type IS 'reply' AND OLD.state IS 'open' AND OLD.hidden IS 0
+                       AND OLD.thread_id IS NOT NULL AND OLD.message_id IS NOT NULL AND OLD.read_at IS NULL
+                       AND typeof(NEW.read_at)='text' AND length(NEW.read_at)>0 AND {quiet})
+                     BEGIN
+                       INSERT INTO lab_agent_clock(agent,tick) SELECT owner,1 FROM ({owners}) WHERE true
+                         ON CONFLICT(agent) DO UPDATE SET tick=tick+1;
+                       SELECT CASE WHEN changes()<>({expected}) THEN RAISE(ABORT,'missing lab agent clock') END;
+                     END"
+                );
+                trigger(db, "lab_owner_tick_notifications_UPDATE", &sql)?;
                 continue;
             }
             // Every changed owner, once each, including both ends of a move.
@@ -106,11 +135,47 @@ pub(super) fn bridge(db: &Connection) -> rusqlite::Result<()> {
         }
     }
     if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('lab_agent_clock') WHERE name='turn_start')",
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('lab_agent_clock') WHERE name='tail')",
         [],
         |r| r.get::<_, bool>(0),
     )? {
-        db.execute_batch(include_str!("lab_turn.sql"))?;
+        db.execute_batch(
+            "ALTER TABLE lab_agent_clock ADD COLUMN tail INTEGER NOT NULL DEFAULT 0;
+             DROP TRIGGER IF EXISTS lab_turn_bump; DROP TRIGGER IF EXISTS lab_turn_reply;
+             DROP TRIGGER IF EXISTS lab_turn_push;",
+        )?;
+    }
+    // The writes that never touch an older message (lab_history.rs), each on its own: a turn may
+    // make any number of them. mod.rs `bump` adds its own. Any other write is taken for a change.
+    for (event, table, when) in [
+        ("INSERT", "lab_requests", "true".to_owned()),
+        ("UPDATE", "lab_requests", same(db, "lab_requests", &["run_id"])?),
+        ("INSERT", "lab_dispatch", "true".to_owned()),
+        ("UPDATE", "lab_dispatch", same(db, "lab_dispatch", &["phase", "plan"])?),
+        // Its row does not exist yet. A send matched later to a stored row is an UPDATE.
+        (
+            "INSERT",
+            "thread_sends",
+            "EXISTS(SELECT 1 FROM lab_requests WHERE agent=NEW.agent AND client_id=NEW.client_id
+             AND 'm_'||message_uid=NEW.message_id)"
+                .to_owned(),
+        ),
+        ("INSERT", "notifications", "NEW.type='reply' AND NEW.state='open' AND NEW.hidden=0".to_owned()),
+        (
+            "UPDATE",
+            "notifications",
+            format!(
+                "OLD.type='reply' AND OLD.push='pending' AND {}",
+                same(db, "notifications", &["push", "push_attempts"])?
+            ),
+        ),
+    ] {
+        let name = format!("lab_tail_{table}_{event}");
+        let sql = format!(
+            "CREATE TRIGGER {name} AFTER {event} ON {table} WHEN {when}
+             BEGIN UPDATE lab_agent_clock SET tail=tail+1 WHERE agent=NEW.agent; END"
+        );
+        trigger(db, &name, &sql)?;
     }
     if old {
         db.execute_batch("DROP TABLE lab_clock;")?;
@@ -210,16 +275,16 @@ async fn observe(threads: &Threads, agent: &AgentConfig, history: bool) -> ApiRe
     let store = threads.store.clone();
     let name = agent.name.clone();
     let account = store.path().to_owned();
-    let (generation, bridge, schema) = store
+    let (generation, bridge, unexplained, schema) = store
         .lab_transaction(move |db| {
             let row = db.query_row(
                 "SELECT (SELECT generation FROM lab_migration WHERE singleton=1 AND phase='active' AND generation>=0),
-                    COALESCE((SELECT tick FROM lab_agent_clock WHERE agent=?),0)",
+                    COALESCE(tick,0),COALESCE(tick-tail,0) FROM (SELECT 1) LEFT JOIN lab_agent_clock ON agent=?",
                 [name],
-                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
+                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
             )?;
             let schema = if history { Some(lab_history::bridge_schema(db, OWNER_TABLES)?) } else { None };
-            Ok((row.0, row.1, schema))
+            Ok((row.0, row.1, row.2, schema))
         })
         .await?;
     let (profile, valid, source, proof) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -266,7 +331,7 @@ async fn observe(threads: &Threads, agent: &AgentConfig, history: bool) -> ApiRe
                 && !exists("lab_profile_origin")?
         };
         let proof = match schema {
-            Some(schema) => lab_history::read(&db, &path, &account, &owner, &config, (schema, bridge), tick)?,
+            Some(schema) => lab_history::read(&db, &path, &account, &owner, &config, (schema, unexplained), tick)?,
             None => None,
         };
         db.commit()?;

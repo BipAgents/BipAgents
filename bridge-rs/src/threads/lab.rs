@@ -7,7 +7,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use super::lab_history::NativeStep;
 use super::{lab_clock, lab_history, send, text, Thread};
 use crate::app::AppState;
 use crate::config::AgentConfig;
@@ -270,37 +269,11 @@ struct Snapshot {
     history: String,
     proof: Option<lab_history::Proof>,
     history_cursor: String,
-    // Set only on a verified question. The owner clock cannot reuse a start
-    // tick, even if another device sends while this window is retained.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    open_start: Option<i64>,
     zone: String,
     deleted_through: i64,
 }
 
 impl Snapshot {
-    fn inherit(
-        &mut self,
-        tx: &Transaction<'_>,
-        agent: &str,
-        thread: &str,
-        window: &Window,
-        old: Self,
-    ) -> rusqlite::Result<()> {
-        if self.continues(&old, &window.meta["thread"]["tip"]) {
-            self.open_start = old.open_start;
-        } else if window.pending()["run"].is_null() {
-            if !completed_turn(tx, agent, thread, window, self, &old)? {
-                return Ok(());
-            }
-        } else {
-            let Some(start) = opened_turn(tx, agent, thread, window, self, &old)? else { return Ok(()) };
-            self.open_start = Some(start);
-        }
-        self.history_cursor = old.history_cursor;
-        Ok(())
-    }
-
     // Compare the entire projection, including the order bound into page.
     // Only zone and the random history marker may differ between idle readers.
     fn same_idle_projection(&self, other: &Self) -> bool {
@@ -308,8 +281,6 @@ impl Snapshot {
             && self.proof == other.proof
             && self.history == other.history
             && self.deleted_through == other.deleted_through
-            && self.open_start.is_none()
-            && other.open_start.is_none()
             && self.page == other.page
             && self.rows.iter().eq(other.rows.iter())
     }
@@ -342,115 +313,38 @@ impl Snapshot {
         Ok(Some(known))
     }
 
+    // Whatever was written since only added at the end, and both windows show it.
     fn continues(&self, old: &Self, tip: &Value) -> bool {
-        let (Some(new), Some(prior)) = (&self.proof, &old.proof) else { return false };
-        if self.zone != old.zone || self.deleted_through != old.deleted_through {
-            return false;
-        }
-        if new == prior {
-            return self.page == old.page && self.rows == old.rows && self.history == old.history;
-        }
-        // While open, only an identical reread or the matching reply can continue.
-        if old.open_start.is_some() {
-            return false;
-        }
-        let Some(n) = new.appended(prior, tip) else { return false };
-        self.joins(old, n)
+        self.proof.as_ref().is_some_and(|p| self.history == old.history || p.session.as_deref() == tip.as_str())
+            && self.proof == old.proof
+            && self.zone == old.zone
+            && self.deleted_through == old.deleted_through
+            && self.joins(old)
     }
 
-    fn joins(&self, old: &Self, n: usize) -> bool {
-        // Require an exact join, including the layout of every surviving line.
-        let Some(kept) = self.rows.len().checked_sub(n) else { return false };
-        kept > 0
-            && self.rows.len() == (old.rows.len() + n).min(80)
-            && self.rows.iter().take(kept).eq(old.rows.iter().skip(old.rows.len().saturating_sub(kept)))
-            && self.rows.keys().skip(kept).all(|id| !old.rows.contains_key(id))
+    // Every surviving line is the same, in the same place. One not settled yet (`unsettled`)
+    // and those after it may have moved, but it cannot have left by the top.
+    fn joins(&self, old: &Self) -> bool {
+        let Some(gone) = self.rows.keys().next().and_then(|id| old.rows.get_index_of(id)) else {
+            return !old.rows.values().any(|hash| settled(hash)); // nothing older yet
+        };
+        let kept = old.rows.iter().skip(gone).take_while(|(_, hash)| settled(hash)).count();
+        (gone == 0 || self.rows.len() == 80)
+            && old.rows.values().take(gone).all(|hash| settled(hash))
+            && self.rows.iter().take(kept).eq(old.rows.iter().skip(gone).take(kept))
+            && old.rows.iter().skip(gone + kept).all(|(id, hash)| !settled(hash) || self.rows.get(id) == Some(hash))
     }
 }
 
-// Only after the start has won, the send bump has committed, and the real
-// question is visible. A provisional send or an unrelated live run cannot join.
-fn opened_turn(
-    tx: &Transaction<'_>,
-    agent: &str,
-    thread: &str,
-    window: &Window,
-    snapshot: &Snapshot,
-    old: &Snapshot,
-) -> rusqlite::Result<Option<i64>> {
-    let (Some(new), Some(prior)) = (&snapshot.proof, &old.proof) else { return Ok(None) };
-    let Some(user) = window.items.last() else { return Ok(None) };
-    let pending = window.pending();
-    if old.open_start.is_some()
-        || snapshot.zone != old.zone
-        || snapshot.deleted_through != old.deleted_through
-        || !new.native_step(prior, &window.meta["thread"]["tip"], NativeStep::Question)
-        || !snapshot.joins(old, 1)
-        || user["role"] != "person"
-        || user.get("sending").is_some()
-        || user.get("attachments").is_some()
-        || window.meta["layout"]["open"] != user["id"]
-        || pending["run"]["status"] != "running"
-        || !super::lab_cache::otherwise_idle(pending)
-    {
-        return Ok(None);
-    }
-    let start = prior.bridge_tick();
-    let proven = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM lab_agent_clock AS c WHERE agent=? AND turn_thread=?
-           AND turn_start=? AND turn_start+turn_writes=tick AND tick=?
-           AND turn_writes=7 AND turn_bumps=1 AND turn_user=? AND turn_run=? AND turn_reply IS NULL
-           AND (SELECT count(*) FROM pragma_table_info('threads'))=9
-           AND (SELECT count(*) FROM pragma_table_info('notifications'))=18)",
-        params![agent, thread, start, new.bridge_tick(), user["id"].as_str(), pending["run"]["run_id"].as_str()],
-        |r| r.get::<_, bool>(0),
-    )?;
-    Ok(proven.then_some(start))
+/// On its way, or under the 👀 of an agent at work: drawn otherwise by a later read, without
+/// being an older message that changed. Its hash in `rows` says so.
+fn unsettled(item: &Value) -> bool {
+    item.get("sending").is_some()
+        || item["reactions"].as_array().is_some_and(|signs| signs.iter().any(|s| s["emoji"] == super::eyes::EYES))
 }
 
-// A user row can decorate a previous message through thread_sends. Only
-// credit this receipt if both of its actual targets are new rows, in order.
-fn completed_turn(
-    tx: &Transaction<'_>,
-    agent: &str,
-    thread: &str,
-    window: &Window,
-    snapshot: &Snapshot,
-    old: &Snapshot,
-) -> rusqlite::Result<bool> {
-    let (Some(new), Some(prior)) = (&snapshot.proof, &old.proof) else { return Ok(false) };
-    // A split turn still has to balance from the original start. The
-    // one-row join rechecks the exact question, including its layout.
-    let (start, step, added) = match old.open_start {
-        Some(start) if start.checked_add(7) == Some(prior.bridge_tick()) => (start, NativeStep::Reply, 1),
-        Some(_) => return Ok(false),
-        None => (prior.bridge_tick(), NativeStep::Complete, 2),
-    };
-    if snapshot.zone != old.zone
-        || snapshot.deleted_through != old.deleted_through
-        || !new.native_step(prior, &window.meta["thread"]["tip"], step)
-        || !snapshot.joins(old, added)
-    {
-        return Ok(false);
-    }
-    let [.., user, reply] = window.items.as_slice() else { return Ok(false) };
-    if user["role"] != "person"
-        || reply["role"] != "agent"
-        || !super::lab_cache::idle(window.pending())
-        || user.get("attachments").is_some()
-        || reply.get("attachments").is_some()
-    {
-        return Ok(false);
-    }
-    tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM lab_agent_clock WHERE agent=? AND turn_thread=?
-           AND turn_start=? AND turn_start+turn_writes=tick AND tick=?
-           AND turn_bumps=2 AND turn_writes IN (9,10) AND turn_run IS NOT NULL AND turn_user=? AND turn_reply=?
-           AND (SELECT count(*) FROM pragma_table_info('threads'))=9
-           AND (SELECT count(*) FROM pragma_table_info('notifications'))=18)",
-        params![agent, thread, start, new.bridge_tick(), user["id"].as_str(), reply["id"].as_str()],
-        |r| r.get(0),
-    )
+fn settled(hash: &str) -> bool {
+    !hash.starts_with('~')
 }
 
 /// A canonical projection, never a response to a particular device. The
@@ -476,7 +370,8 @@ impl Window {
             let id = item["id"].as_str().ok_or_else(|| anyhow::anyhow!("missing item id"))?.to_owned();
             bytes.clear();
             serde_json::to_writer(&mut bytes, item)?;
-            anyhow::ensure!(rows.insert(id.clone(), digest(&bytes)).is_none(), "duplicate item id");
+            let hash = format!("{}{}", if unsettled(item) { "~" } else { "" }, digest(&bytes));
+            anyhow::ensure!(rows.insert(id.clone(), hash).is_none(), "duplicate item id");
             order.push(id);
         }
         let page = digest(serde_json::to_vec(&(&meta, &order))?);
@@ -551,7 +446,6 @@ fn sync(
     let cursor = || uuid::Uuid::new_v4().simple().to_string();
     let mut snapshot = Snapshot {
         history_cursor: digest(cursor()),
-        open_start: None,
         rows: rows.clone(),
         page: page.clone(),
         history: stamp.history(),
@@ -577,8 +471,8 @@ fn sync(
                 && snapshot.same_idle_projection(&previous)
             {
                 alternate = snapshot.before_zone_switch(tx, agent, thread, generation, revision)?;
-            } else {
-                snapshot.inherit(tx, agent, thread, window, previous)?;
+            } else if snapshot.continues(&previous, &meta["thread"]["tip"]) {
+                snapshot.history_cursor = previous.history_cursor;
             }
         }
         let encoded = serde_json::to_string(&snapshot)?;
@@ -606,7 +500,15 @@ fn sync(
                 )
                 .optional()?;
             old = previous.and_then(|s| serde_json::from_str::<Snapshot>(&s).ok()).filter(|s| {
-                &s.zone == zone && !matches!((&s.proof, &snapshot.proof), (Some(a), Some(b)) if a.scope != b.scope)
+                // With the same marker this reader joins the window to what it holds: never past a hole, nor after a
+                // line it only saw unsettled.
+                let gone = rows.keys().next().and_then(|id| s.rows.get_index_of(id));
+                let joins = gone.map_or(s.history_cursor != snapshot.history_cursor, |n| {
+                    s.rows.values().take(n).all(|hash| settled(hash))
+                });
+                &s.zone == zone
+                    && (rows.len() < 80 || joins)
+                    && !matches!((&s.proof, &snapshot.proof), (Some(a), Some(b)) if a.scope != b.scope)
             });
         }
     }
@@ -856,14 +758,12 @@ mod history_tests {
         Snapshot {
             rows: order.iter().map(|id| (id.clone(), digest(id))).collect(),
             page: first.to_string(),
-            history: changes.to_string(),
+            history: (first + changes).to_string(),
             proof: serde_json::from_value(json!({
-                "scope":"owner", "observer":[1,20,7], "appends":first, "counts":first,
-                "tick":2*first+changes, "session":"s", "native":0, "usages":0
+                "scope":"owner", "schemas":[1,7], "unexplained":[0,changes], "session":"s"
             }))
             .unwrap(),
             history_cursor: "marker".into(),
-            open_start: None,
             zone: "UTC".into(),
             deleted_through: 0,
         }
@@ -885,7 +785,7 @@ mod history_tests {
         current.zone = "Europe/Paris".into();
         assert!(current.same_idle_projection(&saved));
         assert!(current.before_zone_switch(&tx, "a", "t", 1, 2)?.is_none());
-        for field in ["page", "rows", "order", "deleted", "open", "proof", "grant", "tick"] {
+        for field in ["page", "rows", "order", "deleted", "proof", "grant", "tick"] {
             let mut changed = window(1, 0);
             match field {
                 "page" => changed.page = "other".into(),
@@ -894,7 +794,6 @@ mod history_tests {
                 }
                 "order" => changed.rows.swap_indices(0, 1),
                 "deleted" => changed.deleted_through = 1,
-                "open" => changed.open_start = Some(1),
                 "proof" => changed.proof = None,
                 "grant" => changed.proof.as_mut().unwrap().scope = "new".into(),
                 _ => changed.history = "other".into(),
@@ -921,174 +820,57 @@ mod history_tests {
         next.rows.swap_indices(0, 1);
         next.rows.insert("2".into(), "edited".into());
         assert!(!next.continues(&old, &tip));
+        for (field, value) in [("scope", json!("new")), ("schemas", json!([1, 8])), ("unexplained", json!([1, 0]))] {
+            let mut proof = serde_json::to_value(&old.proof).unwrap();
+            proof[field] = value;
+            let mut changed = window(2, 0);
+            changed.proof = serde_json::from_value(proof).unwrap();
+            assert!(!changed.continues(&old, &tip), "{field}");
+        }
         let mut unknown = window(1, 0);
         unknown.proof = None;
         assert!(!unknown.continues(&old, &tip));
     }
 
     #[test]
-    fn native_turn_needs_both_clocks_and_the_reserved_rows() -> anyhow::Result<()> {
-        let mut db = Connection::open_in_memory()?;
-        let tx = db.transaction()?;
-        tx.execute_batch(crate::store::SCHEMA)?;
-        tx.execute_batch(include_str!("lab.sql"))?;
-        tx.execute_batch(include_str!("lab_dispatch.sql"))?;
-        lab_clock::bridge(&tx)?;
-        tx.execute_batch(
-            "INSERT INTO lab_agent_clock(agent,tick,turn_start,turn_writes,turn_bumps,turn_thread,turn_user,turn_run,turn_reply)
-             VALUES('a',30,20,10,2,'t','81','run','82');",
-        )?;
-        let mut old = window(1, 0);
-        let mut next = window(3, 0);
-        let proof = json!({
-            "scope":"owner", "observer":[1,30,7], "appends":3, "counts":1, "tick":7,
-            "session":"s", "native":2, "usages":1
-        });
-        let items: Vec<_> = (3..=82)
-            .map(|n| json!({"id":n.to_string(),"role":if n % 2 == 1 { "person" } else { "agent" }}))
-            .collect();
-        let page = Window::project(
-            json!({
-                "items":items, "thread":{"tip":"s"},
-                "pending":{"tasks":0,"background":[],"approvals":[],"questions":[]}
-            }),
-            "UTC",
-        )?;
-        next.rows = page.rows.clone();
-        for (key, hash) in old.rows.iter_mut().skip(2) {
-            *hash = next.rows[key].clone();
-        }
-        next.proof = serde_json::from_value(proof.clone())?;
-        let check = |s: &Snapshot| completed_turn(&tx, "a", "t", &page, s, &old);
-        assert!(check(&next)?);
-        for field in ["native", "usages", "tick", "appends", "counts"] {
-            let mut changed = proof.clone();
-            changed[field] = json!(9);
-            next.proof = serde_json::from_value(changed)?;
-            assert!(!check(&next)?, "{field}");
-        }
-        next.proof = serde_json::from_value(proof)?;
-        tx.execute("UPDATE lab_agent_clock SET turn_user='1'", [])?;
-        assert!(!check(&next)?);
-        tx.execute("UPDATE lab_agent_clock SET turn_user='81',turn_writes=9", [])?;
-        assert!(!check(&next)?);
-        Ok(())
-    }
-
-    #[test]
-    fn only_a_verified_open_question_can_bridge_two_readers() -> anyhow::Result<()> {
-        let mut db = Connection::open_in_memory()?;
-        let tx = db.transaction()?;
-        tx.execute_batch(crate::store::SCHEMA)?;
-        tx.execute_batch(include_str!("lab.sql"))?;
-        tx.execute_batch(include_str!("lab_dispatch.sql"))?;
-        lab_clock::bridge(&tx)?;
-        tx.execute_batch(
-            "INSERT INTO lab_agent_clock(agent,tick,turn_start,turn_writes,turn_bumps,turn_thread,turn_user,turn_run)
-             VALUES('a',27,20,7,1,'t','81','run');",
-        )?;
-        let projected = |first: i64| {
-            let items: Vec<_> = (first..first + 80)
-                .map(|n| json!({"id":n.to_string(),"role":if n % 2 == 1 { "person" } else { "agent" }}))
-                .collect();
-            let mut meta = json!({
-                "thread":{"tip":"s"}, "items":items, "layout":{"open":null},
-                "pending":{"tasks":0,"background":[],"approvals":[],"questions":[],"run":null,
-                           "queue":{"running":null,"items":[],"paused":false}}
-            });
-            if first == 2 {
-                meta["pending"]["run"] = json!({"status":"running","run_id":"run"});
-                meta["layout"]["open"] = json!("81");
-            }
-            Window::project(meta, "UTC")
+    fn a_line_not_settled_may_change_but_not_leave_by_the_top() {
+        let tip = json!("s");
+        let line = |id: &str, more: Value| {
+            let mut item = json!({"id":id,"role":"person"});
+            item.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            item
         };
-        let sample = |first: i64, page: &Window, tick: i64, bridge: i64, usage: i64| -> anyhow::Result<Snapshot> {
+        let eyes = || json!({"reactions":[{"author":"agent:vie","emoji":"👀"}]});
+        let shows = |first: i64, n: usize, last: Vec<Value>| {
+            let mut items: Vec<_> = (first..first + n as i64).map(|id| line(&id.to_string(), json!({}))).collect();
+            items.extend(last);
             let mut s = window(first, 0);
-            s.rows = page.rows.clone();
-            s.page = page.page.clone();
-            s.history_cursor = format!("fresh-{first}");
-            s.proof = serde_json::from_value(json!({
-                "scope":"owner", "observer":[1,bridge,7], "appends":first, "counts":1, "tick":tick,
-                "session":"s", "native":first-1, "usages":usage
-            }))?;
-            Ok(s)
+            s.rows = Window::project(json!({"items":items}), "UTC").unwrap().rows;
+            s
         };
-        let baseline = projected(1)?;
-        let mut during = projected(2)?;
-        let end = projected(3)?;
-        let initial = || sample(1, &baseline, 2, 20, 0);
-        let mut mid = sample(2, &during, 4, 27, 0)?;
-        let check = |page: &Window, s: &Snapshot| -> anyhow::Result<bool> {
-            Ok(opened_turn(&tx, "a", "t", page, s, &initial()?)?.is_some())
-        };
-        assert!(check(&during, &mid)?);
-        during.meta["pending"]["run"]["run_id"] = json!("other");
-        assert!(!check(&during, &mid)?);
-        during.meta["pending"]["run"]["run_id"] = json!("run");
-        during.meta["pending"]["queue"]["items"] = json!([{}]);
-        assert!(!check(&during, &mid)?);
-        during.meta["pending"]["queue"]["items"] = json!([]);
-        for (tick, bridge, usage) in [(5, 27, 0), (6, 27, 0), (4, 28, 0), (4, 27, 1)] {
-            assert!(!check(&during, &sample(2, &during, tick, bridge, usage)?)?);
-        }
-        mid.inherit(&tx, "a", "t", &during, initial()?)?;
-        assert_eq!(mid.open_start, Some(20));
-        assert_eq!(mid.history_cursor, "fresh-1");
-        let saved = serde_json::to_string(&mid)?;
-        for _ in 0..40 {
-            let mut other = sample(2, &during, 4, 27, 0)?;
-            other.inherit(&tx, "a", "t", &during, serde_json::from_str(&saved)?)?;
-            assert_eq!(serde_json::to_string(&other)?, saved);
-        }
-
-        tx.execute("UPDATE lab_agent_clock SET tick=30,turn_writes=10,turn_reply='82',turn_bumps=2", [])?;
-        let finish = |previous, tick| -> anyhow::Result<Snapshot> {
-            let mut last = sample(3, &end, tick, 30, 1)?;
-            last.inherit(&tx, "a", "t", &end, previous)?;
-            Ok(last)
-        };
-        let final_page = finish(serde_json::from_str(&saved)?, 7)?;
-        assert_eq!(final_page.history_cursor, "fresh-1");
-        assert_eq!(final_page.open_start, None);
-        for tick in [6, 8, 9] {
-            assert_eq!(finish(serde_json::from_str(&saved)?, tick)?.history_cursor, "fresh-3");
-        }
-        for (field, value) in [
-            ("open_start", Value::Null),
-            ("open_start", json!(21)),
-            ("zone", json!("Europe/Paris")),
-            ("deleted_through", json!(1)),
-            ("proof", Value::Null),
-        ] {
-            let mut prior = serde_json::to_value(&mid)?;
-            prior[field] = value;
-            assert_eq!(finish(serde_json::from_value(prior)?, 7)?.history_cursor, "fresh-3", "{field}");
-        }
-        for (field, value) in [
-            ("scope", json!("changed")),
-            ("session", json!("another")),
-            ("observer", json!([1, 27, 8])),
-            ("observer", json!([2, 27, 7])),
-        ] {
-            let mut prior = serde_json::to_value(&mid)?;
-            prior["proof"][field] = value;
-            assert_eq!(finish(serde_json::from_value(prior)?, 7)?.history_cursor, "fresh-3", "{field}");
-        }
-        for key in ["native", "usages"] {
-            let mut incomplete = serde_json::to_value(&mid)?;
-            incomplete["proof"].as_object_mut().unwrap().remove(key);
-            assert!(serde_json::from_value::<Snapshot>(incomplete).is_err());
-        }
-        tx.execute("UPDATE lab_agent_clock SET tick=29,turn_writes=9", [])?;
-        let mut on_screen = sample(3, &end, 7, 29, 1)?;
-        on_screen.inherit(&tx, "a", "t", &end, serde_json::from_str(&saved)?)?;
-        assert_eq!(on_screen.history_cursor, "fresh-1");
-        tx.execute("UPDATE lab_agent_clock SET tick=30,turn_writes=10", [])?;
-        mid.rows.insert("81".into(), "different".into());
-        assert_eq!(finish(mid, 7)?.history_cursor, "fresh-3");
-        tx.execute("UPDATE lab_agent_clock SET turn_start=21,turn_writes=9", [])?;
-        assert_eq!(finish(serde_json::from_str(&saved)?, 7)?.history_cursor, "fresh-3");
-        Ok(())
+        let sent = shows(1, 79, vec![line("s_new", json!({"sending":true}))]);
+        let taken = shows(1, 79, vec![line("m_new", eyes())]);
+        let answered = shows(2, 78, vec![line("m_new", json!({})), line("reply", json!({}))]);
+        assert!(sent.continues(&shows(1, 79, vec![]), &tip));
+        assert!(taken.continues(&sent, &tip) && answered.continues(&taken, &tip) && answered.continues(&sent, &tip));
+        // the agent's own sign: the message changed
+        let liked = shows(
+            2,
+            78,
+            vec![line("m_new", json!({"reactions":[{"author":"agent:vie","emoji":"❤️"}]})), line("reply", json!({}))],
+        );
+        assert!(!liked.continues(&answered, &tip));
+        // gone by the top before anybody saw it settled
+        let mut late = shows(100, 0, (0..80).map(|n| line(&format!("n{n}"), json!({}))).collect());
+        assert!(!late.continues(&taken, &tip));
+        late = shows(
+            100,
+            0,
+            (0..80).map(|n| line(&if n == 0 { "after".into() } else { format!("n{n}") }, json!({}))).collect(),
+        );
+        let held = shows(1, 78, vec![line("m_new", eyes()), line("after", json!({}))]);
+        assert!(!late.continues(&held, &tip));
+        assert!(late.continues(&shows(1, 78, vec![line("m_new", json!({})), line("after", json!({}))]), &tip));
     }
 }
 

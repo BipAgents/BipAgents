@@ -18,7 +18,7 @@ use super::timeline::Item;
 use crate::app::AppState;
 use crate::config::Config;
 
-const EYES: &str = "👀";
+pub(super) const EYES: &str = "👀";
 
 /// The 👀 of `agent` first among an item's signs, unless it reacted itself.
 pub(crate) fn show(config: &Config, agent: &str, item: &mut Item) {

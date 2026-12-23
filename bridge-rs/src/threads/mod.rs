@@ -431,12 +431,17 @@ impl Threads {
 
     /// The thread changed: its version grows, the apps are told.
     pub async fn bump(&self, thread: &Thread, reason: &str) -> anyhow::Result<i64> {
-        let now = iso(utcnow());
+        let (now, id, agent) = (iso(utcnow()), thread.id.clone(), thread.agent.clone());
+        // what these tell is at the end of the thread, or written in tables with their own clock (lab_clock.rs)
+        let tail = lab::enabled() && matches!(reason, "sent" | "run" | "queue");
         self.store
-            .run(
-                "UPDATE threads SET version = version + 1, updated_at = ? WHERE id = ?",
-                vec![text(&now), text(&thread.id)],
-            )
+            .lab_transaction(move |tx| {
+                let sql = "UPDATE threads SET version = version + 1, updated_at = ? WHERE id = ?";
+                if tx.execute(sql, [now, id])? == 1 && tail {
+                    tx.execute("UPDATE lab_agent_clock SET tail = tail + 1 WHERE agent = ?", [agent])?;
+                }
+                Ok(())
+            })
             .await?;
         let version = self.get(&thread.id).await?.map(|t| t.version).unwrap_or(thread.version + 1);
         self.publish(
