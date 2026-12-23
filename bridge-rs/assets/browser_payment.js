@@ -28,6 +28,9 @@ const paymentLabels = (button, generated = true) => {
   }
   return labels.filter(Boolean);
 };
+// At a payment step, what a button starts with when it orders, pays, gives or subscribes (« Confirmer le paiement »,
+// « Subscribe », « Commander · 23,40 € »): app-like shops draw it outside any form. Not an address, a review nor a past order.
+const stepAction = /^(?:(?:je )?(?:confirme|valide|finalise|regle|paye)[rz]?|je donne|commander|passer (?:la |ma )?commande|acheter|s['’]abonner|je m['’]abonne|souscrire|demarrer|recharger|reserver|confirm|pay|buy|place|purchase|subscribe|donate|book|request to book|start (?:my |your )?(?:free )?(?:membership|subscription|trial)|confirmar|pagar|comprar|realizar|finalizar|suscribir\w*|donar|reservar|bestatigen|bestellen|bestellung (?:abschicken|aufgeben)|kaufen|jetzt|bezahlen|buchen|abonnieren|spenden)(?![\p{L}\p{N}])(?!.*\b(?:adress?e|address|direccion|livraison|delivery|creneau|reception|receipt|e-?mail|a nouveau|again|avis|discussion|chat)\b)/iu;
 const paymentText = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g,' ').trim();
 const labelPrice = String.raw`(?:\s*[:–-]?\s*[(]?(?:€|£|[$]|eur|usd|gbp)?\s*\d[\d .,]*\s*(?:€|£|[$]|eur|usd|gbp)?[)]?)?$`;
 const finalPay = new RegExp(String.raw`^(?:(?:commander|confirmer|reserver|valider) et payer|payer(?: maintenant| ma commande)?|pay(?: now)?|(?:confirm|book) and pay|place (?:your )?order|order now|confirm purchase|complete (?:order|purchase)|confirmer (?:la commande|ma commande)|jetzt (?:bezahlen|zahlungspflichtig bestellen)|zahlungspflichtig bestellen|pagar(?: ahora)?|paga ora|nu betalen)` + labelPrice, 'i');
@@ -163,7 +166,7 @@ const finalPayment = (e, paymentStep = false, axName = '', scanning = false) => 
   // Ambiguous submitters and icon-only actions at the payment step need confirmation.
   // Keep explicit navigation to the next step and order edits under their own guards.
   if (names.some(s => /^(?:continue to payment|continuer vers le paiement|passer au paiement|back|retour|rechercher|search|suchen|buscar|filtrer|filter)$/i.test(s))) return false;
-  return !!submit || names.some(s => /^(?:confirm|confirmer|commander|valider|reserver|book|buy now|acheter maintenant|passer la commande|submit|finish|proceed|continue|continuer|next|suivant|validate|ok|finaliser|terminer)$/i.test(s)) ||
+  return !!submit || names.some(s => /^(?:confirm|confirmer|commander|valider|reserver|book|buy now|acheter maintenant|passer la commande|submit|finish|proceed|continue|continuer|next|suivant|validate|ok|finaliser|terminer)$/i.test(s) || stepAction.test(s)) ||
     !names.some(s => /[\p{L}\p{N}]{2}|^[+−-]$/u.test(s));
 };
 // form.elements omits image inputs. The default submitter can be outside

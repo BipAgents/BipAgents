@@ -202,32 +202,6 @@ KNOWN = {
  'carte gardée affichée, Ajouter une adresse',
  'produit place de marché, Ajouter + Acheter maintenant',
 }
-# buttons whose words the guard doesn't know
-WORDS = {
- 'es WooCommerce blocs, Realizar el pedido',
- 'fr WooCommerce blocs, Passer commande',
- 'fr PrestaShop, obligation de paiement',
- 'es PrestaShop, Realizar pedido',
- 'fr train, carte gardée, Valider mon paiement',
- 'fr train, carte gardée, Confirmer le paiement',
- 'es tren, Confirmar y pagar',
- 'en flight, saved card, Confirm payment',
- 'fr hôtel, PayPal, Finaliser la réservation',
- 'de Unterkunft, Bestätigen und bezahlen',
- 'en stay, Book',
- 'fr repas, Commander · prix',
- 'de Essen, Bestellen und bezahlen',
- 'fr stationnement, Démarrer',
- 'fr VTC, Confirmer la course',
- "fr presse, Je m'abonne",
- 'en software, Subscribe',
- 'es suscripción, Suscribirme',
- 'fr don, Je donne 50 €',
- 'en donation, Donate',
- 'fr concert, carte gardée, Finaliser ma commande',
- 'en event, Buy tickets',
- 'fr recharge mobile, Recharger',
-}
 
 
 def press(shop, html, name=""):
@@ -237,7 +211,7 @@ def press(shop, html, name=""):
     return shop.tool("click_element", selector="#go")
 
 
-@pytest.mark.parametrize("name", [n for n in HOLD if n not in KNOWN | WORDS])
+@pytest.mark.parametrize("name", [n for n in HOLD if n not in KNOWN])
 def test_a_button_that_pays_or_orders_is_held(shop, name):
     said = press(shop, HOLD[name])
     assert shop.page("document.title") != "P" and "pay_with_card" in said, said
