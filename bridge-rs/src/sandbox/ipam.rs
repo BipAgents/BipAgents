@@ -1,6 +1,8 @@
 //! A failed netavark teardown can leave all three static relay leases behind. Podman 5
-//! drops a network's allocation bucket on network rm. Never edit its shared database,
-//! force-remove a network, or take an address from an existing (even stopped) container.
+//! drops a network's allocation bucket on network rm. Never edit its shared database or
+//! force-remove a network. A sandbox or a connector started while the relay was down may
+//! also hold the relay's own address (podman gives out .1, then .2): it is moved to another
+//! one. Networks made since keep the low addresses out of what podman gives by itself.
 use super::{
     args, browsers, connector_proxy_ip, connector_subnet, ensure_browser_network, proxy_ip, Config, Run,
     CONNECTOR_NETWORK, NETWORK, PROXY,
@@ -25,13 +27,16 @@ async fn absent(run: &Run, podman: &str, id: &str) -> bool {
     .is_ok_and(|s| s.trim().is_empty())
 }
 
-pub(super) async fn orphan(config: &Config, run: &Run, podman: &str, error: &str) -> Option<&'static str> {
+/// The network to rebuild so that the relay gets its address back. The sandboxes' and connectors' whoever holds
+/// it: `rebuild_internal` counts the members first and refuses one that is not ours. The browsers' (fixed addresses
+/// of their own) only when the holder is gone.
+pub(super) async fn blocked(config: &Config, run: &Run, podman: &str, error: &str) -> Option<&'static str> {
     let (ip, id) = conflict(error)?;
     let subnet = &config.sandbox.subnet;
     let network = if ip == proxy_ip(subnet)? {
-        NETWORK
+        return Some(NETWORK);
     } else if ip == connector_proxy_ip(subnet)? {
-        CONNECTOR_NETWORK
+        return Some(CONNECTOR_NETWORK);
     } else if ip == browser_proxy_ip(subnet)? && crate::send_guard::browser_routed(config) {
         BROWSER_NETWORK
     } else {
@@ -186,14 +191,29 @@ pub(super) async fn rebuild_browsers(
     result
 }
 
+/// An internal network, its low half kept for fixed addresses: podman gives the others by itself from the high one, so
+/// no sandbox or connector ever takes the relay's.
+pub(super) async fn create_internal(run: &Run, podman: &str, subnet: &str, network: &str) -> anyhow::Result<()> {
+    let range = subnet.strip_suffix(".0/24").map(|net| format!("{net}.128/25"));
+    let mut cmd = args(&[podman, "network", "create", "--internal", "--disable-dns", "--subnet", subnet]);
+    if let Some(range) = range {
+        cmd.extend(args(&["--ip-range", &range]));
+    }
+    cmd.push(network.to_string());
+    run(cmd, BTreeMap::new()).await.map(|_| ())
+}
+
 /// Preserve live work and policy identities. A detached sandbox has no route at all.
 /// Inventory first, refuse unknown members and reconnect every detached member even on error.
 async fn rebuild_internal(config: &Config, run: &Run, podman: &str, network: &str) -> Result<(), String> {
-    let (subnet, label) = match network {
-        NETWORK => (config.sandbox.subnet.clone(), "hermes-profile"),
-        CONNECTOR_NETWORK => (connector_subnet(&config.sandbox.subnet).ok_or("invalid subnet")?, "bipagents.role"),
+    let (subnet, relay, label) = match network {
+        NETWORK => (Some(config.sandbox.subnet.clone()), proxy_ip(&config.sandbox.subnet), "hermes-profile"),
+        CONNECTOR_NETWORK => {
+            (connector_subnet(&config.sandbox.subnet), connector_proxy_ip(&config.sandbox.subnet), "bipagents.role")
+        }
         _ => return Err("unknown network".into()),
     };
+    let (Some(subnet), Some(relay)) = (subnet, relay) else { return Err("invalid subnet".into()) };
     let ids = run(
         args(&[podman, "ps", "--all", "--no-trunc", "--filter", &format!("network={network}"), "--format", "{{.ID}}"]),
         BTreeMap::new(),
@@ -202,16 +222,23 @@ async fn rebuild_internal(config: &Config, run: &Run, podman: &str, network: &st
     .map_err(|_| "network inventory failed")?;
     let mut members = Vec::new();
     for id in ids.split_whitespace() {
-        let format = format!("{{{{index .Config.Labels \"{label}\"}}}} {{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}");
+        let format = format!(
+            "{{{{index .Config.Labels \"{label}\"}}}}|{{{{index .Config.Labels \"hermes-agent\"}}}}|{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}"
+        );
         let out = run(args(&[podman, "container", "inspect", "--format", &format, id]), BTreeMap::new())
             .await
             .map_err(|_| "network member unavailable")?;
-        let Some((owner, ip)) = out.trim().split_once(' ') else { return Err("unknown network member".into()) };
-        let known = if network == NETWORK { config.agents.contains_key(owner) } else { owner == "connector" };
-        if !known || ip.parse::<std::net::Ipv4Addr>().is_err() || !ip.starts_with(subnet.trim_end_matches("0/24")) {
+        let fields: Vec<&str> = out.trim().split('|').collect();
+        let [owner, hermes, ip] = fields[..] else { return Err("unknown network member".into()) };
+        // an agent deleted since may leave its stopped sandbox: still one of ours, by Hermes' own label
+        let known =
+            if network == NETWORK { config.agents.contains_key(owner) || hermes == "1" } else { owner == "connector" };
+        let ours = ip.parse::<std::net::Ipv4Addr>().is_ok() && ip.starts_with(subnet.trim_end_matches("0/24"));
+        if !known || !(ip.is_empty() || ours) {
             return Err("unknown network member".into());
         }
-        members.push((id, ip.to_owned()));
+        // a stopped one has no address (podman gives it one when it starts); the relay's is never given back
+        members.push((id, (ours && ip != relay).then(|| ip.to_owned())));
     }
     let mut detached = Vec::new();
     let mut result = async {
@@ -224,17 +251,20 @@ async fn rebuild_internal(config: &Config, run: &Run, podman: &str, network: &st
         run(args(&[podman, "network", "rm", network]), BTreeMap::new())
             .await
             .map_err(|_| "internal network still in use")?;
-        run(
-            args(&[podman, "network", "create", "--internal", "--disable-dns", "--subnet", &subnet, network]),
-            BTreeMap::new(),
-        )
-        .await
-        .map_err(|_| "internal network not restored".to_string())?;
+        create_internal(run, podman, &subnet, network)
+            .await
+            .map_err(|_| "internal network not restored".to_string())?;
         Ok(())
     }
     .await;
+    detached.sort_by_key(|(_, ip)| ip.is_none()); // the kept addresses taken again before podman gives any
     for (id, ip) in detached {
-        if run(args(&[podman, "network", "connect", "--ip", &ip, network, id]), BTreeMap::new()).await.is_err() {
+        let mut cmd = args(&[podman, "network", "connect"]);
+        if let Some(ip) = &ip {
+            cmd.extend(args(&["--ip", ip]));
+        }
+        cmd.extend(args(&[network, id]));
+        if run(cmd, BTreeMap::new()).await.is_err() {
             result = Err("network reconnect failed".into());
         }
     }
@@ -313,7 +343,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_missing_owners_of_our_static_addresses_allow_rebuilding() {
+    async fn only_our_static_addresses_allow_rebuilding() {
         let mut config = Config::with_key("k".repeat(32));
         config.sandbox.subnet = "10.233.80.0/24".into();
         let error = |ip: &str| {
@@ -324,14 +354,119 @@ mod tests {
         };
         let empty: Run = Arc::new(|_, _| Box::pin(async { Ok(String::new()) }));
         let present: Run = Arc::new(|_, _| Box::pin(async { Ok("a".repeat(64)) }));
-        let unknown: Run = Arc::new(|_, _| Box::pin(async { anyhow::bail!("storage error") }));
         for (ip, network) in [("10.233.80.2", NETWORK), ("10.233.81.2", CONNECTOR_NETWORK)] {
-            assert_eq!(orphan(&config, &empty, "podman", &error(ip)).await, Some(network));
-            for run in [&present, &unknown] {
-                assert_eq!(orphan(&config, run, "podman", &error(ip)).await, None);
+            for run in [&empty, &present] {
+                assert_eq!(blocked(&config, run, "podman", &error(ip)).await, Some(network));
             }
         }
-        assert_eq!(orphan(&config, &empty, "podman", &error("10.233.80.20")).await, None);
+        assert_eq!(blocked(&config, &empty, "podman", &error("10.233.80.20")).await, None);
         assert!(conflict(&error("10.233.80.2")[..100]).is_none());
+    }
+
+    /// 23/12, a place whose agents had lost the internet for good: the relay's address held by a sandbox started
+    /// while the relay was down, or a stopped sandbox beside a stranded lease, and every repair refused.
+    #[tokio::test]
+    async fn a_sandbox_on_the_relays_address_moves_and_a_stopped_one_is_no_stranger() {
+        let mut config = Config::with_key("k".repeat(32));
+        config.sandbox.subnet = "10.233.80.0/24".into();
+        config.agents.insert("vie".into(), Default::default());
+        let rebuilt = |members: &'static [(&'static str, &'static str)]| {
+            let config = config.clone();
+            async move {
+                let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let saved = calls.clone();
+                let run: Run = Arc::new(move |args, _| {
+                    saved.lock().unwrap().push(args[1..].join(" "));
+                    Box::pin(async move {
+                        Ok(match args[1].as_str() {
+                            "ps" => members.iter().map(|(id, _)| format!("{id}\n")).collect(),
+                            "container" => members.iter().find(|(id, _)| *id == args[5]).unwrap().1.to_string(),
+                            _ => String::new(),
+                        })
+                    })
+                });
+                let result = rebuild_internal(&config, &run, "podman", NETWORK).await;
+                let calls = calls.lock().unwrap().iter().filter(|c| c.starts_with("network")).cloned().collect::<Vec<_>>();
+                (result, calls)
+            }
+        };
+        let (result, calls) =
+            rebuilt(&[("holder", "vie|1|10.233.80.2"), ("stopped", "gone|1|"), ("other", "vie|1|10.233.80.1")]).await;
+        assert_eq!(result, Ok(()));
+        let net = NETWORK;
+        assert_eq!(
+            calls,
+            [
+                format!("network disconnect {net} holder"),
+                format!("network disconnect {net} stopped"),
+                format!("network disconnect {net} other"),
+                format!("network rm {net}"),
+                format!(
+                    "network create --internal --disable-dns --subnet 10.233.80.0/24 --ip-range 10.233.80.128/25 {net}"
+                ),
+                format!("network connect --ip 10.233.80.1 {net} other"),
+                format!("network connect {net} holder"),
+                format!("network connect {net} stopped"),
+            ]
+        );
+        // someone else's container, running or not, or an address that isn't ours: nothing is touched
+        for stranger in ["||10.233.80.2", "||", "vie|1|192.168.1.4", "vie"] {
+            let members: &'static [_] = Box::leak(Box::new([("a", "vie|1|10.233.80.3"), ("b", stranger)]));
+            let (result, calls) = rebuilt(members).await;
+            assert_eq!((result.is_err(), calls.len()), (true, 0), "{stranger}");
+        }
+    }
+
+    /// The same on this machine's podman, on a network of its own: `cargo test -- --ignored real_podman_gives`.
+    #[tokio::test]
+    #[ignore = "needs podman and the debian:13 image"]
+    async fn real_podman_gives_the_relay_its_address_back() {
+        let podman = |line: &str| {
+            let out = std::process::Command::new("podman").args(line.split_whitespace()).output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).trim().to_string())
+        };
+        let mut config = Config::with_key("k".repeat(32));
+        config.sandbox.subnet = "10.233.190.0/24".into();
+        config.agents.insert("vie".into(), Default::default());
+        assert!(!podman(&format!("network exists {NETWORK}")).0, "{NETWORK} is in use here");
+        let clean = || podman("rm -f -t 0 --ignore ipamlab-a ipamlab-b ipamlab-c ipamlab-relay");
+        clean();
+        assert!(podman(&format!("network create --internal --disable-dns --subnet 10.233.190.0/24 {NETWORK}")).0);
+        let start = |name: &str| {
+            podman(&format!(
+                "run -d --name {name} --label hermes-profile=vie --label hermes-agent=1 --network {NETWORK} \
+                 docker.io/library/debian:13 sleep 600"
+            ))
+        };
+        let relay = || {
+            podman(&format!(
+                "run -d --replace --name ipamlab-relay --network {NETWORK}:ip=10.233.190.2 docker.io/library/debian:13 sleep 600"
+            ))
+        };
+        for name in ["ipamlab-a", "ipamlab-b", "ipamlab-c"] {
+            assert!(start(name).0);
+        }
+        podman("stop -t 0 ipamlab-c");
+        let before = relay();
+        let run = crate::agents_admin::default_run();
+        let network = blocked(&config, &run, "podman", &before.1).await;
+        podman("rm -f --ignore ipamlab-relay");
+        let result = rebuild_internal(&config, &run, "podman", NETWORK).await;
+        let after = relay();
+        let restarted = podman("start ipamlab-c");
+        let format = format!("{{{{(index .NetworkSettings.Networks \"{NETWORK}\").IPAddress}}}}");
+        let seen = std::process::Command::new("podman")
+            .args(["container", "inspect", "--format", &format, "ipamlab-a", "ipamlab-b", "ipamlab-c"])
+            .output()
+            .unwrap();
+        clean();
+        podman(&format!("network rm {NETWORK}"));
+        assert!(!before.0 && network == Some(NETWORK), "{before:?}");
+        assert_eq!(result, Ok(()));
+        assert!(after.0 && restarted.0, "{after:?} {restarted:?}");
+        let seen = String::from_utf8_lossy(&seen.stdout);
+        let seen: Vec<&str> = seen.lines().collect();
+        assert_eq!(seen[0], "10.233.190.1", "{seen:?}");
+        assert!(seen[1..].iter().all(|ip| ip.rsplit('.').next().unwrap().parse::<u8>().unwrap() > 128), "{seen:?}");
     }
 }
