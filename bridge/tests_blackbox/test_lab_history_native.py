@@ -32,8 +32,7 @@ def trace_dispatch(db):
                 {ref}.target_run, {ref}.session_id, {ref}.generation);
             END""")
     db.execute("""CREATE TRIGGER probe_credit AFTER UPDATE ON lab_agent_clock BEGIN
-        INSERT INTO probe_writes VALUES(printf('clock %s tick=%d writes=%d run=%s',
-            NEW.agent,NEW.tick,NEW.turn_writes,NEW.turn_run));
+        INSERT INTO probe_writes VALUES(printf('clock %s tick=%d tail=%d',NEW.agent,NEW.tick,NEW.tail));
         END""")
 
 
@@ -115,9 +114,9 @@ def test_private_text_turn_on_paged_thread(bridges, case):
                     print("writes", [op for op, in source.execute("SELECT op FROM probe_writes ORDER BY rowid")])
                 print("phase uid run target session generation",
                       store.execute("SELECT * FROM probe_dispatch ORDER BY rowid").fetchall(), flush=True)
-                return (db.execute("SELECT * FROM lab_clock").fetchone(),
-                        store.execute("SELECT * FROM lab_agent_clock WHERE agent="
-                                      "(SELECT agent FROM threads WHERE id=?)", (thread,)).fetchone())
+                # the writes nobody explained as an addition at the end, in the profile and in the bridge
+                return (db.execute("SELECT tick-appends FROM lab_clock").fetchone()[0],
+                        store.execute("SELECT tick-tail FROM lab_agent_clock WHERE agent=?", (AGENT,)).fetchone()[0])
 
         if opened:
             a, other = device(b, "iPhone"), device(b, "Android")
@@ -169,7 +168,8 @@ def test_private_text_turn_on_paged_thread(bridges, case):
         cached = older()
         assert [i["text"] for i in cached] == ["Quand se voir ?", ANSWER]
         assert get(b, changes, since=initial["sync_cursor"], compact=1)["unchanged"]
-        print("before", clocks())
+        start = clocks()
+        print("before", start)
         if opened:
             assert prefix(a, initial) == prefix(other, stale) == page_bytes(cached)
             sent = b.post(root + "/messages", headers=a,
@@ -233,7 +233,9 @@ def test_private_text_turn_on_paged_thread(bridges, case):
         bumps = 3 if case == "open-file" else 2
         assert wait_until(lambda: finished(run, initial["thread"]["version"] + bumps), timeout=15)
         assert len(calls) == 2 and len(journal(b)) == 2
-        print("after", clocks())
+        end = clocks()
+        print("after", end)
+        assert (end == start) == (case in ("append", "open", "open-grant"))
         uid = sent.json()["message_id"].removeprefix("m_")
         with closing(b.db()) as db:
             if opened:
@@ -244,9 +246,6 @@ def test_private_text_turn_on_paged_thread(bridges, case):
                 ("reserved", uid, run, None, sid, 0),
                 ("started", uid, run, None, sid, 0),
             ]
-            assert db.execute("SELECT turn_start+turn_writes=tick, turn_user, turn_run, turn_bumps "
-                              "FROM lab_agent_clock WHERE agent=?", (AGENT,)).fetchone() == (
-                                  int(case != "open-file"), sent.json()["message_id"], run, 2)
         if opened:
             final = resume(other, remote)
             assert not final["reset"] and final["pending"]["run"] is None

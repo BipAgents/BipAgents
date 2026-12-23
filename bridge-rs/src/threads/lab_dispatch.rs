@@ -89,14 +89,6 @@ impl Receipt {
                     params![agent, client, self.uid, self.generation, session, target, plan],
                 )?;
                 anyhow::ensure!(sent == 1 && queued == 1, "incomplete request");
-                if files.is_none() && target.is_none() {
-                    // The request, visible send and dispatch each advanced the owner's clock.
-                    tx.execute(
-                        "UPDATE lab_agent_clock SET turn_start=tick-3,turn_writes=3,turn_bumps=0,turn_thread=?,
-                         turn_user=?,turn_run=NULL,turn_reply=NULL WHERE agent=?",
-                        params![thread, message, agent],
-                    )?;
-                }
                 tx.execute("UPDATE lab_migration SET dirty=1 WHERE singleton=1 AND dirty=0", [])?;
                 Ok(Some(()))
             })
@@ -154,12 +146,6 @@ fn reserve_tx(
     anyhow::ensure!(
         tx.execute("UPDATE lab_dispatch SET phase='reserved' WHERE message_uid=? AND phase='accepted'", [&uid])? == 1
     );
-    // Reopening a reservation returned above, without either source write.
-    tx.execute(
-        "UPDATE lab_agent_clock SET turn_writes=turn_writes+2
-         WHERE agent=? AND turn_user='m_'||? AND turn_writes=3 AND tick=turn_start+5",
-        params![agent, uid],
-    )?;
     Ok((uid, run))
 }
 
@@ -194,7 +180,7 @@ fn begin_tx(
     run: &str,
     generation: i64,
 ) -> anyhow::Result<bool> {
-    let started = tx.execute(
+    Ok(tx.execute(
         "UPDATE lab_dispatch SET phase='started',plan=NULL
         WHERE agent=?1 AND client_id=?2 AND message_uid=?3 AND session_id=?4 AND generation=?5 AND phase='reserved'
         AND EXISTS(SELECT 1 FROM lab_migration WHERE singleton=1 AND phase='active' AND generation=?5)
@@ -203,16 +189,7 @@ fn begin_tx(
             WHERE r.agent=?1 AND r.client_id=?2 AND r.message_uid=?3 AND s.message_id='m_'||?3
             AND t.session_id=?4 AND r.run_id=?6 AND h.kind='main' AND h.hidden=0)",
         params![agent, client, uid, session, generation, run],
-    )? == 1;
-    if started {
-        // Only the winning launch may enable credit for subsequent bumps and the reply.
-        tx.execute(
-            "UPDATE lab_agent_clock SET turn_run=?,turn_writes=turn_writes+1
-             WHERE agent=? AND turn_user='m_'||? AND turn_writes=5 AND tick=turn_start+6",
-            params![run, agent, uid],
-        )?;
-    }
-    Ok(started)
+    )? == 1)
 }
 
 // Do not open or upgrade a profile just to inspect a pending request.
@@ -596,11 +573,10 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         fixture(&db);
         accept(&db, "first");
-        db.execute(
-            "UPDATE lab_agent_clock SET turn_start=tick-3,turn_writes=3,turn_thread='t',turn_user='m_msg_first'",
-            [],
-        )
-        .unwrap();
+        let unexplained = |db: &Connection| -> i64 {
+            db.query_row("SELECT tick-tail FROM lab_agent_clock WHERE agent='vie'", [], |r| r.get(0)).unwrap()
+        };
+        let before = unexplained(&db);
         drop(db);
         let mut db = Connection::open(&path).unwrap();
         let original = reserve_one(&mut db, "first").unwrap();
@@ -627,14 +603,9 @@ mod tests {
         let mut db = Connection::open(&path).unwrap();
         assert!(reserve_one(&mut db, "first").is_err());
         assert!(!start(&mut db, "first", &original));
-        let credited: bool = db
-            .query_row(
-                "SELECT turn_writes=6 AND tick=turn_start+6 AND turn_run=? FROM lab_agent_clock WHERE agent='vie'",
-                [&original.1],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(credited);
+        assert_eq!(unexplained(&db), before);
+        db.execute("UPDATE thread_sends SET message_id='m_old'", []).unwrap();
+        assert_eq!(unexplained(&db), before + 1);
     }
     #[test]
     fn order_generation_scope_cancellation_and_missing_marker() {

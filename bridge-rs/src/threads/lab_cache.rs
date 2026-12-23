@@ -48,11 +48,8 @@ impl Cache {
 }
 
 pub(super) fn idle(p: &Value) -> bool {
-    p["run"].is_null() && otherwise_idle(p)
-}
-
-pub(super) fn otherwise_idle(p: &Value) -> bool {
-    p["tasks"] == 0
+    p["run"].is_null()
+        && p["tasks"] == 0
         && p["queue"]["running"].is_null()
         && p["queue"]["paused"] != true
         && !p["queue"]["items"].as_array().is_some_and(|items| !items.is_empty())
