@@ -5364,10 +5364,10 @@ async fn cohab_container_parallel_start_kill_recover_and_timeout() {
 state="$(dirname "$0")/state"
 case "$1" in
 image) [ "$2" = "exists" ] ;;
-container) cat "$state" ;;
+container) if grep -q half-gone "$state"; then echo 'Error: getting container from store "proof-id": container not known' >&2; exit 125; fi; cat "$state" ;;
 run) sleep 0.1; (set -C; echo 'running proof-id' > "$state") || exit 1; echo proof-id ;;
 exec) cat "$state" ;;
-rm) case " $* " in *" -t 0 "*) rm -f "$state" ;; *) exit 1 ;; esac ;;
+rm) sleep 0.2; case " $* " in *" -t 0 "*) rm -f "$state" ;; *) exit 1 ;; esac ;;
 *) exit 42 ;;
 esac
 "#).unwrap();
@@ -5414,7 +5414,14 @@ esac
         assert!(note.contains("ran out of memory"));
         assert_ne!(terminal().await.unwrap(), after_timeout);
     } else {
-        std::fs::write(state, "stopping proof-id").unwrap();
+        // a removal killed half way: only its name is left, and `run` refuses it
+        std::fs::write(&state, "half-gone").unwrap();
+        assert!(terminal().await.unwrap().starts_with("exit_code: 0"));
+        // whoever asked for the removal goes: it still ends by itself
+        assert!(tokio::time::timeout(Duration::from_millis(80), kill()).await.is_err());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!state.exists());
+        std::fs::write(&state, "stopping proof-id").unwrap();
     }
     let out = terminal().await.unwrap();
     eprintln!("after recovery: {out}");

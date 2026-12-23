@@ -508,9 +508,11 @@ async fn lifecycle_lock(name: &str) -> tokio::sync::OwnedMutexGuard<()> {
 
 // Use the immutable ID for exec and cleanup, so a late timeout or OOM from an
 // earlier command can never remove the replacement that now owns its name.
+// Never cut on the way (a slow machine, a turn stopped): it ends by itself. Killed half way, Podman keeps the name of a
+// container whose storage is gone, and none can be made under it again (23/12, Wellness without a workspace since 1.3).
 async fn remove_locked(bin: &str, target: &str) -> Result<(), String> {
     let mut cmd = Command::new(bin);
-    cmd.kill_on_drop(true).args(["rm", "-f"]);
+    cmd.args(["rm", "-f"]);
     if !is_docker(bin) {
         // Podman otherwise waits 10s for old containers ignoring TERM. Docker
         // sends KILL immediately with -f and doesn't accept the -t switch.
@@ -833,6 +835,8 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         // A paused or stopping instance cannot accept exec, even on runtimes
         // which still report State.Running=true while it is being stopped.
         remove_locked(bin, id).await?;
+    } else if String::from_utf8_lossy(&inspect.stderr).contains("container not known") {
+        remove_locked(bin, cname).await?; // half removed (`remove_locked`): only its name is left
     }
 
     let profile_arg = format!("hermes-profile={agent_label}");
