@@ -219,16 +219,14 @@ pub fn for_others(took: &Value) -> Value {
 }
 
 /// The summary a turn's last reply carries (`took`): which of the conversation's items (segment, time, an agent's
-/// message) is the reply of each kept turn (segment, started, ended, took): its last agent message from its start to
-/// just after its end.
-pub fn place_took(items: &[(&str, f64, bool)], turns: &[(String, f64, f64, Value)]) -> Vec<(usize, Value)> {
+/// message, a message that opens a turn) is the reply of each kept turn (segment, started, ended, took): its last agent
+/// message from its start to just after its end, before another message opens the next.
+pub fn place_took(items: &[(&str, f64, bool, bool)], turns: &[(String, f64, f64, Value)]) -> Vec<(usize, Value)> {
     let mut placed = Vec::new();
     for (segment, started, ended, took) in turns {
-        let reply = items
-            .iter()
-            .enumerate()
-            .filter(|(_, (seg, at, agent))| *agent && seg == segment && *at >= *started && *at <= ended + 5.0)
-            .max_by(|a, b| a.1 .1.total_cmp(&b.1 .1));
+        let said = |i: &(&str, f64, bool, bool)| i.2 && i.0 == segment && i.1 >= *started && i.1 <= ended + 5.0;
+        let first = items.iter().position(said).unwrap_or(items.len());
+        let reply = items.iter().enumerate().skip(first).take_while(|(_, i)| !i.3).filter(|(_, i)| said(i)).last();
         if let Some((i, _)) = reply {
             placed.push((i, took.clone()));
         }
@@ -1143,9 +1141,9 @@ mod tests {
 
     #[test]
     fn the_summary_goes_on_the_turns_last_reply() {
-        // (segment, at, an agent's message): a person's message, a short word between calls, the reply, the next turn
-        let items = [("s1", 100.0, false), ("s1", 130.0, true), ("s1", 170.0, true), ("s1", 300.0, false), ("s1", 310.0, true),
-                     ("s2", 171.0, true)];
+        // (segment, at, an agent's message, one that opens a turn): a person's message, a short word between calls, the reply, the next turn
+        let items = [("s1", 100.0, false, true), ("s1", 130.0, true, false), ("s1", 170.0, true, false), ("s1", 171.0, false, true),
+                     ("s1", 174.0, true, false), ("s2", 171.0, true, false)];
         let took = json!({"secs": 72});
         let rows = vec![("s1".to_string(), 100.0, 172.0, took.clone()), ("s1".to_string(), 400.0, 470.0, json!({"secs": 70}))];
         assert_eq!(place_took(&items, &rows), vec![(2, took)], "the reply, not the next turn's, nor another segment's");

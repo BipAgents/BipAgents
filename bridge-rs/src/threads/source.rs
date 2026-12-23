@@ -20,6 +20,7 @@
 //! segment's own rows are kept, page after page.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -205,6 +206,48 @@ impl Row {
     }
 }
 
+/// Which rows of a conversation a read takes. Never all of them to show a part (Alex, 21/12): with years in it, each
+/// refresh of the screen read them all, seconds long, and the bridge kept gigabytes of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reach {
+    All,
+    /// Its end: this many of its last rows.
+    End(usize),
+    /// Around a place (a segment, a display order): this many rows before it, this many after it.
+    Around((usize, i64), usize, usize),
+}
+
+impl Reach {
+    /// Four times more, when what was read does not hold what is asked; soon the whole conversation.
+    pub fn wider(self) -> Reach {
+        match self {
+            Reach::End(n) if n < 20_000 => Reach::End(4 * n),
+            Reach::Around(at, before, after) if before.max(after) < 20_000 => Reach::Around(at, 4 * before, 4 * after),
+            _ => Reach::All,
+        }
+    }
+}
+
+/// The rows of a conversation as read.
+#[derive(Debug, Default)]
+pub struct Window {
+    /// By segment (its index): its rows at these places, and wherever they are the other copies of these messages (a
+    /// compaction's: which words are shown, and where, is decided from them all).
+    pub parts: Vec<(usize, Arc<Vec<Row>>, Range<i64>)>,
+    /// The conversation has rows before these.
+    pub before: bool,
+    /// And after these: the earliest time written there.
+    pub until: Option<f64>,
+}
+
+/// The rows whose own time counts in a conversation. The others (a tool's result, a compaction's summary, a hidden note)
+/// are shown at another row's place, or never.
+pub const PLACED: &str = "role NOT IN ('tool', 'system', 'session_meta') AND COALESCE(_compressed_summary, 0) = 0 \
+                          AND COALESCE(display_kind, '') <> 'hidden' AND timestamp > 0";
+const ORDER: &str = "COALESCE(display_order, id)";
+/// The first rows of a continuation may repeat its parent's last ones: read with them, or not at all.
+const HEAD: usize = 64;
+
 /// Where an agent's sessions are read.
 #[derive(Clone)]
 pub enum Source {
@@ -363,6 +406,61 @@ impl Source {
                 Ok(rows)
             }
         }
+    }
+
+    /// The rows `reach` asks for. All of them when they can't be read by place: Hermes' API, a store without the indexes
+    /// (state_db.rs `index_places`).
+    pub async fn window(&self, sessions: Vec<String>, reach: Reach) -> anyhow::Result<Window> {
+        if let Source::Db(path) = self {
+            let (path, sessions) = (path.clone(), sessions.clone());
+            if let Some(window) = tokio::task::spawn_blocking(move || db_window(&path, &sessions, reach)).await?? {
+                return Ok(window);
+            }
+        }
+        let mut out = Window::default();
+        for (n, session) in sessions.iter().enumerate() {
+            out.parts.push((n, self.rows(session, n + 1 == sessions.len()).await?, i64::MIN..i64::MAX));
+        }
+        Ok(out)
+    }
+
+    /// Where a message stands (a session, a display order): its first row (`timeline::in_place_compaction`), from its id
+    /// or that of an item beside it.
+    pub async fn place_of(&self, item: &str) -> anyhow::Result<Option<(String, i64)>> {
+        let Some(uid) = item.strip_prefix("m_").and_then(|i| i.split('.').next()).map(str::to_string) else { return Ok(None) };
+        self.find(format!("message_uid = ?1 AND COALESCE(_compressed_summary, 0) = 0 ORDER BY {ORDER}, id"), vec![uid.into()]).await
+    }
+
+    /// The last place of a session written by `at`.
+    pub async fn place_at(&self, session: &str, at: f64) -> anyhow::Result<Option<(String, i64)>> {
+        let sql = format!("session_id = ?1 AND {PLACED} AND timestamp <= ?2 ORDER BY {ORDER} DESC");
+        self.find(sql, vec![session.to_string().into(), at.into()]).await
+    }
+
+    async fn find(&self, which: String, params: Vec<rusqlite::types::Value>) -> anyhow::Result<Option<(String, i64)>> {
+        let Source::Db(path) = self else { return Ok(None) };
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = open(&path)?;
+            if !by_place(&conn)? {
+                return Ok(None);
+            }
+            let sql = format!("SELECT session_id, {ORDER} FROM messages WHERE {which} LIMIT 1");
+            Ok(conn.query_row(&sql, rusqlite::params_from_iter(params), |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+        })
+        .await?
+    }
+
+    /// The rows since `since` that say which sub-agents are at work (bg_work.rs): the dispatches and the reports.
+    pub async fn dispatches(&self, session: &str, since: f64) -> anyhow::Result<Vec<Row>> {
+        let Source::Db(path) = self else { return Ok(self.rows(session, true).await?.to_vec()) };
+        let (path, id) = (path.clone(), session.to_string());
+        tokio::task::spawn_blocking(move || {
+            let conn = open(&path)?;
+            let which = "session_id = ?1 AND m.timestamp >= ?2 AND (role = 'user' OR (role = 'tool' AND (tool_name IS NULL OR tool_name LIKE '%delegate%')))";
+            select(&conn, &columns(&conn, "messages")?, which, rusqlite::params![id, since])
+        })
+        .await?
     }
 
     /// A row's content with its photos inline (`data:` URIs), for the attachment route and the person's archive
@@ -625,7 +723,84 @@ fn has_image(content: &Value) -> bool {
 
 fn db_rows(path: &PathBuf, session: &str) -> anyhow::Result<Vec<Row>> {
     let conn = open(path)?;
+    select(&conn, &columns(&conn, "messages")?, "session_id = ?1", rusqlite::params![session])
+}
+
+fn by_place(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'bip_messages_times')", [], |r| r.get(0))
+}
+
+/// The rows of `reach` in the store, in one snapshot; None: they can't be read by place.
+fn db_window(path: &PathBuf, sessions: &[String], reach: Reach) -> anyhow::Result<Option<Window>> {
+    let conn = open(path)?;
+    let conn = conn.unchecked_transaction()?;
+    let (at, before, after) = match (reach, sessions.len().checked_sub(1)) {
+        (Reach::End(n), Some(end)) => ((end, i64::MAX), n, 0),
+        (Reach::Around(at, before, after), _) => (at, before, after),
+        _ => return Ok(None),
+    };
+    if !by_place(&conn)? {
+        return Ok(None);
+    }
+    // the place `skip` rows from `from`, this way
+    let nth = |n: usize, way: &str, from: i64, skip: usize| {
+        let (sign, order) = if way == "back" { ("<=", "DESC") } else { (">=", "ASC") };
+        let sql = format!("SELECT {ORDER} FROM messages WHERE session_id = ?1 AND {ORDER} {sign} ?2 ORDER BY {ORDER} {order} LIMIT 1 OFFSET {skip}");
+        conn.prepare_cached(&sql)?.query_row(rusqlite::params![sessions[n], from], |r| r.get::<_, i64>(0)).optional()
+    };
+    let (mut first, mut from, mut left) = (at.0, at.1, before);
+    let low = loop {
+        if nth(first, "back", from, left + HEAD)?.is_some() {
+            break nth(first, "back", from, left)?.unwrap_or(i64::MIN);
+        }
+        if first == 0 {
+            break i64::MIN;
+        }
+        // (its first rows with their parent's last ones)
+        (first, from, left) = (first - 1, i64::MAX, left.max(HEAD));
+    };
+    let (mut last, mut from) = (at.0, at.1);
+    let high = loop {
+        match nth(last, "on", from, after)? {
+            Some(place) => break Some(place + 1), // (rows sharing a place are never parted)
+            None if last + 1 == sessions.len() => break None,
+            None => (last, from) = (last + 1, i64::MIN),
+        }
+    };
     let cols = columns(&conn, "messages")?;
+    let mut out = Window { before: low != i64::MIN || first > 0, ..Default::default() };
+    for (n, session) in sessions.iter().enumerate().take(last + 1).skip(first) {
+        let places = (if n == first { low } else { i64::MIN })..(if n == last { high.unwrap_or(i64::MAX) } else { i64::MAX });
+        let which = format!("session_id = ?1 AND {ORDER} >= ?2 AND {ORDER} < ?3");
+        let mut rows = select(&conn, &cols, &which, rusqlite::params![session, places.start, places.end])?;
+        let uids: Vec<&str> = rows.iter().filter_map(|r| r.uid.as_deref()).collect();
+        let which = format!("message_uid IN (SELECT value FROM json_each(?4)) AND +session_id = ?1 AND NOT ({ORDER} >= ?2 AND {ORDER} < ?3)");
+        rows.extend(select(&conn, &cols, &which, rusqlite::params![session, places.start, places.end, serde_json::json!(uids).to_string()])?);
+        rows.sort_by_key(|r| (r.order, r.row));
+        out.parts.push((n, Arc::new(rows), places));
+    }
+    if let Some(high) = high {
+        // a compaction's copy has its message's place, not its own; words taken back have none
+        let shown = |row: &str| format!("(COALESCE({row}.active, 1) <> 0 OR COALESCE({row}.compacted, 0) <> 0)");
+        let sql = format!(
+            "SELECT timestamp FROM messages AS m INDEXED BY bip_messages_times WHERE session_id = ?1 AND {PLACED} AND {ORDER} >= ?2 \
+             AND NOT EXISTS (SELECT 1 FROM messages AS o WHERE o.message_uid = m.message_uid AND o.message_uid <> '' AND o.id < m.id) \
+             AND ({} OR EXISTS (SELECT 1 FROM messages AS o WHERE o.message_uid = m.message_uid AND o.message_uid <> '' AND {})) \
+             ORDER BY timestamp LIMIT 1",
+            shown("m"), shown("o")
+        );
+        let mut until = f64::INFINITY;
+        for (n, session) in sessions.iter().enumerate().skip(last) {
+            let after = if n == last { high } else { i64::MIN };
+            until = until.min(conn.query_row(&sql, rusqlite::params![session, after], |r| r.get(0)).optional()?.unwrap_or(f64::INFINITY));
+        }
+        out.until = Some(until);
+    }
+    Ok(Some(out))
+}
+
+/// The rows `which` says, in display order.
+fn select(conn: &Connection, cols: &[String], which: &str, params: &[&dyn rusqlite::ToSql]) -> anyhow::Result<Vec<Row>> {
     let has = |c: &str| cols.iter().any(|x| x == c);
     let order = if has("display_order") { "COALESCE(display_order, id), id" } else { "id" };
     let later = if ["message_uid", "active", "compacted", "display_order"].iter().all(|c| has(c)) {
@@ -635,21 +810,21 @@ fn db_rows(path: &PathBuf, session: &str) -> anyhow::Result<Vec<Row>> {
     };
     let sql = format!(
         "SELECT id, role, content, timestamp, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {later} FROM messages AS m \
-         WHERE session_id = ?1 ORDER BY {order}",
-        pick(&cols, "message_uid", "NULL"),
-        pick(&cols, "tool_calls", "NULL"),
-        pick(&cols, "tool_call_id", "NULL"),
-        pick(&cols, "tool_name", "NULL"),
-        pick(&cols, "display_kind", "NULL"),
-        pick(&cols, "reasoning", "NULL"),
-        pick(&cols, "active", "1"),
-        pick(&cols, "compacted", "0"),
-        pick(&cols, "_compressed_summary", "0"),
+         WHERE {which} ORDER BY {order}",
+        pick(cols, "message_uid", "NULL"),
+        pick(cols, "tool_calls", "NULL"),
+        pick(cols, "tool_call_id", "NULL"),
+        pick(cols, "tool_name", "NULL"),
+        pick(cols, "display_kind", "NULL"),
+        pick(cols, "reasoning", "NULL"),
+        pick(cols, "active", "1"),
+        pick(cols, "compacted", "0"),
+        pick(cols, "_compressed_summary", "0"),
         if has("display_order") { "COALESCE(display_order, id) AS ord" } else { "id AS ord" },
     );
     let mut statement = conn.prepare(&sql)?;
     let rows = statement
-        .query_map([session], |r| {
+        .query_map(params, |r| {
             let content: Option<String> = r.get(2)?;
             let content = content.map_or(Value::Null, stored_content);
             let calls: Option<String> = r.get(5)?;

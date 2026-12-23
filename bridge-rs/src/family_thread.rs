@@ -396,14 +396,10 @@ pub async fn member_timeline(state: &AppState, agent: &AgentConfig, household: &
     let segments = threads.line(agent, &thread).await.map_err(unreachable)?;
     let config = state.config();
     let creator = state.households.name();
-    let mut items: Vec<Item> = threads
-        .items(agent, &thread, &segments)
-        .await
-        .map_err(unreachable)?
-        .into_iter()
-        // its routines' reports too (Boîte messages delivered here, routines.rs): everyone's
-        .filter(|i| matches!(i.kind(), "message" | "notice" | "call" | "boite"))
-        .collect();
+    // its routines' reports too (Boîte messages delivered here, routines.rs): everyone's
+    let shown = |i: &Item| matches!(i.kind(), "message" | "notice" | "call" | "boite");
+    let read = threads.read_page(agent, &thread, &segments, crate::threads::Projection::Items, false, &want, f64::NEG_INFINITY, shown).await;
+    let mut items = read.map_err(unreachable)?.items;
     with_by(&mut items, household, &creator, &Former::of(&config, &agent.name));
     for item in items.iter_mut() {
         let files = pooled_attachments(&config, &agent.name, item.body.remove("attachments"));

@@ -591,13 +591,46 @@ pub fn segment_items(
     skip: &HashSet<String>,
     turn: &mut String,
 ) -> Vec<Item> {
+    segment_part(agent, position, session, rows, &(i64::MIN..i64::MAX), skip, turn, &mut Stretch::default())
+}
+
+/// What a part of a conversation shows on its way (`segment_part`).
+#[derive(Default)]
+pub struct Stretch {
+    /// The messages that start a turn owing nothing to what was said before: from one on, the items are the ones the
+    /// whole conversation gives.
+    pub starts: HashSet<String>,
+    /// Each place that draws something, in order, and its time.
+    pub times: Vec<((u32, i64), f64)>,
+    /// The places of the calls without their result here: it may come later.
+    pub waits: Vec<(u32, i64)>,
+}
+
+/// `segment_items` for the messages whose place is in `places` (the other rows: their copies, a compaction's).
+#[allow(clippy::too_many_arguments)]
+pub fn segment_part(
+    agent: &str,
+    position: u32,
+    session: &str,
+    rows: &[Row],
+    places: &std::ops::Range<i64>,
+    skip: &HashSet<String>,
+    turn: &mut String,
+    seen: &mut Stretch,
+) -> Vec<Item> {
     // a call's result: its newest shown copy, else its newest copy (one a summary absorbed). Not a compaction's
     // shortened stub of it while the archived original is shown (source.rs `later_tool_copy_sql`, Hermes #144938).
-    let mut results: HashMap<&str, &Row> = HashMap::new();
-    for r in rows.iter().filter(|r| r.role == "tool") {
-        let Some(id) = r.tool_call_id.as_deref() else { continue };
-        if !results.get(id).is_some_and(|kept| kept.shown && !r.shown) {
-            results.insert(id, r);
+    // (by the message that called: a small model names its calls the same at each turn)
+    let mut asked: HashMap<&str, String> = HashMap::new();
+    let mut results: HashMap<(&str, String), &Row> = HashMap::new();
+    for r in rows {
+        for call in r.tool_calls.as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(|c| c["id"].as_str()) {
+            asked.insert(call, message_id(agent, session, r));
+        }
+        let Some(id) = r.tool_call_id.as_deref().filter(|_| r.role == "tool") else { continue };
+        let call = (id, asked.get(id).cloned().unwrap_or_default());
+        if !results.get(&call).is_some_and(|kept| kept.shown && !r.shown) {
+            results.insert(call, r);
         }
     }
     let mut items = Vec::new();
@@ -619,8 +652,11 @@ pub fn segment_items(
     for (place, shown) in in_place_compaction(rows) {
         let (row, place) = (&rows[shown], &rows[place]);
         let id = message_id(agent, session, row);
-        if skip.contains(&id) {
+        if skip.contains(&id) || !places.contains(&place.order) {
             continue;
+        }
+        if !matches!(place.role.as_str(), "tool" | "system") {
+            seen.times.push(((position, place.order), place.timestamp));
         }
         let (raw, images) = words_and_images(&row.content);
         let item = |id: String, sub: u32, turn: &str, body: Value| Item {
@@ -681,7 +717,10 @@ pub fn segment_items(
                         }
                         continue;
                     }
-                    Ok(None) => (String::new(), false),
+                    Ok(None) => {
+                        rehearsal = false;
+                        (String::new(), false)
+                    }
                     Ok(Some(found)) => {
                         rehearsal = false;
                         found
@@ -732,6 +771,7 @@ pub fn segment_items(
                     turn_added.push(id.clone());
                 } else if !raw.contains(crate::msg_queue::CARRIED_OPEN) {
                     // a new message: a new turn (a carried one goes on with what the stopped turn left)
+                    seen.starts.insert(id.clone());
                     turn_added.clear();
                     stopped_added.clear();
                 }
@@ -753,6 +793,7 @@ pub fn segment_items(
             }
             "assistant" => {
                 let calls = calls_of(row);
+                let answer = |call: &Option<String>| results.get(&(call.as_deref()?, id.clone())).copied();
                 let trimmed = raw.trim();
                 if calls.is_empty()
                     && (row.display_kind.as_deref() == Some("failed_turn")
@@ -802,11 +843,12 @@ pub fn segment_items(
                     items.push(item(id.clone(), 0, turn, body));
                 }
                 for (n, (call_id, name, args)) in calls.into_iter().enumerate() {
+                    if answer(&call_id).is_none() {
+                        seen.waits.push((position, place.order));
+                    }
                     if crate::steps::is_todo_call(&name, &args) {
                         // the agent's task list: a `steps` item per call, one per turn after `steps::fold` (§6.3b)
-                        let list = call_id
-                            .as_deref()
-                            .and_then(|c| results.get(c))
+                        let list = answer(&call_id)
                             .and_then(|r| crate::steps::of_result(&words_and_images(&r.content).0));
                         if let Some(steps) = list {
                             let body = json!({"kind": "steps", "steps": steps});
@@ -814,7 +856,7 @@ pub fn segment_items(
                         }
                         continue;
                     }
-                    let answered = call_id.as_deref().and_then(|c| results.get(c));
+                    let answered = answer(&call_id);
                     let raw = answered.map(|r| words_and_images(&r.content).0);
                     let result = raw.as_deref().map(result_words);
                     // the tool that answered: through Hermes' tool search the transcript keeps `tool_call` (review 2)
@@ -992,6 +1034,41 @@ pub fn copied_tail(agent: &str, session: &str, rows: &[Row], parent: &[Row]) -> 
         out.insert(message_id(agent, session, row));
     }
     out
+}
+
+/// An item's own time, while its `at` says where what falls at a time goes (`settle_times`).
+const SAID: &str = "_said";
+
+/// These items at their own times again: what is shown is when it was said, whatever the clock did since.
+pub fn as_said(mut items: Vec<Item>) -> Vec<Item> {
+    for item in items.iter_mut() {
+        item.at = item.body.remove(SAID).and_then(|at| at.as_f64()).unwrap_or(item.at);
+    }
+    items
+}
+
+/// Each item's time no later than those of the rows after it, were a clock set back (without a time: the one before it's):
+/// what falls at a time then goes after the last row written by then, and `until`, the earliest time written after these
+/// rows, says all there is to know of what follows. Returns the first.
+pub fn settle_times(items: &mut [Item], times: &mut [((u32, i64), f64)], until: f64) -> f64 {
+    let mut earliest = until;
+    for (_, at) in times.iter_mut().rev().filter(|t| t.1 > 0.0) {
+        earliest = earliest.min(*at);
+        *at = earliest;
+    }
+    let mut last = 0.0;
+    for (_, at) in times.iter_mut() {
+        last = if *at > 0.0 { *at } else { last };
+        *at = last;
+    }
+    for item in items.iter_mut() {
+        let place = (item.pos.0, item.pos.1);
+        if let Some((_, at)) = times.get(times.partition_point(|t| t.0 < place)).filter(|t| t.0 == place && t.1 != item.at) {
+            item.body.insert(SAID.into(), json!(item.at));
+            item.at = *at;
+        }
+    }
+    earliest
 }
 
 /// The Boîte's messages placed among the Hermes items by time (each after the last item not later than it).
@@ -1234,16 +1311,20 @@ pub fn place_waiting(items: &[Item], rows: &mut [Value]) {
     }
 }
 
+/// A message that starts a turn: the person's or a peer's, not one added to the answer in progress.
+pub fn opens(item: &Item) -> bool {
+    item.kind() == "message"
+        && matches!(item.body.get("role").and_then(Value::as_str), Some("person" | "peer"))
+        && item.body.get("added_during_run") != Some(&json!(true))
+}
+
 /// The last item a card can go after in the turn of item `k`: from `k` up to the next message that starts a turn (the
 /// person's or a peer's; one added to the answer in progress, a steer, does not) or the first item of a turn opened
 /// without the person's words (`OPENS`).
 fn turn_end(items: &[Item], k: usize) -> usize {
     let mut end = k;
     for (n, item) in items.iter().enumerate().skip(k + 1) {
-        let person = item.kind() == "message"
-            && matches!(item.body.get("role").and_then(Value::as_str), Some("person" | "peer"))
-            && item.body.get("added_during_run") != Some(&json!(true));
-        if person || item.body.contains_key(OPENS) {
+        if opens(item) || item.body.contains_key(OPENS) {
             break;
         }
         if anchors(item) {
@@ -1343,16 +1424,19 @@ pub fn page(items: Vec<Item>, want: &Want) -> Page {
     Page { items, more_before, more_after, anchor, start, reset, joins }
 }
 
+/// How many items before a page say all it owes to them: its first day, whom a peer's message answers (layout.rs `asks`).
+pub const BEFORE_A_PAGE: usize = 100;
+
 /// The items a page holds (`page`), as a range of the thread's.
 pub fn range(items: &[Item], want: &Want) -> std::ops::Range<usize> {
     let (start, end, ..) = bounds(items, want);
     start..end
 }
 
-type Bounds = (usize, usize, Option<String>, bool, Option<String>);
+pub(super) type Bounds = (usize, usize, Option<String>, bool, Option<String>);
 
 /// Where a page starts and ends among the thread's items, its anchor, whether it is the window, the cursor it joins.
-fn bounds(items: &[Item], want: &Want) -> Bounds {
+pub(super) fn bounds(items: &[Item], want: &Want) -> Bounds {
     let n = items.len();
     let size = |chosen: usize| if want.chosen { chosen } else { want.limit.max(1) };
     let latest = |limit: usize| (n.saturating_sub(limit), n, None, true, None);

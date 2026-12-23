@@ -345,7 +345,8 @@ fn acknowledgement(lines: &[Line], turn: Range<usize>, first_lines: &[&str]) -> 
 /// A peer's message asks this agent something unless this agent sent that peer a `message_agent` just before.
 fn asks(lines: &[Line], at: usize, handle: &str) -> bool {
     let handle = handle.to_lowercase();
-    !lines[at.saturating_sub(ASKED_WITHIN)..at].iter().any(|l| match &l.kind {
+    let near = |l: &&Line| l.items[0] + super::timeline::BEFORE_A_PAGE > lines[at].items[0];
+    !lines[at.saturating_sub(ASKED_WITHIN)..at].iter().filter(near).any(|l| match &l.kind {
         Kind::Tools(calls) => calls
             .iter()
             .any(|(n, _, p)| n.contains("message_agent") && p.unwrap_or("").to_lowercase().contains(&handle)),

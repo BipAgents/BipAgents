@@ -903,15 +903,19 @@ pub async fn ask_raw(http: &reqwest::Client, call: &Call, body: &Value) -> Optio
 
 /// The conversation's last visible lines, for the model (none in a family agent's common conversation).
 async fn last_lines(state: &AppState, agent: &AgentConfig, thread: &Thread, client_id: &str, person_only: bool) -> Vec<(String, String)> {
-    let Ok(items) = crate::threads::items_of(state, agent, thread).await else { return Vec::new() };
-    let mut lines: Vec<(String, String)> = items
-        .iter()
-        .filter(|i| i.kind() == "message" && !i.text().trim().is_empty() && !is_instant(&i.body))
-        .filter(|i| !person_only || author(&i.body) == "Person")
-        .filter(|i| i.body.get("client_id").and_then(Value::as_str) != Some(client_id))
-        .map(|i| (author(&i.body), i.text().to_string()))
-        .collect();
-    let from = lines.len().saturating_sub(6);
+    const LINES: usize = 6;
+    let line = |i: &&crate::threads::timeline::Item| {
+        i.kind() == "message"
+            && !i.text().trim().is_empty()
+            && !is_instant(&i.body)
+            && (!person_only || author(&i.body) == "Person")
+            && i.body.get("client_id").and_then(Value::as_str) != Some(client_id)
+    };
+    let enough = |items: &[crate::threads::timeline::Item]| items.iter().filter(line).count() >= LINES;
+    let Ok(items) = crate::threads::last_items(state, agent, thread, enough).await else { return Vec::new() };
+    let mut lines: Vec<(String, String)> =
+        items.iter().filter(line).map(|i| (author(&i.body), i.text().to_string())).collect();
+    let from = lines.len().saturating_sub(LINES);
     lines.drain(..from);
     lines
 }
@@ -991,7 +995,7 @@ pub fn watch_taken(state: &AppState, agent: &AgentConfig, thread: &Thread, run: 
                 continue;
             }
             seen = steps;
-            let Ok(items) = crate::threads::items_of(&state, &agent, &thread).await else { continue };
+            let Ok(items) = crate::threads::last_items(&state, &agent, &thread, |i| !i.is_empty()).await else { continue };
             let stored = items
                 .iter()
                 .any(|i| !i.id.starts_with("s_") && i.body.get("client_id").and_then(Value::as_str) == Some(client_id.as_str()));

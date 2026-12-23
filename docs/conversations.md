@@ -327,6 +327,18 @@ Answer:
   its messages are items; the app reads the page again and draws them in place of its live rows. Items carry no
   `run_id` (the bridge does not know which stored row a run wrote; the apps never needed it).
 
+**What a read costs** (23/12, threads/source.rs `Reach`; Alex: « ne jamais essayer de load toute la conversation »).
+A page, an item's detail, what follows a message sent: each reads some 500 rows around what it shows, whatever the
+conversation's age, and gives the page the whole conversation gives (reach_mixed_tests.rs). When these rows do not hold
+whole turns up to the page's edges, or a hundred items before it, four times more are read, then the whole: a turn longer
+than thousands of rows, a call answered long after. Only a deletion and the person's archive always read it whole (and
+Hermes' API, or a store the bridge never opened to write: they cannot be read by place).
+
+- **An item's `at` is never later than those of the rows after it** (`timeline::settle_times`): were a clock set back, what
+  was said just before takes the time it was set to. So what falls at a time (a report, an answered card, a line of the
+  vault or of a payment) goes after the last row written by then, whatever part of the conversation is read.
+- A tool's result is the one given to its own call: a small model names its calls the same at each turn.
+
 ### 6.3 Items
 
 Every item has `id`, `kind`, `at` (ISO 8601 UTC), `cursor`, `turn` (the id of the person's message that started this

@@ -49,11 +49,15 @@ impl Threads {
     }
 
     pub(super) async fn with_instant(&self, agent: &AgentConfig, thread: &Thread, items: &mut Vec<Item>, queued: &[String]) -> anyhow::Result<()> {
+        // those of the messages here, and of the messages in the queue
+        let sent = items.iter().flat_map(|i| i.body.get("client_id").into_iter().chain(i.body.get("joined").and_then(Value::as_array).into_iter().flatten()));
+        let ids = Value::from_iter(sent.cloned().chain(queued.iter().map(|q| json!(q))));
         let rows = self
             .store
             .run(
-                "SELECT client_id, text, created_at, by_model FROM thread_instant WHERE agent = ? AND thread_id = ? ORDER BY created_at",
-                vec![text(&agent.name), text(&thread.id)],
+                "SELECT client_id, text, created_at, by_model FROM thread_instant WHERE agent = ? AND thread_id = ? \
+                 AND client_id IN (SELECT value FROM json_each(?)) ORDER BY created_at",
+                vec![text(&agent.name), text(&thread.id), text(&ids.to_string())],
             )
             .await?;
         if rows.is_empty() {
