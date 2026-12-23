@@ -590,6 +590,56 @@ impl StateDb {
         if durable {
             crate::threads::lab_clock::profile(conn)?;
         }
+        if let Err(error) = Self::index_places(conn) {
+            tracing::warn!(%error, "conversation indexes not made: read whole meanwhile");
+        }
+        Ok(())
+    }
+
+    /// `messages` for a read of the rows still active, by their index: SQLite, without statistics, goes through every
+    /// row of the session instead. Without it in a store not opened to write.
+    pub(crate) fn active_messages(conn: &Connection) -> &'static str {
+        let there = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='bip_messages_active')", [], |r| r.get(0),
+        );
+        if there.unwrap_or(false) { "messages INDEXED BY bip_messages_active" } else { "messages" }
+    }
+
+    /// What lets a read take a part of a conversation without going through the rest (threads/source.rs): its rows by
+    /// place, a message by its uid (the conversation clock's own indexes where it is installed, lab_history.sql), a
+    /// call's answers, the person's rows, the places and the times of what draws something, and the rows still active,
+    /// which are the model's context.
+    fn index_places(conn: &Connection) -> rusqlite::Result<()> {
+        // a store from before one of these columns is read whole, as before
+        let columns: i64 = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('messages') WHERE name IN ('display_order', 'message_uid', 'display_kind')",
+            [],
+            |r| r.get(0),
+        )?;
+        if columns < 3 {
+            return Ok(());
+        }
+        let places = crate::threads::source::PLACE;
+        conn.execute_batch(&format!(
+            // partial: never taken by a search for archived rows (threads/source.rs, 1.3's and Hermes' own too), which
+            // it would slow down to the whole session for each row
+            "CREATE INDEX IF NOT EXISTS bip_messages_active ON messages(session_id, COALESCE(display_order, id), id)
+             WHERE active = 1 AND compacted = 0;
+             CREATE INDEX IF NOT EXISTS bip_messages_answers ON messages(session_id, tool_call_id) WHERE role = 'tool';
+             CREATE INDEX IF NOT EXISTS bip_messages_said ON messages(session_id, COALESCE(display_order, id)) WHERE role = 'user';
+             CREATE INDEX IF NOT EXISTS bip_messages_places ON messages(session_id, COALESCE(display_order, id), id, timestamp)
+             WHERE {places};
+             CREATE INDEX IF NOT EXISTS bip_messages_times ON messages(session_id, timestamp, COALESCE(display_order, id), id)
+             WHERE {places};"
+        ))?;
+        for (theirs, ours) in [
+            ("lab_history_order", "bip_messages_order ON messages(session_id, COALESCE(display_order, id))"),
+            ("lab_history_uid", "bip_messages_uid ON messages(message_uid)"),
+        ] {
+            if !conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)", [theirs], |r| r.get(0))? {
+                conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {ours};"))?;
+            }
+        }
         Ok(())
     }
 
@@ -1456,8 +1506,10 @@ impl StateDb {
         let now = now_unix();
         let tc_json = tool_calls.map(Value::to_string);
         let next_order: i64 = tx.query_row(
+            // the last place, from the index: a MAX over the column read every row of the session at each message
             // (a row an older Hermes left without an order is read at its id: what is said now comes after it)
-            "SELECT COALESCE(MAX(COALESCE(display_order, id)), 0) + 1 FROM messages WHERE session_id = ?1",
+            "SELECT COALESCE((SELECT COALESCE(display_order, id) FROM messages WHERE session_id = ?1
+                              ORDER BY COALESCE(display_order, id) DESC LIMIT 1), 0) + 1",
             params![session_id],
             |r| r.get(0),
         )?;
@@ -1520,10 +1572,11 @@ impl StateDb {
                 params![session_id, keep_from_id],
                 |r| r.get(0),
             )?;
+        let live = Self::active_messages(&tx);
         let marked = tx.execute(
-            "UPDATE messages SET active = 0, compacted = 1
+            &format!("UPDATE {live} SET active = 0, compacted = 1
              WHERE session_id = ?1 AND active = 1 AND compacted = 0
-               AND (COALESCE(display_order, id) < ?2 OR (COALESCE(display_order, id) = ?2 AND id < ?3))",
+               AND (COALESCE(display_order, id) < ?2 OR (COALESCE(display_order, id) = ?2 AND id < ?3))"),
             params![session_id, keep_order, keep_from_id],
         )?;
         if marked > 0 {
@@ -1541,9 +1594,9 @@ impl StateDb {
             }
             // Update `sessions.message_count` to match the compacted active count (so `api/sessions` & probes detect compaction).
             tx.execute(
-                "UPDATE sessions
-                 SET message_count = (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1 AND compacted = 0)
-                 WHERE id = ?1",
+                &format!("UPDATE sessions
+                 SET message_count = (SELECT COUNT(*) FROM {live} WHERE session_id = ?1 AND active = 1 AND compacted = 0)
+                 WHERE id = ?1"),
                 params![session_id],
             )?;
         }
@@ -1655,17 +1708,18 @@ impl StateDb {
 
     pub fn load_active_messages(&self, session_id: &str) -> rusqlite::Result<Vec<StoredMessage>> {
         let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, session_id, role, content, api_content, tool_call_id, tool_calls, tool_name,
                     timestamp, finish_reason, COALESCE(reasoning_content, reasoning), active, compacted, display_kind, message_uid, _compressed_summary
-             FROM messages
+             FROM {}
              WHERE session_id = ?1
                AND active = 1
                AND compacted = 0
                AND role IN ('user', 'assistant', 'tool')
                AND COALESCE(display_kind, '') != 'failed_turn'
              ORDER BY COALESCE(display_order, id) ASC, id ASC",
-        )?;
+            Self::active_messages(&conn),
+        ))?;
         let rows = stmt
             .query_map(params![session_id], Self::row_to_message)?
             .collect::<Result<Vec<_>, _>>()?;

@@ -126,6 +126,8 @@ CREATE TRIGGER IF NOT EXISTS bubble_thread_removed AFTER DELETE ON threads BEGIN
     DELETE FROM bubble_signs WHERE thread=OLD.id;
 END;
 -- End reply and reaction migration
+-- a page's messages and those not stored yet, a page's turns: never every one of the thread (threads/mod.rs `read`)
+CREATE INDEX IF NOT EXISTS thread_sends_message ON thread_sends (agent, thread_id, message_id);
 CREATE TABLE IF NOT EXISTS thread_instant (
     agent TEXT NOT NULL,
     client_id TEXT NOT NULL,
@@ -152,6 +154,7 @@ CREATE TABLE IF NOT EXISTS turn_times (
     took TEXT NOT NULL,
     PRIMARY KEY (agent, run_id)
 );
+CREATE INDEX IF NOT EXISTS turn_times_session ON turn_times (agent, session_id, ended);
 CREATE TABLE IF NOT EXISTS thread_files (
     agent TEXT NOT NULL,
     message_id TEXT NOT NULL,

@@ -175,7 +175,7 @@ async fn served_attachment(
     let (message, n) = attachment.rsplit_once(".a").ok_or_else(HttpError::not_found)?;
     let n: usize = n.parse().map_err(|_| HttpError::not_found())?;
     let from = window.from();
-    let items = crate::threads::items_of(&state, &agent, &thread).await?;
+    let items = crate::threads::items_around(&state, &agent, &thread, message).await?;
     let item = items.iter().find(|i| i.id == message && readable(i, from)).ok_or_else(HttpError::not_found)?;
     let att = item.body.get("attachments").and_then(|a| a.get(n)).cloned().ok_or_else(HttpError::not_found)?;
     tracing::info!(agent = %agent.name, household = %household, "shared agent: a relative opens a file of a conversation");

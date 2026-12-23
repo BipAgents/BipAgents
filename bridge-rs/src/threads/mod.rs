@@ -40,6 +40,11 @@ mod lab_history;
 mod lab_legacy;
 #[cfg(test)]
 mod lab_scope_tests;
+pub(crate) mod reach;
+#[cfg(test)]
+mod reach_mixed_tests;
+#[cfg(test)]
+mod reach_tests;
 pub mod layout;
 pub mod long_texts;
 pub mod send;
@@ -69,6 +74,7 @@ use crate::hermes::HermesClient;
 use crate::store::{iso, utcnow, Store};
 use crate::web::{self, ApiResult, FieldError, HttpError, Json, QueryMap, Validate};
 use lab_legacy::LegacyRead;
+use reach::{Reach, FIRST_ROWS};
 use source::{ApiCache, Session, Source};
 use timeline::{Item, Want};
 
@@ -198,9 +204,35 @@ pub fn work_kind(title: Option<&str>) -> Option<&'static str> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Projection {
     Items,
-    OwnerPage,
-    SyncWindow,
+    /// The owner's own page; true: the messages waiting behind a turn too, the agent's 👀 on them (eyes.rs).
+    OwnerPage(bool),
+    SyncWindow(bool),
     Attachment,
+}
+
+impl Read {
+    /// Whether what stands at `place` (and in the long turn's part it opens) is among the sure items, shown or not.
+    fn holds(&self, place: (u32, i64)) -> bool {
+        let Some((first, last)) = self.items[self.sure.clone()].first().zip(self.items[self.sure.clone()].last()) else { return false };
+        (!self.before || (first.pos.0, first.pos.1) < place)
+            && (self.to_the_end || (last.pos.0, last.pos.1) > (place.0, place.1.saturating_add(timeline::PART)))
+    }
+}
+
+/// Items of a conversation, in order.
+struct Read {
+    items: Vec<Item>,
+    /// Those known to be the ones the whole conversation gives, none missing between them.
+    sure: std::ops::Range<usize>,
+    /// The conversation has items before these.
+    before: bool,
+    /// They go on to its last one.
+    to_the_end: bool,
+    /// Its language, when the read may be kept for the next (lab_cache.rs).
+    language: Option<String>,
+    /// The rows read for them.
+    #[cfg_attr(not(test), allow(dead_code))]
+    rows: usize,
 }
 
 /// The service: the registry, the timelines, the events.
@@ -978,24 +1010,301 @@ impl Threads {
 
     // -- timeline -------------------------------------------------------------------------------------------------
 
-    /// Every item of the thread, in order: its segments' rows, the Boîte's messages among them.
+    /// Every item of the thread, in order: its segments' rows, the Boîte's messages among them. For what needs them
+    /// all (a deletion, the person's archive): a page or a message is read with `page_items`, `end`, `with_item`.
     pub async fn items(&self, agent: &AgentConfig, thread: &Thread, segments: &[Segment]) -> anyhow::Result<Vec<Item>> {
-        self.items_and_tip(agent, thread, segments, Projection::Items, false).await.map(|(items, _, _)| items)
+        Ok(self.read(agent, thread, segments, Projection::Items, Reach::All).await?.items)
     }
 
-    /// Keep the last segment's rows until the page has also read its background
-    /// activity. The rows and the activity then come from the same SQLite read.
-    /// `waiting`: the messages waiting behind a turn too, the agent's 👀 on them (eyes.rs).
-    async fn items_and_tip(
+    /// The thread's last items: what waits, what was just sent and what answered it.
+    async fn end(&self, agent: &AgentConfig, thread: &Thread, segments: &[Segment]) -> anyhow::Result<Vec<Item>> {
+        self.back_to(agent, thread, segments, |items| !items.is_empty()).await
+    }
+
+    /// The thread's last items, as many as `enough` wants of them.
+    async fn back_to(
+        &self,
+        agent: &AgentConfig,
+        thread: &Thread,
+        segments: &[Segment],
+        enough: impl Fn(&[Item]) -> bool + Send + Sync,
+    ) -> anyhow::Result<Vec<Item>> {
+        self.widened(agent, thread, segments, Projection::Items, Reach::End(FIRST_ROWS / 4), |read, sure| !read.before || enough(sure)).await
+    }
+
+    /// The sure items of the first stretch, from `reach` on, that `enough` takes.
+    async fn widened(
         &self,
         agent: &AgentConfig,
         thread: &Thread,
         segments: &[Segment],
         projection: Projection,
-        waiting: bool,
-    ) -> anyhow::Result<(Vec<Item>, Option<Arc<Vec<source::Row>>>, Option<String>)> {
+        mut reach: Reach,
+        enough: impl Fn(&Read, &[Item]) -> bool + Send + Sync,
+    ) -> anyhow::Result<Vec<Item>> {
+        loop {
+            let read = self.read(agent, thread, segments, projection, reach).await?;
+            let whole = !read.before && read.to_the_end;
+            if whole || enough(&read, &read.items[read.sure.clone()]) {
+                return Ok(read.items[read.sure].to_vec());
+            }
+            reach = reach.more(true, true);
+        }
+    }
+
+    /// Where each waiting card goes among the thread's items (`timeline::place_waiting`), those of the page's own that its
+    /// read can't tell: around the last row written by the time the card was asked.
+    async fn place_waiting(
+        &self,
+        agent: &AgentConfig,
+        thread: &Thread,
+        segments: &[Segment],
+        sure: &Sure,
+        rows: &mut [Value],
+    ) -> anyhow::Result<()> {
+        let end;
+        let (items, before) = if sure.to_the_end {
+            (&sure.items, sure.before)
+        } else {
+            end = self.end(agent, thread, segments).await?;
+            (&end, true)
+        };
+        timeline::place_waiting_among(items, rows, before);
+        for row in rows.iter_mut().filter(|r| before && r["after"].is_null()) {
+            let Some(at) = timeline::asked_at(row) else { continue };
+            let start = segments.first().map_or((0, i64::MIN), |s| (s.position, i64::MIN));
+            let place = self.place_at(agent, segments, at).await?.unwrap_or(start);
+            let placed = |items: &[Item]| {
+                let mut one = [row.clone()];
+                timeline::place_waiting_among(items, &mut one, true);
+                one[0]["after"].is_string()
+            };
+            let reach = Reach::Around(place, FIRST_ROWS / 4, FIRST_ROWS / 4);
+            let items = self.widened(agent, thread, segments, Projection::Items, reach, |read, sure| {
+                (read.to_the_end || sure.last().is_some_and(|i| (i.pos.0, i.pos.1) >= place)) && (!read.before || placed(sure))
+            }).await?;
+            // (nothing found from the start on: among the bridge's own lines there)
+            let found = placed(&items);
+            timeline::place_waiting_among(&items, std::slice::from_mut(row), found);
+        }
+        Ok(())
+    }
+
+    /// The items the page `want` is cut from, those `keep` takes: as many as it takes for the page to be the one the
+    /// whole thread would give. `since`: `keep` takes nothing written before (none: it may).
+    pub(crate) async fn page_items(
+        &self,
+        agent: &AgentConfig,
+        thread: &Thread,
+        segments: &[Segment],
+        want: &Want,
+        since: Option<f64>,
+        keep: impl Fn(&Item) -> bool,
+    ) -> anyhow::Result<Vec<Item>> {
+        Ok(self.read_page(agent, thread, segments, Projection::Items, want, since, keep).await?.items)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_page(
+        &self,
+        agent: &AgentConfig,
+        thread: &Thread,
+        segments: &[Segment],
+        projection: Projection,
+        want: &Want,
+        since: Option<f64>,
+        keep: impl Fn(&Item) -> bool,
+    ) -> anyhow::Result<Read> {
+        let last = Want { before: None, after: None, around: None, ..want.clone() };
+        let (mut reach, mut wanted) = (Reach::of(want), want);
+        let mut place = None;
+        if let Some(id) = &want.around {
+            match self.place_of(agent, segments, id).await? {
+                // (« everything after it »: the rest of the conversation is asked for)
+                // (an item made for a long turn's later part: about there)
+                Some(at) => (place, reach) = (timeline::part_of(id).is_none().then_some(at), Reach::Around(at, 4 * want.before_count.clamp(25, 200), want.after_count.map_or(1600, |n| 4 * n.clamp(25, 400)))),
+                None => wanted = &last, // no such message here: the latest page
+            }
+        }
+        loop {
+            let mut read = self.read(agent, thread, segments, projection, reach).await?;
+            if let Some(since) = since.filter(|since| read.before && read.items[read.sure.clone()].iter().any(|i| i.at < *since)) {
+                // what is older is not hers: nothing of the page is before these
+                let first = read.items[read.sure.start].pos;
+                read.before = self.source(agent).written_since(segments, (first.0, first.1), since).await?;
+            }
+            let held = place.is_some_and(|place| read.holds(place));
+            // what `keep` leaves out moves the bounds
+            let kept = |items: &[Item]| items.iter().filter(|i| keep(i)).count();
+            read.sure = kept(&read.items[..read.sure.start])..kept(&read.items[..read.sure.end]);
+            if !read.before {
+                read.sure.start = 0;
+            }
+            timeline::keep_only(&mut read.items, &keep);
+            if let Some(id) = want.around.as_ref().filter(|_| held) {
+                // (taken back since, or not for this reader: known, and shown nowhere)
+                if !read.items[read.sure.clone()].iter().any(|i| timeline::is_around(i, id)) {
+                    (place, reach, wanted) = (None, Reach::of(&last), &last);
+                    continue;
+                }
+            }
+            match timeline::proof(&read.items, read.sure.clone(), wanted, read.before, !read.to_the_end) {
+                timeline::Proof::Same => {
+                    tracing::debug!(target: "bipbridge::threads", agent = %agent.name, rows = read.rows, items = read.items.len(), "a page read");
+                    if reach == Reach::All {
+                        tracing::info!(target: "bipbridge::threads", agent = %agent.name, rows = read.rows, "a page read from the whole conversation");
+                    }
+                    return Ok(read);
+                }
+                timeline::Proof::Latest => (reach, wanted) = (Reach::of(&last), &last),
+                timeline::Proof::More { before, after } => {
+                    // everything after a message is asked for: up to the end, once it is not near
+                    reach = match reach {
+                        Reach::Around(at, back, _) if after && wanted.around.is_some() && wanted.after_count.is_none() => {
+                            Reach::Around(at, back, reach::TO_THE_END)
+                        }
+                        _ => reach.more(before, after),
+                    };
+                }
+            }
+        }
+    }
+
+    /// The items around `id` (`m_…`, a tool's or an attachment's id beside it), its whole turn with them.
+    async fn with_item(
+        &self,
+        agent: &AgentConfig,
+        thread: &Thread,
+        segments: &[Segment],
+        projection: Projection,
+        id: &str,
+    ) -> anyhow::Result<Vec<Item>> {
+        let around = |at| Reach::Around(at, FIRST_ROWS / 4, FIRST_ROWS / 4);
+        // (a message on its way, and a line of the bridge's not known by its id: at the end)
+        let known = self.place_of(agent, segments, id).await?;
+        let found = |read: &Read, items: &[Item]| {
+            known.is_none_or(|place| timeline::part_of(id).is_none() && read.holds(place)) || items.iter().any(|i| i.id == id || i.served_id() == id)
+        };
+        self.widened(agent, thread, segments, projection, known.map_or(Reach::End(FIRST_ROWS / 4), around), found).await
+    }
+
+    /// The items from the message sent as `client_id` to the next thing the person says, or the thread's end
+    /// (follow.rs `state_of`). Not stored yet, or not known: the thread's end. A turn longer than a part of it
+    /// (timeline.rs `PART`): the message and the end of its turn, where its answer is.
+    async fn after_send(&self, agent: &AgentConfig, thread: &Thread, segments: &[Segment], client_id: &str) -> anyhow::Result<Vec<Item>> {
+        let sql = "SELECT message_id FROM thread_sends WHERE agent = ? AND client_id = ? COLLATE NOCASE";
+        let rows = self.store.run(sql, vec![text(&agent.name), text(client_id)]).await?;
+        let stored = rows.first().and_then(|r| r["message_id"].as_str()).filter(|id| !id.is_empty()).map(str::to_string);
+        let place = match &stored {
+            Some(id) => self.place_of(agent, segments, id).await?,
+            None => None,
+        };
+        let (Some(id), Some(at)) = (stored, place) else { return self.end(agent, thread, segments).await };
+        let person = |i: &Item| i.kind() == "message" && i.body.get("role") == Some(&json!("person"));
+        let long = std::sync::atomic::AtomicBool::new(false);
+        let reach = Reach::Around(at, 0, FIRST_ROWS / 4);
+        let items = self
+            .widened(agent, thread, segments, Projection::Items, reach, |read, sure| {
+                let Some(k) = sure.iter().position(|i| i.id == id) else { return read.holds(at) };
+                let over = read.to_the_end || sure[k + 1..].iter().any(person);
+                let far = !over && sure.last().is_some_and(|i| i.pos.0 == at.0 && i.pos.1 - at.1 > timeline::PART);
+                long.store(far, std::sync::atomic::Ordering::Relaxed);
+                over || far
+            })
+            .await?;
+        if !long.into_inner() {
+            return Ok(items);
+        }
+        let mut out: Vec<Item> = items.into_iter().filter(|i| i.id == id).collect();
+        let tail = match self.source(agent).next_said(&agent.name, segments, at).await? {
+            None => self.end(agent, thread, segments).await?,
+            Some(next) => {
+                let holds = |_: &Read, items: &[Item]| items.iter().any(|i| (i.pos.0, i.pos.1) == next);
+                self.widened(agent, thread, segments, Projection::Items, Reach::Around(next, FIRST_ROWS / 4, FIRST_ROWS / 4), holds).await?
+            }
+        };
+        out.extend(tail.into_iter().filter(|i| (i.pos.0, i.pos.1) > at));
+        Ok(out)
+    }
+
+    /// Where the last row written by `at` stands.
+    async fn place_at(&self, agent: &AgentConfig, segments: &[Segment], at: f64) -> anyhow::Result<Option<(u32, i64)>> {
+        let source = self.source(agent);
+        for segment in segments.iter().rev() {
+            if let Some(order) = source.place_at(&segment.session_id, at).await? {
+                return Ok(Some((segment.position, order)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Where to look for an item of these segments; None: it is none of theirs.
+    async fn place_of(&self, agent: &AgentConfig, segments: &[Segment], id: &str) -> anyhow::Result<Option<(u32, i64)>> {
+        let source = self.source(agent);
+        let root = segments.first().map_or((0, i64::MIN), |s| (s.position, i64::MIN));
+        match source.place_of(&agent.name, id).await? {
+            source::Placed::At(session, order) => {
+                let own = segments.iter().find(|s| s.session_id == session).map(|s| s.position);
+                return Ok(own.map(|position| match timeline::part_of(id) {
+                    Some((segment, far)) if segment == position => (position, order.saturating_add(far)),
+                    Some(elsewhere) => elsewhere,
+                    None => (position, order),
+                }));
+            }
+            source::Placed::Nowhere => return Ok(None),
+            source::Placed::Unknown => {}
+        }
+        // one of the bridge's own: at its time
+        let at = if let Some(report) = id.strip_prefix("o_") {
+            let report = report.split('.').next().unwrap_or(report);
+            let rows = self.store.run("SELECT created_at FROM outbox WHERE id = ? AND agent = ?", vec![text(report), text(&agent.name)]).await?;
+            rows.first().and_then(|r| r["created_at"].as_str()).and_then(|c| crate::store::parse_since(c).ok()).map(|d| d.timestamp_micros() as f64 / 1e6)
+        } else if let Some(client) = id.strip_prefix("i_").or(id.strip_prefix("s_")) {
+            let sql = "SELECT message_id FROM thread_sends WHERE agent = ? AND client_id = ?";
+            let rows = self.store.run(sql, vec![text(&agent.name), text(client)]).await?;
+            let message = rows.first().and_then(|r| r["message_id"].as_str());
+            return match message.filter(|m| m.starts_with("m_")) {
+                Some(message) => Box::pin(self.place_of(agent, segments, message)).await,
+                // on its way: at the end
+                None => Ok(rows.first().and(segments.last()).filter(|_| message.is_none()).map(|s| (s.position, i64::MAX))),
+            };
+        } else {
+            let kept = self.kept(agent, segments, Some((true, String::new()))).await?;
+            let found = kept.iter().find(|i| i.id == id).map(|i| i.at);
+            if found.is_none() {
+                // a card of the Carnet goes under a turn of its own segment, its last one when others were written before it
+                let Some((at, session)) = crate::notebook::forget::card_at(&self.config.get(), id) else { return Ok(None) };
+                let Some(own) = segments.iter().find(|s| s.session_id == session) else { return Ok(None) };
+                let place = self.place_at(agent, segments, at + 1.0).await?.unwrap_or(root);
+                return Ok(Some(if place.0 > own.position { (own.position, i64::MAX) } else { place }));
+            }
+            found
+        };
+        let Some(at) = at else { return Ok(None) };
+        Ok(Some(self.place_at(agent, segments, at).await?.unwrap_or(root)))
+    }
+
+    fn read<'a>(
+        &'a self,
+        agent: &'a AgentConfig,
+        thread: &'a Thread,
+        segments: &'a [Segment],
+        projection: Projection,
+        reach: Reach,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<Read>> {
+        Box::pin(self.read_now(agent, thread, segments, projection, reach))
+    }
+
+    async fn read_now(
+        &self,
+        agent: &AgentConfig,
+        thread: &Thread,
+        segments: &[Segment],
+        projection: Projection,
+        reach: Reach,
+    ) -> anyhow::Result<Read> {
         // A native turn may finish while we read its rows. Capture the attempt before that read.
-        let active = if matches!(projection, Projection::OwnerPage | Projection::SyncWindow)
+        let active = if matches!(projection, Projection::OwnerPage(_) | Projection::SyncWindow(_))
             && thread.kind == "main" && !thread.hidden && lab::enabled()
         {
             self.queued.get().and_then(Weak::upgrade)
@@ -1005,32 +1314,36 @@ impl Threads {
             None
         };
         let source = self.source(agent);
+        let queued: Vec<String> = self.queued.get().and_then(Weak::upgrade).map_or_else(Vec::new, |q| {
+            q.get(&agent.name).items.into_iter().filter_map(|i| i.client_id).collect()
+        });
+        self.match_sends(agent, thread, segments, &source, &queued).await?;
+        let found = source.find(&agent.name, segments, reach).await?;
+        let (before, to_the_end) = (found.before, !found.after);
         let mut items = Vec::new();
-        let mut turn = String::new();
-        let mut reusable = projection == Projection::SyncWindow && matches!(source, Source::Db(_));
-        let mut previous: Option<Arc<Vec<source::Row>>> = None;
-        for (i, segment) in segments.iter().enumerate() {
-            let rows = source.rows(&segment.session_id, i + 1 == segments.len()).await?;
-            // Tool decorations, vault records and subagents have independent
-            // sources. They must go through the ordinary projection on every read.
-            reusable = reusable && rows.iter().all(|r| {
+        let mut going = found.going;
+        let mut seen = timeline::Stretch::default();
+        // Tool decorations, vault records and subagents have independent
+        // sources. They must go through the ordinary projection on every read.
+        let mut reusable = matches!(projection, Projection::SyncWindow(_)) && matches!(source, Source::Db(_)) && !before && to_the_end
+            && found.parts.iter().flat_map(|(_, part)| part.rows.iter()).all(|r| {
                 matches!(r.role.as_str(), "user" | "assistant")
                     && r.tool_calls.as_ref().is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
             });
-            let skip = match (&previous, segment.linked.as_str()) {
-                (Some(parent), "compression") => timeline::copied_tail(&agent.name, &segment.session_id, &rows, parent),
-                _ => HashSet::new(),
-            };
-            items.extend(timeline::segment_items(
-                &agent.name,
-                segment.position,
-                &segment.session_id,
-                &rows,
-                &skip,
-                &mut turn,
+        let rows = found.parts.iter().map(|(_, part)| part.rows.len()).sum();
+        for (n, part) in &found.parts {
+            let segment = &segments[*n];
+            going.next_segment();
+            items.extend(timeline::segment_part(
+                &agent.name, segment.position, &segment.session_id, &part.rows, &part.places, part.first, &part.skip, &mut going, &mut seen,
             ));
-            previous = Some(rows);
         }
+        drop(found.parts);
+        let edges: HashSet<String> = seen.edges.iter().cloned().collect();
+        let clock = timeline::Clock::of(&seen.times, found.until);
+        // what falls at other times than these is not among these items
+        let times = (if before { clock.first() } else { f64::NEG_INFINITY }, found.until);
+        clock.set(&mut items);
         with_services(&self.config.get(), &agent.name, &mut items);
         let lang = crate::handback::language_of(&self.config.get(), agent);
         crate::steps::fold(&mut items, &lang);
@@ -1039,34 +1352,39 @@ impl Threads {
         // a turn that read the app's help: the button opening its screen, right under the reply (open_screen.rs)
         crate::open_screen::with_open_screens(&mut items);
         self.with_vault_lines(agent, &mut items);
-        with_pay_lines(&self.config.get(), agent, &mut items);
+        crate::pay_line::with_pay_lines(&mut items, &crate::pay_line::recorded_for(&self.config.get(), &agent.name));
         with_carnet_lines(&self.config.get(), agent, &mut items);
         // a run without the person that had nothing to tell (« [SILENT] », or outside main the code word translated):
         // no reply; the code word beside real words: those words only (27/11: every conversation, main included)
         timeline::quiet(&mut items, thread.kind == "main");
-        let mut extra = self.boite(agent, thread, segments).await?;
+        let mut extra = self.boite(agent, thread, segments, times).await?;
         // Shared feeds, family reads, agent history and attachment routes
         // all use Items or Attachment. Only local app pages opt in.
-        let owner = matches!(projection, Projection::OwnerPage | Projection::SyncWindow)
+        let owner = matches!(projection, Projection::OwnerPage(_) | Projection::SyncWindow(_))
             .then(|| (thread.kind == "main", lang.clone()));
         extra.extend(self.kept(agent, segments, owner).await?);
+        extra.retain(|i| i.at >= times.0 && i.at < times.1);
         reusable = reusable && extra.is_empty();
         let mut items = timeline::merge(items, extra);
         // a family agent's common conversation shows the messages waiting there among its items too (each with who
         // wrote it), besides the queue (family_thread.rs)
         let common = crate::family_thread::is_common(&self.config.get(), &agent.name);
-        let queued: Vec<String> = self.queued.get().and_then(Weak::upgrade).filter(|_| !common).map_or_else(Vec::new, |q| {
-            q.get(&agent.name).items.into_iter().filter_map(|i| i.client_id).collect()
-        });
+        let queued = if common { Vec::new() } else { queued };
         reusable = reusable && queued.is_empty();
         let shown: Vec<String> = match (self.queued.get().and_then(Weak::upgrade), segments.last()) {
-            (Some(q), Some(tip)) if waiting => q.get(&agent.name).waiting_with_eyes(&tip.session_id),
+            (Some(q), Some(tip)) if matches!(projection, Projection::OwnerPage(true) | Projection::SyncWindow(true)) => {
+                q.get(&agent.name).waiting_with_eyes(&tip.session_id)
+            }
             _ => Vec::new(),
         };
-        self.with_sends(agent, thread, &mut items, &queued, &shown, active.as_deref()).await?;
-        self.with_instant(agent, thread, &mut items, &queued).await?;
+        let sending = to_the_end.then_some(send::Sending { queued: &queued, shown: &shown, active: active.as_deref(), before, source: &source });
+        self.with_sends(agent, thread, &mut items, sending).await?;
+        self.with_instant(agent, thread, &mut items, &queued, times).await?;
         self.with_files(agent, thread, &mut items).await?;
-        self.with_took(agent, &mut items).await?;
+        let late = self.with_took(agent, &mut items, times).await?;
+        clock.unset(&mut items);
+        timeline::mark_parts(&mut items);
+        timeline::join_parts(&mut items);
         // Detect pages before filtering: a missing page can reappear with no SQL write.
         reusable = reusable && !items.iter().any(|item| {
             item.body.get("attachments").and_then(Value::as_array).into_iter().flatten().any(|a| {
@@ -1080,20 +1398,33 @@ impl Threads {
         if projection != Projection::Attachment {
             with_document_sizes(self.config.get(), agent, &mut items).await;
         }
-        Ok((items, previous, reusable.then_some(lang)))
+        let edge = |i: &Item| edges.contains(&i.id) || i.body.contains_key(timeline::CUT);
+        // (the first turn read may be due a card of the one before: sure from the next)
+        let head = items.iter().position(|i| i.row != 0).map_or(items.len(), |k| k + 1);
+        let start = if before { items[head..].iter().position(edge).map_or(items.len(), |k| head + k) } else { 0 };
+        // (the turn whose end is not read: up to its start)
+        let read = late.map_or(items.len(), |k| k + 1);
+        let end = if to_the_end { items.len() } else { items[..read].iter().rposition(edge).unwrap_or(0) };
+        Ok(Read { sure: start.min(end)..end, items, before, to_the_end, language: reusable.then_some(lang), rows })
     }
 
     /// Where a long turn's time went (turn_status.rs `took`, kept by the run hub): on its last reply, for the apps'
     /// line under it (« 4 min 10 · surtout sncf-connect.com »). Only the segments of this page.
-    async fn with_took(&self, agent: &AgentConfig, items: &mut [Item]) -> anyhow::Result<()> {
+    /// `times`: the items are those between these times only. Some: the first of these whose turn may end later than the
+    /// items read, with a later reply.
+    async fn with_took(&self, agent: &AgentConfig, items: &mut [Item], times: (f64, f64)) -> anyhow::Result<Option<usize>> {
         let segments: HashSet<&str> = items.iter().map(|i| i.segment.as_str()).filter(|s| !s.is_empty()).collect();
         if segments.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let marks = vec!["?"; segments.len()].join(",");
-        let sql = format!("SELECT session_id, started, ended, took FROM turn_times WHERE agent = ? AND session_id IN ({marks})");
+        let sql = format!(
+            "SELECT session_id, started, ended, took FROM turn_times WHERE agent = ? AND session_id IN ({marks}) \
+             AND ended >= ? AND started <= ? ORDER BY run_id"
+        );
         let mut params = vec![text(&agent.name)];
         params.extend(segments.iter().map(|s| text(s)));
+        params.extend([Param::Real(times.0 - 5.0), Param::Real(times.1)]);
         let rows = self.store.run(&sql, params).await?;
         let turns: Vec<(String, f64, f64, Value)> = rows
             .iter()
@@ -1105,31 +1436,26 @@ impl Threads {
         let found: Vec<(&str, f64, bool)> = items
             .iter()
             .map(|i| {
-                let agent_says = i.body.get("kind").and_then(Value::as_str) == Some("message")
-                    && i.body.get("role").and_then(Value::as_str) == Some("agent");
+                let agent_says = i.kind() == "message"
+                    && i.body.get("role").and_then(Value::as_str) == Some("agent")
+                    && !crate::instant_reply::is_instant(&i.body);
                 (i.segment.as_str(), i.at, agent_says)
             })
             .collect();
-        for (i, took) in crate::turn_status::place_took(&found, &turns) {
+        let mut late = None;
+        for (turn, (i, took)) in crate::turn_status::place_took(&found, &turns) {
+            if turns[turn].2 + 5.0 >= times.1 {
+                late = late.min(Some(i)).or(Some(i));
+            }
             items[i].body.insert("took".into(), took);
         }
-        Ok(())
+        Ok(late)
     }
 
     /// Under each turn in which the vault typed a password, its line « Rempli par le coffre sur … » (vault_line.rs),
     /// before the Carnet's: from the bridge's record of its fills, and Hermes' own fills of one of this agent's logins
-    /// kept for that host. Read only when a turn called the vault or Hermes filled.
+    /// kept for that host.
     fn with_vault_lines(&self, agent: &AgentConfig, items: &mut Vec<Item>) {
-        let vault_call = |i: &Item| {
-            i.body.contains_key(crate::vault_line::STASH)
-                || (i.kind() == "tool"
-                    && i.body.get("tool").and_then(|t| t.get("name")).and_then(Value::as_str).is_some_and(|n| {
-                        crate::vault_line::calls_the_vault(n) || n == "tool_call"
-                    }))
-        };
-        if !items.iter().any(vault_call) {
-            return;
-        }
         let config = self.config.get();
         let lang = crate::handback::language_of(&config, agent);
         let recorded = crate::vault_line::recorded_for(&config, &agent.name);
@@ -1143,12 +1469,25 @@ impl Threads {
         });
     }
 
+    /// The rows of `sql` (its parameters `who`) whose `column` is one of `ids`, asked for some at a time.
+    async fn about(&self, sql: &str, who: [&str; 2], column: &str, mut ids: Vec<String>) -> anyhow::Result<Vec<crate::store::Row>> {
+        ids.sort();
+        ids.dedup();
+        let mut out = Vec::new();
+        for some in ids.chunks(400) {
+            let sql = format!("{sql} AND {column} IN ({})", vec!["?"; some.len()].join(","));
+            out.extend(self.store.run(&sql, who.into_iter().chain(some.iter().map(String::as_str)).map(text).collect()).await?);
+        }
+        Ok(out)
+    }
+
     /// The files kept for the agent's messages (`attach`): added to those its `MEDIA:` lines give, stale ones left
     /// out, numbered after them.
     async fn with_files(&self, agent: &AgentConfig, thread: &Thread, items: &mut [Item]) -> anyhow::Result<()> {
         let sql = "SELECT message_id, files FROM thread_files WHERE agent = ? AND thread_id = ?";
-        let rows = self.store.run(sql, vec![text(&agent.name), text(&thread.id)]).await?;
-        for row in &rows {
+        let who = [agent.name.as_str(), thread.id.as_str()];
+        let messages = items.iter().filter(|i| i.kind() == "message").map(|i| i.id.clone()).collect();
+        for row in &self.about(sql, who, "message_id", messages).await? {
             let Some(item) = items.iter_mut().find(|i| row["message_id"].as_str() == Some(i.id.as_str())) else { continue };
             let Some(Value::Array(kept)) = row["files"].as_str().and_then(|f| serde_json::from_str(f).ok()) else { continue };
             let mut atts = match item.body.get("attachments") {
@@ -1229,12 +1568,20 @@ impl Threads {
 
     /// The Boîte's messages that belong to this thread: tagged with one of its sessions; for the main thread also
     /// those tagged with nothing or with a routine's run (a report without a conversation of its own).
-    async fn boite(&self, agent: &AgentConfig, thread: &Thread, segments: &[Segment]) -> anyhow::Result<Vec<Item>> {
+    /// `times`: those between these times only.
+    async fn boite(
+        &self,
+        agent: &AgentConfig,
+        thread: &Thread,
+        segments: &[Segment],
+        times: (f64, f64),
+    ) -> anyhow::Result<Vec<Item>> {
+        let when = |at: f64, none: &str| chrono::DateTime::from_timestamp(at as i64, 0).map_or(none.to_string(), iso);
         let rows = self
             .store
             .run("SELECT id, title, text, created_at, session_id, audio_path, attachments FROM outbox WHERE agent = ? \
-                  ORDER BY created_at",
-                 vec![text(&agent.name)])
+                  AND created_at >= ? AND created_at <= ? ORDER BY created_at",
+                 vec![text(&agent.name), text(&when(times.0 - 1.0, "")), text(&when(times.1 + 1.0, "~"))])
             .await?;
         let sessions: HashSet<&str> = segments.iter().map(|s| s.session_id.as_str()).collect();
         let mut out = Vec::new();
@@ -1385,7 +1732,7 @@ impl Threads {
             if let Some(tip) = segments.last() {
                 self.source(agent).forget(&tip.session_id);
             }
-            if let Ok(items) = self.items(agent, &thread, &segments).await {
+            if let Ok(items) = self.end(agent, &thread, &segments).await {
                 let found = items
                     .iter()
                     .rev()
@@ -1865,17 +2212,20 @@ async fn local_page(
             return Ok(web::ok(lab::compact(answer, compact, since)));
         }
     }
-    let (thread, segments, items, tip_rows, language) = if let Some(view) = &cached {
-        (thread, view.segments.clone(), view.items.clone(), None, Some(view.language.clone()))
+    let mut sure = Sure::default();
+    let (thread, segments, items, to_the_end, language) = if let Some(view) = &cached {
+        (thread, view.segments.clone(), view.items.clone(), true, Some(view.language.clone()))
     } else {
         let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
         let thread = threads.get(&thread.id).await?.unwrap_or(thread);
-        let projection = if sync { Projection::SyncWindow } else { Projection::OwnerPage };
-        let (items, tip, language) = threads
-            .items_and_tip(&agent, &thread, &segments, projection, capable && modern)
+        let waiting = capable && modern;
+        let projection = if sync { Projection::SyncWindow(waiting) } else { Projection::OwnerPage(waiting) };
+        let read = threads
+            .read_page(&agent, &thread, &segments, projection, &want, None, |_| true)
             .await
             .map_err(unavailable)?;
-        (thread, segments, items, if sync || legacy.is_some() { tip } else { None }, language)
+        sure = Sure { items: read.items[read.sure.clone()].to_vec(), before: read.before, to_the_end: read.to_the_end };
+        (thread, segments, read.items, read.to_the_end, read.language)
     };
     let mut candidate = stamp.as_ref().and_then(|s| {
         lab_cache::View::candidate(&threads, &agent, &thread, s, &segments, &items, language)
@@ -1887,8 +2237,12 @@ async fn local_page(
         crate::family_thread::with_by(&mut items, crate::family_thread::CREATOR, &state.households.name(), &former);
     }
     let days = timeline::days(&items, zone);
-    let Waiting { tip, approvals, questions, run } = waiting_here(state, &agent, &thread, &segments, &items).await;
-    let (mut page, open) = conversation_page(items, &want, &days, run.as_ref().map(|r| r.1));
+    let Waiting { tip, mut approvals, mut questions, run } = waiting_here(state, &agent, &thread, &segments, &items).await;
+    for rows in [&mut approvals, &mut questions].into_iter().filter(|rows| !rows.is_empty()) {
+        threads.place_waiting(&agent, &thread, &segments, &sure, rows).await.map_err(unavailable)?;
+    }
+    // (the turn going on is the last one: not among an older page's items)
+    let (mut page, open) = conversation_page(items, &want, &days, run.as_ref().map(|r| r.1).filter(|_| to_the_end));
     if capable {
         bubbles::decorate(state, &thread, &mut page.items, modern, None).await?;
     }
@@ -1915,18 +2269,17 @@ async fn local_page(
         .unwrap_or_default()
     };
     // the work going on in the background from here, during which the apps show the agent working as during a turn
-    // (bg_work.rs): its tasks, and the sub-agents Hermes runs for it (read from the tip's rows the page just read)
+    // (bg_work.rs): its tasks, and the sub-agents Hermes runs for it
     let now = crate::py::time_time();
-    let subagents = match (tip.as_deref(), tip_rows) {
+    let subagents = match tip.as_deref() {
         // Cached projections contain no tool rows, hence no dispatched subagents.
-        _ if cached.is_some() => Vec::new(),
-        (Some(t), Some(rows)) if segments.last().is_some_and(|s| s.session_id == t) => {
-            crate::bg_work::subagents(&rows, now)
-        }
-        (Some(t), _) => {
-            threads.source(&agent).rows(t, true).await.map(|r| crate::bg_work::subagents(&r, now)).unwrap_or_default()
-        }
-        (None, _) => Vec::new(),
+        Some(tip) if cached.is_none() => threads
+            .source(&agent)
+            .dispatches(tip, now - crate::bg_work::SUBAGENT_MAX)
+            .await
+            .map(|rows| crate::bg_work::subagents(&rows, now))
+            .unwrap_or_default(),
+        _ => Vec::new(),
     };
     crate::bg_work::saw(&agent.name, &thread.id, subagents.len(), now);
     let background = crate::bg_work::entries(&launched, &subagents, &agent.name, now);
@@ -1997,13 +2350,7 @@ pub async fn read_only_page(
     let threads = threads_of(state);
     let segments = threads.line(agent, thread).await.map_err(unavailable)?;
     let thread = threads.get(&thread.id).await?.unwrap_or_else(|| thread.clone());
-    let items: Vec<Item> = threads
-        .items(agent, &thread, &segments)
-        .await
-        .map_err(unavailable)?
-        .into_iter()
-        .filter(|i| crate::agent_feed::readable(i, from))
-        .collect();
+    let items = threads.page_items(agent, &thread, &segments, want, Some(from), |i| crate::agent_feed::readable(i, from)).await.map_err(unavailable)?;
     let days = timeline::days(&items, crate::dates::load(&state.config()).zone());
     let tip = segments.last().map(|s| s.session_id.clone());
     let run = tip.as_deref().and_then(|t| state.hub.session_run_since(&agent.name, t));
@@ -2020,11 +2367,37 @@ pub async fn read_only_page(
     Ok(answer)
 }
 
-/// Every item of a conversation (agent_feed.rs: the attachment a relative opens is looked for among them).
+/// Every item of a conversation, for the person's archive (data_export).
 pub async fn items_of(state: &AppState, agent: &AgentConfig, thread: &Thread) -> ApiResult<Vec<Item>> {
     let threads = threads_of(state);
     let segments = threads.line(agent, thread).await.map_err(unavailable)?;
     threads.items(agent, thread, &segments).await.map_err(unavailable)
+}
+
+/// A conversation's last items, as many as `enough` wants (instant_reply.rs: what was said just before).
+pub async fn last_items(
+    state: &AppState,
+    agent: &AgentConfig,
+    thread: &Thread,
+    enough: impl Fn(&[Item]) -> bool + Send + Sync,
+) -> ApiResult<Vec<Item>> {
+    let threads = threads_of(state);
+    let segments = threads.line(agent, thread).await.map_err(unavailable)?;
+    threads.back_to(agent, thread, &segments, enough).await.map_err(unavailable)
+}
+
+/// A conversation's items from the message sent as `client_id` on.
+pub async fn sent_items(state: &AppState, agent: &AgentConfig, thread: &Thread, client_id: &str) -> ApiResult<Vec<Item>> {
+    let threads = threads_of(state);
+    let segments = threads.line(agent, thread).await.map_err(unavailable)?;
+    threads.after_send(agent, thread, &segments, client_id).await.map_err(unavailable)
+}
+
+/// A conversation's items around `id` (agent_feed.rs: the message whose attachment a relative opens).
+pub async fn items_around(state: &AppState, agent: &AgentConfig, thread: &Thread, id: &str) -> ApiResult<Vec<Item>> {
+    let threads = threads_of(state);
+    let segments = threads.line(agent, thread).await.map_err(unavailable)?;
+    threads.with_item(agent, thread, &segments, Projection::Items, id).await.map_err(unavailable)
 }
 
 /// A conversation's page as `timeline_route` serves it, and its `layout.open`: the items `want` asks for among the
@@ -2069,6 +2442,19 @@ fn open_on_page(items: &[Item], open: Option<usize>, shown: &std::ops::Range<usi
     open.filter(|n| !shown.is_empty() && *n < shown.end)
         .and_then(|n| items.get(n.max(shown.start)))
         .map(|i| i.id.clone())
+}
+
+/// The items a page's read is sure of, and whether the conversation has others on each side.
+struct Sure {
+    items: Vec<Item>,
+    before: bool,
+    to_the_end: bool,
+}
+
+impl Default for Sure {
+    fn default() -> Self {
+        Sure { items: Vec::new(), before: false, to_the_end: true }
+    }
 }
 
 /// What waits for the person in a conversation: its tip, its cards placed among its items (`after`), the run going on
@@ -2145,8 +2531,8 @@ async fn waiting_here(state: &AppState, agent: &AgentConfig, thread: &Thread, se
     timeline::by_time(&mut approvals);
     timeline::by_time(&mut questions);
     // where each waiting card goes among the items (`after`), decided once for every app (thin apps, brick 5)
-    timeline::place_waiting(items, &mut approvals);
-    timeline::place_waiting(items, &mut questions);
+    timeline::place_waiting_among(items, &mut approvals, true);
+    timeline::place_waiting_among(items, &mut questions, true);
     let run = tip.as_deref().and_then(|t| state.hub.session_run_since(&agent.name, t));
     Waiting { tip, approvals, questions, run }
 }
@@ -2176,7 +2562,7 @@ async fn sends_route(
         }
     }
     let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
-    let items = threads.items(&agent, &thread, &segments).await.map_err(unavailable)?;
+    let items = threads.after_send(&agent, &thread, &segments, &client_id).await.map_err(unavailable)?;
     if let Some(status) = dispatch.as_ref().filter(|s| s["dispatch_state"] == "completed") {
         // A later turn or a second clarification cannot claim this reply.
         let pair: Vec<_> = items.iter()
@@ -2233,11 +2619,12 @@ async fn forget_route(
     Ok(web::ok(send::forget(&state, &agent, &thread, &client_id).await?))
 }
 
-/// A thread's items and the agent whose files they are: a conversation's, or a room's (`None`: each item's `from`).
+/// A thread's items around the item `wanted` and the agent whose files they are: a conversation's, or a room's (`None`: each item's `from`).
 async fn all_items(
     state: &AppState,
     id: &str,
     q: &QueryMap,
+    wanted: &str,
     attachment: Option<&mut lab_legacy::Target>,
 ) -> ApiResult<(Option<AgentConfig>, String, Vec<Item>, Option<LegacyRead>)> {
     if crate::rooms::of_thread(id).is_some() {
@@ -2264,7 +2651,7 @@ async fn all_items(
     };
     let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
     let projection = if read.is_some() { Projection::Attachment } else { Projection::Items };
-    let (items, _, _) = threads.items_and_tip(&agent, &thread, &segments, projection, false).await.map_err(unavailable)?;
+    let items = threads.with_item(&agent, &thread, &segments, projection, wanted).await.map_err(unavailable)?;
     Ok((Some(agent), thread.id, items, read))
 }
 
@@ -2273,7 +2660,7 @@ async fn item_route(
     UrlPath((id, item)): UrlPath<(String, String)>,
     q: QueryMap,
 ) -> ApiResult<Response> {
-    let (_, thread, items, _) = all_items(&state, &id, &q, None).await?;
+    let (_, thread, items, _) = all_items(&state, &id, &q, &item, None).await?;
     let mut found =
         items.into_iter().find(|i| i.served_id() == item || i.id == item).ok_or_else(HttpError::not_found)?;
     if let Some(t) = threads_of(&state).get(&thread).await? {
@@ -2283,35 +2670,21 @@ async fn item_route(
     Ok(web::ok(found.to_json(&thread, q.get("debug").is_some_and(|d| d == "1"))))
 }
 
-/// The bridge's own lines on a card payment it gave up (pay_line.rs: « Paiement annulé : la page demandait … »), as
-/// notices in their turns. Read only when a turn called a payment tool.
-fn with_pay_lines(config: &crate::config::Config, agent: &AgentConfig, items: &mut Vec<Item>) {
-    let paid = |i: &Item| {
-        i.kind() == "tool"
-            && i.body.get("tool").and_then(|t| t.get("name")).and_then(Value::as_str).is_some_and(|n| {
-                crate::pay_line::is_pay_tool(n) || n == "tool_call"
-            })
-    };
-    if !items.iter().any(paid) {
-        return;
-    }
-    crate::pay_line::with_pay_lines(items, &crate::pay_line::recorded_for(config, &agent.name));
-}
-
 /// A connector's calls with their connector's name (`tool.service`, connectors::service_in): the apps and the
 /// automatic « Étapes » say it instead of the tool's own name. A call through the tool search by the call it wraps.
 /// Under each turn that read or wrote in the Carnet, after its last item, one `carnet_line` item: « A consulté 2 pages
 /// · Noté dans Léa » (notebook/reads.rs `lines`, contract.md §4), then its `carnet_card` items (an « Oublie ça »
 /// to confirm, the question of the day: notebook/forget.rs `cards`); a follow-up's card at the head of its turn
-/// (notebook/followups.rs). Only for a timeline with a Carnet tool call or a Carnet card in it.
+/// (notebook/followups.rs). The Carnet's journals are read for a turn with a Carnet tool call only.
 fn with_carnet_lines(config: &crate::config::Config, agent: &AgentConfig, items: &mut Vec<Item>) {
-    let carnet = |i: &Item| {
+    let carnet = |i: &&Item| {
         i.kind() == "tool"
             && i.body.get("tool").is_some_and(|t| {
                 ["name", "arguments"].iter().any(|k| t.get(*k).and_then(Value::as_str).is_some_and(|n| n.contains("notebook_")))
             })
     };
-    if !items.iter().any(carnet) && !crate::notebook::ask::has_cards(config, &agent.name) {
+    let used: HashSet<String> = items.iter().filter(carnet).map(|i| i.turn.clone()).collect();
+    if used.is_empty() && !crate::notebook::ask::has_cards(config, &agent.name) {
         return;
     }
     // each turn: its session, its first time, its last item
@@ -2337,7 +2710,11 @@ fn with_carnet_lines(config: &crate::config::Config, agent: &AgentConfig, items:
         spans[i - 1].to = spans[i].from;
     }
     let lang = crate::handback::language_of(config, agent);
-    let lines = crate::notebook::reads::lines(config, &agent.name, &lang, &spans);
+    let mut lines = std::collections::HashMap::new();
+    if !used.is_empty() {
+        lines = crate::notebook::reads::lines(config, &agent.name, &lang, &spans);
+        lines.retain(|turn, _| used.contains(turn));
+    }
     // and the Carnet's cards of the turn (« Oublie ça »'s preview: notebook/forget.rs), under its line
     let mut cards = crate::notebook::forget::cards(config, &agent.name, &lang, &spans);
     let mut bodies: Vec<(String, String, Value)> =
@@ -2554,7 +2931,7 @@ async fn attachment_route(
     let n: usize = n.parse().map_err(|_| HttpError::not_found())?;
     let mut target = lab_legacy::Target::default();
     for _ in 0..3 {
-        let (agent, _, items, read) = all_items(&state, &id, &q, Some(&mut target)).await?;
+        let (agent, _, items, read) = all_items(&state, &id, &q, message, Some(&mut target)).await?;
         // Check a miss too: a late file may have arrived after with_files.
         let response = match items.into_iter().find(|i| i.id == message) {
             Some(item) => attachment_response(&state, agent.as_ref(), &item, n).await,

@@ -220,17 +220,17 @@ pub fn for_others(took: &Value) -> Value {
 
 /// The summary a turn's last reply carries (`took`): which of the conversation's items (segment, time, an agent's
 /// message) is the reply of each kept turn (segment, started, ended, took): its last agent message from its start to
-/// just after its end.
-pub fn place_took(items: &[(&str, f64, bool)], turns: &[(String, f64, f64, Value)]) -> Vec<(usize, Value)> {
+/// just after its end. Each with its turn's index.
+pub fn place_took(items: &[(&str, f64, bool)], turns: &[(String, f64, f64, Value)]) -> Vec<(usize, (usize, Value))> {
     let mut placed = Vec::new();
-    for (segment, started, ended, took) in turns {
+    for (turn, (segment, started, ended, took)) in turns.iter().enumerate() {
         let reply = items
             .iter()
             .enumerate()
             .filter(|(_, (seg, at, agent))| *agent && seg == segment && *at >= *started && *at <= ended + 5.0)
             .max_by(|a, b| a.1 .1.total_cmp(&b.1 .1));
         if let Some((i, _)) = reply {
-            placed.push((i, took.clone()));
+            placed.push((turn, (i, took.clone())));
         }
     }
     placed
@@ -1148,7 +1148,7 @@ mod tests {
                      ("s2", 171.0, true)];
         let took = json!({"secs": 72});
         let rows = vec![("s1".to_string(), 100.0, 172.0, took.clone()), ("s1".to_string(), 400.0, 470.0, json!({"secs": 70}))];
-        assert_eq!(place_took(&items, &rows), vec![(2, took)], "the reply, not the next turn's, nor another segment's");
+        assert_eq!(place_took(&items, &rows), vec![(0, (2, took))], "the reply, not the next turn's, nor another segment's");
     }
 
     #[test]

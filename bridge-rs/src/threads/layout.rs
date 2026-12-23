@@ -39,6 +39,8 @@ use super::timeline::Item;
 pub const COMMENTARY_LENGTH: usize = 200;
 /// How far back a peer's message looks for this agent's `message_agent` to that peer (an answer, not a request).
 const ASKED_WITHIN: usize = 40;
+/// And in items: one line can draw hundreds of calls.
+const ASKED_WITHIN_ITEMS: usize = 300;
 
 /// A call: its name, its arguments, its preview (the result, else the arguments).
 type Call<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
@@ -70,6 +72,8 @@ struct Line<'a> {
     kind: Kind<'a>,
     /// A peer's message: its handle and name.
     peer: Option<(&'a str, &'a str)>,
+    /// The first of a long turn's later part (timeline.rs `CUT`), laid out as a turn of its own.
+    cut: bool,
 }
 
 fn s<'a>(item: &'a Item, key: &str) -> &'a str {
@@ -78,10 +82,24 @@ fn s<'a>(item: &'a Item, key: &str) -> &'a str {
 
 /// The screen's lines, as the apps draw the items (iOS `chatItems(from:)`, Android `TimelineItems.items`).
 fn lines(items: &[Item]) -> Vec<Line<'_>> {
+    lines_and_rest(items).0
+}
+
+/// And the first item of a long turn's later part none of whose items draws a line yet.
+fn lines_and_rest(items: &[Item]) -> (Vec<Line<'_>>, Option<usize>) {
     let mut out: Vec<Line> = Vec::new();
+    // the lines drawn before a later part of a long turn; its first line is still to come
+    let mut cut: Option<usize> = None;
+    let mut rest = None;
     for (n, item) in items.iter().enumerate() {
+        if let Some(at) = cut.filter(|at| *at < out.len()) {
+            (out[at].cut, cut) = (true, None);
+        }
+        if item.body.contains_key(super::timeline::CUT) {
+            (cut, rest) = (Some(out.len()), Some(n));
+        }
         let files = item.body.get("attachments").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-        let line = |key: String, kind| Line { key, items: vec![n], kind, peer: None };
+        let line = |key: String, kind| Line { key, items: vec![n], kind, peer: None, cut: false };
         match item.kind() {
             "message" => match s(item, "role") {
                 // the line said at once to a message added meanwhile (instant_reply.rs): in sight, never the
@@ -116,7 +134,7 @@ fn lines(items: &[Item]) -> Vec<Line<'_>> {
                 let Some(tool) = item.body.get("tool") else { continue };
                 let field = |k: &str| tool.get(k).and_then(Value::as_str);
                 let call = (field("name").unwrap_or(""), field("arguments"), field("result").or_else(|| field("arguments")));
-                match out.last_mut() {
+                match out.last_mut().filter(|_| cut.is_none()) {
                     Some(Line { kind: Kind::Tools(calls), items, .. }) => {
                         calls.push(call);
                         items.push(n);
@@ -132,7 +150,17 @@ fn lines(items: &[Item]) -> Vec<Line<'_>> {
             _ => {}
         }
     }
-    out
+    match cut.map(|at| out.get_mut(at)) {
+        Some(Some(line)) => (line.cut, rest) = (true, None),
+        Some(None) => {}
+        None => rest = None,
+    }
+    (out, rest)
+}
+
+/// Whether these items, all those before a peer's message that are known, are all it is compared with (`asks`).
+pub fn far_enough(items: &[Item]) -> bool {
+    items.len() > ASKED_WITHIN_ITEMS || lines(items).len() >= ASKED_WITHIN
 }
 
 /// Hermes' own line closing a turn it stopped (`abort_turn_on_interrupt`): not an answer from the agent.
@@ -141,13 +169,14 @@ pub fn interruption_line(text: &str) -> bool {
     t.starts_with("Operation interrupted") || t.starts_with("[interrupt:") || t == "[response interrupted]"
 }
 
-/// The turns: ranges of lines, each from a message starting one (the first may start without one).
+/// The turns: ranges of lines, each from a message starting one (the first, and a long turn's later part, may start
+/// without one).
 fn turns(lines: &[Line]) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut start = 0;
     while start < lines.len() {
         let mut end = start + 1;
-        while end < lines.len() && lines[end].kind != Kind::Prompt {
+        while end < lines.len() && lines[end].kind != Kind::Prompt && !lines[end].cut {
             end += 1;
         }
         out.push(start..end);
@@ -199,6 +228,7 @@ fn turn_ends(lines: &[Line]) -> Vec<bool> {
         ends[i] = decided.unwrap_or(true);
         match &lines[i].kind {
             Kind::Prompt => decided = Some(true),
+            _ if lines[i].cut => decided = Some(true),
             kind if real_reply(kind) => decided = Some(false),
             _ => {}
         }
@@ -345,7 +375,8 @@ fn acknowledgement(lines: &[Line], turn: Range<usize>, first_lines: &[&str]) -> 
 /// A peer's message asks this agent something unless this agent sent that peer a `message_agent` just before.
 fn asks(lines: &[Line], at: usize, handle: &str) -> bool {
     let handle = handle.to_lowercase();
-    !lines[at.saturating_sub(ASKED_WITHIN)..at].iter().any(|l| match &l.kind {
+    let near = |l: &&Line| l.items[0] + ASKED_WITHIN_ITEMS >= lines[at].items[0];
+    !lines[at.saturating_sub(ASKED_WITHIN)..at].iter().rev().take_while(near).any(|l| match &l.kind {
         Kind::Tools(calls) => calls
             .iter()
             .any(|(n, _, p)| n.contains("message_agent") && p.unwrap_or("").to_lowercase().contains(&handle)),
@@ -364,7 +395,7 @@ pub struct Layout {
 /// The `layout` of the items in `page` (indices into `items`, the whole thread), those of the turns that are over
 /// (the module's doc); `running`: a run goes on in the conversation (its last turn is not decided yet).
 pub fn layout(items: &[Item], page: Range<usize>, running: bool) -> Layout {
-    let lines = lines(items);
+    let (lines, rest) = lines_and_rest(items);
     let all = turns(&lines);
     let first_lines: Vec<&str> = items
         .iter()
@@ -373,6 +404,7 @@ pub fn layout(items: &[Item], page: Range<usize>, running: bool) -> Layout {
         .collect();
     // the items of the turn going on: none (a turn starts at its message's item)
     let open_from = match (running, all.last()) {
+        (true, _) if rest.is_some() => rest.unwrap_or(0),
         (true, Some(last)) => lines[last.start].items[0],
         (true, None) => 0,
         _ => items.len(),
@@ -411,6 +443,9 @@ pub fn layout(items: &[Item], page: Range<usize>, running: bool) -> Layout {
     let mut current: Option<&str> = None;
     let mut asker: Option<&str> = None;
     for (i, line) in lines.iter().enumerate() {
+        if line.cut {
+            (current, asker) = (None, None);
+        }
         match (&line.kind, line.peer) {
             (Kind::Prompt | Kind::Added, peer) => {
                 current = None;

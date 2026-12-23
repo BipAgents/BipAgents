@@ -31,6 +31,10 @@ use crate::config::{AgentConfig, Config};
 use crate::hermes::HermesClient;
 use crate::Dict;
 
+use super::reach::{self, Found, Reach};
+use super::timeline::{self, Going};
+use super::Segment;
+
 /// Every table and column of Hermes' state.db the bridge reads (threads, message_search.rs).
 /// The one list: scripts/hermes-schema-check.py parses it.
 pub const STATE_DB_READS: &[(&str, &[&str])] = &[
@@ -205,6 +209,20 @@ impl Row {
     }
 }
 
+/// The rows whose own time counts in a conversation: what draws something may come from them. The others (a tool's
+/// result, a compaction's summary, a hidden note) are shown at another row's place, or never.
+pub const PLACE: &str = "role NOT IN ('tool', 'system', 'session_meta') AND COALESCE(_compressed_summary, 0) = 0 \
+                         AND COALESCE(display_kind, '') <> 'hidden' AND timestamp > 0";
+
+/// Where an item stands in the store (`Source::place_of`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Placed {
+    At(String, i64),
+    /// No message of the store has this id.
+    Nowhere,
+    Unknown,
+}
+
 /// Where an agent's sessions are read.
 #[derive(Clone)]
 pub enum Source {
@@ -346,7 +364,8 @@ impl Source {
         match self {
             Source::Db(path) => {
                 let (path, id) = (path.clone(), session.to_string());
-                Ok(Arc::new(tokio::task::spawn_blocking(move || db_rows(&path, &id)).await??))
+                let read = move || Stored::of(&open(&path)?)?.between(&id, &(i64::MIN..i64::MAX));
+                Ok(Arc::new(tokio::task::spawn_blocking(read).await??))
             }
             Source::Api(hermes, agent, cache) => {
                 if let Some(kept) = cache.get(&agent.name, session, tip) {
@@ -363,6 +382,170 @@ impl Source {
                 Ok(rows)
             }
         }
+    }
+
+    /// The rows `reach` asks for (reach.rs). Whole when the store can't be read by place (Hermes' API, a store without the
+    /// indexes of state_db.rs `index_places`).
+    pub async fn find(&self, agent: &str, segments: &[Segment], reach: Reach) -> anyhow::Result<Found> {
+        let Source::Db(path) = self else {
+            let mut all = Vec::new();
+            for (n, segment) in segments.iter().enumerate() {
+                all.push(self.rows(&segment.session_id, n + 1 == segments.len()).await?);
+            }
+            return Ok(Found::whole(agent, segments, all));
+        };
+        let (path, segments, agent) = (path.clone(), segments.to_vec(), agent.to_string());
+        tokio::task::spawn_blocking(move || {
+            let conn = open(&path)?;
+            // one snapshot: the bounds, the rows between them and what the others say of these
+            let conn = conn.unchecked_transaction()?;
+            reach::find(&Stored::of(&conn)?, &agent, &segments, reach)
+        })
+        .await?
+    }
+
+    /// The person's rows of these segments written from `from` to `to`, or without a time, segment by segment.
+    pub async fn said_between(&self, segments: &[Segment], from: f64, to: f64) -> anyhow::Result<Vec<Vec<Row>>> {
+        let Source::Db(path) = self else {
+            let mut out = Vec::new();
+            for (n, segment) in segments.iter().enumerate() {
+                let rows = self.rows(&segment.session_id, n + 1 == segments.len()).await?;
+                out.push(rows.iter().filter(|r| r.role == "user" && (r.timestamp == 0.0 || r.timestamp >= from && r.timestamp <= to)).cloned().collect());
+            }
+            return Ok(out);
+        };
+        let (path, segments) = (path.clone(), segments.to_vec());
+        tokio::task::spawn_blocking(move || {
+            let conn = open(&path)?;
+            let store = Stored::of(&conn)?;
+            segments.iter().map(|s| store.said_between(&s.session_id, from, to)).collect()
+        })
+        .await?
+    }
+
+    /// Whether something of these segments before a place was written at `since` or later.
+    pub async fn written_since(&self, segments: &[Segment], place: (u32, i64), since: f64) -> anyhow::Result<bool> {
+        let Source::Db(path) = self else { return Ok(true) };
+        let (path, segments) = (path.clone(), segments.to_vec());
+        tokio::task::spawn_blocking(move || {
+            let conn = open(&path)?;
+            let sql = format!("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1 AND {PLACE} AND timestamp >= ?2 AND {ORDER} < ?3)");
+            for segment in segments.iter().take_while(|s| s.position <= place.0) {
+                let end = if segment.position == place.0 { place.1 } else { i64::MAX };
+                if conn.query_row(&sql, rusqlite::params![segment.session_id, since, end], |r| r.get(0))? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await?
+    }
+
+    /// Where the next thing the person says after a place stands.
+    pub async fn next_said(&self, agent: &str, segments: &[Segment], place: (u32, i64)) -> anyhow::Result<Option<(u32, i64)>> {
+        let Source::Db(path) = self else { return Ok(None) };
+        let (path, segments, agent) = (path.clone(), segments.to_vec(), agent.to_string());
+        tokio::task::spawn_blocking(move || {
+            let conn = open(&path)?;
+            let store = Stored::of(&conn)?;
+            if !store.by_place {
+                return Ok(None);
+            }
+            for segment in segments.iter().skip_while(|s| s.position < place.0) {
+                let mut after = if segment.position == place.0 { place.1 } else { i64::MIN };
+                loop {
+                    let (rows, to) = store.said_after(&segment.session_id, after, 32)?;
+                    let items = timeline::segment_part(
+                        &agent, segment.position, &segment.session_id, &rows, &(after.saturating_add(1)..to.saturating_add(1)), 0,
+                        &Default::default(), &mut Going::default(), &mut Default::default(),
+                    );
+                    if let Some(item) = items.iter().find(|i| i.body.get("role").and_then(Value::as_str) == Some("person")) {
+                        return Ok(Some((item.pos.0, item.pos.1)));
+                    }
+                    if to == i64::MAX {
+                        break;
+                    }
+                    after = to;
+                }
+            }
+            Ok(None)
+        })
+        .await?
+    }
+
+    /// The last place of a session written at `at` or before it.
+    pub async fn place_at(&self, session: &str, at: f64) -> anyhow::Result<Option<i64>> {
+        let Source::Db(path) = self else { return Ok(None) };
+        let (path, id) = (path.clone(), session.to_string());
+        tokio::task::spawn_blocking(move || {
+            let conn = open(&path)?;
+            if !by_place(&conn)? {
+                return Ok(None);
+            }
+            let sql = format!(
+                "SELECT id, {ORDER} FROM messages INDEXED BY bip_messages_places WHERE session_id = ?1 AND {PLACE} \
+                 AND timestamp <= ?2 ORDER BY {ORDER} DESC"
+            );
+            let store = Stored::of(&conn)?;
+            let mut statement = conn.prepare(&sql)?;
+            let mut rows = statement.query(rusqlite::params![id, at])?;
+            while let Some(r) = rows.next()? {
+                if store.is_place(&id, r.get(0)?, r.get(1)?)? {
+                    return Ok(Some(r.get(1)?));
+                }
+            }
+            Ok(None)
+        })
+        .await?
+    }
+
+    /// The rows since `since` that say which sub-agents are at work (bg_work.rs): the dispatches and the reports.
+    pub async fn dispatches(&self, session: &str, since: f64) -> anyhow::Result<Vec<Row>> {
+        let Source::Db(path) = self else { return Ok(self.rows(session, true).await?.to_vec()) };
+        let (path, id) = (path.clone(), session.to_string());
+        tokio::task::spawn_blocking(move || {
+            let conn = open(&path)?;
+            let cols = columns(&conn, "messages")?;
+            let filter = "m.timestamp >= ?2 AND (role = 'user' OR (role = 'tool' AND (tool_name IS NULL OR tool_name LIKE '%delegate%')))";
+            db_select(&conn, &cols, filter, rusqlite::params![id, since], "")
+        })
+        .await?
+    }
+
+    /// Where a message stands: its session and display order, from the item's id (`m_<uid>`, whatever follows a dot):
+    /// its first row, where the timeline puts it whatever copies a compaction made (`in_place_compaction`).
+    pub async fn place_of(&self, agent: &str, item: &str) -> anyhow::Result<Placed> {
+        let item = crate::threads::timeline::message_of(item);
+        let (Source::Db(path), Some(uid)) = (self, item.strip_prefix("m_")) else { return Ok(Placed::Unknown) };
+        let (path, uid, item, agent) = (path.clone(), uid.to_string(), item.to_string(), agent.to_string());
+        tokio::task::spawn_blocking(move || {
+            let conn = open(&path)?;
+            if !by_place(&conn)? {
+                return Ok(Placed::Unknown);
+            }
+            let sql = "SELECT session_id, COALESCE(display_order, id) FROM messages WHERE message_uid = ?1 \
+                       AND COALESCE(_compressed_summary, 0) = 0 AND COALESCE(display_kind, '') <> 'hidden' ORDER BY 2, id LIMIT 1";
+            let found = conn.query_row(sql, [&uid], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            if let Some((session, order)) = found {
+                return Ok(Placed::At(session, order));
+            }
+            if uid.len() != 24 || !uid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(Placed::Nowhere);
+            }
+            // the id of a row without uid (timeline::message_id): made again from each of them, no words read
+            let sql = "SELECT id, session_id, COALESCE(display_order, id) FROM messages WHERE message_uid IS NULL \
+                       UNION ALL SELECT id, session_id, COALESCE(display_order, id) FROM messages WHERE message_uid = ''";
+            let mut statement = conn.prepare(sql)?;
+            let mut rows = statement.query([])?;
+            while let Some(r) = rows.next()? {
+                let (row, session): (i64, String) = (r.get(0)?, r.get(1)?);
+                if crate::threads::timeline::message_id(&agent, &session, &Row { row, ..Default::default() }) == item {
+                    return Ok(Placed::At(session, r.get(2)?));
+                }
+            }
+            Ok(Placed::Nowhere)
+        })
+        .await?
     }
 
     /// A row's content with its photos inline (`data:` URIs), for the attachment route and the person's archive
@@ -511,7 +694,7 @@ fn db_children(path: &PathBuf, parent: &str) -> anyhow::Result<Vec<Session>> {
     Ok(found)
 }
 
-/// One row's content, as `db_rows` reads it (None: no such row in that session).
+/// One row's content, as `db_select` reads it (None: no such row in that session).
 fn db_content(path: &PathBuf, session: &str, row: i64) -> anyhow::Result<Option<Value>> {
     let conn = open(path)?;
     let sql = "SELECT content FROM messages WHERE session_id = ?1 AND id = ?2";
@@ -623,33 +806,231 @@ fn has_image(content: &Value) -> bool {
     })
 }
 
+/// Whether a session's rows can be found by their place, a message by its uid and a call's answers by the call, without
+/// reading the others (state_db.rs `index_places`): not in a store the bridge never opened to write.
+fn by_place(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT count(*) = 6 FROM (SELECT DISTINCT replace(name, 'lab_history_', 'bip_messages_') FROM sqlite_master WHERE type = 'index' \
+         AND name IN ('lab_history_order', 'bip_messages_order', 'lab_history_uid', 'bip_messages_uid', \
+                      'bip_messages_answers', 'bip_messages_said', 'bip_messages_places', 'bip_messages_times'))",
+        [],
+        |r| r.get(0),
+    )
+}
+
+#[cfg(test)]
 fn db_rows(path: &PathBuf, session: &str) -> anyhow::Result<Vec<Row>> {
     let conn = open(path)?;
-    let cols = columns(&conn, "messages")?;
+    Stored::of(&conn)?.between(session, &(i64::MIN..i64::MAX))
+}
+
+/// A store's sessions, read by place (reach.rs).
+pub(super) struct Stored<'a> {
+    conn: &'a Connection,
+    cols: Vec<String>,
+    pub(super) by_place: bool,
+}
+
+const ORDER: &str = "COALESCE(display_order, id)";
+
+impl<'a> Stored<'a> {
+    fn of(conn: &'a Connection) -> anyhow::Result<Stored<'a>> {
+        Ok(Stored { conn, cols: columns(conn, "messages")?, by_place: by_place(conn)? })
+    }
+
+    /// The place `skip` rows after (`back`: before) the first that `cond` holds for.
+    fn nth(&self, session: &str, cond: &str, at: i64, back: bool, skip: usize) -> rusqlite::Result<Option<i64>> {
+        let sql = format!(
+            "SELECT {ORDER} FROM messages WHERE session_id = ?1 AND {ORDER} {cond} ORDER BY {ORDER} {} LIMIT 1 OFFSET {skip}",
+            if back { "DESC" } else { "ASC" }
+        );
+        self.conn.prepare_cached(&sql)?.query_row(rusqlite::params![session, at], |r| r.get(0)).optional()
+    }
+
+    pub(super) fn first(&self, session: &str) -> rusqlite::Result<Option<i64>> {
+        self.nth(session, ">= ?2", i64::MIN, false, 0)
+    }
+
+    pub(super) fn last(&self, session: &str) -> rusqlite::Result<Option<i64>> {
+        self.nth(session, "<= ?2", i64::MAX, true, 0)
+    }
+
+    /// The place `count` rows before `at` (`forth`: after it); Err: how many there are, when fewer.
+    pub(super) fn step(&self, session: &str, at: i64, count: usize, forth: bool) -> rusqlite::Result<Result<i64, usize>> {
+        let cond = if forth { ">= ?2" } else { "<= ?2" };
+        if let Some(place) = self.nth(session, cond, at, !forth, count)? {
+            return Ok(Ok(place));
+        }
+        let sql = format!("SELECT count(*) FROM messages WHERE session_id = ?1 AND {ORDER} {cond}");
+        self.conn.query_row(&sql, rusqlite::params![session, at], |r| r.get::<_, i64>(0)).map(|n| Err(n as usize))
+    }
+
+    /// The session's rows between two places, nothing else with them.
+    pub(super) fn between(&self, session: &str, places: &std::ops::Range<i64>) -> anyhow::Result<Vec<Row>> {
+        if *places == (i64::MIN..i64::MAX) {
+            return db_select(self.conn, &self.cols, "1", rusqlite::params![session], "");
+        }
+        let filter = format!("{ORDER} >= ?2 AND {ORDER} < ?3");
+        db_select(self.conn, &self.cols, &filter, rusqlite::params![session, places.start, places.end], "")
+    }
+
+    /// The last of the person's rows (theirs, or a note's) before a place, with the copies that say which are shown; and
+    /// from where (none before them: i64::MIN).
+    pub(super) fn said_before(&self, session: &str, place: i64, count: usize) -> anyhow::Result<(Vec<Row>, i64)> {
+        let from = self.conn.prepare_cached(&format!(
+            "SELECT {ORDER} FROM messages INDEXED BY bip_messages_said WHERE session_id = ?1 AND role = 'user' AND {ORDER} < ?2 \
+             ORDER BY {ORDER} DESC LIMIT 1 OFFSET {count}"
+        ))?.query_row(rusqlite::params![session, place], |r| r.get::<_, i64>(0)).optional()?;
+        let filter = format!("role = 'user' AND {ORDER} >= ?2 AND {ORDER} < ?3");
+        let start = from.unwrap_or(i64::MIN);
+        let mut rows = db_select_by(self.conn, &self.cols, "INDEXED BY bip_messages_said", "session_id = ?1", &filter,
+                                    rusqlite::params![session, start, place], "")?;
+        self.add_copies(session, &mut rows, &(start..place))?;
+        rows.sort_by_key(|r| (r.order, r.row));
+        Ok((rows, start))
+    }
+
+    /// The first of the person's rows after a place, with their copies; and the place they go to.
+    fn said_after(&self, session: &str, place: i64, count: usize) -> anyhow::Result<(Vec<Row>, i64)> {
+        let to = self.conn.prepare_cached(&format!(
+            "SELECT {ORDER} FROM messages INDEXED BY bip_messages_said WHERE session_id = ?1 AND role = 'user' AND {ORDER} > ?2 \
+             ORDER BY {ORDER} LIMIT 1 OFFSET {count}"
+        ))?.query_row(rusqlite::params![session, place], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(i64::MAX);
+        let filter = format!("role = 'user' AND {ORDER} > ?2 AND {ORDER} <= ?3");
+        let mut rows = db_select_by(self.conn, &self.cols, "INDEXED BY bip_messages_said", "session_id = ?1", &filter,
+                                    rusqlite::params![session, place, to], "")?;
+        self.add_copies(session, &mut rows, &(place.saturating_add(1)..to.saturating_add(1)))?;
+        rows.sort_by_key(|r| (r.order, r.row));
+        Ok((rows, to))
+    }
+
+    fn said_between(&self, session: &str, from: f64, to: f64) -> anyhow::Result<Vec<Row>> {
+        let mut rows = db_select(self.conn, &self.cols, "role = 'user' AND (timestamp BETWEEN ?2 AND ?3 OR timestamp = 0)", rusqlite::params![session, from, to], "")?;
+        if self.by_place {
+            // (their copies: a message is where its first row is, whatever time that one has)
+            self.add_copies(session, &mut rows, &(0..0))?;
+            rows.sort_by_key(|r| (r.order, r.row));
+            rows.dedup_by_key(|r| r.row);
+        }
+        Ok(rows)
+    }
+
+    /// Each copy of these messages out of `places`: which words are shown, and where, is decided from them all.
+    pub(super) fn add_copies(&self, session: &str, rows: &mut Vec<Row>, places: &std::ops::Range<i64>) -> anyhow::Result<()> {
+        let uids: std::collections::BTreeSet<&str> = rows.iter().filter_map(|r| r.uid.as_deref()).collect();
+        let uids: Vec<String> = uids.into_iter().map(str::to_string).collect();
+        for some in uids.chunks(500) {
+            // the uid's index, never the session's: few rows share a uid
+            let filter = format!(
+                "message_uid IN ({}) AND ({ORDER} < {} OR {ORDER} >= {})",
+                vec!["?"; some.len()].join(","), places.start, places.end
+            );
+            let params: Vec<&dyn rusqlite::ToSql> =
+                std::iter::once(&session as &dyn rusqlite::ToSql).chain(some.iter().map(|u| u as &dyn rusqlite::ToSql)).collect();
+            rows.extend(db_select_by(self.conn, &self.cols, "", "+m.session_id = ?1", &filter, &params, "")?);
+        }
+        Ok(())
+    }
+
+    /// The answer the timeline gives each call of these rows, wherever it was written: the last one shown, else the last
+    /// (`timeline::segment_part`; a small model names its calls the same at each turn).
+    pub(super) fn add_answers(&self, session: &str, rows: &mut Vec<Row>) -> anyhow::Result<()> {
+        let calls: std::collections::BTreeSet<String> = rows
+            .iter()
+            .filter(|r| r.role == "assistant")
+            .filter_map(|r| r.tool_calls.as_ref().and_then(Value::as_array))
+            .flatten()
+            .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let mut here: std::collections::HashSet<i64> = rows.iter().map(|r| r.row).collect();
+        for call in calls {
+            let last = "ORDER BY (COALESCE(active, 1) <> 0 OR COALESCE(compacted, 0) <> 0) AND NOT later DESC, ord DESC, id DESC LIMIT 1";
+            let params: &[&dyn rusqlite::ToSql] = rusqlite::params![session, call];
+            for row in db_select(self.conn, &self.cols, "role = 'tool' AND tool_call_id = ?2", params, last)? {
+                if here.insert(row.row) {
+                    rows.push(row);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The earliest time written from a place on. From the two indexes that hold only places and times, no row's words
+    /// read: by time, skipping what is before that place, or by place, whichever has fewer.
+    pub(super) fn earliest_from(&self, session: &str, place: i64) -> anyhow::Result<Option<f64>> {
+        let (Some(low), Some(high)) = (self.first(session)?, self.last(session)?) else { return Ok(None) };
+        let index = if place.abs_diff(high) < place.abs_diff(low) { "bip_messages_places" } else { "bip_messages_times" };
+        let sql = format!(
+            "SELECT timestamp, id, {ORDER} FROM messages INDEXED BY {index} WHERE session_id = ?1 AND {PLACE} AND {ORDER} >= ?2 ORDER BY timestamp"
+        );
+        let mut statement = self.conn.prepare(&sql)?;
+        let mut rows = statement.query(rusqlite::params![session, place])?;
+        while let Some(row) = rows.next()? {
+            // (a compaction's copy keeps its message's time, and its place is the message's first row; words taken back
+            // have none)
+            if self.is_place(session, row.get(1)?, row.get(2)?)? {
+                return Ok(Some(row.get(0)?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the timeline shows a message at this row (`timeline::in_place_compaction`).
+    fn is_place(&self, session: &str, id: i64, order: i64) -> rusqlite::Result<bool> {
+        const SHOWN: &str = "(COALESCE(active, 1) <> 0 OR COALESCE(compacted, 0) <> 0)";
+        const SAID: &str = "COALESCE(_compressed_summary, 0) = 0 AND COALESCE(display_kind, '') <> 'hidden' AND role <> 'session_meta'";
+        let sql = format!("SELECT message_uid, {SHOWN} FROM messages WHERE id = ?1");
+        let (uid, shown): (Option<String>, bool) = self.conn.prepare_cached(&sql)?.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let Some(uid) = uid.filter(|u| !u.is_empty()) else { return Ok(shown) };
+        let sql = format!(
+            "SELECT NOT EXISTS(SELECT 1 FROM messages WHERE message_uid = ?1 AND +session_id = ?2 AND {SAID} \
+                               AND ({ORDER} < ?3 OR ({ORDER} = ?3 AND id < ?4))) \
+                AND EXISTS(SELECT 1 FROM messages WHERE message_uid = ?1 AND +session_id = ?2 \
+                           AND (COALESCE(_compressed_summary, 0) <> 0 OR ({SAID} AND {SHOWN})))"
+        );
+        self.conn.prepare_cached(&sql)?.query_row(rusqlite::params![uid, session, order, id], |r| r.get(0))
+    }
+}
+
+/// The rows of session `?1` that match `filter`, in display order, or the first that `last` (an ORDER BY of its own) says.
+fn db_select(conn: &Connection, cols: &[String], filter: &str, params: &[&dyn rusqlite::ToSql], last: &str) -> anyhow::Result<Vec<Row>> {
+    db_select_by(conn, cols, "", "session_id = ?1", filter, params, last)
+}
+
+fn db_select_by(
+    conn: &Connection,
+    cols: &[String],
+    index: &str,
+    session: &str,
+    filter: &str,
+    params: &[&dyn rusqlite::ToSql],
+    last: &str,
+) -> anyhow::Result<Vec<Row>> {
     let has = |c: &str| cols.iter().any(|x| x == c);
-    let order = if has("display_order") { "COALESCE(display_order, id), id" } else { "id" };
+    let order = if has("display_order") { "ORDER BY COALESCE(display_order, id), id" } else { "ORDER BY id" };
+    let order = if last.is_empty() { order } else { last };
     let later = if ["message_uid", "active", "compacted", "display_order"].iter().all(|c| has(c)) {
         later_tool_copy_sql(has("display_metadata"))
     } else {
         "0".to_string()
     };
     let sql = format!(
-        "SELECT id, role, content, timestamp, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {later} FROM messages AS m \
-         WHERE session_id = ?1 ORDER BY {order}",
-        pick(&cols, "message_uid", "NULL"),
-        pick(&cols, "tool_calls", "NULL"),
-        pick(&cols, "tool_call_id", "NULL"),
-        pick(&cols, "tool_name", "NULL"),
-        pick(&cols, "display_kind", "NULL"),
-        pick(&cols, "reasoning", "NULL"),
-        pick(&cols, "active", "1"),
-        pick(&cols, "compacted", "0"),
-        pick(&cols, "_compressed_summary", "0"),
+        "SELECT id, role, content, timestamp, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {later} AS later FROM messages AS m {index} \
+         WHERE {session} AND {filter} {order}",
+        pick(cols, "message_uid", "NULL"),
+        pick(cols, "tool_calls", "NULL"),
+        pick(cols, "tool_call_id", "NULL"),
+        pick(cols, "tool_name", "NULL"),
+        pick(cols, "display_kind", "NULL"),
+        pick(cols, "reasoning", "NULL"),
+        pick(cols, "active", "1"),
+        pick(cols, "compacted", "0"),
+        pick(cols, "_compressed_summary", "0"),
         if has("display_order") { "COALESCE(display_order, id) AS ord" } else { "id AS ord" },
     );
-    let mut statement = conn.prepare(&sql)?;
+    let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement
-        .query_map([session], |r| {
+        .query_map(params, |r| {
             let content: Option<String> = r.get(2)?;
             let content = content.map_or(Value::Null, stored_content);
             let calls: Option<String> = r.get(5)?;
