@@ -71,9 +71,27 @@ fn calling_task(config: &Config, agent: &str) -> Option<Dict> {
     task_of_session(config, agent, &session)
 }
 
-/// A separate manual cart would ask the same person to pay twice.
+/// A separate manual cart would ask the same person to pay twice. Not from a browsing task: it has the agent's browser
+/// and its person's next words, as a turn of the conversation had until 23/12, and leaves the same « Panier prêt ».
 pub(crate) fn owns_checkout(config: &Config, agent: &str) -> bool {
-    calling_task(config, agent).is_some_and(|job| purchase(&job) || job.contains_key("task_payment"))
+    calling_task(config, agent)
+        .is_some_and(|job| !super::browses(&job) && (purchase(&job) || job.contains_key("task_payment")))
+}
+
+/// The agent asks for another way to pay in a task that already asked its person once, or that never may.
+pub(crate) fn refuses_another(config: &Config, agent: &str) -> bool {
+    owns_checkout(config, agent)
+        || calling_task(config, agent).is_some_and(|job| job.get("task_payment").is_some_and(|p| p["id"].is_string()))
+}
+
+/// The person has the cart of this task (they pay themselves): its report is its own words.
+pub(crate) fn handed(config: &Config, agent: &str) {
+    let Some(job) = calling_task(config, agent) else { return };
+    let _held = writes();
+    if let Some(mut latest) = job.get("id").and_then(Value::as_str).and_then(|id| load(config, id)) {
+        latest.insert("task_payment".into(), json!({"handed": true}));
+        let _ = save(config, &latest);
+    }
 }
 
 /// Only after the bridge pressed the button can the task report the shop's response.
@@ -139,8 +157,9 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
+    /// In a task that leaves no cart to its person (`owns_checkout`).
     pub fn in_task(&self) -> bool {
-        self.job.is_some()
+        self.job.as_ref().is_some_and(|job| !super::browses(job))
     }
 
     pub fn new(config: &Config, agent: &str) -> Result<Self, &'static str> {

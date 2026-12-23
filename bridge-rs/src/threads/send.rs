@@ -1180,6 +1180,8 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         && !body.after
         && author.is_none()
         && body.instructions.as_deref().is_none_or(|i| i.trim().is_empty())
+        // (browsing goes to a task at once, whose call brings the agent's own sentence: never two)
+        && !(crate::agent_runtime::asks_for_a_page(&words) && crate::jobs::browses_from(&config, agent))
         && crate::instant_reply::wants_line(&words, !body.attachments.is_empty(), crate::instant_reply::slow_here(&agent.name, &thread.id)))
     .then(|| crate::instant_reply::first_mode(&config, agent, crate::py::time_time()))
     .filter(|m| *m != crate::instant_reply::FirstMode::Off)

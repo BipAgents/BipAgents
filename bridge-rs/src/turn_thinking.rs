@@ -200,11 +200,11 @@ pub fn turn_options(config: &Config, agent: &AgentConfig, words: &str, phone: Op
     let mut result = options(think, auto.floor);
     if phone.is_none() {
         if let Some(level) = browser_reasoning(&agent.name, Some(auto)) {
-            if browser_request(words) {
-                result["reasoning"] = level.clone();
-            }
             if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
+                // (the page opens in a task: the turn that starts it keeps its own level)
                 result["browser_reasoning"] = level;
+            } else if browser_request(words) {
+                result["reasoning"] = level;
             }
         }
     }

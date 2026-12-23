@@ -1929,7 +1929,7 @@ async fn local_page(
         (None, _) => Vec::new(),
     };
     crate::bg_work::saw(&agent.name, &thread.id, subagents.len(), now);
-    let background = crate::bg_work::entries(&launched, &subagents, &agent.name, now);
+    let background = crate::bg_work::entries(&launched, &subagents, &agent.name, now, |agent, run| state.hub.browsing_line(agent, run));
     let showing_offer = approvals.iter().any(|a| a.get("bip_offer").is_some());
     let pending = json!({"run": run, "queue": queue, "tasks": tasks, "background": background,
                          "approvals": approvals, "questions": questions});

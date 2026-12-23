@@ -676,6 +676,10 @@ impl Pipeline {
                 options.get_or_insert_with(|| serde_json::json!({}))["reasoning"] = extra["reasoning"].clone();
             }
         }
+        if turn.kind == Kind::AfterCall {
+            // (its run counts as a task's: it can't start one)
+            options.get_or_insert_with(|| serde_json::json!({}))[crate::agent_runtime::KEEPS_BROWSER] = true.into();
+        }
         let prompt = with_line_rule(turn.kind, &turn.prompt);
         let text = crate::dates::now::stamped(&self.config.get(), agent, &prompt);
         let started = if let Some(Reservation::Routine(r, expected, Some(generation), clock)) = reservation {

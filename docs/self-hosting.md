@@ -207,7 +207,9 @@ Long work goes to background tasks, never inline in a conversation, and nothing 
 it started, its result comes back as its own message in the conversation that asked, and that conversation's stop
 stops it (also what the agent started in another agent; the conversation's page counts those still under way,
 `pending.tasks`). An agent starts one for work the person asked for, or another of the person's agents starts it
-(`message_agent` with `start`). Each task stops at a hidden, hard limit, `[jobs] limit_eur` (€, default 1; five times
+(`message_agent` with `start`). The agent's browser works in tasks only: a request that needs a website is one from its
+first step, in the agent's own browser, with `navigation_model` when the model's settings have one, and what it does on
+the page shows on the conversation's working line. Each task stops at a hidden, hard limit, `[jobs] limit_eur` (€, default 1; five times
 that on your own install), and the tasks agents start among themselves from one request (from each other's reports,
 say) share one such limit. A 1.1 file that had lowered `[jobs] direct_budget_eur` under its 0.20 keeps that lower
 limit. Tasks are counted at `[jobs] price_in` / `price_cached` / `price_out` when set, else at the `[notebook]` prices;

@@ -266,7 +266,7 @@ pub async fn state_route(
             "site": tab.as_ref().and_then(|t| site(&t.url)), "title": tab.as_ref().map(|t| t.title.clone()),
             "you_hold": holds(&state, &shown),
             "working": now == "active" && working_recently(&config, &shown), "update_browser": update,
-            "task": shown != agent.name,
+            "task": shown != agent.name || crate::jobs::browses_now(&config, &agent.name),
             // a bot check waits for their hand in that browser (a background task's too, Alex 09/12): the apps'
             // « Prendre la main » in the agent's main conversation
             "asks_hand": crate::browsers::waits_for_hand(&config, &shown),

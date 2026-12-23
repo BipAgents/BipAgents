@@ -57,6 +57,8 @@ pub const BACKOFF_MAX: f64 = 8.0;
 pub const GIVE_UP_AFTER: u32 = 40;
 /// Consecutive connection failures before voice listeners are told.
 pub const UNREACHABLE_AFTER: u32 = 3;
+/// A browsing task's conversation reads its line again this often at most (seconds): each time is a page the app fetches.
+const LINE_EVERY: f64 = 4.0;
 /// The safety net's steer starts with this (the apps hide such rows: HermesKit SteerMarker, Android Hermes.kt).
 pub const HANDOFF_MARK: &str = "[bipagents:handoff]";
 pub const HANDOFF_TEXT: &str = "This is long: hand the rest over to a background task now (start_task), tell your \
@@ -89,7 +91,6 @@ pub struct RunUsage {
     pub cached: i64,
     /// What the last call read: the next one reads at least as much (a turn's conversation only grows).
     pub last_input: i64,
-    pub navigation: Option<crate::task_cost::NavigationUsage>,
 }
 
 impl RunUsage {
@@ -103,12 +104,7 @@ impl RunUsage {
             output: n(totals, "output_tokens"),
             cached: n(totals, "cache_read_tokens"),
             last_input: n(data, "input_tokens"),
-            navigation: crate::task_cost::NavigationUsage::read(totals),
         })
-    }
-
-    pub fn active_prices(&self, place: crate::task_cost::Prices, browser: bool) -> crate::task_cost::Prices {
-        self.navigation.filter(|nav| browser || nav.input > 0).map_or(place, |nav| nav.prices)
     }
 
     pub fn total(&self) -> i64 {
@@ -126,9 +122,6 @@ impl RunUsage {
         usage.insert("input_tokens".into(), json!(self.input));
         usage.insert("output_tokens".into(), json!(self.output));
         usage.insert("cache_read_tokens".into(), json!(self.cached));
-        if let Some(nav) = self.navigation {
-            usage.insert("navigation_usage".into(), json!(nav));
-        }
         usage
     }
 }
@@ -791,6 +784,10 @@ pub struct SubscriptionState {
     pub steered: bool,
     /// The turn used its browser: the safety net leaves it alone.
     pub browsed: bool,
+    /// What a background task does on its page now (« Sur sncf-connect.com : je clique »), for its conversation's
+    /// working line; the one that conversation was last told, and when.
+    pub line: String,
+    line_told: (String, f64),
     /// The run's last tool names.
     pub recent_tools: VecDeque<String>,
     /// `delegate_task` calls not answered yet, sub-agents started and not done (no steer meanwhile).
@@ -836,6 +833,8 @@ pub struct SubscriptionState {
     /// A turn nobody started from an app (background_turn.rs: a routine, a watcher's, a task, a resumed one): while no
     /// app follows it, what it asks is kept by the bridge, never waited for inside Hermes (held_approvals.rs).
     pub unattended: bool,
+    /// Its person asked for it just now and sees it work (`mark_attended`).
+    pub attended: bool,
     /// The brake's count of the run's tool calls, and whether it stopped the run.
     pub turn: crate::loop_brake::TurnCount,
     pub braked: bool,
@@ -949,6 +948,8 @@ impl Default for SubscriptionState {
             handed_off: false,
             steered: false,
             browsed: false,
+            line: String::new(),
+            line_told: (String::new(), 0.0),
             recent_tools: VecDeque::new(),
             delegating: 0,
             subagents: 0,
@@ -968,6 +969,7 @@ impl Default for SubscriptionState {
             hidden_thread: false,
             untaken: None,
             unattended: false,
+            attended: false,
             turn: crate::loop_brake::TurnCount::default(),
             braked: false,
             brake_said: None,
@@ -1356,6 +1358,13 @@ impl RunHub {
         })
     }
 
+    /// What a background task's run does on its page now (`SubscriptionState::line`); None: it doesn't browse, or is over.
+    pub fn browsing_line(&self, agent: &str, run_id: &str) -> Option<String> {
+        let sub = self.subscription(agent, run_id)?;
+        let st = lock(&sub.state);
+        (!st.finished && st.terminal.is_none() && !st.line.is_empty()).then(|| st.line.clone())
+    }
+
     /// The brake's line (in the agent's language) when it stopped the run, for a turn whose person gets no other word
     /// (background_turn.rs `Ran::stopped`, jobs.rs).
     pub fn brake_said(&self, agent: &str, run_id: &str) -> Option<String> {
@@ -1637,63 +1646,6 @@ impl RunHub {
             let st = lock(&sub.state);
             sub.agent.name == agent && !st.finished && st.terminal.is_none()
         })
-    }
-
-    /// Only a live, identified conversation can pass its tab to a task. Keep the actual URL and
-    /// form values in Chrome. Never turn page text, query strings or typed secrets into instructions.
-    pub(crate) fn browser_handoff(&self, agent: &str, run: &str, session: &str) -> Option<String> {
-        if session.is_empty() || !self.persons_own_turn(agent, run) {
-            return None;
-        }
-        let sub = self.subscription(agent, run)?;
-        let st = lock(&sub.state);
-        if st.hidden_thread || st.session_id.as_deref() != Some(session) || st.finished || st.braked {
-            return None;
-        }
-        let mut steps = Vec::new();
-        'events: for (i, event) in st.backlog.iter().enumerate().rev() {
-            if event.r#type != "tool.completed" || crate::loop_brake::completed_with_error(&event.data) {
-                continue;
-            }
-            let tool = crate::loop_brake::event_tool(&event.data);
-            let names = if tool == "tool_call" {
-                // A completion's preview is untrusted output. Look up names only on the matching request.
-                let Some(id) = event.data.get("tool_call_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let Some(start) = st.backlog.range(..i).rev().find(|e| {
-                    e.r#type == "tool.started"
-                        && e.data.get("tool_call_id").and_then(Value::as_str) == Some(id)
-                        && crate::loop_brake::event_tool(&e.data) == "tool_call"
-                }) else {
-                    continue;
-                };
-                wrapped_full_names(&start.data)
-            } else {
-                vec![tool]
-            };
-            for tool in names.into_iter().rev() {
-                let name = tool.strip_prefix("mcp__stealth__").or_else(|| tool.strip_prefix("mcp_stealth_"));
-                match name {
-                    Some("close_instance" | "close_tab") => break 'events,
-                    Some(
-                        name @ ("navigate" | "type_text" | "click_element" | "select_option" | "press_key"
-                        | "switch_tab" | "go_back" | "scroll_page" | "get_page_content" | "take_screenshot"),
-                    ) => {
-                        steps.push(name.to_owned());
-                        if steps.len() == 16 {
-                            break 'events;
-                        }
-                    }
-                    None if steps.is_empty() && !matches!(tool.as_str(), "todo_list" | "vision_analyze") => {
-                        break 'events
-                    }
-                    _ => {}
-                }
-            }
-        }
-        steps.reverse();
-        (!steps.is_empty()).then(|| steps.join(", "))
     }
 
     /// A run of the agent that called its browser's tools goes on now: its browser restarted meanwhile is said to it
@@ -2359,6 +2311,13 @@ impl RunHub {
             return false;
         }
         let now = crate::py::time_time();
+        if st.line != st.line_told.0 && now - st.line_told.1 >= LINE_EVERY {
+            st.line_told = (st.line.clone(), now);
+            if let Some(jobs) = self.jobs.get().and_then(std::sync::Weak::upgrade) {
+                let (agent, run) = (sub.agent.name.clone(), sub.run_id.clone());
+                self.spawn(async move { jobs.line_changed(&agent, &run).await });
+            }
+        }
         let Some(status) = st.status.as_mut().and_then(|t| t.tick(now, &config.status)) else { return true };
         let event = self.status_event(sub, status);
         append_to_backlog(&mut st.backlog, &event);
@@ -2467,6 +2426,11 @@ impl RunHub {
             }
         }
         let statuses: Vec<SSEEvent> = shown.iter().filter_map(|e| self.status_of(sub, &mut st, e)).collect();
+        if let Some(line) = statuses.iter().rev().filter(|e| e.data["kind"] == "browser").find_map(|e| e.data["text"].as_str()) {
+            if st.background && !line.is_empty() {
+                st.line = line.to_string();
+            }
+        }
         // a long turn's summary before its end (an app stops reading there), any other status after its event
         if shown.iter().any(|e| is_terminal(&e.r#type)) {
             for event in &statuses {
@@ -2747,17 +2711,7 @@ impl RunHub {
         let past_tokens = st.token_limit.is_some_and(|limit| usage.after_next_call() >= limit);
         let past_cost = st.cost_limit.is_some_and(|(p, euros)| {
             let limit = if st.background && st.used_browser { euros.min(st.browser_budget.unwrap_or(euros)) } else { euros };
-            if usage.navigation.is_none() {
-                return p.of_usage(&usage) + p.next_call(&usage) >= limit;
-            }
-            let confirmed = st.usage.unwrap_or_default();
-            let next = match confirmed.navigation {
-                // A first browser action switches models. No Nano cache discount on Flash.
-                Some(nav) if st.used_browser && nav.input == 0 => nav.prices.cost(usage.last_input, 0, 0),
-                _ => p.next_call(&usage),
-            };
-            let estimate = confirmed.active_prices(p, st.used_browser).of_usage(&st.interrupted_estimate);
-            p.of_usage(&confirmed) + estimate + next >= limit
+            p.of_usage(&usage) + p.next_call(&usage) >= limit
         });
         if st.capped || st.finished || !(past_tokens || past_cost) {
             return;
@@ -3842,9 +3796,22 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         }
     }
 
+    /// A background run of what its person just asked for, and watches (jobs.rs `browses`): its questions and cards wait
+    /// for them in their conversation, as a turn's do.
+    pub fn mark_attended(&self, agent: &str, run_id: &str) {
+        if let Some(sub) = self.subscription(agent, run_id) {
+            lock(&sub.state).attended = true;
+        }
+    }
+
     /// Nobody can answer the run now: a turn nobody started from an app, no app following it, not a room's, not a
     /// relative's, and the bridge takes such requests.
     fn nobody_there(&self, sub: &RunSubscription, st: &SubscriptionState) -> bool {
+        !st.attended && self.on_its_own(sub, st)
+    }
+
+    /// A turn no app started nor follows now.
+    fn on_its_own(&self, sub: &RunSubscription, st: &SubscriptionState) -> bool {
         st.unattended
             && st.followers() == 0
             && st.room_id.is_none()
@@ -4539,7 +4506,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         let launch = crate::jobs::Launch {
             chain: Some(crate::agent_hops::link_for_task(&agent.name, Some(&sub.run_id), crate::py::time_time())),
             launched: Some(json!({"agent": agent.name, "session": session, "job": null, "run": sub.run_id})),
-            report_to: None,
+            ..Default::default()
         };
         let started = tokio::time::timeout(
             Duration::from_secs(45),
@@ -4867,7 +4834,8 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         let held = item.clone();
         // An unattended payment becomes one bridge card. Never expose the internal elicitation
         // alongside it, including on an SSE replay. Keep the normal path if the worker is down.
-        let internal_payment = self.nobody_there(sub, st) && crate::card_pay::payment_of(&item).is_some();
+        // (a browsing task's too: its person may have left the app meanwhile)
+        let internal_payment = self.on_its_own(sub, st) && crate::card_pay::payment_of(&item).is_some();
         if internal_payment && st.pushed.contains(&dedupe) {
             return;
         }
@@ -4899,7 +4867,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             return;
         }
         // nobody can answer now (a routine at night…): kept by the bridge as its own card, the turn ends now
-        if self.nobody_there(sub, st) && !st.pushed.contains(&dedupe) {
+        if (internal_payment || self.nobody_there(sub, st)) && !st.pushed.contains(&dedupe) {
             let request = crate::held_approvals::Unattended::Approval {
                 agent: sub.agent.clone(),
                 run_id: sub.run_id.clone(),
@@ -6041,36 +6009,6 @@ mod tests {
         assert_eq!(lock(&sub.state).steps.as_ref().unwrap()["items"][0]["text"], "Mon plan");
     }
 
-    #[test]
-    fn navigation_handoff_is_bound_to_the_person_and_only_completed_actions() {
-        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
-        let agent = AgentConfig { name: "daily".into(), ..Default::default() };
-        let sub = Arc::new(RunSubscription::new(agent, "parent"));
-        lock(&hub.inner).subs.insert(sub.key(), sub.clone());
-        lock(&sub.state).session_id = Some("own".into());
-        let push = |kind: &str, data: Value| {
-            lock(&sub.state).backlog.push_back(SSEEvent::new(kind, data.as_object().unwrap().clone(), "{}"));
-        };
-        let steps = || hub.browser_handoff("daily", "parent", "own");
-        push("tool.completed", json!({"tool":"mcp__stealth__navigate","error":true}));
-        push("tool.completed", json!({"tool":"tool_call","preview":r#"{"name":"mcp__stealth__navigate"}"#}));
-        push(
-            "tool.started",
-            json!({"tool":"tool_call","tool_call_id":"b","arguments":{"calls":[
-                {"name":"mcp__stealth__navigate"},{"name":"mcp__stealth__type_text","arguments":{"text":"hidden"}}
-            ]}}),
-        );
-        assert_eq!(steps(), None);
-        push("tool.completed", json!({"tool":"tool_call","tool_call_id":"b"}));
-        assert_eq!(steps().as_deref(), Some("navigate, type_text"));
-        assert_eq!(hub.browser_handoff("daily", "parent", "other"), None);
-        lock(&sub.state).guest = true;
-        assert_eq!(steps(), None);
-        lock(&sub.state).guest = false;
-        push("tool.completed", json!({"tool":"mcp__stealth__close_tab"}));
-        assert_eq!(steps(), None);
-    }
-
     #[tokio::test]
     async fn the_end_of_the_last_run_that_used_the_browser_is_told_to_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -6634,56 +6572,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_first_browser_step_cannot_borrow_the_place_models_cache_discount() {
-        use crate::task_cost::{NavigationUsage, Prices};
-        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
-        let nano = Prices { input: 0.1, cached: 0.02, output: 0.3 };
-        let flash = Prices { input: 0.2, cached: 0.04, output: 0.6 };
-        let agent = AgentConfig { name: "daily".into(), ..Default::default() };
-        let sub = Arc::new(RunSubscription::new(agent, "cold"));
-        lock(&hub.inner).subs.insert(sub.key(), sub.clone());
-        lock(&sub.state).background = true;
-        hub.limit_cost("daily", "cold", nano, 0.02, None);
-        // Nano read 100k cached for 0.002. Flash would read them fresh for 0.020.
-        hub.dispatch(&sub, review2_event(MODEL_USAGE, json!({
-            "call":1, "input_tokens":100_000, "totals":{
-                "input_tokens":100_000, "output_tokens":0, "cache_read_tokens":100_000,
-                "navigation_usage":NavigationUsage::new(flash)
-            }
-        })));
-        assert!(!lock(&sub.state).capped);
-        hub.dispatch(&sub, review2_event("tool.started",json!({"tool":"mcp__stealth__navigate","preview":"shop"})));
-        assert!(lock(&sub.state).capped);
-    }
-
-    #[tokio::test]
-    async fn mixed_task_caps_charge_flash_before_the_next_call() {
-        use crate::task_cost::{NavigationUsage, Prices};
-        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
-        let nano = Prices { input: 0.1, cached: 0.02, output: 0.3 };
-        let flash = Prices { input: 0.2, cached: 0.04, output: 0.6 };
-        for (id, task, browser) in [("task", 0.10, None), ("browser", 1.0, Some(0.10))] {
-            let agent = AgentConfig { name: "daily".into(), ..Default::default() };
-            let sub = Arc::new(RunSubscription::new(agent, id));
-            lock(&hub.inner).subs.insert(sub.key(), sub.clone());
-            lock(&sub.state).background = true;
-            hub.limit_cost("daily", id, nano, task, browser);
-            // 0.005 on Nano. Each Flash call adds 0.020. The next one crosses 0.10.
-            for step in 1..=4 {
-                let nav = NavigationUsage { input: step * 100_000, last_input: 100_000, ..NavigationUsage::new(flash) };
-                let event = json!({"call":step+1,"input_tokens":100_000, "totals":{
-                    "input_tokens":50_000 + nav.input,"output_tokens":0,"cache_read_tokens":0,"navigation_usage":nav}});
-                hub.dispatch(&sub, review2_event(MODEL_USAGE, event.clone()));
-                hub.dispatch(&sub, review2_event(MODEL_USAGE, event));
-                hub.dispatch(&sub, review2_event("tool.started",json!({"tool":"mcp__stealth__navigate","preview":step.to_string()})));
-                let state = lock(&sub.state);
-                assert_eq!(state.capped, step == 4, "{id} step {step}");
-                assert!((nano.of_usage(&state.usage.unwrap()) - (0.005 + step as f64 * 0.020)).abs() < 1e-10);
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn browser_tasks_stop_on_failures_or_stagnation_but_not_progress() {
         let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
         let agent = AgentConfig { name: "daily".into(), ..Default::default() };
@@ -6761,7 +6649,7 @@ mod tests {
         hub.dispatch(&turn, started());
         let progress = hub.run_progress("front", "run_turn").unwrap();
         assert!(!progress.capped, "106k and a call of 45k: still under 170k");
-        assert_eq!(progress.usage, Some(RunUsage { calls: 3, input: 106_000, output: 1_200, cached: 1000, last_input: 45_000, navigation: None }));
+        assert_eq!(progress.usage, Some(RunUsage { calls: 3, input: 106_000, output: 1_200, cached: 1000, last_input: 45_000 }));
         // its 4th call ends at 156k: a 5th would read 50k at least, past 170k; stopped as it asks for tools
         hub.dispatch(&turn, usage(4, 50_000, 156_000, 1_600));
         assert!(!hub.run_progress("front", "run_turn").unwrap().capped, "not before it asks for tools: may be its answer");

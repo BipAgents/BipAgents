@@ -1487,7 +1487,7 @@ pub fn wants_browser(words: &str) -> bool {
 /// (`preheat_over`): a wrong guess costs a Chrome for the turn's length.
 pub fn preheat(config: &Config, agent: &str, words: &str) {
     let place = folder(config, agent);
-    if !on_demand(config) || !place.is_dir() || !wants_browser(words) {
+    if !on_demand(config) || !place.is_dir() || !crate::agent_runtime::asks_for_a_page(words) {
         return;
     }
     let Some(ports) = ports_of(config, agent).filter(|p| !p.is_empty()) else {

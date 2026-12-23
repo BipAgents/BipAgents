@@ -382,8 +382,7 @@ pub fn build_prompt(
     sections.push(crate::handback::BLOCKED_RULE.to_owned());
     if !guest_turn && profile.mcp_servers.iter().any(|s| s.name == crate::tool_diet::BROWSER_SERVER) {
         sections.push(
-            "Count a short interactive flow as one action for todo_list and start_task, even with several clicks. \
-             Use start_task first for explicit background requests or long work. Otherwise keep short work here. \
+            "Count a short interactive flow as one action for todo_list, even with several clicks. \
              Use navigate directly and continue in the same tab. Omit tab for a single journey. \
              Compare independent pages in parallel with named tabs. Calls on one tab keep their order. Prefer the site's own links and forms over \
              guessed URLs. Use the state returned by each action before reading again. \
