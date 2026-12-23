@@ -1878,6 +1878,23 @@ impl RunHub {
         }
     }
 
+    /// The person's answer to a question of `agent`'s run, tapped in an app (`POST /v1/approve`) or written to the agent
+    /// (jobs.rs `tell_task_call`): given to the run, gone from every screen. Hermes' answer.
+    pub async fn answer_question(
+        &self, agent: &AgentConfig, run_id: &str, request_id: Option<&str>, answer: &str,
+    ) -> Result<(u16, Value), HermesError> {
+        let (status, payload) = self.hermes.answer_prompt(agent, run_id, "clarify", answer, request_id).await?;
+        if (200..300).contains(&status) {
+            // its run's `clarify.settled` says it, for a screen that draws the run again (`with_answer`)
+            self.question_answered(&agent.name, run_id, request_id, answer);
+        }
+        // one nothing waits for any more (409: Hermes settled it, its turn moved on) goes from every phone too
+        if (200..300).contains(&status) || (status == 409 && request_id.is_some()) {
+            self.forget_approval(&agent.name, run_id, request_id);
+        }
+        Ok((status, payload))
+    }
+
     pub fn forget_approval(&self, agent: &str, run_id: &str, request_id: Option<&str>) {
         let request_id = request_id.map(|r| json!(r));
         Self::forget_pending(&mut lock(&self.inner), agent, run_id, request_id.as_ref());
@@ -2513,7 +2530,7 @@ impl RunHub {
                     .await;
                 });
             }
-        } else if kind == "tool.completed" || (kind == "tool.failed" && st.background
+        } else if kind == "tool.completed" || (kind == "tool.failed" && Self::alone(&st)
             && (browser_tool(&crate::loop_brake::event_tool(&event.data)) || st.last_wrapped.iter().any(|name| browser_tool(name)))) {
             // a call that failed: the identical call right after is a retry, not « the same call again »; the same
             // tool failing again and again stops the turn (`same_failure`)
@@ -2728,11 +2745,17 @@ impl RunHub {
         });
     }
 
+    /// Work that goes on without its person: a background task's, held to a task's limits and stopped at the first signs of
+    /// a dead end. What they asked to look up and watch (`mark_attended`) has a conversation turn's.
+    fn alone(st: &SubscriptionState) -> bool {
+        st.background && !st.attended
+    }
+
     /// The limits of this run's turn now (its kind, the browser used, « Continuer » said).
     fn turn_limits(st: &SubscriptionState, settings: &crate::loop_brake::Settings, browser: bool) -> crate::loop_brake::Limits {
         let rescuing = st.rescue_of.is_some();
-        let mut limits = if rescuing { settings.rescue_limits() } else { settings.limits(st.background) };
-        if (browser || st.used_browser) && !st.background && !rescuing {
+        let mut limits = if rescuing { settings.rescue_limits() } else { settings.limits(Self::alone(st)) };
+        if (browser || st.used_browser) && !Self::alone(st) && !rescuing {
             // a browsing turn: the browser's own calls on top (its own limits, browser_calls and page_reads, well
             // under Hermes' cap of 150, so a page it can't read ends on the plain line, not a silent failure)
             limits.tool_calls += limits.browser_calls;
@@ -2752,7 +2775,7 @@ impl RunHub {
         let settings = self.config.as_ref().map(|c| c.get().brake.clone()).unwrap_or_default();
         let limits = Self::turn_limits(st, &settings, browser_tool(&tool));
         let planning = tool == "todo_list" || (tool == "tool_call" && st.last_wrapped.as_slice() == ["todo_list"]);
-        let gestures = settings.enabled && st.background && !planning && !st.braked && !st.finished
+        let gestures = settings.enabled && Self::alone(st) && !planning && !st.braked && !st.finished
             && st.delegating == 0 && st.subagents == 0;
         let over = st.turn.completed_event(&tool, event.r#type == "tool.failed", &event.data, &limits, browser, gestures);
         if !settings.enabled || st.braked || st.finished || st.delegating > 0 || st.subagents > 0 {
@@ -2837,7 +2860,7 @@ impl RunHub {
             return;
         }
         let rescuing = st.rescue_of.is_some();
-        let limits = if rescuing { settings.rescue_limits() } else { settings.limits(st.background) };
+        let limits = if rescuing { settings.rescue_limits() } else { settings.limits(Self::alone(&st)) };
         if calls >= if done { limits.same_lookup } else { limits.same_call } {
             let over = crate::loop_brake::Over::SameCall(crate::loop_brake::bare(tool).to_string());
             self.stop_looping(&sub, &mut st, over, rescuing, &settings);
@@ -3804,6 +3827,11 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         }
     }
 
+    /// `mark_attended` was said of the run.
+    pub fn attended(&self, agent: &str, run_id: &str) -> bool {
+        self.subscription(agent, run_id).is_some_and(|sub| lock(&sub.state).attended)
+    }
+
     /// Nobody can answer the run now: a turn nobody started from an app, no app following it, not a room's, not a
     /// relative's, and the bridge takes such requests.
     fn nobody_there(&self, sub: &RunSubscription, st: &SubscriptionState) -> bool {
@@ -3903,6 +3931,13 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             && !st.resumed
             && st.rescue_of.is_none()
             && st.loop_rescue.is_none()
+    }
+
+    /// The run goes on from words someone wrote in the conversation: its own message, or words added to it. Not a report
+    /// told, a card answered or a routine by themselves.
+    pub fn they_spoke(&self, agent: &str, run_id: &str) -> bool {
+        self.conversation_turn(agent, run_id)
+            || self.queues.get().and_then(std::sync::Weak::upgrade).is_some_and(|q| q.steered_into(agent, run_id))
     }
 
     /// A background task's run (jobs.rs): the brake's higher limits.
@@ -6621,6 +6656,31 @@ mod tests {
         assert_eq!(st.turn.page_reads, 31);
         let notice = st.backlog.iter().find(|e| e.r#type == NOTICE).unwrap();
         assert_eq!(notice.data["reason"], json!("the browser read the page too many times"));
+    }
+
+    /// Review of 23/12: what the person asked to look up, in a task, is stopped where their turn was, not at the first
+    /// slow pages as a routine's; its cost stays capped.
+    #[tokio::test]
+    async fn a_browsing_task_its_person_asked_for_has_a_turns_limits() {
+        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
+        let agent = AgentConfig { name: "daily".into(), ..Default::default() };
+        for attended in [false, true] {
+            let sub = Arc::new(RunSubscription::new(agent.clone(), &format!("run_{attended}")));
+            lock(&hub.inner).subs.insert(sub.key(), sub.clone());
+            hub.mark_background("daily", &sub.run_id);
+            if attended {
+                hub.mark_attended("daily", &sub.run_id);
+            }
+            let event = |kind: &str, n: usize| {
+                let data = json!({"tool": "mcp__stealth__click_element", "call_hash": format!("c{n}"), "preview": "Not done in time: the page is still loading."});
+                SSEEvent::new(kind, data.as_object().cloned().unwrap(), "{}")
+            };
+            for n in 0..3 {
+                hub.dispatch(&sub, event("tool.started", n));
+                hub.dispatch(&sub, event("tool.completed", n));
+            }
+            assert_eq!(lock(&sub.state).braked, !attended);
+        }
     }
 
     #[tokio::test]

@@ -182,7 +182,8 @@ pub fn waits_for_hand(config: &Config, name: &str) -> bool {
 /// The browser the person sees and takes over for `agent` from its conversation (Alex 09/12: « Prendre la main » on a
 /// background task's browsing led into the task's own thread; one conversation, one browser in their view): one of
 /// its browsers they hold now (its `HOLD_TOKEN`: the same one handed back), else the agent's own while it browses,
-/// else the task's own browser whose tools were used last, within `TASK_SHOWN_SECONDS`, else the agent's own.
+/// else the task's own browser whose tools were used last, within `TASK_SHOWN_SECONDS` (what they asked to look up:
+/// until it is over, it may wait for them longer), else the agent's own.
 pub fn shown_browser(config: &Config, agent: &str) -> String {
     let tasks: Vec<String> = std::fs::read_dir(&config.browser.root)
         .into_iter()
@@ -202,12 +203,15 @@ pub fn shown_browser(config: &Config, agent: &str) -> String {
         return waiting;
     }
     let window = Duration::from_secs(TASK_SHOWN_SECONDS);
-    if busy_age(config, agent).is_some_and(|age| age < window) {
+    if busy_age(config, agent).is_some_and(|age| age < window) || crate::jobs::browses_now(config, agent) {
         return agent.to_string();
     }
     tasks
         .into_iter()
-        .filter_map(|name| busy_age(config, &name).filter(|age| *age < window).map(|age| (age, name)))
+        .filter_map(|name| {
+            let shown = |age: &Duration| *age < window || crate::jobs::browses_in_its_own(config, &name);
+            busy_age(config, &name).filter(shown).map(|age| (age, name))
+        })
         .min()
         .map(|(_, name)| name)
         .unwrap_or_else(|| agent.to_string())

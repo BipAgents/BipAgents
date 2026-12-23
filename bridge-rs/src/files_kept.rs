@@ -102,7 +102,7 @@ pub fn note_photo(config: &Config, agent: &str, path: &str, now: f64) -> std::io
 }
 
 /// The photo's file on this machine: under the agent's uploads, by its path as the agent sees it.
-fn photo_file(config: &Config, agent: &str, path: &str) -> Option<PathBuf> {
+pub(crate) fn photo_file(config: &Config, agent: &str, path: &str) -> Option<PathBuf> {
     let a = config.agent(Some(agent))?;
     let host = a.upload_dir_host.as_deref().filter(|s| !s.is_empty())?;
     let container = a.upload_dir_container.as_deref().filter(|s| !s.is_empty())?;

@@ -1050,6 +1050,10 @@ impl Threads {
         let owner = matches!(projection, Projection::OwnerPage | Projection::SyncWindow)
             .then(|| (thread.kind == "main", lang.clone()));
         extra.extend(self.kept(agent, segments, owner).await?);
+        // « Prendre la main » after a task: only while the person has said nothing since (`left_checks`)
+        let said = |i: &&Item| i.kind() == "message" && i.body.get("role").and_then(Value::as_str) == Some("person");
+        let last = items.iter().rev().find(said).map_or(0.0, |i| i.at);
+        extra.retain(|i| i.kind() != "tool" || i.at > last);
         reusable = reusable && extra.is_empty();
         let mut items = timeline::merge(items, extra);
         // a family agent's common conversation shows the messages waiting there among its items too (each with who
@@ -1301,6 +1305,16 @@ impl Threads {
                     body.insert("kind".into(), json!("notice"));
                     body.insert("notice".into(), json!({"code": "card_unconfirmed", "text": text}));
                     out.push((id, at, segment, body));
+                }
+                // a browsing task over on a bot check: its last step, in the turn it answers (`left_checks`). The released
+                // apps read it there for « Prendre la main » (BrowserCards `asksHand`)
+                for (id, at, check) in crate::jobs::left_checks(&config, &name, &sessions, main) {
+                    let id = format!("hand_{id}");
+                    let mut body = serde_json::Map::new();
+                    body.insert("kind".into(), json!("tool"));
+                    body.insert("tool".into(), json!({"name": crate::agent_runtime::NAVIGATE, "call_id": id, "arguments": "{}",
+                                                      "result": check, "status": "done", "via": null}));
+                    out.push((id, at, sessions.last().cloned().unwrap_or_default(), body));
                 }
             }
             for session in &sessions {

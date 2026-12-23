@@ -414,6 +414,7 @@ fn own_tools(config: &Config, agent: &AgentConfig, offer: bool) -> Vec<Value> {
         return crate::project_agent::tools(config); // shown to friends: nobody's private data (project_agent.rs)
     }
     let mut tools = install_tools(config).to_vec();
+    crate::jobs::fit_tools(config, agent, &mut tools);
     if crate::notebook::enabled(config, &agent.name) {
         tools.extend(crate::notebook::tools::tools(crate::notebook::health_agent(config, &agent.name)));
         tools.push(crate::notebook::fill::tool());
@@ -2517,10 +2518,12 @@ async fn mcp_call(
     }
     // the Carnet's tools: the turn's pages, capped, and its session for the line under the answer (notebook/reads.rs)
     let carnet = carnet_turn(&state, &agent.name, turn.as_ref());
+    // what the person asked to look up in a task has a turn's limits (runs.rs `alone`)
+    let counted = turn.clone().map(|t| crate::loop_brake::Turn { background: t.background && !state.hub.attended(&agent.name, &t.run_id), ..t });
     if let Some(refused) = crate::loop_brake::TURNS.check(
         &state.config().brake,
         &agent.name,
-        turn.as_ref(),
+        counted.as_ref(),
         &name,
         &arguments,
         py::time_time(),

@@ -773,6 +773,9 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
              shop's own payment page."
         )));
     }
+    if crate::jobs::payment::paid_already(&config, &agent.name, cents, &host) {
+        return Ok(refusal(crate::jobs::payment::AGAIN));
+    }
     let fields = page.fields().await.unwrap_or_default();
     if !fields.iter().any(|f| f.kind == "number") {
         return Ok(refusal(&format!(

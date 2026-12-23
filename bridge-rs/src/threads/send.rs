@@ -297,7 +297,56 @@ pub fn input_of(notes: Option<&str>, words: &str, attachments: &[Attachment]) ->
     json!([{"role": "user", "content": parts}])
 }
 
+/// A message the person sent (`Threads::last_said`): the app's id for it, its words, its files.
+#[derive(Debug, Clone)]
+pub struct Said {
+    pub client_id: String,
+    pub text: String,
+    pub files: Vec<Attachment>,
+}
+
+/// A photo or a document of a message as one line for an agent that only takes words now.
+pub fn file_line(file: &Attachment) -> String {
+    let path = file.path.as_deref().unwrap_or("");
+    match file.kind.as_str() {
+        "document" => input_of(None, "", std::slice::from_ref(file)).as_str().unwrap_or_default().to_string(),
+        _ => format!("[Photo jointe → {path}] (vision_analyze looks at it)"),
+    }
+}
+
+/// The photos of a message as `input_of` takes them, their bytes read again from their files.
+pub async fn with_bytes(config: &crate::config::Config, agent: &str, files: Vec<Attachment>) -> Vec<Attachment> {
+    use base64::Engine;
+    let mut out = Vec::new();
+    for mut file in files {
+        if file.kind == "image" {
+            let kept = file.path.as_deref().and_then(|path| crate::files_kept::photo_file(config, agent, path));
+            let Some(kept) = kept else { continue };
+            let Ok(bytes) = tokio::fs::read(kept).await else { continue };
+            file.data = Some(base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+        out.push(file);
+    }
+    out
+}
+
 impl Threads {
+    /// The person's last message in the thread, none that still waits behind a turn.
+    pub async fn last_said(&self, agent: &str, thread: &str) -> Option<Said> {
+        let waiting: Vec<String> = self.queued.get().and_then(std::sync::Weak::upgrade).map_or_else(Vec::new, |q| {
+            q.get(agent).items.into_iter().filter_map(|i| i.client_id).collect()
+        });
+        let sql = "SELECT client_id, text, attachments FROM thread_sends WHERE agent = ? AND thread_id = ? \
+                   ORDER BY created_at DESC, rowid DESC LIMIT 20";
+        let rows = self.store.run(sql, vec![text(agent), text(thread)]).await.ok()?;
+        let s = |row: &crate::store::Row, k: &str| row.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        rows.iter().find(|r| !waiting.contains(&s(r, "client_id"))).map(|r| Said {
+            client_id: s(r, "client_id"),
+            text: s(r, "text"),
+            files: serde_json::from_str(&s(r, "attachments")).unwrap_or_default(),
+        })
+    }
+
     /// The thread's messages sent through the bridge: the items Hermes stored get their `client_id` (and the ones just
     /// stored are matched once, in order: the first person's message since the send holding its words), the others
     /// come as items `s_<client_id>` at the end — except those waiting in the queue (`queued`: `pending.queue` shows

@@ -46,6 +46,9 @@ for line in sys.stdin:
         (place / "busy").touch()
     url = args.get("url", "https://www.trains.fr/resultats")
     text = f"Trains\\n{url}\\n\\nSamedi 27 décembre, Paris Gare de Lyon – Lyon Part-Dieu.\\n\\n8 h 41 : 35 €, 9 h 12 : 47 €. " + "Le train part à l'heure. " * 12
+    says = root / "says.json"   # what a call with these words is answered
+    for words, answer in (json.loads(says.read_text()) if says.exists() else {}).items():
+        text = answer if words in json.dumps(args) else text
     print(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": {"content": [{"type": "text", "text": text}]}}), flush=True)
 '''
 
@@ -103,6 +106,23 @@ class Web(Place):
 
     def hold_page(self, on=True):
         (self.folder / "hold").touch() if on else (self.folder / "hold").unlink()
+
+    def says(self, answers):
+        """What the pages answer to the calls that hold these words."""
+        (self.folder / "says.json").write_text(json.dumps(answers))
+
+    def job(self, **changes):
+        """The one task as kept, `changes` written on it."""
+        job, = tasks(self.bridge)
+        path = self.bridge.data / "jobs" / f"{job['id']}.json"
+        kept = {**json.loads(path.read_text()), **changes}
+        if changes:
+            path.write_text(json.dumps(kept))
+        return kept
+
+    def over(self, runs=1):
+        """The task ended its `runs`-th run and its end is told."""
+        return wait_until(lambda: [t for t in tasks(self.bridge) if t.get("runs") == runs and t.get("handed_back")], timeout=40)
 
     def of(self, turn):
         return [body for (kind, _), body in zip(self.asked, self.bodies) if kind == turn]
@@ -190,14 +210,12 @@ def test_what_follows_goes_on_in_the_same_task_on_its_page(web):
     place = web(script)
     place.ask("m1", ASK)
     assert wait_until(lambda: place.told("L'aller : 8 h 41."), timeout=30), place.why()
-    # it had asked for a payment: the person speaking again, it may ask for another
-    job, = tasks(place.bridge)
-    path = place.bridge.data / "jobs" / f"{job['id']}.json"
-    assert wait_until(lambda: json.loads(path.read_text()).get("handed_back"), timeout=15)
-    path.write_text(json.dumps({**json.loads(path.read_text()), "task_payment": {"id": "pay_1", "block": None}}))
+    # it had asked for a payment: the person speaking again, it may ask for another, and the first one stays on it
+    assert place.over()
+    place.job(task_payment={"id": "pay_1", "block": None})
     place.ask("m2", "Et le retour le 9 ?")
     assert wait_until(lambda: place.told("Le retour : 18 h 04."), timeout=30), place.why()
-    assert "task_payment" not in tasks(place.bridge)[0]
+    assert "task_payment" not in place.job() and [p["id"] for p in place.job()["payments"]] == ["pay_1"]
     assert place.told("Je regarde le retour."), place.why()
     assert len(tasks(place.bridge)) == 1 and len({p["session"] for p in place.pages}) == 1
     assert [p["tool"] for p in place.pages] == ["navigate", "click_element"], "the page left open, not opened again"

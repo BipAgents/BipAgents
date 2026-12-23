@@ -261,11 +261,14 @@ pub async fn state_route(
         let (now, browser, tab) = browser_state(&config, &shown, port).await;
         // Chrome answers through its relay, which does not know this page view: an image to rebuild.
         let update = browser && crate::desktop_read::relay_outdated(port).await;
+        // a task browses there: « Voir » stays while it waits for its person (a question, a payment) or its model
+        let task = if shown == agent.name { crate::jobs::browses_now(&config, &shown) }
+            else { crate::jobs::browses_in_its_own(&config, &shown) };
         return Ok(web::ok(json!({
             "state": now, "browser": browser, "page": true, "can_open": true,
             "site": tab.as_ref().and_then(|t| site(&t.url)), "title": tab.as_ref().map(|t| t.title.clone()),
             "you_hold": holds(&state, &shown),
-            "working": now == "active" && working_recently(&config, &shown), "update_browser": update,
+            "working": now == "active" && (task || working_recently(&config, &shown)), "update_browser": update,
             "task": shown != agent.name || crate::jobs::browses_now(&config, &agent.name),
             // a bot check waits for their hand in that browser (a background task's too, Alex 09/12): the apps'
             // « Prendre la main » in the agent's main conversation

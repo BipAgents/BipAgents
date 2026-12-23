@@ -473,15 +473,26 @@ pub struct Launch {
     pub launched: Option<Value>,
     /// The agent its report goes back to, and that agent's conversation (None: its main one).
     pub report_to: Option<(String, Option<String>)>,
-    /// It works in the agent's browser (`browses`), and the address to open first.
-    pub browse: bool,
+    /// It works in the agent's browser (`browses`): said by the agent (None: told from the task's words), and the
+    /// address to open first.
+    pub browse: Option<bool>,
     pub open: Option<String>,
+    /// The person's message it starts from (`Jobs::last_said`), when its turn is that message's.
+    pub said: Option<crate::threads::send::Said>,
 }
 
 /// A task that works in its agent's browser, on the browsing model (`continued_tab`: one that took a turn's page over,
 /// before 23/12, and was waiting when the bridge was updated).
 pub(crate) fn browses(job: &Dict) -> bool {
     ["browse", "continued_tab"].iter().any(|key| job.get(*key) == Some(&Value::Bool(true)))
+}
+
+/// A browsing task a person asked for in a conversation: what they'd do in a browser themselves. It has a conversation
+/// turn's rights: it starts at once and goes on whatever the place's room (Alex 14/12: only heavy work waits, never the
+/// browser a person asked for; no-blocking-capacity), and its questions and cards reach them (`mark_attended`). Not one
+/// another agent started (« agent:<id> »).
+fn browses_for_them(job: &Dict) -> bool {
+    browses(job) && from_of(job).is_some() && !tk::str_or_empty(job.get("proposed_by")).starts_with("agent:")
 }
 
 /// The conversation `session` is one a task can report to: the agent's turns there open no page themselves (engine
@@ -529,13 +540,16 @@ const BROWSE_INSTRUCTIONS: &str =
     "This is a background task: your person gets your report as your own message in their conversation with you. The work \
 is in your browser, which they can watch live and take over: go straight to the page. If a page is already open, look at \
 it first: keep its address, its choices and its filled fields, and do nothing twice. For a purchase call pay_with_card \
-on the checkout page: the app alone asks for approval, in your conversation with them. When a choice is theirs (two \
-offers alike, a missing date), ask it with clarify: they see it at once. As soon as you have what was asked, stop on that \
+on the checkout page: the app alone asks for approval, in your conversation with them. Go to the end without them: when \
+a detail is open (which city's shop, which size, which of two offers alike), take the most likely reading, say which in \
+one short sentence of your report, and give the result; give several offers side by side rather than asking which one. \
+Ask with clarify only when nothing at all can go on without their answer. As soon as you have what was asked, stop on that \
 page (the offers found, the basket): what they say next goes on from there. End with your report, short, in their \
 language: the answer itself, each option's name, time and price as the page shows them, and what you could not check. No \
 page of your own (create_page) nor file unless they asked for one. Only for work on several sites, keep a task list, and \
 end each step done with « ⇒ » and what it found: if the task has to stop early, these lines say it.";
 /// A browsing task starts on a short call (its first page is a second sooner): the request is the person's own message.
+/// Only when it does start from that message (`Launch::said`), not from a card, a login handed over or a report.
 const THEIR_WORDS: &str = "\n<!--bip:task-request\nThe person's last message above is the request itself: everything it \
 says holds (dates, both ways of a trip, limits, what not to do).\n-->";
 const SECOND_BROWSER: &str = "Another task has your main browser: this one is a second browser, which never logs in nor pays.";
@@ -1199,13 +1213,18 @@ impl Jobs {
             }
             // (a request for a page is told from its words too: a call that forgot to say so)
             let words = format!("{title}\n{prompt}");
-            if (launch.browse || launch.open.is_some() || template.is_none() && crate::agent_runtime::asks_for_a_page(&words))
-                && has_browser(&config, agent)
-            {
+            let browse = launch.browse.unwrap_or_else(|| {
+                launch.open.is_some() || template.is_none() && crate::agent_runtime::asks_for_a_page(&words)
+            });
+            if browse && has_browser(&config, agent) {
                 job.insert("browse".into(), json!(true));
                 if let Some(url) = launch.open {
                     job.insert("open".into(), json!(url));
                 }
+            }
+            if let Some(said) = &launch.said {
+                job.insert("asked".into(), json!(said.client_id));
+                keep_files(&mut job, &said.files);
             }
             // if the originating turn or parent task was already stopped, refuse before writing or starting anything
             if self.asker_stopped(&job) {
@@ -1228,7 +1247,7 @@ impl Jobs {
         if own {
             if let Some(note) = self.recent_exchanges(agent, from_session).await {
                 text = format!("{text}\n\n{note}");
-                if browses(&job) && from_session.is_some() {
+                if browses(&job) && launch.said.is_some() {
                     text.push_str(THEIR_WORDS);
                 }
             }
@@ -1310,11 +1329,11 @@ impl Jobs {
     }
 
     /// The place too full (heavy_work.rs's backstop): every running task stopped at its next step, paused with the
-    /// reason « space ». How many.
+    /// reason « space », but what a person asked to look up (`browses_for_them`). How many.
     pub async fn pause_for_space(&self) -> usize {
         let mut count = 0;
         for mut job in tasks(&self.config.get()) {
-            if state_of(&job) != "running" || crate::archives::records_fill::is_extract(&job) {
+            if state_of(&job) != "running" || crate::archives::records_fill::is_extract(&job) || browses_for_them(&job) {
                 continue;
             }
             let Ok(agent) = self.agent(&agent_of(&job)) else { continue };
@@ -1688,6 +1707,11 @@ impl Jobs {
             }
         }
         let agent = self.agent(&agent_of(job))?;
+        // the documents of the person's message, by their paths (its photos go with the run: `with_bytes`)
+        let papers: String = files_of(job).iter()
+            .filter(|f| f.kind == "document" && !f.path.as_deref().is_some_and(|p| text.contains(p)))
+            .map(|f| format!("\n\n{}", crate::threads::send::file_line(f))).collect();
+        let text = &format!("{text}{papers}");
         if crate::place_move::moving(&self.config.get()) {
             // The place is moving (place_move.rs): queued, started on the new server with these words.
             job.insert("state".into(), json!("paused"));
@@ -1714,7 +1738,8 @@ impl Jobs {
         // it works in its agent's own browser: warm, watched, and the only one that logs in and pays
         let browse = browses(job);
         // both checks and the start's hold at once (`start_check`): starts at once each see the others' browsers
-        let started = tokio::task::spawn_blocking(move || start_check(&c, &name, &id, &memory, browse)).await?;
+        let asked = browses_for_them(job);
+        let started = tokio::task::spawn_blocking(move || start_check(&c, &name, &id, &memory, browse, asked)).await?;
         let (browser_start, plan) = match started {
             Ok(go) => go,
             Err(StartWait::Room(why)) => {
@@ -1833,6 +1858,7 @@ impl Jobs {
             task_reasoning(&mut options, &agent.name, text, browse, auto);
         }
         turn.options = Some(options);
+        turn.photos = crate::threads::send::with_bytes(&config, &agent.name, files_of(job)).await;
         turn.busy_wait = 0.0; // its own conversation: a route never waits here
         // Browser setup and pricing can take long enough to cross a freeze.
         if let Some(outbox) = self.handback.as_ref().and_then(|pipe| pipe.outbox.as_ref()).filter(|_| crate::threads::lab::enabled()) {
@@ -1858,7 +1884,7 @@ impl Jobs {
         let spent = cap_spent(&config, job);
         let left = task_budget(&config, job) - spent;
         if let Some(hub) = &self.hub {
-            if browse && from_of(job).is_some() {
+            if browses_for_them(job) {
                 hub.mark_attended(&agent.name, &run_id);
             }
             if browse {
@@ -1900,6 +1926,7 @@ impl Jobs {
             job.insert(key.into(), value);
         }
         job.remove("queued_text");
+        job.remove("files");
         let id = tk::str_or_empty(job.get("id"));
         // the person stopped it while Hermes took the run (« Je m'en occupe », then stop at once): the run stopped,
         // over, nothing told; its own browser goes with `unstarted`
@@ -2340,10 +2367,19 @@ impl Jobs {
         let cut = status == "gone" && output.is_empty() && self.hermes.is_rust_agent(agent);
         let words = if cut { self.words_after_cut(agent, job).await } else { String::new() };
         // the last pages it read, should it have nothing to say for itself a second time
+        let rows = if browses(job) && !cut {
+            self.hermes.session_messages(agent, &session_id).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let pages = if status == "completed" && output.is_empty() && job.get("silent") == Some(&json!(true)) {
-            last_pages(&self.hermes.session_messages(agent, &session_id).await.unwrap_or_default())
+            last_pages(&rows)
         } else {
             String::new()
+        };
+        match left_on_a_check(&rows) {
+            Some(check) => job.insert("check".into(), json!(check)),
+            None => job.remove("check"),
         };
         // read then written at once: the person's stop that came meanwhile (`stop_launched`) is the reason
         let run_id = tk::str_or_empty(job.get("run_id"));
@@ -2480,8 +2516,8 @@ impl Jobs {
         let why = if state_of(job) == "failed" { Some("failed") } else { (!reason.is_empty()).then_some(reason.as_str()) };
         if is_over(job) && reason != STOPPED_REASON && payment::controlled_report(job) {
             let lang = crate::handback::language_of(&config, agent);
-            full = match payment::blocked(job) {
-                Some(block) => block.line(&lang).to_string(),
+            full = match payment::blocked_line(job, &lang) {
+                Some(line) => line.to_string(),
                 None => payment::without_request(&lang, &full, why),
             };
             job.insert("report".into(), json!(tk::head(&full, REPORT_CHARS)));
@@ -2896,7 +2932,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
             request.template_only = true;
             request.fallback = summary.to_string();
             request.recap = Some(hb::recap(&title, &request.fallback));
-        } else if job.contains_key("task_payment") {
+        } else if payment::asked(job) {
             // The checkout already asked the person. Do not start a second model turn for it.
             request.template_only = true;
         }
@@ -3312,6 +3348,31 @@ fn found_so_far(job: &Dict, output: &str) -> String {
         .join("\n")
 }
 
+/// What the task's last call of its browser answered when a bot check still blocked the page and its person hadn't come
+/// (browser_mcp.rs `CHECK_STOP_START`): the way to take over stays in their conversation (`left_checks`).
+fn left_on_a_check(rows: &[Dict]) -> Option<String> {
+    let last = rows.iter().rev().find(|row| {
+        row.get("role") == Some(&json!("tool"))
+            && row.get("tool_name").and_then(Value::as_str).is_some_and(|name| name.contains("stealth"))
+    })?;
+    let text = tk::str_or_empty(last.get("content"));
+    let stop = &text[text.find(crate::browser_mcp::CHECK_STOP_START)?..];
+    Some(stop.lines().next().unwrap_or_default().to_string())
+}
+
+/// The conversation's browsing tasks over on a bot check, in the agent's own browser: (id, when, what it answered). The
+/// apps put « Prendre la main » under the agent's words when a turn's last page step says so; that step is the task's now.
+pub(crate) fn left_checks(config: &crate::config::Config, agent: &str, sessions: &[String], main: bool) -> Vec<(String, f64, String)> {
+    launched_all(config, agent, sessions, main)
+        .into_iter()
+        .filter(|j| agent_of(j) == agent && is_over(j) && !stopped_on_disk(j) && j.get("browser") == Some(&json!("agent")))
+        .filter_map(|j| {
+            let check = j.get("check")?.as_str()?.to_string();
+            Some((tk::str_or_empty(j.get("id")), j.get("finished")?.as_f64()?, check))
+        })
+        .collect()
+}
+
 /// The last two pages a task read, as its conversation keeps them, short (`settle`: it ended twice without a word).
 fn last_pages(rows: &[Dict]) -> String {
     const EACH: usize = 1500;
@@ -3425,17 +3486,21 @@ connector you built → mcp__bipagents_connectors__connector_register (behind th
 /// them) under way or waiting its turn: its title. The cards lab of 14/11 (GLM-5.3 Flash, a watcher's turn): the same
 /// call again and again, each a new task, until the brake stopped the turn; the next turn began with it again.
 pub fn same_task(config: &crate::config::Config, agent: &str, prompt: &str) -> Option<String> {
+    same_as(config, agent, prompt).first().map(|j| tk::str_or_empty(j.get("title")))
+}
+
+fn same_as(config: &crate::config::Config, agent: &str, prompt: &str) -> Vec<Dict> {
     let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let wanted = words(tk::head(prompt, 8000));
     if wanted.is_empty() {
-        return None;
+        return Vec::new();
     }
     tasks(config)
         .into_iter()
         .filter(|j| agent_of(j) == agent)
         .filter(|j| ["new", "running", "stopping", "paused"].contains(&state_of(j).as_str()))
-        .find(|j| words(&tk::str_or_empty(j.get("prompt"))) == wanted)
-        .map(|j| tk::str_or_empty(j.get("title")))
+        .filter(|j| words(&tk::str_or_empty(j.get("prompt"))) == wanted)
+        .collect()
 }
 
 /// What start_task answers for a task already under way (`same_task`): never a second one.
@@ -3477,18 +3542,22 @@ pub fn euros_text(euros: f64) -> String {
 }
 
 pub const START_TASK: &str = "start_task";
+/// What `start_task` says for an agent that has a browser (`fit_tools`).
+const ALSO_BROWSER: &str = ", and for everything done on a website in your browser, however short (browser true)";
+const BROWSER_WORDS: &str = ". With browser, one short sentence: it reads their last message itself, add only what that \
+message doesn't say";
 
 /// `start_task`: long work started at once, the agent going on with its person meanwhile.
 pub fn start_task_tool() -> Value {
     json!({
         "name": START_TASK,
-        "description": "Start a background task now, for long work your person asked you for: anything that needs \
-    many steps or minutes (sorting mails, a deep research, comparing many offers, going through many files), and for \
-    everything done on a website in your browser, however short (browser true). It runs on its own, in a conversation of its own with all your tools, while you go on \
+        "description": format!("Start a background task now, for long work your person asked you for: anything that needs \
+    many steps or minutes (sorting mails, a deep research, comparing many offers, going through many files){ALSO_BROWSER}. \
+    It runs on its own, in a conversation of its own with all your tools, while you go on \
     talking with your person here; your report comes back here as your message when it ends. Then tell them in one \
     plain sentence what you started, and stop: don't do the work here as well. For an idea of your own, ask them \
     first. Never for something at a later time or on a schedule (« dans 2 minutes », « demain à 8 h », « tous les \
-    matins »): it would run now; that is a routine (routine_schedule, with its date and time).",
+    matins »): it would run now; that is a routine (routine_schedule, with its date and time)."),
         "inputSchema": {"type": "object", "properties": {
             "title": {"type": "string", "description": "a few words, in the person's language"},
             "browser": {"type": "boolean", "description": "true when it opens a website in your browser: to look \
@@ -3500,11 +3569,29 @@ pub fn start_task_tool() -> Value {
             "say": {"type": "string", "description": "your sentence to your person, shown at once (« Je regarde les \
     trains, je te dis. »): it ends your turn here, so leave it out when you still have something else to do for them. \
     Never a result nor an approval in it"},
-            "instructions": {"type": "string", "description": "everything needed to do the task without this \
-    conversation: the goal, what the person said, where to look, what to make. With browser, one short sentence: it \
-    reads their last message itself, add only what that message doesn't say"}},
+            "instructions": {"type": "string", "description": format!("everything needed to do the task without this \
+    conversation: the goal, what the person said, where to look, what to make{BROWSER_WORDS}")}},
             "required": ["title", "instructions"]},
     })
+}
+
+/// `start_task` and `tell_task` for `agent`: one without a browser never reads of it, nor of the sentence that ends a turn
+/// whose page opens elsewhere (engine `navigation.rs`).
+pub(crate) fn fit_tools(config: &crate::config::Config, agent: &AgentConfig, tools: &mut [Value]) {
+    if has_browser(config, agent) {
+        return;
+    }
+    for tool in tools.iter_mut().filter(|t| t["name"] == START_TASK || t["name"] == TELL_TASK) {
+        if let Some(fields) = tool["inputSchema"]["properties"].as_object_mut() {
+            fields.retain(|name, _| !["browser", "url", "say"].contains(&name.as_str()));
+        }
+        for words in ["/description", "/inputSchema/properties/instructions/description"] {
+            let Some(Value::String(text)) = tool.pointer_mut(words) else { continue };
+            for of_browser in [ALSO_BROWSER, BROWSER_WORDS] {
+                *text = text.replace(of_browser, "");
+            }
+        }
+    }
 }
 
 fn is_room_session(config: &crate::config::Config, agent: &str, session: &str) -> bool {
@@ -3611,7 +3698,7 @@ pub(crate) fn caller_session(
 /// What a `start_task` call says of the web: in the agent's browser, the address to open first, a purchase.
 #[derive(Default)]
 pub(crate) struct Web {
-    pub browse: bool,
+    pub browse: Option<bool>,
     pub open: Option<String>,
     pub purchase: bool,
 }
@@ -3629,10 +3716,15 @@ pub(crate) async fn start_agent_task(
     web: Web,
 ) -> anyhow::Result<Dict> {
     let config = jobs.config.get();
-    // the same task under way: said first, whoever asks (never a second one)
-    if let Some(under_way) = same_task(&config, &agent.name, prompt) {
+    let turn = chain_run_for(jobs.hub.as_ref(), &config, &agent.name, tool);
+    let said = jobs.last_said(agent, turn.as_deref()).await;
+    // the same task under way: said first, whoever asks (never a second one), unless another message of the person asks
+    // for it: short instructions are alike for two museums
+    let same = same_as(&config, &agent.name, prompt);
+    let another = |j: &Dict| said.as_ref().is_some_and(|s| j.get("asked").is_some_and(|asked| *asked != json!(s.client_id)));
+    if let Some(under_way) = same.iter().find(|j| !another(j)) {
         tracing::info!(agent = %agent.name, "the same task started again: not twice");
-        return Ok(already_there(&under_way));
+        return Ok(already_there(&tk::str_or_empty(under_way.get("title"))));
     }
     // the agent in its person's turn starts tasks (or another agent, agent_messages.rs): a background task never
     // starts its siblings (review 1, 19/11: several at once per agent now)
@@ -3648,7 +3740,6 @@ or end your task saying what is left.",
         .ok()
         .flatten()
         .filter(|s| !s.is_empty());
-    let turn = chain_run_for(jobs.hub.as_ref(), &config, &agent.name, tool);
     if turn_stopped(jobs.hub.as_ref(), &config, &agent.name, turn.as_deref()) {
         return Ok(tool_text("Not started: your person stopped this conversation. Stop here.", true));
     }
@@ -3677,6 +3768,7 @@ or end your task saying what is left.",
         report_to: None,
         browse: web.browse,
         open: web.open,
+        said: said.filter(|_| from.is_some()),
     };
     let made = jobs.create_launched(agent, title, tk::head(prompt, 8000), template, "asked", from.as_deref(), launch).await;
     started(made, agent)
@@ -3697,12 +3789,17 @@ pub async fn start_tool(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arguments
         return Ok(tool_text(NOT_A_TASK, true));
     }
     let title = tk::str_or_empty(arguments.get("title"));
-    let yes = |key: &str| arguments.get(key).is_some_and(|v| v == &Value::Bool(true) || v == "true");
+    let said = |key: &str| arguments.get(key).and_then(|v| v.as_bool().or_else(|| v.as_str()?.parse().ok()));
+    let purchase = said("purchase") == Some(true);
+    // what the agent says of its task holds (`browser` false: no page, whatever its words name); a purchase is always on
+    // a site
+    let browse = if purchase { Some(true) } else { said("browser") };
     let url = tk::str_or_empty(arguments.get("url"));
     let web = Web {
-        browse: yes("browser") || yes("purchase"),
-        open: url::Url::parse(url.trim()).ok().filter(|u| matches!(u.scheme(), "http" | "https")).map(|u| u.to_string()),
-        purchase: yes("purchase"),
+        browse,
+        open: url::Url::parse(url.trim()).ok().filter(|u| browse != Some(false) && matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.to_string()),
+        purchase,
     };
     start_agent_task(jobs, agent, START_TASK, &title, &prompt, None, web).await
 }
@@ -3868,7 +3965,7 @@ fn keep_told(latest: Option<&Dict>, job: &mut Dict) {
     let Some(latest) = latest else { return };
     // its key comments (key_comments.rs), the words passed on to it meanwhile (`note_passed`, `note_untaken`: review of
     // 11/12, a round of `watch` waiting on Hermes wrote its older copy over them)
-    for key in ["told", "passed_on", "passed_at", "untaken", "task_payment"] {
+    for key in ["told", "passed_on", "passed_at", "untaken", "task_payment", "payments"] {
         match latest.get(key) {
             Some(value) => job.insert(key.into(), value.clone()),
             None => job.remove(key),
@@ -3890,6 +3987,19 @@ fn seen_until(job: &Dict) -> Option<f64> {
         (Some(c), Some(p)) => Some(c.max(p)),
         (c, p) => c.or(p),
     }
+}
+
+/// The files of the person's message, kept on the task until its run starts with them (never their bytes).
+fn keep_files(job: &mut Dict, files: &[crate::threads::send::Attachment]) {
+    let mut all = files_of(job);
+    all.extend(files.iter().filter(|f| f.path.is_some()).cloned());
+    if !all.is_empty() {
+        job.insert("files".into(), json!(all));
+    }
+}
+
+fn files_of(job: &Dict) -> Vec<crate::threads::send::Attachment> {
+    job.get("files").and_then(|f| serde_json::from_value(f.clone()).ok()).unwrap_or_default()
 }
 
 /// The conversation a task was asked from (None: its agent's main one).
@@ -4019,6 +4129,33 @@ impl Jobs {
         let _ = save(&config, &job);
     }
 
+    /// The message of the person that the turn `run` of `agent` answers, with its files: None for a turn that isn't one of
+    /// their messages' (a card answered, a report told).
+    async fn last_said(&self, agent: &AgentConfig, run: Option<&str>) -> Option<crate::threads::send::Said> {
+        let (hub, run) = (self.hub.as_ref()?, run?);
+        if !hub.they_spoke(&agent.name, run) {
+            return None;
+        }
+        let threads = crate::threads::upgrade(&hub.threads)?;
+        let thread = threads.thread_of(agent, &hub.run_session(&agent.name, run)?).await?;
+        threads.last_said(&agent.name, &thread.id).await
+    }
+
+    /// The question the task's run waits on, answered with the words passed on to it, as a tap in the app would: the task
+    /// goes on at once, and reads them even when they answer something else. False: it asked none.
+    async fn answered(&self, agent: &AgentConfig, job: &Dict, words: &str) -> bool {
+        let Some(hub) = self.hub.as_ref() else { return false };
+        let run = tk::str_or_empty(job.get("run_id"));
+        let asked = hub.pending_questions(&agent.name).into_iter().find(|q| q.get("run_id") == Some(&json!(run)));
+        let Some(asked) = asked else { return false };
+        let answer = hub.answer_question(agent, &run, asked.get("request_id").and_then(Value::as_str), words).await;
+        if !answer.is_ok_and(|(status, _)| (200..300).contains(&status)) {
+            return false;
+        }
+        self.touch_asker(job).await;
+        true
+    }
+
     /// The call of `tool` comes from the conversation `job` was asked from (its `from_session`'s thread; none: the
     /// agent's main one). A call whose conversation can't be told: false. A board without threads (its tests): true.
     async fn asked_here(&self, agent: &AgentConfig, tool: &str, job: &Dict) -> bool {
@@ -4049,11 +4186,33 @@ pub async fn tell_task_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, argum
     if text.trim().is_empty() {
         return tool_text("Nothing passed on: say what to tell the task.", true);
     }
+    // the files of their message go with its words
+    let turn = chain_run_for(jobs.hub.as_ref(), &jobs.config.get(), &agent.name, TELL_TASK);
+    let spoke = jobs.hub.as_ref().zip(turn.as_deref()).is_some_and(|(hub, run)| hub.they_spoke(&agent.name, run));
+    let files = jobs.last_said(agent, turn.as_deref()).await.map(|s| s.files).unwrap_or_default();
     let words = passed_on(tk::head(&text, 4000));
     let (id, title) = (tk::str_or_empty(job.get("id")), tk::str_or_empty(job.get("title")));
     match state_of(&job).as_str() {
         "running" => {
             let run = tk::str_or_empty(job.get("run_id"));
+            if browses(&job) {
+                // paid already, they ask for something else: one more payment may be asked
+                let config = jobs.config.get();
+                let _held = writes();
+                if let Some(mut latest) = load(&config, &id).filter(|j| state_of(j) == "running") {
+                    payment::goes_on(&mut latest, spoke, false);
+                    let _ = save(&config, &latest);
+                }
+            }
+            // (a run under way takes words only: its files by their paths)
+            let lines: String = files.iter().map(|f| format!("\n{}", crate::threads::send::file_line(f))).collect();
+            let (text, words) = (format!("{}{lines}", tk::head(&text, 4000)), format!("{words}{lines}"));
+            if spoke && jobs.answered(agent, &job, &text).await {
+                jobs.note_passed(&id, &text, true);
+                tracing::info!(agent = %agent.name, job = %id, "the person's words answered a task's question");
+                return tool_text(&format!("Sent to « {title} »: it was waiting for their answer and goes on with it. Tell \
+your person in one sentence."), false);
+            }
             match jobs.hermes.steer_run(agent, &run, &words).await {
                 Ok(()) => {
                     jobs.note_passed(&id, &text, true);
@@ -4127,6 +4286,7 @@ with the change if it matters, else tell your person it will be in its report.",
             };
             latest.insert("queued_text".into(), json!(queued));
             latest.insert("passed_at".into(), json!(py::time_time()));
+            keep_files(&mut latest, &files);
             if save(&config, &latest).is_err() {
                 return tool_text("Not passed on: the task can't be written now.", true);
             }
@@ -4143,6 +4303,7 @@ a new one with start_task, with the change.", true);
             // claimed at once (« new »): a second call meanwhile finds it starting, never a second run; its key comments
             // stay counted (key_comments.rs: per task)
             let config = jobs.config.get();
+            let mut words = words;
             let before = {
                 let _held = writes();
                 let Some(mut latest) = load(&config, &id) else { return tool_text("No such task of yours.", true) };
@@ -4151,16 +4312,21 @@ a new one with start_task, with the change.", true);
                 }
                 let before = latest.clone();
                 latest.insert("state".into(), json!("new"));
-                latest.insert("queued_text".into(), json!(format!("{CONTINUE}\n\n{words}")));
                 latest.insert("passed_at".into(), json!(py::time_time()));
                 for gone in ["handed_back", "report", "untaken", "silent", "silent_end"] {
                     latest.remove(gone);
                 }
                 if browses(&latest) {
-                    // the person asks for more: a limit of its own, and one more payment may be asked of them
-                    latest.insert("earlier_eur".into(), json!(eur_spent(&config, &latest) + estimated_eur(&latest)));
-                    latest.remove("task_payment");
+                    // the person asks for more: a limit of its own, and one more payment may be asked of them (never
+                    // when the agent goes on by itself, telling a result)
+                    if spoke {
+                        latest.insert("earlier_eur".into(), json!(eur_spent(&config, &latest) + estimated_eur(&latest)));
+                    }
+                    payment::goes_on(&mut latest, spoke, true);
+                    words.push_str(payment::told(&latest));
                 }
+                keep_files(&mut latest, &files);
+                latest.insert("queued_text".into(), json!(format!("{CONTINUE}\n\n{words}")));
                 if save(&config, &latest).is_err() {
                     return tool_text("Not started again: the task can't be written now.", true);
                 }
@@ -4484,6 +4650,12 @@ pub(crate) fn browses_now(config: &crate::config::Config, agent: &str) -> bool {
     agent_browser_shared(config, agent, "")
 }
 
+/// The task browser `name` (`<agent>--<job>`) is a task's that browses and goes on now.
+pub(crate) fn browses_in_its_own(config: &crate::config::Config, name: &str) -> bool {
+    name.split_once("--").and_then(|(_, job)| load(config, job))
+        .is_some_and(|j| browses(&j) && ["running", "stopping"].contains(&state_of(&j).as_str()))
+}
+
 /// Another task of `agent` running in its agent's browser (`BrowserPlan::Agent`).
 fn agent_browser_shared(config: &crate::config::Config, agent: &str, job_id: &str) -> bool {
     tasks(config).iter().any(|j| {
@@ -4550,17 +4722,18 @@ impl Drop for BrowserStart {
 ///     under the floor                                                                waits (« memory »)
 ///
 /// A task that has a browser of its own already (paused mid-run) keeps it; one that `browse`s for its person takes its
-/// agent's, unless another task has it.
+/// agent's, unless another task has it. One a person `asked` for (`browses_for_them`) never waits.
 fn start_check(
     config: &crate::config::Config,
     agent: &str,
     job: &str,
     memory: &MemoryProbe,
     browse: bool,
+    asked: bool,
 ) -> Result<(BrowserStart, BrowserPlan), StartWait> {
     let _gate = START_GATE.lock().unwrap_or_else(|e| e.into_inner());
     let (wait, place_fits) = crate::heavy_work::task_room(config, agent);
-    if let Some(why) = wait {
+    if let Some(why) = wait.filter(|_| !asked) {
         return Err(StartWait::Room(why));
     }
     if !browse
@@ -4569,7 +4742,7 @@ fn start_check(
     {
         return Ok((BrowserStart::hold(config, agent), BrowserPlan::Own));
     }
-    if let Some(free) = below_floor(config, memory) {
+    if let Some(free) = below_floor(config, memory).filter(|_| !asked) {
         return Err(StartWait::Memory(free));
     }
     let kept = crate::browsers::folder(config, &crate::browsers::task_browser(agent, job)).is_dir();
@@ -5082,8 +5255,8 @@ mod tests {
         assert!(first.finish(&config));
         assert_eq!(payment::blocked(&load(&config, id).unwrap()), Some(Block::Total));
         let mut corrected = start("vie").unwrap();
-        assert!(corrected.reserve(&config, "pay_000000000001"));
-        assert!(!stale.reserve(&config, "pay_000000000002"));
+        assert!(corrected.reserve(&config, "pay_000000000001", 4690, "www.trains.fr"));
+        assert!(!stale.reserve(&config, "pay_000000000002", 4690, "www.trains.fr"));
         assert!(!stale.finish(&config));
         corrected.block = Some(Block::Declined);
         assert!(corrected.finish(&config));
@@ -5091,6 +5264,61 @@ mod tests {
         save(&config, &job).unwrap();
         assert_eq!(payment::blocked(&job), Some(Block::Declined));
         assert_eq!(start("vie").err(), Some(payment::REPEAT));
+    }
+
+    /// Review of 23/12: a follow-up erased the payment, then said « Je n'ai rien payé » and could ask for it again.
+    #[test]
+    fn what_a_task_paid_stays_on_it_when_it_goes_on() {
+        use payment::{Attempt, Block};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let id = "t0000000000e2";
+        let kept = |block: Option<Block>, spoke: bool, over: bool| {
+            let record = json!({"id": "pay_1", "block": block, "cents": 4690, "site": "trains.fr"});
+            let mut job = a_task(id, "vie", "running", json!({"browse": true, "session_id": "api_task", "run_id": "run_1",
+                "launched": {"purchase": true}, "task_payment": record}));
+            payment::goes_on(&mut job, spoke, over);
+            save(&config, &job).unwrap();
+            job
+        };
+        let in_task = |f: &dyn Fn() -> bool| crate::runs::CALL_SESSION.sync_scope(Some("api_task".into()), f);
+        let may_ask = || in_task(&|| Attempt::new(&config, "vie").is_ok());
+        let paid = |cents: i64, site: &str| in_task(&|| payment::paid_already(&config, "vie", cents, site));
+
+        let job = kept(None, true, true);
+        assert!(!payment::controlled_report(&job) && !payment::asked(&job), "its answer is told as it is");
+        assert!(payment::told(&job).contains("is paid"));
+        assert!(may_ask() && paid(4690, "www.trains.fr") && !paid(5190, "www.trains.fr") && !paid(4690, "ikea.com"));
+        // the second one refused by the person: never « nothing paid » after the first
+        let mut again = job.clone();
+        again.insert("task_payment".into(), json!({"id": "pay_2", "block": "Declined"}));
+        assert_eq!(payment::blocked_line(&again, "fr"), Some("Le paiement n’a pas été validé."));
+
+        let job = kept(Some(Block::Unconfirmed), true, true);
+        assert!(!payment::controlled_report(&job) && !may_ask(), "an unknown result: no other payment, its answer told");
+        assert!(payment::told(&job).contains("unknown"));
+
+        assert!(!payment::controlled_report(&kept(None, false, true)) && !may_ask(), "the agent by itself opens no payment");
+        assert!(payment::blocked(&kept(Some(Block::Approval), true, false)).is_some() && !may_ask(), "a card still waiting");
+        kept(Some(Block::Declined), true, false);
+        assert!(may_ask(), "refused, then the person asks for another one");
+    }
+
+    #[test]
+    fn a_browser_is_only_offered_to_an_agent_that_has_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.browser.root = dir.path().join("browsers").to_string_lossy().into_owned();
+        let agent = AgentConfig { name: "vie".into(), hermes_home: Some(dir.path().to_string_lossy().into_owned()), ..Default::default() };
+        let mut tools = [start_task_tool(), tell_task_tool()];
+        assert!(tools[0].to_string().contains("in your browser") && tools[1].to_string().contains("\"say\""));
+        fit_tools(&config, &agent, &mut tools);
+        for tool in &tools {
+            let text = tool.to_string();
+            assert!(!text.contains("in your browser") && !text.contains("With browser") && !text.contains("\"say\""), "{text}");
+        }
+        assert!(tools[0].to_string().contains("purchase"));
     }
 
     /// Review of bridge-work-1-2 (29/11): the tasks agents start among themselves in one chain share one task's

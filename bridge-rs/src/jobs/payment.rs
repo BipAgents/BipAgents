@@ -78,6 +78,68 @@ pub(crate) fn owns_checkout(config: &Config, agent: &str) -> bool {
         .is_some_and(|job| !super::browses(&job) && (purchase(&job) || job.contains_key("task_payment")))
 }
 
+/// More for the task (`tell_task`), `over` or under way: what it paid or asked stays on it (`payments`), and one more
+/// payment may be asked when its person `spoke`. Never after one whose result is unknown: that one stays the task's only
+/// payment. A request still under way is left as it is.
+pub(super) fn goes_on(job: &mut Dict, spoke: bool, over: bool) {
+    let settled = |p: &Value| paid(p) || p["block"] == json!(Block::Declined);
+    if !over && !(spoke && job.get("task_payment").is_some_and(settled)) {
+        return;
+    }
+    let Some(mut last) = job.remove("task_payment") else { return };
+    if !last["id"].is_string() && last["handed"] != true {
+        return; // nothing was asked of the person
+    }
+    if spoke && last["block"] != json!(Block::Unconfirmed) {
+        let mut all = job.get("payments").and_then(Value::as_array).cloned().unwrap_or_default();
+        all.push(last);
+        job.insert("payments".into(), Value::Array(all));
+    } else {
+        last["told"] = json!(true);
+        job.insert("task_payment".into(), last);
+    }
+}
+
+/// A payment of the task went through (its button pressed), before this one if it has several.
+fn paid(payment: &Value) -> bool {
+    payment["id"].is_string() && payment["block"].is_null()
+}
+
+fn paid_before(job: &Dict) -> impl Iterator<Item = &Value> {
+    job.get("payments").and_then(Value::as_array).into_iter().flatten().chain(job.get("task_payment")).filter(|p| paid(p))
+}
+
+/// What a task that goes on is told of its payments.
+pub(super) fn told(job: &Dict) -> &'static str {
+    if job.get("task_payment").is_some_and(|p| p["block"] == json!(Block::Unconfirmed)) {
+        "\n\nYou asked for a payment here and its result is unknown: never pay again in this task. If it matters, tell \
+them to check the order with the shop."
+    } else if paid_before(job).next().is_some() {
+        "\n\nWhat you bought here is paid: never pay for it again, nor offer to. Only something else they ask for now can \
+be paid."
+    } else {
+        ""
+    }
+}
+
+pub(crate) const AGAIN: &str = "Not asked: this task already paid this amount to this shop. Don't pay again: tell your person it is \
+already paid. If they want a second one, they say so in your conversation and it is a new purchase.";
+
+/// The task already paid `cents` to `site`: the same thing is never offered to its person twice.
+pub(crate) fn paid_already(config: &Config, agent: &str, cents: i64, site: &str) -> bool {
+    let site = crate::contact_sites::site_of(site);
+    calling_task(config, agent).is_some_and(|job| {
+        paid_before(&job).any(|p| p["cents"] == cents && p["site"].as_str() == Some(site.as_str()))
+    })
+}
+
+/// The task's own run asked its person to pay (their approval, or their cart).
+pub(super) fn asked(job: &Dict) -> bool {
+    job.get("task_payment").is_some_and(|p| {
+        p["told"] != true && (p["id"].is_string() || p["handed"] == true || !p["block"].is_null())
+    })
+}
+
 /// The agent asks for another way to pay in a task that already asked its person once, or that never may.
 pub(crate) fn refuses_another(config: &Config, agent: &str) -> bool {
     owns_checkout(config, agent)
@@ -97,18 +159,25 @@ pub(crate) fn handed(config: &Config, agent: &str) {
 /// Only after the bridge pressed the button can the task report the shop's response.
 pub(crate) fn pressed(config: &Config, agent: &str, id: &str) {
     let Some(job) = calling_task(config, agent) else { return };
-    let attempt = Attempt { job: Some(job), id: Some(id.to_string()), block: None };
+    let attempt = Attempt { job: Some(job), id: Some(id.to_string()), block: None, what: None };
     if !attempt.finish(config) {
         tracing::warn!(agent, "payment confirmation not saved to the calling task");
     }
 }
 
 pub(super) fn blocked(job: &Dict) -> Option<Block> {
-    serde_json::from_value(job.get("task_payment")?.get("block")?.clone()).ok()
+    serde_json::from_value(job.get("task_payment").filter(|_| asked(job))?.get("block")?.clone()).ok()
+}
+
+/// The line of a payment that didn't go through; after one that did, never « nothing paid ».
+pub(super) fn blocked_line(job: &Dict, lang: &str) -> Option<&'static str> {
+    let line = blocked(job)?.line(lang);
+    let first = line.split_inclusive('.').next().unwrap_or(line);
+    Some(if blocked(job) == Some(Block::Declined) && paid_before(job).next().is_some() { first } else { line })
 }
 
 pub(super) fn controlled_report(job: &Dict) -> bool {
-    (purchase(job) && !job.contains_key("task_payment")) || blocked(job).is_some()
+    (purchase(job) && !job.contains_key("task_payment") && !job.contains_key("payments")) || blocked(job).is_some()
 }
 
 /// Keep the task's findings verbatim, but never relay a claim that the app sent an approval
@@ -154,6 +223,8 @@ pub(crate) struct Attempt {
     job: Option<Dict>,
     id: Option<String>,
     pub block: Option<Block>,
+    /// The amount and the shop its person is asked for (`paid_already`).
+    what: Option<(i64, String)>,
 }
 
 impl Attempt {
@@ -167,13 +238,14 @@ impl Attempt {
         if job.as_ref().is_some_and(|j| state_of(j) != "running" || j.get("task_payment").is_some_and(|p| p["id"].is_string())) {
             return Err(REPEAT);
         }
-        Ok(Self { job, id: None, block: Some(Block::Card) })
+        Ok(Self { job, id: None, block: Some(Block::Card), what: None })
     }
 
     /// Claim immediately before the first approval. An earlier failed page check can
     /// be corrected, but a second call cannot replace an outstanding or answered card.
-    pub fn reserve(&mut self, config: &Config, id: &str) -> bool {
+    pub fn reserve(&mut self, config: &Config, id: &str, cents: i64, site: &str) -> bool {
         self.block = Some(Block::Approval);
+        self.what = Some((cents, crate::contact_sites::site_of(site)));
         if !self.update(config, Some(id)) {
             return false;
         }
@@ -200,6 +272,10 @@ impl Attempt {
         }
         if let Some(id) = reserve {
             record["id"] = json!(id);
+        }
+        if let Some((cents, site)) = &self.what {
+            record["cents"] = json!(cents);
+            record["site"] = json!(site);
         }
         record["block"] = json!(self.block);
         save(config, &latest).is_ok()

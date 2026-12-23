@@ -281,6 +281,9 @@ async fn hand_over(state: &AppState, agent: &AgentConfig, arguments: &Dict, aske
         Ok(found) => found,
         Err(why) => return Ok(tool_text(&why, true)),
     };
+    if crate::jobs::payment::paid_already(&state.config(), &agent.name, cents, &host) {
+        return Ok(tool_text(crate::jobs::payment::AGAIN, true));
+    }
     let verified = match verify_quote(&state.config(), &agent.name, Some(&host), cents, &currency).await {
         Ok(verified) => verified,
         Err(why) => return Ok(tool_text(&why, true)),

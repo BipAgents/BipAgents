@@ -6,11 +6,14 @@
 //!
 //! One model per turn, from its first call to its last: the place's `navigation_model` where the turn browses
 //! (`asked`), else its main one.
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde_json::{json, Value};
 
 use super::llm::{LlmResponse, ToolCall};
 
-pub(super) const NAVIGATE: &str = "mcp__stealth__navigate";
+pub(crate) const NAVIGATE: &str = "mcp__stealth__navigate";
 pub(super) const START: &str = "mcp__bipagents__start_task";
 /// The turn's option of a turn nobody can take a task's report for: it browses itself.
 pub(crate) const KEEPS: &str = "bip_keeps_browser";
@@ -50,10 +53,31 @@ pub(super) fn instead(tool: &str, failed: bool, answer: &str) -> Option<&'static
         .then_some("[Your browser can open the site itself: start_task with browser true. Don't answer that you couldn't check.]")
 }
 
-/// Words that ask for a page of the web, the bridge's notes left out.
+/// Words that ask for a page of the web, the bridge's notes left out. An address in them is not always a site to open: an
+/// e-mail address or a file never is, and one they only want written down, sent on or talked about stays where it is.
 pub(crate) fn asked(words: &str) -> bool {
-    crate::threads::timeline::title_text(words)
-        .is_some_and(|said| crate::turn_thinking::browser_request(&said) || crate::browsers::wants_browser(&said))
+    static NOT_SITES: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+        r"(?i)[\w.+-]+@[\w-]+(?:\.[\w-]+)+",                       // factures@edf.fr
+        r"|\b(?:v|version\s+)?\d+(?:\.\d+)+[\w.-]*",              // v2.1.app, 1.3.2
+        r"|(?:^|\s)(?:~|\.{0,2})/[^\s:/][^\s]*",                  // /partage/site.com/plan
+        r"|\b(?:fichier|dossier|file|folder|archivo|carpeta|bestand)\s+\S+", // le fichier sauvegarde.net
+        r"|\b(?:(?:e-?)?mails?|courriels?|correos?)\s+(?:de\s|du\s|d['’]|from\s|van\s)\s*[\w-]+(?:\.[\w-]+)+", // les mails de sncf.com
+        r"|\b[\w-]+(?:\.[\w-]+)*\.(?:pdf|docx?|xlsx?|csv|pptx?|txt|md|zip|jpe?g|png|heic|mp3|mp4|html?|json)\b(?:$|[^/\w])",
+    )).unwrap());
+    static TO_LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)\b(?:regarde|vérifie|compare|lis|résume|connecte|commande|prix|horaires?|look|check|read|sum up|log in|order|price|opening hours|mira|comprueba|compara|lee|precio|horario|kijk|controleer|vergelijk|lees|prijs|openingstijden)\b"
+    ).unwrap());
+    static TO_KEEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+        r"(?i)\b(?:note|noter|retiens|retenir|mémorise|enregistre|écris|rédige|rappelle|envoie|envoyer|transfère|trie|range|classe|",
+        r"write|save|remember|remind|send|forward|sort|file|anota|apunta|guarda|recuerda|escribe|envía|clasifica|noteer|onthoud|bewaar|schrijf|stuur|sorteer)\b",
+        r"|\b(?:ajoute|add|añade|voeg)\b.*\b(?:carnet|contacts?|favoris|liste|agenda|calendrier|notebook|bookmarks|list|calendar|contactos|favoritos|lista|contacten|favorieten|lijst)\b"
+    )).unwrap());
+    static QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"«[^»]*»|“[^”]*”|"[^"]*""#).unwrap());
+    let Some(said) = crate::threads::timeline::title_text(words) else { return false };
+    let said = NOT_SITES.replace_all(&said, " ");
+    crate::turn_thinking::browser_request(&said)
+        || crate::browsers::wants_browser(&said) && (TO_LOOK.is_match(&said)
+            || !TO_KEEP.is_match(&said) && crate::browsers::wants_browser(&QUOTED.replace_all(&said, " ")))
 }
 
 /// A task's first call, its address known when it started: the page is on its way before its model is asked anything.
@@ -161,6 +185,27 @@ mod tests {
         }
         for words in ["Merci", "Note que j'ai payé la cantine", "Fais le point\n<!--bip:routine Never open a site-->"] {
             assert!(!asked(words), "{words}");
+        }
+    }
+
+    /// Review of 23/12: « Range les mails de factures@edf.fr » became a browsing task.
+    #[test]
+    fn an_address_is_not_always_a_site_to_open() {
+        for words in [
+            "Range tous les mails de factures@edf.fr dans le dossier EDF", "Écris à contact@boutique-lea.shop pour décaler",
+            "Résume les mails de sncf-connect.com", "Relis facture.pdf", "Ouvre le fichier sauvegarde.net",
+            "Mets l'appli à jour en version 1.3.2", "Note l'adresse boulanger.fr dans mon carnet",
+            "Ajoute https://www.marmiton.org/tarte à mes favoris", "Envoie leboncoin.fr à Chi",
+            "« lea.shop » te plaît comme nom ?", "Write down ikea.com for later", "Rappelle-moi d'aller sur fnac.com demain",
+        ] {
+            assert!(!asked(words), "{words}");
+        }
+        for words in [
+            "Regarde sur boulanger.fr et note le prix", "Trouve la facture sur edf.fr et envoie-la à moi@exemple.fr",
+            "Résume https://www.lemonde.fr/article.html", "Les horaires sur « louvre.fr » ?", "Va sur fnac.com",
+            "Quels sites vendent cette lampe ?", "Envoie-moi les prix de ikea.com", "https://www.trains.fr/",
+        ] {
+            assert!(asked(words), "{words}");
         }
     }
 

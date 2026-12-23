@@ -921,8 +921,6 @@ fn extract_mcp_tool_result(val: &Value) -> (String, bool) {
 const SIGN_IN: &str = "sign-in required; if you have vault_login, call it before you stop: \
 the vault may keep this login";
 
-/// A masked image from the managed browser only. Never accept a remote URL, an arbitrary
-/// data URI or an image on a refusal. Pixels travel separately from the durable tool text.
 /// A browser's answer kept short enough to be read again at every step of its task: a page read whole is about half this.
 /// A script that returned a shop's whole data cost 275,000 tokens, more than all the rest of that task (lab of 23/12).
 fn bounded(text: String) -> String {
@@ -934,6 +932,8 @@ fn bounded(text: String) -> String {
         &text[..text.floor_char_boundary(MOST)], text.chars().count())
 }
 
+/// A masked image from the managed browser only. Never accept a remote URL, an arbitrary
+/// data URI or an image on a refusal. Pixels travel separately from the durable tool text.
 fn browser_result(response: &Value, vision: bool) -> (String, bool, Option<String>) {
     use base64::Engine;
     let (mut text, failed) = extract_mcp_tool_result(response);

@@ -67,7 +67,7 @@ use self::tools::{
     scrub_vault_secrets, wrap_untrusted_tool_result, ClosedTools, ToolSource,
 };
 pub(crate) use self::compaction::authored;
-pub(crate) use self::navigation::{asked as asks_for_a_page, KEEPS as KEEPS_BROWSER};
+pub(crate) use self::navigation::{asked as asks_for_a_page, KEEPS as KEEPS_BROWSER, NAVIGATE};
 
 /// Keep the target and a digest, not a document body or credentials, on
 /// destructive service gates. Never change which writes qualify as plain.

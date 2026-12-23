@@ -1584,7 +1584,11 @@ async fn prepare_payment(
         return Ok(refused);
     }
     let message = cards::approval_message(&entry.payment, cents, &currency, &shown, &card.label, &last4, &merchant);
-    if !attempt.reserve(&config, &entry.payment) {
+    if payment::paid_already(&config, &agent.name, cents, &shown) {
+        attempt.block = None; // no payment to speak of
+        return Ok(refusal(payment::AGAIN));
+    }
+    if !attempt.reserve(&config, &entry.payment, cents, &shown) {
         return Ok(refusal(payment::REPEAT));
     }
     journal(&config, &entry, &agent.name, "asked");

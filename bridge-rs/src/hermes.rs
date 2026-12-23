@@ -1413,9 +1413,9 @@ impl HermesClient {
     }
 
     pub(crate) async fn start_background_turn(
-        &self, agent: &AgentConfig, text: &str, session: &str, options: Option<Value>, kind: crate::background_turn::Kind,
+        &self, agent: &AgentConfig, input: Value, session: &str, options: Option<Value>, kind: crate::background_turn::Kind,
     ) -> Result<String, HermesError> {
-        self.start_run_body(agent, Value::String(text.to_owned()), session, None, options, RunOrigin::Background(kind)).await
+        self.start_run_body(agent, input, session, None, options, RunOrigin::Background(kind)).await
     }
 
     /// [`Self::start_run`] with an `input` as Hermes takes it: a string, or a list of messages (photos: one user message

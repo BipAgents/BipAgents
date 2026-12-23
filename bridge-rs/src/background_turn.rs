@@ -322,6 +322,8 @@ pub struct Turn {
     /// Tokens this turn may take (the hub stops it before a model call past them); None: no limit of its own.
     pub budget: Option<i64>,
     pub options: Option<Value>,
+    /// The photos that go with the prompt (a task's: threads/send.rs `with_bytes`).
+    pub photos: Vec<crate::threads::send::Attachment>,
     pub max_seconds: f64,
     /// How long a busy conversation (or a trigger's agent) is waited for; 0: not looked at (a task in its own conversation).
     pub busy_wait: f64,
@@ -336,6 +338,7 @@ impl Turn {
             thread: thread.to_string(),
             budget: None,
             options: None,
+            photos: Vec::new(),
             max_seconds: 360.0,
             busy_wait: 600.0,
         }
@@ -736,7 +739,11 @@ impl Pipeline {
             }
             self.hermes.start_card_followup(agent, &text, &session, options).await
         } else {
-            self.hermes.start_background_turn(agent, &text, &session, options, turn.kind).await
+            let input = match turn.photos.is_empty() {
+                true => Value::String(text),
+                false => crate::threads::send::input_of(None, &text, &turn.photos),
+            };
+            self.hermes.start_background_turn(agent, input, &session, options, turn.kind).await
         };
         let run_id = started.map_err(|e| {
             if e.start_session_gone(turn.kind == Kind::AfterCall) { NotRun::Gone } else { NotRun::Refused(e) }
