@@ -643,8 +643,17 @@ fn screen_refusal(previous: Option<&Value>, now: &Value, indexed: bool) -> Optio
     (previous["screen"] != now["screen"] || changed).then_some(STALE_SCREEN)
 }
 
-const PAYMENT_REFUSED: &str = "Not done: this control confirms a payment. Stop here. Only pay_with_card with the \
-person's confirmation or hand_over_payment can finish checkout.";
+/// What has no amount can't be handed over with one (review of 23/12: a free order went round in circles).
+macro_rules! nothing_to_pay {
+    () => {
+        "If there is nothing to pay now (a free order, a contract or a booking with no price), give no amount and call \
+no payment tool: ask your person to take over your browser in the app (« Prendre la main ») and press it themselves, \
+then stop until they answer."
+    };
+}
+pub const NOTHING_TO_PAY: &str = nothing_to_pay!();
+const PAYMENT_REFUSED: &str = concat!("Not done: this control confirms a payment or an order. Stop here. Only pay_with_card \
+with the person's confirmation or hand_over_payment can finish checkout. ", nothing_to_pay!());
 
 /// A script on a card's field, or holding a card's number (`script_card_refusal`).
 pub const SCRIPT_CARD_REFUSED: &str = "Not done: a script never writes or reads a payment card's field (its number, \

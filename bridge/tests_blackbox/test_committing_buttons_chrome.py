@@ -12,7 +12,7 @@ from websockets.sync.client import connect
 from bbkit.common import AUTH
 from bbkit.mcp import not_done
 from bbkit.servers import wait_until
-from test_card_payments import ARGS, CARD, pay, pay_bridge, tool, turn_on
+from test_card_payments import ARGS, CARD, TOKEN, pay, pay_bridge, tool, turn_on
 from test_payment_pages_review3_chrome import FOOT, FOOT_EN, HEAD, fb, nb
 from test_verified_click_chrome import open_cart, pytestmark, shop  # noqa: F401
 
@@ -139,6 +139,7 @@ SHOP = {
     "free order": "<h1>Votre commande</h1><p>Échantillon, livré au 1 rue de l'Essai</p><p>Total 0,00 €</p>" + form("Confirmer ma commande"),
     "donation": "<h1>Faire un don</h1><p>Une fois : 50 €</p><h2>Moyen de paiement</h2><p>PayPal (marie@essai.test)</p>" + scripted("Je donne 50 €"),
     "subscription": "<h1>Plan familiar</h1><p>9,99 € al mes</p><h2>Método de pago</h2><p>PayPal</p>" + scripted("Empezar"),
+    "contract without a price": "<h1>Votre contrat</h1><p>Offre Fixe 2 ans</p>" + form("Signer le contrat", "<label>IBAN <input name=iban></label>"),
     "button in a frame": "<h1>Checkout</h1><h2>Payment</h2><p>Total $42.00</p><iframe id=f title='Secure payment' src='{other}/widget' width=500 height=160></iframe>",
 }
 
@@ -253,3 +254,21 @@ def test_a_card_is_paid_once_after_the_yes(shop, orders, bridges, fakes, kind):
     assert settled(shop, received, 0) == 1
     said = tries(shop, False)
     assert settled(shop, received, 1) == 1, said
+
+
+@pytest.mark.parametrize("kind,amount", [("free order", "0,00"), ("free order", "0"), ("contract without a price", "")])
+def test_nothing_to_pay_is_left_to_the_person_without_an_amount(shop, orders, bridges, fakes, kind, amount):
+    """The click said « hand it over », the hand-over « the amount must be more than 0 »: round and round (review of 23/12)."""
+    base, received = orders
+    shop.port = json.loads((shop.dir / "config.json").read_text())["cdp_port"]
+    shop.tool("navigate", url=f"{base}/{kind.replace(' ', '-')}")
+    said = shop.tool("click_element", selector="#go")
+    assert "Prendre la main" in said and "give no amount" in said, said
+    bridge = pay_bridge(bridges, fakes, shop)
+    turn_on(bridge)
+    arguments = {"site": "127.0.0.1", "amount": amount, "currency": "EUR", "items": "Essai", "checkout_url": "https://127.0.0.1/x"}
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "hand_over_payment", "arguments": arguments}}
+    answer = bridge.post("/v1/agent-tools/checkout", json=body, headers={"Authorization": f"Bearer {TOKEN}"}, timeout=60).json()["result"]
+    told = answer["content"][0]["text"]
+    assert not answer.get("isError") and "Prendre la main" in told and "more than 0" not in told, answer
+    assert settled(shop, received, 0) == 0

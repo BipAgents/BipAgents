@@ -23,11 +23,9 @@
     if (!fieldCache.has(e)) fieldCache.set(e, paymentField(e));
     return fieldCache.get(e);
   };
-  const paymentStep = orderStep(isPaymentField);
+  const paymentStep = readPage(isPaymentField).step;
   const checkout = ['pay','button'].includes(paymentStep) ||
-    (contact && (total || headings.some(h => /checkout|recapitulatif de la commande|order summary|votre panier|your cart/.test(h))) &&
-      (headings.some(h => details.test(h)) || !!document.querySelector('[aria-current=step]') ||
-       /\b(?:continuer vers le paiement|continue to payment|mode de paiement|payment method)\b/.test(text)));
+    (contact && total && (contactStep || !!document.querySelector('[aria-current=step]')));
   // A cart can precede checkout. Only use these earlier signals to guard
   // edits in embedded documents, never to classify payment buttons.
   const cartHeading = /^(?:(?:mon|votre|your|my|shopping) )?(?:panier|cart|basket|caisse|checkout|recapitulatif de la commande|order summary)\b/;

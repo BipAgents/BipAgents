@@ -270,6 +270,9 @@ async fn hand_over(state: &AppState, agent: &AgentConfig, arguments: &Dict, aske
     if items.is_empty() {
         return Ok(tool_text("Say what is in the cart (items), in a few words.", true));
     }
+    if !arg(arguments, "amount").contains(|c: char| c.is_ascii_digit() && c != '0') {
+        return Ok(tool_text(crate::browser_mcp::NOTHING_TO_PAY, false));
+    }
     let cents = match cards::amount_cents(arguments.get("amount").unwrap_or(&Value::Null)) {
         Ok(c) => c,
         Err(why) => return Ok(tool_text(&why, true)),
