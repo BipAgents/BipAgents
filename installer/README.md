@@ -40,8 +40,8 @@ Add `--dry-run` to see every step and command without changing anything.
    each with a starting personality (`SOUL.md`) and joined to Bot Mode so they can talk to each other.
 6. **Sets up the voices** (Pocket TTS, one server per machine, shared by everyone) and **the bridge** (one program in
    Rust: this version's binaries downloaded from the GitHub release `bridge-<key>` and checked against its
-   `SHA256SUMS`, into `~/.local/share/bipagents/bridge/<key>/`; its config in `~/.config/bipagents/bridge.toml`, keys
-   generated, its local-network door), as services that start on their own: launchd on macOS, systemd user units on
+   signed `SHA256SUMS` (`SHA256SUMS-macos` on a Mac, whose build comes out up to two hours after Linux's), into
+   `~/.local/share/bipagents/bridge/<key>/`; its config in `~/.config/bipagents/bridge.toml`, keys generated, its local-network door), as services that start on their own: launchd on macOS, systemd user units on
    Linux. Builds exist for Linux x86_64 and ARM64 (Windows runs BipAgents in WSL2) and macOS; on any other machine
    the installer stops before changing anything, and runs a bridge built there with
    `BIPAGENTS_BRIDGE_BUILD=<folder of bipbridge, bip-browser-mcp and bip-egress>` (`cargo build --release` in `bridge-rs/`).
@@ -275,7 +275,7 @@ What is the same on every server is built once by GitHub Actions, not on each se
 | The agents' browser (`browser/`) | « Server images », again each night when Chrome or Fedora have news | `ghcr.io/bipagents/bipagents-browser:<key>` (`shared-images key`) | pulled by the account, else built by it |
 | BipAgents sandbox for the Rust engine | « Server images » | `ghcr.io/bipagents/bipagents-sandbox:<key>` | checked in the account by `rust_sandbox.py` |
 | Hermes' sandbox | « Server images » (a mirror) | `ghcr.io/bipagents/hermes-sandbox:desktop` | Docker Hub |
-| The bridge | « Bridge binaries (Rust) » | release `bridge-<key>` | — |
+| The bridge | « Bridge binaries (Rust) » | release `bridge-<key>` (Linux first; the Mac's build, added later, holds no server) | — |
 
 On ordinary hosts, root can prepare shared Hermes for older places and pull the container images at first boot
 (`user-data.yaml`). A new 1.3 place runs the BipAgents Rust engine. Only places still using Hermes point at

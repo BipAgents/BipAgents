@@ -300,6 +300,14 @@ _BRIDGE = {
     "cron_jobs": ("agent job", "notify"),
     "turn_times": ("agent run_id", "session_id started ended"),
 }
+# Answers and reactions to one message (1.3.2), all four or none: a home whose bridge is older has none yet. `thread` is
+# a conversation's id, no agent beside it.
+_BUBBLES = {
+    "bubble_sources": ("thread id", "segment row_id meta"),
+    "bubble_quotes": ("thread item", "source"),
+    "bubble_signs": ("thread id author", "emoji pending"),
+    "bubble_links": ("thread id", ""),
+}
 _STATE = {
     "schema_version": ("", "version"),
     "runtime_epoch": ("singleton", "epoch"),
@@ -338,7 +346,8 @@ def _counts(db, layout):
 
 def _bridge(db, agents):
     _check(db.execute("PRAGMA user_version").fetchone() == (0,), "bridge-version")
-    counts = _counts(db, _BRIDGE)
+    bubbles = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bubble_sources'").fetchone()
+    counts = _counts(db, {**_BRIDGE, **(_BUBBLES if bubbles else {})})
     for table in _BRIDGE:
         if table == "devices":
             continue

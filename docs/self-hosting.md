@@ -124,7 +124,8 @@ cp bridge/bridge.example.toml ~/.config/hermes-ios/bridge.toml && chmod 600 ~/.c
 ~/.local/bin/bipbridge genkey      # → bridge_key (also enter it in the app)
 ```
 
-The release's `SHA256SUMS` lists each archive's checksum.
+The release's `SHA256SUMS` lists each Linux archive's checksum, `SHA256SUMS-macos` the Mac's (up to 1.3.1, all of them
+are in `SHA256SUMS`). The Mac archive comes out up to two hours after the Linux ones.
 
 In `~/.config/hermes-ios/bridge.toml`, for a machine without a GPU:
 

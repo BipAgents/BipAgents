@@ -1,8 +1,9 @@
 """The bridge (bridge-rs/, in Rust since 2026-10-21; the Python one it replaced stays in the history). GitHub Actions
 builds its binaries (.github/workflows/bridge-release.yml) for Linux x86_64 and ARM — Windows runs BipAgents in WSL2,
-so Linux too — and for macOS, and publishes them as the release `bridge-<key>`. The key is a hash of the sources they
-were built from (the tree of bridge-rs/, which holds everything the binary embeds: bridge-rs/assets/), so a checkout
-knows which release is its own without asking anyone.
+so Linux too — and for macOS, and publishes them as the release `bridge-<key>`: Linux first (SHA256SUMS), the Mac's
+build added once it is ready (SHA256SUMS-macos; up to 1.3.1 it came with the others, in SHA256SUMS). The key is a hash
+of the sources they were built from (the tree of bridge-rs/, which holds everything the binary embeds:
+bridge-rs/assets/), so a checkout knows which release is its own without asking anyone.
 
     bipagents bridge           which version runs, and whether its binaries are here
     bipagents bridge rust      this checkout's binaries again (checked against the release's signed SHA256SUMS, into
@@ -31,7 +32,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Tuple
 
 from . import public_repo, release_key, safe_archive
 
@@ -39,7 +40,9 @@ REPO = Path(__file__).resolve().parents[2]
 SLUG = public_repo.SLUG
 BINARIES = Path(".local") / "share" / "bipagents" / "bridge"
 KEEP = 2                     # binaries kept: this version's and the one before (a quick way back)
-SUMS = "SHA256SUMS"
+SUMS = release_key.SUMS
+MACOS = "bipbridge-macos-universal.tar.gz"
+SUMS_MACOS = "SHA256SUMS-macos"   # the Mac's own list, signed apart
 BUILD = "BIPAGENTS_BRIDGE_BUILD"   # a folder of binaries built on this machine, for one with no build of ours
 PROGRAMS = ("bipbridge", "bip-browser-mcp")
 # The bridge's own subcommands, passed on by `bipagents bridge <command> …` (bridge-rs/src/main_cli.rs).
@@ -72,7 +75,7 @@ def asset(system: Optional[str] = None, machine: Optional[str] = None) -> Option
     system = system or platform.system()
     machine = (machine or platform.machine()).lower()
     if system == "Darwin":
-        return "bipbridge-macos-universal.tar.gz"
+        return MACOS
     if system == "Linux" and machine in ("x86_64", "amd64"):
         return "bipbridge-linux-x86_64.tar.gz"
     if system == "Linux" and machine in ("aarch64", "arm64"):
@@ -117,6 +120,21 @@ def _prune(folder: Path) -> None:
             shutil.rmtree(old, ignore_errors=True)
 
 
+def _sums(release: str, name: Optional[str], opener: Opener) -> Tuple[str, bytes]:
+    """The release's list of sums for this archive: its file name and what it holds, not checked yet. Raises when that
+    side isn't out (or no network)."""
+    base = f"https://github.com/{SLUG}/releases/download/bridge-{release}"
+    if name == MACOS:
+        try:
+            return SUMS_MACOS, opener(f"{base}/{SUMS_MACOS}")
+        except Exception:   # noqa: BLE001 - not out yet, or a release up to 1.3.1: one list for all
+            raw = opener(f"{base}/{SUMS}")
+            if MACOS.encode() not in raw:
+                raise FileNotFoundError("only the Linux binaries are out")
+            return SUMS, raw
+    return SUMS, opener(f"{base}/{SUMS}")
+
+
 def fetch(home: Path, release: str, name: str, opener: Opener = _download) -> Path:
     """This release's binaries, checked, in place; the oldest beyond KEEP removed."""
     target = binary(home, release)
@@ -124,25 +142,25 @@ def fetch(home: Path, release: str, name: str, opener: Opener = _download) -> Pa
         return target
     base = f"https://github.com/{SLUG}/releases/download/bridge-{release}"
     try:
-        raw_sums = opener(f"{base}/{SUMS}")
+        sums_name, raw_sums = _sums(release, name, opener)
         archive = opener(f"{base}/{name}")
     except Exception as exc:   # noqa: BLE001 - 404 while the workflow still builds, or no network
         raise RustBridgeError(f"the bridge of this version isn't out yet ({type(exc).__name__}); "
-                              "try again in a few minutes") from exc
+                              f"try again in {'an hour or two' if name == MACOS else 'a few minutes'}") from exc
     signature = None
     if release_key.pinned():   # the sums are trusted only once signed by BipAgents' release key
         try:
-            signature = opener(f"{base}/{release_key.SIGNATURE}")
+            signature = opener(f"{base}/{sums_name}.minisig")
         except Exception:   # noqa: BLE001 - no signature published: refused just below
             signature = None
     try:
-        release_key.check(raw_sums, signature)
+        release_key.check(raw_sums, signature, name=sums_name, about=f"bridge-{release}")
     except release_key.ReleaseSignatureError as exc:
         raise RustBridgeError(f"bridge {release}: {exc}") from exc
     sums = raw_sums.decode()
     expected = next((line.split()[0] for line in sums.splitlines() if line.strip().endswith(name)), None)
     if expected is None or hashlib.sha256(archive).hexdigest() != expected:
-        raise RustBridgeError(f"{name} doesn't match the release's {SUMS}: not installed")
+        raise RustBridgeError(f"{name} doesn't match the release's {sums_name}: not installed")
     folder = target.parent
     folder.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{release}-", dir=folder.parent))
@@ -167,18 +185,19 @@ def fetch(home: Path, release: str, name: str, opener: Opener = _download) -> Pa
 
 
 def released(release: str, opener: Opener = _download) -> bool:
-    """Whether the release of this key is out (its SHA256SUMS answers)."""
+    """Whether the release of this key is out for this machine (its list of sums answers)."""
     try:
-        opener(f"https://github.com/{SLUG}/releases/download/bridge-{release}/{SUMS}")
+        _sums(release, asset(), opener)
     except Exception:   # noqa: BLE001 - 404 while the workflow builds (or failed), or no network
         return False
     return True
 
 
-# How far back a new install looks for a version whose bridge is out (commits of main, first parent).
-LOOK_BACK = 40
+# How far back a new install looks for a version whose bridge is out (commits of main, first parent): a Mac whose build
+# failed for several versions still finds its last one (123 commits lay between two stable versions, 23/12).
+LOOK_BACK = 300
 # At most this many different bridges asked about (commits that leave bridge-rs/ alone share their key).
-ASKED = 8
+ASKED = 60
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:

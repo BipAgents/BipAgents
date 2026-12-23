@@ -262,6 +262,15 @@ upload_dir_container = "{self.other.parent}/uploads"
             self.assertTrue(self.other.with_name("state.db-wal").stat().st_size)
             self.assertEqual(self.observe().issue, "journal")
 
+    def test_a_bridge_from_before_the_reactions_has_none_of_their_tables(self):
+        whole = self.bridge.read_bytes()
+        gone = [f"DROP TABLE bubble_{name}" for name in ("quotes", "signs", "links", "sources")]
+        sql(self.bridge, ";".join(gone))
+        self.observe("managed")
+        self.bridge.write_bytes(whole)
+        sql(self.bridge, gone[0])   # some of them only: not a bridge of ours
+        self.observe()
+
     def test_wrong_schema_and_inconsistent_rows(self):
         for path, statements in [
             (self.named, ("DELETE FROM schema_version", "INSERT INTO schema_version VALUES(33)",
