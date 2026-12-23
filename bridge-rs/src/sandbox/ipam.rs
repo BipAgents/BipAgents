@@ -1,6 +1,6 @@
 //! A failed netavark teardown can leave all three static relay leases behind. Podman 5
-//! drops a network's allocation bucket on network rm. Never edit its shared database or
-//! force-remove a network. A sandbox or a connector started while the relay was down may
+//! drops a network's allocation bucket on network rm; podman 4 (Ubuntu 24.04, the servers) keeps it: `forget_leases`
+//! then. Never force-remove a network. A sandbox or a connector started while the relay was down may
 //! also hold the relay's own address (podman gives out .1, then .2): it is moved to another
 //! one. Networks made since keep the low addresses out of what podman gives by itself.
 use super::{
@@ -206,6 +206,110 @@ pub(super) async fn create_internal(run: &Run, podman: &str, subnet: &str, netwo
 /// Preserve live work and policy identities. A detached sandbox has no route at all.
 /// Inventory first, refuse unknown members and reconnect every detached member even on error.
 async fn rebuild_internal(config: &Config, run: &Run, podman: &str, network: &str) -> Result<(), String> {
+    let (subnet, members) = members(config, run, podman, network).await?;
+    let mut detached = Vec::new();
+    let mut result = async {
+        for (id, ip) in members {
+            run(args(&[podman, "network", "disconnect", network, &id]), BTreeMap::new())
+                .await
+                .map_err(|_| "network detach failed")?;
+            detached.push((id, ip));
+        }
+        run(args(&[podman, "network", "rm", network]), BTreeMap::new())
+            .await
+            .map_err(|_| "internal network still in use")?;
+        create_internal(run, podman, &subnet, network)
+            .await
+            .map_err(|_| "internal network not restored".to_string())?;
+        Ok(())
+    }
+    .await;
+    if !reconnect(run, podman, network, detached).await {
+        result = Err("network reconnect failed".into());
+    }
+    result
+}
+
+/// The address is still held after its network was made again, by a container that no longer exists.
+pub(super) async fn stranded(run: &Run, podman: &str, error: &str) -> bool {
+    match conflict(error) {
+        Some((_, id)) => absent(run, podman, id).await,
+        None => false,
+    }
+}
+
+/// Podman 4 keeps a network's leases through its removal, and nothing gives back the one of a start stopped midway:
+/// the agents had no internet until the server's restart (the lab, 23/12, podman 4.9.3). Its leases are one file in
+/// memory: removed once no running container is on any network, then each member takes its address again. The relay
+/// keeps its own address, which the sandboxes were told when they started; the caller starts it again.
+pub(super) async fn forget_leases(config: &Config, run: &Run, podman: &str) -> Result<(), String> {
+    tracing::warn!(target: "bipbridge::sandbox", "podman's leftover addresses forgotten, the networks joined again");
+    let root = run(args(&[podman, "info", "--format", "{{.Store.RunRoot}}"]), BTreeMap::new()).await;
+    let root = root.map_err(|_| "podman info failed")?;
+    let file = std::path::Path::new(root.trim()).join("networks/ipam.db");
+    if !file.is_absolute() || !file.is_file() {
+        return Err("no lease file".into());
+    }
+    run(args(&[podman, "rm", "-f", "--ignore", PROXY]), BTreeMap::new()).await.map_err(|_| "could not remove relay")?;
+    let mut inside = Vec::new();
+    for network in [NETWORK, CONNECTOR_NETWORK] {
+        inside.push((network, members(config, run, podman, network).await?.1));
+    }
+    let names = browsers(run, podman).await?;
+    let units = |verb: &str| {
+        let mut cmd = args(&["systemctl", "--user", verb]);
+        cmd.extend(names.iter().map(|name| format!("{name}.service")));
+        run(cmd, BTreeMap::new())
+    };
+    let mut result = async {
+        if !names.is_empty() {
+            units("stop").await.map_err(|_| "could not stop browsers")?;
+        }
+        for (network, members) in &inside {
+            for (id, _) in members {
+                run(args(&[podman, "network", "disconnect", network, id]), BTreeMap::new())
+                    .await
+                    .map_err(|_| "network member still attached")?;
+            }
+        }
+        // whatever its network, ours or not: a running container's address would be given a second time
+        let running = run(args(&[podman, "ps", "--format", "{{.Networks}}"]), BTreeMap::new()).await;
+        if !running.is_ok_and(|networks| networks.trim().is_empty()) {
+            return Err("a network is still in use".to_string());
+        }
+        std::fs::remove_file(&file).map_err(|_| "lease file not removed".to_string())
+    }
+    .await;
+    for (network, members) in inside {
+        if !reconnect(run, podman, network, members).await && result.is_ok() {
+            result = Err("network reconnect failed".into());
+        }
+    }
+    if !names.is_empty() && units("start").await.is_err() && result.is_ok() {
+        return Err("could not restart browsers".into());
+    }
+    result
+}
+
+type Members = Vec<(String, Option<String>)>;
+
+/// The kept addresses taken again before podman gives any.
+async fn reconnect(run: &Run, podman: &str, network: &str, mut members: Members) -> bool {
+    let mut all = true;
+    members.sort_by_key(|(_, ip)| ip.is_none());
+    for (id, ip) in members {
+        let mut cmd = args(&[podman, "network", "connect"]);
+        if let Some(ip) = &ip {
+            cmd.extend(args(&["--ip", ip]));
+        }
+        cmd.extend(args(&[network, &id]));
+        all &= run(cmd, BTreeMap::new()).await.is_ok();
+    }
+    all
+}
+
+/// An internal network's range and its members, each with the address to give back. Refused with one that isn't ours.
+async fn members(config: &Config, run: &Run, podman: &str, network: &str) -> Result<(String, Members), String> {
     let (subnet, relay, label) = match network {
         NETWORK => (Some(config.sandbox.subnet.clone()), proxy_ip(&config.sandbox.subnet), "hermes-profile"),
         CONNECTOR_NETWORK => {
@@ -238,37 +342,9 @@ async fn rebuild_internal(config: &Config, run: &Run, podman: &str, network: &st
             return Err("unknown network member".into());
         }
         // a stopped one has no address (podman gives it one when it starts); the relay's is never given back
-        members.push((id, (ours && ip != relay).then(|| ip.to_owned())));
+        members.push((id.to_owned(), (ours && ip != relay).then(|| ip.to_owned())));
     }
-    let mut detached = Vec::new();
-    let mut result = async {
-        for (id, ip) in members {
-            run(args(&[podman, "network", "disconnect", network, id]), BTreeMap::new())
-                .await
-                .map_err(|_| "network detach failed")?;
-            detached.push((id, ip));
-        }
-        run(args(&[podman, "network", "rm", network]), BTreeMap::new())
-            .await
-            .map_err(|_| "internal network still in use")?;
-        create_internal(run, podman, &subnet, network)
-            .await
-            .map_err(|_| "internal network not restored".to_string())?;
-        Ok(())
-    }
-    .await;
-    detached.sort_by_key(|(_, ip)| ip.is_none()); // the kept addresses taken again before podman gives any
-    for (id, ip) in detached {
-        let mut cmd = args(&[podman, "network", "connect"]);
-        if let Some(ip) = &ip {
-            cmd.extend(args(&["--ip", ip]));
-        }
-        cmd.extend(args(&[network, id]));
-        if run(cmd, BTreeMap::new()).await.is_err() {
-            result = Err("network reconnect failed".into());
-        }
-    }
-    result
+    Ok((subnet, members))
 }
 
 #[cfg(test)]
@@ -417,6 +493,51 @@ mod tests {
         }
     }
 
+    /// 23/12, podman 4.9.3: a relay start stopped midway left its leases, and they outlive their network's removal.
+    #[tokio::test]
+    async fn leases_no_network_removal_frees_are_forgotten_once_nothing_is_attached() {
+        let mut config = Config::with_key("k".repeat(32));
+        config.sandbox.subnet = "10.233.80.0/24".into();
+        config.agents.insert("vie".into(), Default::default());
+        let gone = format!(
+            "IPAM error: requested ip address 10.233.80.2 is already allocated to container ID {}",
+            "a".repeat(64)
+        );
+        for stuck in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_string_lossy().into_owned();
+            std::fs::create_dir(dir.path().join("networks")).unwrap();
+            let file = dir.path().join("networks/ipam.db");
+            std::fs::write(&file, "leases").unwrap();
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (saved, seen) = (calls.clone(), file.clone());
+            let run: Run = Arc::new(move |args, _| {
+                let line = args[1..].join(" ");
+                saved.lock().unwrap().push((line.clone(), seen.exists()));
+                let root = root.clone();
+                Box::pin(async move {
+                    Ok(match args[1].as_str() {
+                        "info" => root,
+                        "ps" if line.contains(&format!("--no-trunc --filter network={NETWORK} ")) => "one".into(),
+                        "ps" if stuck && line == "ps --format {{.Networks}}" => "someones".into(),
+                        "container" => "vie|1|10.233.80.1".into(),
+                        _ => String::new(),
+                    })
+                })
+            });
+            assert!(stranded(&run, "podman", &gone).await);
+            let result = forget_leases(&config, &run, "podman").await;
+            // still attached: the file stays, and the sandbox gets its network back either way
+            assert_eq!((result.is_err(), file.exists()), (stuck, stuck), "{result:?}");
+            let calls = calls.lock().unwrap();
+            let at = |line: String| calls.iter().find(|c| c.0 == line).unwrap_or_else(|| panic!("{line}: {calls:?}")).1;
+            assert!(at(format!("network disconnect {NETWORK} one")));
+            assert_eq!(at(format!("network connect --ip 10.233.80.1 {NETWORK} one")), stuck);
+        }
+        let present: Run = Arc::new(|_, _| Box::pin(async { Ok("a".repeat(64)) }));
+        assert!(!stranded(&present, "podman", &gone).await && !stranded(&present, "podman", "no").await);
+    }
+
     /// The same on this machine's podman, on a network of its own: `cargo test -- --ignored real_podman_gives`.
     #[tokio::test]
     #[ignore = "needs podman and the debian:13 image"]
@@ -467,6 +588,88 @@ mod tests {
         let seen = String::from_utf8_lossy(&seen.stdout);
         let seen: Vec<&str> = seen.lines().collect();
         assert_eq!(seen[0], "10.233.190.1", "{seen:?}");
-        assert!(seen[1..].iter().all(|ip| ip.rsplit('.').next().unwrap().parse::<u8>().unwrap() > 128), "{seen:?}");
+        // podman 5 gives them from the kept range; podman 4 goes on after the last one it gave (.4, .5), never back to .2
+        assert!(seen[1] != seen[2] && !seen[1..].contains(&seen[0]) && !seen.contains(&"10.233.190.2"), "{seen:?}");
+    }
+
+    /// The same for a relay start stopped midway (the servers' podman 4.9.3 keeps its address through the network's
+    /// removal, 5.8.7 doesn't). In a storage of its own, never the account's: CONTAINERS_STORAGE_CONF with a graphroot
+    /// and a runroot elsewhere, then `cargo test -- --ignored real_podman_forgets`.
+    #[tokio::test]
+    #[ignore = "needs podman, the debian:13 image and CONTAINERS_STORAGE_CONF"]
+    async fn real_podman_forgets_a_start_stopped_midway() {
+        assert!(std::env::var_os("CONTAINERS_STORAGE_CONF").is_some(), "a storage of its own");
+        let podman = |line: &str| {
+            let out = std::process::Command::new("podman").args(line.split_whitespace()).output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).trim().to_string())
+        };
+        let mut config = Config::with_key("k".repeat(32));
+        config.sandbox.subnet = "10.233.191.0/24".into();
+        config.agents.insert("vie".into(), Default::default());
+        let run = crate::agents_admin::default_run();
+        podman("rm -f -t 0 --ignore ipamlab-a ipamlab-b ipamlab-relay");
+        podman(&format!("network rm -f {NETWORK}"));
+        create_internal(&run, "podman", "10.233.191.0/24", NETWORK).await.unwrap();
+        for name in ["ipamlab-a", "ipamlab-b"] {
+            let started = podman(&format!(
+                "run -d --name {name} --label hermes-profile=vie --label hermes-agent=1 --network {NETWORK} \
+                 docker.io/library/debian:13 sleep 600"
+            ));
+            assert!(started.0, "{started:?}");
+        }
+        podman("stop -t 0 ipamlab-b");
+        let relay = format!(
+            "run -d --name ipamlab-relay --network {NETWORK}:ip=10.233.191.2 docker.io/library/debian:13 sleep 600"
+        );
+        // stopped between podman's address and its network: a netavark that never answers
+        let dir = tempfile::tempdir().unwrap();
+        let slow = dir.path().join("netavark");
+        std::fs::write(&slow, "#!/bin/sh\nexec sleep 47\n").unwrap();
+        std::fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let conf = dir.path().join("containers.conf");
+        let helpers = format!("[{:?}, \"/usr/libexec/podman\", \"/usr/lib/podman\"]", dir.path());
+        std::fs::write(&conf, format!("[engine]\nhelper_binaries_dir={helpers}\n")).unwrap();
+        let mut midway = std::process::Command::new("podman")
+            .args(relay.split_whitespace())
+            .env("CONTAINERS_CONF_OVERRIDE", &conf)
+            .spawn()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        midway.kill().unwrap();
+        midway.wait().unwrap();
+        let _ = std::process::Command::new("pkill").args(["-f", "^sleep 47$"]).status();
+        let start = || {
+            podman("rm -f -t 0 --ignore ipamlab-relay");
+            podman(&relay)
+        };
+        let blocked_by = start();
+        assert!(!blocked_by.0 && stranded(&run, "podman", &blocked_by.1).await, "{blocked_by:?}");
+        podman("rm -f -t 0 --ignore ipamlab-relay");
+        assert_eq!(rebuild_internal(&config, &run, "podman", NETWORK).await, Ok(()));
+        let rebuilt = start();
+        println!("the network made again gives the address back: {}", rebuilt.0);
+        assert!(rebuilt.0 || stranded(&run, "podman", &rebuilt.1).await, "{rebuilt:?}");
+        if rebuilt.0 {
+            // someone's container running: the addresses stay
+            let label = podman(&format!("network disconnect {NETWORK} ipamlab-relay"));
+            assert!(label.0 && podman("network connect podman ipamlab-relay").0, "{label:?}");
+            assert!(forget_leases(&config, &run, "podman").await.is_err());
+        }
+        podman("rm -f -t 0 --ignore ipamlab-relay");
+        assert_eq!(forget_leases(&config, &run, "podman").await, Ok(()));
+        let after = start();
+        let restarted = podman("start ipamlab-b");
+        let format = format!("{{{{(index .NetworkSettings.Networks \"{NETWORK}\").IPAddress}}}}");
+        let seen = std::process::Command::new("podman")
+            .args(["container", "inspect", "--format", &format, "ipamlab-a", "ipamlab-b", "ipamlab-relay"])
+            .output()
+            .unwrap();
+        podman("rm -f -t 0 --ignore ipamlab-a ipamlab-b ipamlab-relay");
+        podman(&format!("network rm {NETWORK}"));
+        assert!(after.0 && restarted.0, "{after:?} {restarted:?}");
+        let seen = String::from_utf8_lossy(&seen.stdout);
+        let seen: Vec<&str> = seen.lines().collect();
+        assert!(seen.len() == 3 && seen[0] != seen[1] && seen[2] == "10.233.191.2", "{seen:?}");
+        assert!(seen[..2].iter().all(|ip| ip.rsplit('.').next().unwrap().parse::<u8>().unwrap() >= 128), "{seen:?}");
     }
 }

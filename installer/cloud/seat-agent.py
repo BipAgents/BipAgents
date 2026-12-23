@@ -2312,6 +2312,10 @@ PSI_STUCK = 40.0                                 # ...and its programs all waiti
 PROTECTED_UNITS = ("bipagents-bridge.service", "bipagents-hermes.service", "bipagents-pocket.service",
                    "bipagents-pocket.socket", "init.scope")
 PROTECTED_PREFIXES = ("hermes-gateway", "bipagents-space-", "bipagents-backup", "session-")
+# nor a program holding less than this: stopping it frees nothing and breaks the place. 23/12, the lab, a place filled
+# from inside its Hermes: the agents' way out (18 MB), then every 30 s fuse-overlayfs, dbus-daemon, slirp4netns,
+# aardvark-dns and podman (0 to 14 MB) were stopped; the agents had no internet left, their network's addresses stranded
+VICTIM_MIN_MB = 64
 ZRAM_TRIED = "/var/lib/bipagents/zram-tried"
 MEMORY_FOR_PLACES = 0.8      # of the server's memory, shared among its places (MemoryHigh)
 MAX_ABOVE_HIGH_MB = 128      # a place's MemoryMax over its MemoryHigh (within its hard part)
@@ -3055,8 +3059,8 @@ def status_kb(text, key):
 
 def victim(folder, proc="/proc"):
     """The program of a slice to stop: the one holding the most memory of its own (RssAnon + VmSwap: what a drawing
-    script that grows holds), never the bridge, Hermes, Pocket, the backup (`protected`) nor one the kernel spares
-    (oom_score_adj -1000). Not the kernel's oom_score: Chrome gives its renderers 300 to the place's 200, which
+    script that grows holds), never the bridge, Hermes, Pocket, the backup (`protected`), one the kernel spares
+    (oom_score_adj -1000) nor a small one (VICTIM_MIN_MB). Not the kernel's oom_score: Chrome gives its renderers 300 to the place's 200, which
     outweighs a whole place's part on 8 GB (01/12 review: nine tabs stopped before the script). (pid, name, MB) or
     None."""
     found = None
@@ -3080,7 +3084,7 @@ def victim(folder, proc="/proc"):
             held = status_kb(text, "RssAnon") + status_kb(text, "VmSwap")
             name = next((line.split(None, 1)[1].strip() for line in text.splitlines()
                          if line.startswith("Name:") and len(line.split(None, 1)) > 1), "?")
-            if held > 0 and (found is None or held > found[0]):
+            if held >= VICTIM_MIN_MB * 1024 and (found is None or held > found[0]):
                 found = (held, pid, name)
     return found and (found[1], found[2], found[0] // 1024)
 

@@ -317,6 +317,42 @@ def test_a_stuck_place_never_loses_its_backup(tmp_path, monkeypatch):
     assert agent.victim(str(one), str(proc))[:2] == (1469, "chrome")
 
 
+def test_a_place_filled_by_its_hermes_keeps_its_way_out_and_podman_s_helpers(tmp_path, monkeypatch):
+    """23/12 (the lab, a place filled from inside its Hermes): with everything big protected, the agents' relay (18 MB),
+    then fuse-overlayfs, dbus-daemon, aardvark-dns and podman were stopped, one every 30 s: nothing freed, and the
+    agents without internet. A program under VICTIM_MIN_MB is never stopped; one over it still is."""
+    agent, root, proc, one = _stuck_place(tmp_path, monkeypatch)
+    for pid in ("1469", "5895"):   # no big program left to stop: Chrome's own process and the script
+        (proc / pid / "oom_score_adj").write_text("-1000\n")
+    for unit, programs in {"user.slice/libpod-egress.scope/container": [(51, "python3", 200, 18400, 0)],
+                           "app.slice/dbus.service": [(52, "dbus-daemon", 200, 700, 0)],
+                           "user.slice/podman-1.scope": [(53, "podman", 200, 14300, 0),
+                                                         (54, "aardvark-dns", 200, 400, 0)]}.items():
+        (one / "user@1000.service" / unit).mkdir(parents=True)
+        (one / "user@1000.service" / unit / "cgroup.procs").write_text("".join("%d\n" % p[0] for p in programs))
+        for pid, name, adj, rss, swap in programs:
+            _program(proc, pid, name, adj, rss, swap, unit)
+    killed, stuck = [], tmp_path / "stuck.json"
+    monkeypatch.setattr(agent.pwd, "getpwuid", lambda uid: pwd.struct_passwd(("bip", "x", uid, os.getgid(), "", "/h",
+                                                                              "/bin/sh")))
+
+    def look(count):
+        (one / "memory.events").write_text("high %d\n" % count)
+        agent.unstick(str(root), str(stuck), str(proc), lambda pid, uid: killed.append(pid), str(tmp_path / "s"))
+
+    for count in (1000, 1100, 1200, 1300):
+        look(count)
+    assert killed == []
+    (proc / "5895" / "oom_score_adj").write_text("200\n")   # a big one again: stopped at the next look
+    look(1400)
+    assert killed == [5895]
+    held = agent.VICTIM_MIN_MB * 1024
+    for swap, wanted in ((held - 18401, None), (held - 18400, (51, "python3", agent.VICTIM_MIN_MB))):
+        (proc / "51" / "status").write_text("Name:\tpython3\nRssAnon:\t18400 kB\nVmSwap:\t%d kB\n" % swap)
+        (proc / "5895" / "oom_score_adj").write_text("-1000\n")
+        assert agent.victim(str(one), str(proc)) == wanted
+
+
 def test_a_place_only_full_is_left_alone(tmp_path, monkeypatch):
     """Review 01/12 (A2): a browser with 7 ordinary pages and Hermes filled a place (swap part full, at its
     MemoryHigh, anon over 90 %) while its bridge answered in 2 ms (PSI full avg10 0.02): a tab was stopped where

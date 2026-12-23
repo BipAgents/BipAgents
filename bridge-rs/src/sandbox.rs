@@ -704,7 +704,7 @@ async fn set_up_network(
     if crate::send_guard::browser_routed(config) {
         ensure_browser_network(config, run, podman).await?;
     }
-    let mut rebuilt = BTreeSet::new();
+    let (mut rebuilt, mut forgotten) = (BTreeSet::new(), false);
     if let Err(first) = run(command.clone(), none.clone()).await {
         // A container left half-stopped (« could not be stopped… conmon exited prematurely », lab 2026-10-29) or
         // half-restarted (« removing mount point … directory not empty », lab 2026-11-12) by an earlier bridge whose
@@ -735,6 +735,11 @@ async fn set_up_network(
             }
             let network = ipam::blocked(config, run, podman, &why).await;
             let Some(network) = network.filter(|n| rebuilt.insert(*n)) else {
+                if !forgotten && ipam::stranded(run, podman, &why).await {
+                    forgotten = true;
+                    ipam::forget_leases(config, run, podman).await?;
+                    continue;
+                }
                 return Err(format!("registries' proxy not started: {}", crate::agents_admin::tail(&why, 200)));
             };
             ipam::rebuild(config, run, podman, network).await?;
