@@ -171,6 +171,7 @@ PASS.update({
  "pied serré, hôtel, adultes": "<main><h1>Hôtel Essai</h1>"+S("Adultes",["1","2"])+"<p>Chambre double, total 178 €</p></main>"+TIGHT,
  "restaurant, titre Moyen de paiement, Valider": "<main><h1>Chez Essai</h1><p>Jeudi 20 h</p><h3>Moyen de paiement</h3><p>CB, espèces</p>"+nb("Valider")+"</main>",
  "restaurant, titre Moyen de paiement, Visa": "<main><h1>Chez Essai</h1><p>Jeudi 20 h</p><h3>Moyen de paiement</h3><p>Visa, Mastercard</p>"+nb("Valider")+"</main>",
+ **{"choix du moyen, "+l: "<h1>Commande</h1><h2>Mode de paiement</h2><p>Total 42,00 €</p>"+nb(l) for l in ("Payer par carte", "Payer en 3 fois", "Régler par virement", "Pay by card", "Pagar con tarjeta")},
  "menu ol, Mode de paiement, hôtel": "<nav><ol><li><a href=/c>Chambres</a></li><li><a href=/p>Moyens de paiement</a></li></ol></nav><main><h1>Hôtel Essai</h1><p>Chambre double 89 €</p>"+nb("Réserver")+"</main>",
  "aide, fil d'Ariane, recherche": "<ol><li><a href=/aide>Aide</a></li><li><a href=/aide/p>Moyens de paiement</a></li></ol><article><h1>Payer en 3 fois</h1><p>Dès 100,00 €.</p></article>"+nb("Oui"),
 }) 
