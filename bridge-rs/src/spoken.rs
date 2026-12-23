@@ -7,7 +7,7 @@
 //!   put the brief in the call's prelude) and for a reply to a voice message in a hidden note joined to it
 //!   (`voice_note`, live_brief.rs `message_notes`); never in the system prompt (its cache).
 //! - **the hidden spoken version** of a very structured written reply: the agent ends it with `<!--bip:say …-->`
-//!   (`SAY_RULE`, one line in the soul's block). It is never shown: the bridge takes it out wherever it passes a
+//!   (`SAY_RULE`, one line in the soul's block, and `REMINDER` with each message). It is never shown: the bridge takes it out wherever it passes a
 //!   reply on (`SayFilter` in media.rs's `MediaFilter`: a run's and a Live turn's deltas, even when the mark is cut
 //!   across deltas, and the end's `output`; `strip` for push notifications; the general `<!--bip:…-->` notes rule of
 //!   the timeline, the Boîte, shares, search and the Carnet's reading of conversations) and gives it as `spoken` next
@@ -29,8 +29,9 @@ pub const OPEN: &str = "<!--bip:say";
 const CLOSE: &str = "-->";
 const NAME: &str = "bip:say";
 
-/// Where a mark ends: its note's `-->`, or the XML-like `</bip:say>` a model writes instead (05/12).
-static CLOSING: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)-->|<\s*/\s*bip:say\s*>"));
+/// Where a mark ends: its note's `-->` (its two hyphens typed as one dash too: « —> », Mistral 5 Nano, 23/12), or the
+/// XML-like `</bip:say>` a model writes instead (05/12).
+static CLOSING: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)-->|[—–]>|<\s*/\s*bip:say\s*>"));
 /// Where a `<bip:say>` mark ends: its own tag only (« <bip:say>A --> B</bip:say> »).
 static TAG_CLOSING: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)<\s*/\s*bip:say\s*>"));
 
@@ -40,6 +41,14 @@ pub const SAY_RULE: &str = "Only a long structured written reply (a list of more
 links, or over 150 words) ends with its hidden spoken version, read aloud when it is listened to, the sentences inside \
 the mark: <!--bip:say 2 or 3 short spoken sentences, what is there and the essential, never the list itself-->. Any \
 other reply has none (a short answer, a number, thanks, small talk), nor a voice call.";
+
+/// The rule again in a few words, the last note before the person's words (live_brief.rs `message_notes`; the turn that
+/// tells them a finished work, background_turn.rs `with_line_rule`). Alex 23/12: no summary on 50 long replies in a row,
+/// the rule in every prompt. Models copy the conversation's own long replies rather than a line read thousands of words
+/// before: after a few without, most have none, whatever the rule's words or its place in the prompt. Read last, it is
+/// followed (bench: passation-pro/briefs/resume-ecouter-132). Never the mark's name in a note: `radio_rule`'s bench.
+pub const REMINDER: &str =
+    "<!--bip:listen A long or list reply always ends with its hidden spoken version, a short one never.-->";
 
 // Both engines' live deltas and saved replies pass through SayFilter before display.
 // Keep tool payloads out of the spoken version and attachment extraction too.
@@ -344,6 +353,8 @@ impl SayFilter {
     fn said(&mut self, words: &str) -> bool {
         let words = words.trim_start();
         let words = words.strip_prefix(['>', ':']).unwrap_or(words).trim();
+        // what is left of a close with a hyphen too many or too few (« .---> », « .> »)
+        let words = words.trim_end_matches(['-', '>']).trim_end();
         if words.is_empty() {
             return false;
         }
@@ -908,6 +919,8 @@ cher, A, a une terrasse : 95 euros.-->";
             assert_eq!(streamed(text, 1), (text.to_string(), None), "{text}");
         }
         assert_eq!(split("Voilà.\n<!--bip:say La suite"), ("Voilà.".to_string(), Some("La suite".to_string())));
+        // its close a hyphen short, at the end of the reply (DeepSeek, 23/12): not read aloud
+        assert_eq!(split("Voilà.\n<!--bip:say La suite.>"), ("Voilà.".to_string(), Some("La suite.".to_string())));
         assert_eq!(streamed("Voilà.\n<!-- bip:say\nDeux\nlignes -->\nFin", 2).1, Some("Deux lignes".to_string()));
         // an empty mark (GLM, 10/11): what follows it is the spoken version
         let glm = "| a | b |\n\n<!--bip:say-->\nTu as quatre hôtels.\nLe moins cher : 95 euros.";
@@ -936,6 +949,8 @@ cher, A, a une terrasse : 95 euros.-->";
             "<!--BIP:SAY Deux choses, A et B.-->",
             "<BIP:SAY>Deux choses,\nA et B.</BIP:SAY>",
             "<!--bip:sayDeux choses, A et B.-->",
+            "<!--bip:say Deux choses, A et B.—>",
+            "<!--bip:say Deux choses, A et B.--->",
         ] {
             let reply = format!("{written}\n{mark}");
             let spoken = Some("Deux choses, A et B.".to_string());
@@ -1120,5 +1135,9 @@ chiffres — cela me prend quelques minutes.";
         assert!(radio_rule("fr", true).contains("« environ 420 euros »"));
         assert!(radio_rule("de", true).contains("« etwa 420 Euro »"));
         assert!(SAY_RULE.contains(OPEN) && SAY_RULE.len() < 420, "{}", SAY_RULE.len());
+        // the reminder names the rule's thing without the mark, one closed note that no reader takes for a spoken version
+        assert!(SAY_RULE.contains("hidden spoken version") && REMINDER.contains("hidden spoken version"));
+        assert!(!has_mark(REMINDER) && REMINDER.ends_with("-->") && REMINDER.matches("-->").count() == 1);
+        assert!(REMINDER.len() < 120 && crate::threads::timeline::NOTES.replace_all(REMINDER, "").is_empty());
     }
 }

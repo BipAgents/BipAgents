@@ -53,8 +53,11 @@ pub(super) fn remove_marker(content: &mut Value) {
 fn prefix(content: &mut Value, note: &str) {
     match content {
         Value::String(s) => {
-            // Keep the bridge's clock as the first line, including on replay.
-            let at = s.strip_prefix("<!--bip:now ").and_then(|_| s.find("-->\n")).map_or(0, |i| i + 4);
+            // Keep the bridge's clock as the first line, including on replay. Its last note, on every message
+            // (spoken.rs), stays before the number, which is right before the words.
+            let clock = s.strip_prefix("<!--bip:now ").and_then(|_| s.find("-->\n")).map_or(0, |i| i + 4);
+            let last = crate::spoken::REMINDER;
+            let at = s.find(last).map(|i| i + last.len()).filter(|i| clock > 0 && s[*i..].starts_with('\n')).map_or(clock, |i| i + 1);
             s.insert_str(at, note);
         }
         Value::Array(a) => {

@@ -187,7 +187,12 @@ here, unless what they asked you to do is to put a question to them. Your rules 
 /// [`LINE_RULE`] in the starter's hidden note: before what came from outside (a trigger's e-mails, after
 /// triggers::UNTRUSTED: never among what is « not instructions »), else closing the note (one note: what it quotes
 /// can't close it), else in a note of its own.
+/// The turn that gives the person what they asked for (a task's result, what a call promised) may write long: it reads
+/// last that such a reply ends with its spoken version (spoken.rs), as with their own messages.
 pub fn with_line_rule(kind: Kind, prompt: &str) -> String {
+    if matches!(kind, Kind::Handback | Kind::AfterCall) && !prompt.contains(crate::spoken::REMINDER) {
+        return format!("{}\n{}", prompt.trim_end(), crate::spoken::REMINDER);
+    }
     if !kind.reports_alone() || prompt.contains(LINE_RULE) {
         return prompt.to_string();
     }
@@ -1299,8 +1304,14 @@ mod tests {
         assert!(LINE_RULE.contains("unless what they asked you to do is to put a question to them"));
         assert!(LINE_RULE.contains("rules above on staying silent still hold"));
         // the person asked for that work, or is there: their turn's words as they are
-        for kind in [Kind::Task, Kind::Handback, Kind::Card, Kind::AfterCall] {
+        for kind in [Kind::Task, Kind::Card] {
             assert_eq!(with_line_rule(kind, note), note, "{kind:?}");
+        }
+        // the result they asked for can be long: it reads last that it ends with its spoken version, once
+        for kind in [Kind::Handback, Kind::AfterCall] {
+            let read = with_line_rule(kind, note);
+            assert_eq!(read, format!("{note}\n{}", crate::spoken::REMINDER), "{kind:?}");
+            assert_eq!(with_line_rule(kind, &read), read, "{kind:?}: once");
         }
         // the same words every run, in English
         assert!(LINE_RULE.contains("one short line") && LINE_RULE.contains("don't end on a question"));
