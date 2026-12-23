@@ -42,7 +42,8 @@ Ajouter `--dry-run` pour voir chaque étape et chaque commande sans rien modifie
    Créatif, Tech) ou « Autre » sur mesure (son rôle, son ton, ses règles, sa langue et sa couleur, décrits par la personne), chacun avec une personnalité de départ (`SOUL.md`) et inscrit au Bot Mode pour qu'ils se parlent.
 6. **Met en place les voix** (Pocket TTS, un serveur par machine, partagé par tous) et **le bridge** (un seul
    programme en Rust : les binaires de cette version téléchargés depuis la release GitHub `bridge-<clé>` et vérifiés
-   avec son `SHA256SUMS`, dans `~/.local/share/bipagents/bridge/<clé>/` ; sa config dans
+   avec son `SHA256SUMS` signé (`SHA256SUMS-macos` sur un Mac, dont la version sort jusqu'à deux heures après),
+   dans `~/.local/share/bipagents/bridge/<clé>/` ; sa config dans
    `~/.config/bipagents/bridge.toml`, clés générées, sa porte sur le réseau local), en services qui démarrent seuls :
    launchd sur macOS, services utilisateur systemd sur Linux. Il existe des binaires pour Linux x86_64 et ARM64
    (Windows fait tourner BipAgents dans WSL2) et macOS ; sur une autre machine, l'installateur s'arrête avant de
@@ -306,7 +307,7 @@ Ce qui est identique sur chaque serveur est construit une fois par GitHub Action
 | Le navigateur des agents (`browser/`) | « Server images », refait chaque nuit quand Chrome ou Fedora ont du neuf | `ghcr.io/bipagents/bipagents-browser:<clé>` | tiré par le compte, sinon construit par lui |
 | Le bac à sable de BipAgents pour le moteur Rust | « Server images » | `ghcr.io/bipagents/bipagents-sandbox:<clé>` | vérifié dans le compte par `rust_sandbox.py` |
 | Le bac à sable de Hermes | « Server images » (un miroir) | `ghcr.io/bipagents/hermes-sandbox:desktop` | Docker Hub |
-| Le bridge | « Bridge binaries (Rust) » | release `bridge-<clé>` | — |
+| Le bridge | « Bridge binaries (Rust) » | release `bridge-<clé>` (Linux d'abord ; la version Mac, ajoutée ensuite, ne retient aucun serveur) | — |
 
 Au premier démarrage d’un serveur ordinaire, root peut préparer Hermes pour les anciennes places et récupérer
 les images des conteneurs (`user-data.yaml`). Une nouvelle place en 1.3 utilise le moteur Rust de BipAgents.
