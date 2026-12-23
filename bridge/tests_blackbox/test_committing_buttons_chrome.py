@@ -99,6 +99,8 @@ PASS_2["fr produit, crédit en petites lignes"] = ("<main><h1>Téléphone</h1><p
     + "<p>Montant total financé : 969,00 €. Montant total des intérêts : 0,00 €</p></main>")
 PASS_2["fr cadeaux, être tenu au courant"] = "<main><h1>Idées</h1><p>12,00 €</p></main>" + fb("Je veux en être",
     "<input name=prenom placeholder=Prénom><input type=email name=email placeholder='Votre adresse e-mail'><label><input type=checkbox name=ok> Mon adresse e-mail sera gardée</label>")
+PASS_2["en product codes, like an account's number"] = ("<main><h1>Washing machines</h1><p>WW90 T4040 EE1 A123</p><p>£389.00</p>"
+    + nb("Next slide") + "</main>")
 
 
 @pytest.mark.parametrize("name", [*HOLD, *HOLD_2])
