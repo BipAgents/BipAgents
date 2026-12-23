@@ -29,9 +29,13 @@ pub const OPEN: &str = "<!--bip:say";
 const CLOSE: &str = "-->";
 const NAME: &str = "bip:say";
 
-/// Where a mark ends: its note's `-->` (its two hyphens typed as one dash too: « —> », Mistral 5 Nano, 23/12), or the
-/// XML-like `</bip:say>` a model writes instead (05/12).
-static CLOSING: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)-->|[—–]>|<\s*/\s*bip:say\s*>"));
+/// Where a mark ends: its note's `-->`, or the XML-like `</bip:say>` a model writes instead (05/12); at the end of a line
+/// a close with a hyphen missing too (« —> », « -- > »: Mistral 5, 23/12), never inside one (« Lyon –> Paris »).
+static CLOSING: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)-->|<\s*/\s*bip:say\s*>|(?:--?|[—–]) ?>[ \t]*\n"));
+/// What models add right after a mark (Mistral 5 Nano, 13 of 55, 23/12): its close again in another form, a closing tag.
+static AGAIN: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\s*(?:-->|</[^<>\n]{0,24}>|\\n))+"));
+/// Nothing but signs so far (« ) », « > », a code fence): shown only if words follow.
+static SIGNS: LazyLock<Regex> = LazyLock::new(|| re(r"^[\s!-/:-@\[-`{-~—–]*(?:</[^<>\n]{0,24})?$"));
 /// Where a `<bip:say>` mark ends: its own tag only (« <bip:say>A --> B</bip:say> »).
 static TAG_CLOSING: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)<\s*/\s*bip:say\s*>"));
 
@@ -172,8 +176,8 @@ pub struct SayFilter {
     inside: bool,
     /// An empty mark met (`<!--bip:say-->`, 10/11: GLM wrote its spoken version after it): the rest is spoken.
     rest: bool,
-    /// A mark just closed by `</bip:say>`: a `-->` right after it is still its own (`<!--bip:say …</bip:say>-->`).
-    tagged: bool,
+    /// A mark just closed: what follows is still its own until it has words (`AGAIN`, `SIGNS`).
+    closed: bool,
     /// The form of the last mark opened.
     form: Form,
     /// The next character starts a line (the message's first, or one after a newline): a bare `bip:say` opens a mark
@@ -196,7 +200,7 @@ impl Default for SayFilter {
             held: String::new(),
             inside: false,
             rest: false,
-            tagged: false,
+            closed: false,
             form: Form::Note,
             line_start: true,
             shown: String::new(),
@@ -264,24 +268,17 @@ impl SayFilter {
                     return out;
                 };
                 self.rest = !self.said(&rest[..close.start()]);
-                self.tagged = close.as_str() != CLOSE;
-                self.inside = false;
-                rest = &rest[close.end()..];
+                (self.closed, self.inside) = (true, false);
+                rest = &rest[close.end() - usize::from(close.as_str().ends_with('\n'))..];
                 continue;
             }
-            if self.tagged {
-                match eat(rest.trim_start(), CLOSE) {
-                    Eat::Done(after) => {
-                        self.tagged = false;
-                        rest = after;
-                        continue;
-                    }
-                    Eat::More => {
-                        self.held = rest.to_string();
-                        return out;
-                    }
-                    Eat::No => self.tagged = false,
+            if self.closed {
+                rest = &rest[AGAIN.find(rest).map_or(0, |m| m.end())..];
+                if SIGNS.is_match(rest) {
+                    self.held = rest.to_string();
+                    return out;
                 }
+                self.closed = false;
             }
             match self.find_open(rest) {
                 Open::At(at, len, form) => {
@@ -314,10 +311,10 @@ impl SayFilter {
         let held = std::mem::take(&mut self.held);
         if self.inside || self.rest {
             self.said(&held);
-        } else {
+        } else if !self.closed {
             self.show(&mut out, &held);
         }
-        (self.inside, self.rest, self.tagged) = (false, false, false);
+        (self.inside, self.rest, self.closed) = (false, false, false);
         if !self.given && !self.marks.is_empty() && !has_words(&self.shown) {
             self.given = true;
             let words = self.marks.join("\n\n");
@@ -354,7 +351,7 @@ impl SayFilter {
         let words = words.trim_start();
         let words = words.strip_prefix(['>', ':']).unwrap_or(words).trim();
         // what is left of a close with a hyphen too many or too few (« .---> », « .> »)
-        let words = words.trim_end_matches(['-', '>']).trim_end();
+        let words = words.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '>' | '—' | '–'));
         if words.is_empty() {
             return false;
         }
@@ -1119,6 +1116,25 @@ chiffres — cela me prend quelques minutes.";
         );
         assert_eq!(structure("## Mardi\nPiscine", "fr"), "Mardi :\nPiscine");
         assert_eq!(structure("**Budget :**\n420 €", "fr"), "Budget :\n420 €");
+    }
+
+    /// Review of 23/12, from real replies: a close written twice, a tag or a sign after it, one with a hyphen missing.
+    #[test]
+    fn nothing_of_the_mark_is_left_on_screen_and_an_arrow_never_ends_it() {
+        for end in ["-->", "--></bip:say>", "--></parameter>\n</invoke>", "-->)", "-->>", "-->\\", "-->\\n", "-->\n```", "-->.", "--", "-- >",
+                    "—>", "->", ">", "</bip:say>-->", "—>\n", "-->\n-->"] {
+            let reply = format!("Six trains.\n<!--bip:say Lyon –> Paris -> Lille, dès 29 euros.{end}");
+            let said = Some("Lyon –> Paris -> Lille, dès 29 euros.".to_string());
+            assert_eq!(split(&reply), ("Six trains.".to_string(), said.clone()), "{end:?}");
+            let mut filter = SayFilter::default();
+            let shown: String = reply.chars().map(|c| filter.feed(&c.to_string())).collect::<String>() + &filter.finish();
+            assert_eq!((shown.trim_end(), filter.spoken()), ("Six trains.", said), "{end:?}, letter by letter");
+        }
+        // words after it are shown, with what comes with them
+        for end in ["-->", "--></bip:say>", "—>"] {
+            let reply = format!("Un.\n<!--bip:say Deux.{end}\n\n**Tu veux** un rappel ?");
+            assert_eq!(split(&reply), ("Un.\n\n\n**Tu veux** un rappel ?".to_string(), Some("Deux.".to_string())), "{end:?}");
+        }
     }
 
     #[test]
