@@ -214,13 +214,16 @@ class FakeVoiceServer(Fake):
 # -- Hermes --------------------------------------------------------------------------------------------------------
 
 NOW_LINE = re.compile(r"\A<!--bip:now ([^\n]*?)-->(?:\n|\Z)")
+# the reminder of the spoken version, the last note before the words (bridge-rs/src/spoken.rs `REMINDER`), on every message
+LISTEN_NOTE = re.compile(r"<!--bip:listen [^\n]*?-->\n|\n<!--bip:listen [^\n]*?-->\Z")
 
 
 def split_now(text: Any) -> Tuple[Optional[str], Any]:
     """The current time the bridge puts at the top of the turns it starts (bridge-rs/src/dates/now.rs): (what it says,
-    the rest); (None, the text) without one. The fake keeps them apart so tests read a turn's own words."""
+    the rest, without the reminder of the spoken version); (None, the text) without one. The fake keeps them apart so
+    tests read a turn's own words."""
     found = NOW_LINE.match(text) if isinstance(text, str) else None
-    return (found.group(1), text[found.end():]) if found else (None, text)
+    return (found.group(1), LISTEN_NOTE.sub("", text[found.end():], count=1)) if found else (None, text)
 
 
 NOW_LINE_LAST = re.compile(r"(?:\A|\n\n?)<!--bip:now ([^\n]*?)-->\s*\Z")

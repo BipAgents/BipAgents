@@ -146,7 +146,9 @@ static DOUBLE_MARKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[,;:]\s*([.
 /// Used when a personal Hermes profile has no explicit BipAgents language tag in `SOUL.md` so offers,
 /// read-only notices, and instant replies still speak the person's actual language (A-1, C-n3, D-n3).
 pub fn detect_text_language(text: &str) -> Option<&'static str> {
-    let trimmed = text.trim();
+    // the person's words only: the bridge's hidden notes are in English (spoken.rs `REMINDER`)
+    let words = crate::threads::timeline::NOTES.replace_all(text, "");
+    let trimmed = words.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -1132,6 +1134,16 @@ mod tests {
 
     fn monday() -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 10, 26).unwrap()
+    }
+
+    /// Review of 23/12: the bridge's English notes made « Une idée de sortie ce week-end ? » English.
+    #[test]
+    fn the_hidden_notes_say_nothing_of_the_persons_language() {
+        let now = "<!--bip:now mercredi 23 décembre 2026, 10:12, Europe/Paris (UTC+01:00)-->";
+        for words in ["Une idée de sortie ce week-end ?", "Check mes mails", "Merci", "On mange quoi ?", "Un brunch samedi, just nous deux"] {
+            let read = detect_text_language(&format!("{now}\n{}\n{words}", crate::spoken::REMINDER));
+            assert_eq!(read, detect_text_language(words), "{words}");
+        }
     }
 
     #[test]

@@ -2,8 +2,10 @@
 read aloud when the reply is listened to; the person never sees it. The bridge takes it out of everything it passes
 on (a run's deltas, even a mark cut across them, and its end's `output`; a Live turn's stream; the timeline; the
 Boîte; a notification; the search) and gives it as `spoken` (the end event, the timeline's message item). The radio
-rules: in a Live call's brief, and in the hidden note joined to a voice message."""
+rules: in a Live call's brief, and in the hidden note joined to a voice message. And the reminder read last (Alex 23/12:
+no summary on 50 long replies in a row): the last note before the words of every message, never shown, never in a call."""
 import json
+from contextlib import closing
 
 import httpx
 
@@ -11,8 +13,10 @@ from bbkit.common import AUTH, boite_message, read_sse, sse
 from bbkit.fakes import split_brief_now, taken_notes
 from bbkit.servers import wait_until
 from conftest import managed_install, profile
+from test_lab_pilot import get
 from test_message_search import store
 from test_notifications_journal import with_device
+from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
 
 SAY = "<!--bip:say J'ai trouvé quatre hôtels. Le moins cher a une terrasse : 95 euros.-->"
 SPOKEN = "J'ai trouvé quatre hôtels. Le moins cher a une terrasse : 95 euros."
@@ -110,3 +114,40 @@ def test_the_radio_rules_go_with_a_call_and_a_voice_message(bridge, fakes):
     # never the mark's name in a note (10/11: the Spark then echoed the whole note)
     assert "hidden spoken version" in voice and "bip:say" not in voice and voice.count("-->") == voice.count("<!--")
     assert "bip:voice" not in taken_notes(bridge, text="Et sinon ?")
+
+
+REMINDER = "<!--bip:listen A long or list reply always ends with its hidden spoken version, a short one never.-->"
+
+
+def test_every_message_ends_its_notes_with_the_reminder_a_call_has_none(bridge, fakes):
+    assert "bip:listen" not in bridge.get("/v1/live/brief", params={"agent": "wellness"}, headers=AUTH).json()["text"]
+    thread = bridge.get("/v1/threads/main", params={"agent": "wellness"}, headers=AUTH).json()["id"]
+    fakes.hermes.runs["r1"] = [sse("run.completed", run_id="r1", output="Voilà.")]
+    sent = bridge.post(f"/v1/threads/{thread}/messages", headers=AUTH, json={
+        "agent": "wellness", "client_id": "C1D00000-0000-4000-8000-00000000C001", "text": "Compare les hôtels",
+        "kinds": ["voice"]})
+    assert sent.status_code == 200, sent.text
+    asked = next(r.json()["input"] for r in fakes.hermes.seen("/v1/runs", "POST"))
+    assert asked.startswith("<!--bip:now ") and asked.endswith(f"\n{REMINDER}\nCompare les hôtels"), asked
+    assert asked.count("bip:listen") == 1 and asked.index("<!--bip:voice\n") < asked.index(REMINDER)
+
+
+def test_the_places_own_engine_reads_it_last_and_the_conversation_never_shows_it(bridges):
+    """The engine writes the date line again as the turn starts: the reminder is a note of its own, still there."""
+    fake = MockOpenAI(lambda body: {"content": REPLY}).start()
+    try:
+        bridge = _setup_rust_bridge(bridges, fake.url)
+        thread = get(bridge, "/v1/threads/main", agent="wellness")["id"]
+        sent = bridge.post(f"/v1/threads/{thread}/messages", headers=AUTH, json={
+            "agent": "wellness", "client_id": "C1D00000-0000-4000-8000-00000000C002", "text": "Des hôtels ?"})
+        assert sent.status_code == 200, sent.text
+        items = lambda: get(bridge, f"/v1/threads/{thread}/timeline", agent="wellness")["items"]   # noqa: E731
+        assert wait_until(lambda: items() and items()[-1].get("spoken") == SPOKEN, timeout=20), bridge.log_tail(20)
+        assert [i["text"] for i in items()] == ["Des hôtels ?", WORDS]
+        turn = next(c for c in fake.calls if c.get("stream"))
+        # (the engine's number of the message, which the agent quotes by, is right before the words)
+        assert turn["messages"][-1]["content"].endswith(f"{REMINDER}\n[1] Des hôtels ?"), turn["messages"][-1]
+        with closing(bridge.db()) as db:
+            assert "bip:listen" not in str(db.execute("SELECT title FROM threads").fetchall())
+    finally:
+        fake.stop()

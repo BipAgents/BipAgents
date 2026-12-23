@@ -1210,6 +1210,8 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
                 (!session.starts_with("cron_")).then(|| crate::agent_create::on_message(&config, &agent, &text, &family)).flatten(),
                 // the guide's first exchange: their first name, asked once (first_name.rs)
                 crate::first_name::take_note(&config, &agent, &session, &household_name),
+                // last, right before the person's words: a long reply ends with its spoken version (spoken.rs)
+                Some(crate::spoken::REMINDER.to_string()),
             ]
                 .into_iter()
                 .flatten()
