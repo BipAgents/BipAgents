@@ -7815,14 +7815,15 @@ async fn only_a_task_stops_on_three_consecutive_refusals_of_the_same_call() {
     let bad = ("tool_call", r#"{"calls":[{"arguments":{}}]}"#);
     let missing = ("web_extract", "{}");
     let ok = ("skills_list", "{}");
-    for (task, calls, stopped) in [
-        (true, vec![a, same, a], true),
-        (true, vec![a, same, b, a, a], false),
-        (true, vec![a, a, ok, a, a], false),
-        (false, vec![a, same, a], false),
-        (true, vec![bad; 3], true),
-        (true, vec![missing; 3], true),
-        (true, vec![ok; 3], false),
+    for (task, attended, calls, stopped) in [
+        (true, false, vec![a, same, a], true),
+        (true, false, vec![a, same, b, a, a], false),
+        (true, false, vec![a, a, ok, a, a], false),
+        (false, false, vec![a, same, a], false),
+        (true, true, vec![a, same, a], false), // what the person asked to look up: a turn's limits
+        (true, false, vec![bad; 3], true),
+        (true, false, vec![missing; 3], true),
+        (true, false, vec![ok; 3], false),
     ] {
         let mut replies: Vec<_> = calls.iter().enumerate().map(|(i, (name, args))| {
             json!({"choices":[{"delta":{"tool_calls":[{
@@ -7833,7 +7834,7 @@ async fn only_a_task_stops_on_three_consecutive_refusals_of_the_same_call() {
         let script = RoutineScript { requests: Default::default(), replies: Arc::new(replies), file_runtime: Default::default() };
         let place = ReplyPlace::scripted(None, None, Some(script.clone())).await;
         place.db.update_session("api_uid", json!({"title":"Test"}).as_object().unwrap()).unwrap();
-        let options = json!({"bip_task":task,"closed_tools":["web_search"]});
+        let options = json!({"bip_task":task,"bip_attended":attended,"closed_tools":["web_search"]});
         let (id, end) = place.turn_with_options(Some(options)).await;
         let status = place.runtime.get_run(&id).unwrap();
         assert_eq!(end["status"], "completed", "{calls:?}");

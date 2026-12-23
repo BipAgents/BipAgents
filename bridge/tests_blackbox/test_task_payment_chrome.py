@@ -71,7 +71,8 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
             content = str(message.get("content", "")).strip()
             if content.startswith("<!--bip:now "):
                 content = content.partition("-->")[2].strip()
-            return message["role"] == "user" and content and not content.startswith("[System:")
+            # (nor the brake's note on the same call made twice: a purchase has a turn's limits)
+            return message["role"] == "user" and content and not content.startswith("[System:") and "[bipagents:brake]" not in content
 
         last = next(m for m in reversed(body["messages"]) if relevant(m))
         calls.append((last["role"], str(last["content"])[-500:] if last["role"] == "tool" else str(last["content"])[:240]))

@@ -67,7 +67,7 @@ use self::tools::{
     scrub_vault_secrets, wrap_untrusted_tool_result, ClosedTools, ToolSource,
 };
 pub(crate) use self::compaction::authored;
-pub(crate) use self::navigation::{asked as asks_for_a_page, KEEPS as KEEPS_BROWSER, NAVIGATE};
+pub(crate) use self::navigation::{asked as asks_for_a_page, ATTENDED, KEEPS as KEEPS_BROWSER, NAVIGATE};
 
 /// Keep the target and a digest, not a document body or credentials, on
 /// destructive service gates. Never change which writes qualify as plain.
@@ -2853,7 +2853,8 @@ impl RustAgentRuntime {
                 let mut starts = Vec::with_capacity(batch.len());
                 for tc in batch {
                     let start_d = tool_start_data(tc, &call_hash, &pre_secrets);
-                    if task || automation.is_some() {
+                    // (what the person asked to look up is stopped where their turn is: runs.rs `alone`)
+                    if task && !option(navigation::ATTENDED) || automation.is_some() {
                         signatures.push(loop_brake::event_signature(&start_d));
                     }
                     if let Some(limits) = limits {

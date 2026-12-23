@@ -1849,6 +1849,7 @@ impl Jobs {
         options["bip_task"] = json!(true);
         if browse {
             options["bip_browse"] = json!(true);
+            options[crate::agent_runtime::ATTENDED] = json!(browses_for_them(job));
             if let Some(url) = job.get("open").filter(|_| int_of(job.get("runs")) == 0) {
                 options["bip_open"] = url.clone();
             }
@@ -4383,7 +4384,11 @@ pub async fn stop_task_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, argum
 /// The hidden note on the person's message in a conversation of `agent` made of `sessions` (`main`: its main one):
 /// its own tasks under way started from there, each with its id, title and age (none: no note), and how to route the
 /// person's words (live_brief.rs `message_notes`).
-pub fn under_way_note(config: &crate::config::Config, agent: &str, sessions: &[String], main: bool, now: f64) -> Option<String> {
+/// `asked`: the questions waiting for them (runs.rs `pending_questions`), which this conversation's agent never saw: what
+/// they write may be the answer.
+pub fn under_way_note(
+    config: &crate::config::Config, agent: &str, sessions: &[String], main: bool, now: f64, asked: &[Dict],
+) -> Option<String> {
     let all: Vec<Dict> = launched_all(config, agent, sessions, main).into_iter().filter(|j| agent_of(j) == agent).collect();
     let ended = |j: &Dict| j.get("finished").and_then(Value::as_f64).unwrap_or(0.0);
     let line = |j: &Dict, since: f64, how: &str| {
@@ -4391,7 +4396,19 @@ pub fn under_way_note(config: &crate::config::Config, agent: &str, sessions: &[S
         format!("- {} « {} » ({how} {minutes} min)", tk::str_or_empty(j.get("id")), tk::in_note_line(&tk::str_or_empty(j.get("title"))))
     };
     let mut parts = Vec::new();
-    let mine: Vec<String> = all.iter().filter(|j| under_way(j)).map(|j| line(j, first_number(j, &["started", "created"]), "for")).collect();
+    let waits = |j: &Dict| {
+        let of_run = asked.iter().find(|q| q.get("run_id").is_some_and(|run| run.is_string() && Some(run) == j.get("run_id")))?;
+        let several = of_run.get("questions").and_then(Value::as_array).cloned().unwrap_or_else(|| vec![json!(of_run)]);
+        let text: Vec<String> = several.iter().map(|q| {
+            let choices: Vec<&str> = q["choices"].as_array().into_iter().flatten().filter_map(|c| c.as_str().or(c["label"].as_str())).collect();
+            format!("{} {}", q["question"].as_str().unwrap_or_default(), choices.join(" / "))
+        }).collect();
+        let text = text.join(" ; ");
+        Some(format!(", it waits for their answer to: « {} »", tk::in_note_line(tk::head(text.trim(), 400))))
+    };
+    let mine: Vec<String> = all.iter().filter(|j| under_way(j))
+        .map(|j| line(j, first_number(j, &["started", "created"]), "for") + &waits(j).unwrap_or_default())
+        .collect();
     if !mine.is_empty() {
         parts.push(format!("Under way in the background, started from here:\n{}", mine.join("\n")));
     }
@@ -5440,12 +5457,18 @@ mod tests {
         over("taaaaaaaaaaa4", 30.0, json!({"reason": STOPPED_REASON}));
         over("taaaaaaaaaaa5", 30.0, json!({"browse": false}));
         let sessions = ["api_1".to_string()];
-        let note = under_way_note(&config, "vie", &sessions, false, now).unwrap();
+        let note = under_way_note(&config, "vie", &sessions, false, now, &[]).unwrap();
         let found: Vec<usize> = (1..=5).filter(|n| note.contains(&format!("taaaaaaaaaaa{n}"))).collect();
         assert_eq!(found, [1, 2], "{note}");
         assert!(note.contains("over for 1 min") && !note.contains("Under way"));
-        assert_eq!(under_way_note(&config, "vie", &["api_2".to_string()], false, now), None);
-        assert_eq!(under_way_note(&config, "vie", &sessions, false, now + FOLLOWED_UP), None);
+        assert_eq!(under_way_note(&config, "vie", &["api_2".to_string()], false, now, &[]), None);
+        // under way and waiting for them: the agent reads the question, which it never saw
+        save(&config, &a_task("taaaaaaaaaaa6", "vie", "running", json!({"from_session": "api_1", "browse": true, "run_id": "r6"}))).unwrap();
+        let asked = [json!({"run_id": "r6", "question": "Lequel ?", "choices": ["8 h 41", "9 h 12"]}).as_object().cloned().unwrap()];
+        let note = under_way_note(&config, "vie", &sessions, false, now, &asked).unwrap();
+        assert!(note.contains("it waits for their answer to: « Lequel ? 8 h 41 / 9 h 12 »"), "{note}");
+        std::fs::remove_file(path_of(&config, "taaaaaaaaaaa6").unwrap()).unwrap();
+        assert_eq!(under_way_note(&config, "vie", &sessions, false, now + FOLLOWED_UP, &[]), None);
     }
 
     /// The engine ends the conversation's turn on the call's sentence only when a task has the work.

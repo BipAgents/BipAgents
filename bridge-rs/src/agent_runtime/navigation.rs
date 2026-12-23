@@ -18,6 +18,9 @@ pub(super) const START: &str = "mcp__bipagents__start_task";
 /// The turn's option of a turn nobody can take a task's report for: it browses itself.
 pub(crate) const KEEPS: &str = "bip_keeps_browser";
 
+/// The option of a task its person asked to look something up in, and watches (jobs.rs `browses_for_them`).
+pub(crate) const ATTENDED: &str = "bip_attended";
+
 /// The servers whose tools only act on the page the agent's browser shows.
 pub(super) const PAGE_SERVERS: [&str; 4] = [
     crate::tool_diet::BROWSER_SERVER, crate::card_pay::SERVER_NAME, crate::handover::SERVER_NAME, crate::link_wallet::SERVER_NAME,

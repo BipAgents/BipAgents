@@ -123,6 +123,7 @@ def test_what_they_write_reaches_a_task_that_waits_for_their_answer(web, words):
     place.ask("m2", words)
     assert wait_until(lambda: place.told("Voilà."), timeout=30), (questions(place), place.why())
     assert questions(place) == [] and tasks(place.bridge)[0]["runs"] == 1
+    assert "it waits for their answer to: « Lequel ? 8 h 41 / 9 h 12 »" in last_said(place.of("chat")[1])
     answer = place.of("task")[-1]["messages"][-1]
     assert answer["role"] == "tool" and words in answer["content"], answer
 
