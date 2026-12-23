@@ -229,7 +229,7 @@ async fn rebuild_internal(config: &Config, run: &Run, podman: &str, network: &st
     result
 }
 
-/// The address is still held after its network was made again, by a container that no longer exists.
+/// The address is held by a container that no longer exists.
 pub(super) async fn stranded(run: &Run, podman: &str, error: &str) -> bool {
     match conflict(error) {
         Some((_, id)) => absent(run, podman, id).await,
