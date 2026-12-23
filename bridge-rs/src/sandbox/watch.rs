@@ -107,6 +107,8 @@ pub(super) async fn check(config: &Config, run: &Run, podman: &str, health: &mut
                 Err(why) => Err(why),
             }
         }
+        // podman 4: its network made again didn't give the address back (the relay starts again at the next check)
+        Fault::Lease(_, true) if budget.failures > 1 => ipam::forget_leases(config, run, podman).await,
         Fault::Lease(unit, true) => ipam::rebuild_browsers(config, run, podman, Some(unit), Some(&ip)).await,
         Fault::Route(name) if budget.failures == 1 => {
             // A bad route in one namespace needs only that browser's own unit restarted.
