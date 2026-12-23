@@ -662,14 +662,14 @@ pub fn reroute(config: &Config, agent: &AgentConfig, name: &str, arguments: &cra
 }
 
 /// Whether `agent` holds an item of the vault Hermes fills from (a card is paid through the bridge instead; an item
-/// kept by the bridge only, handle `bridge`, is not in its Hermes vault: « Coordonnées » of an agent without its
-/// browser, vault.rs `give`).
+/// kept by the bridge only, handle `bridge`, « Coordonnées » of an agent without its browser, is not one; a login
+/// always is: the Rust engine reads it there, vault.rs `give`).
 pub fn holds_vault_item(config: &Config, agent: &AgentConfig) -> bool {
     let vault = crate::vault::Vault::new(&crate::py::join(&config.data_dir(), "vault"));
     vault.items().iter().any(|item| {
         item.kind != crate::cards::KIND
             && item.kind != crate::secrets::VAULT_KIND
-            && item.agents.get(&agent.name).is_some_and(|handle| handle != crate::vault::CARD_HANDLE)
+            && item.agents.get(&agent.name).is_some_and(|h| item.kind == "login" || h != crate::vault::CARD_HANDLE)
     })
 }
 

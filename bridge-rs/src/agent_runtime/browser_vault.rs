@@ -116,9 +116,9 @@ pub fn read_hermes_vault_items(vault_dir: &Path) -> Result<Vec<Value>, String> {
     Ok(Vec::new())
 }
 
-/// Physically removes legacy Hermes `payment`/`card` entries (which held raw card numbers + CVC) from a profile's
-/// `vault/vault.json.enc`, re-encrypting the remaining entries atomically (Alex 17/11 rule, Claude Step 3 #4/#12).
-pub fn purge_payment_cards_from_hermes_vault(vault_dir: &Path) -> Result<usize, String> {
+/// Physically removes from a profile's `vault/vault.json.enc` the entries `keep` refuses, re-encrypting the others
+/// atomically. How many went.
+pub fn retain_in_hermes_vault(vault_dir: &Path, keep: impl Fn(&Value) -> bool) -> Result<usize, String> {
     let key_path = vault_dir.join("vault.key");
     let enc_path = vault_dir.join("vault.json.enc");
     if !key_path.is_file() || !enc_path.is_file() {
@@ -129,15 +129,14 @@ pub fn purge_payment_cards_from_hermes_vault(vault_dir: &Path) -> Result<usize, 
     let fernet = fernet::Fernet::new(&key_str).ok_or("invalid fernet vault.key")?;
     let plain = fernet.decrypt(&enc_str).map_err(|e| format!("vault decrypt failed: {e}"))?;
     let mut doc: Value = serde_json::from_slice(&plain).map_err(|e| format!("vault JSON parse failed: {e}"))?;
-    let is_card = |v: &Value| matches!(v.get("kind").and_then(Value::as_str), Some("payment" | "card"));
     let mut removed = 0usize;
     if let Some(arr) = doc.get_mut("items").and_then(Value::as_array_mut) {
         let before = arr.len();
-        arr.retain(|i| !is_card(i));
+        arr.retain(&keep);
         removed = before.saturating_sub(arr.len());
     } else if let Some(obj) = doc.get_mut("items").and_then(Value::as_object_mut) {
         let before = obj.len();
-        obj.retain(|_, v| !is_card(v));
+        obj.retain(|_, v| keep(v));
         removed = before.saturating_sub(obj.len());
     }
     if removed > 0 {

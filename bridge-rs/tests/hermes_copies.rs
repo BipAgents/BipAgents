@@ -1343,3 +1343,228 @@ fn a_refused_mark_is_listed_as_a_code_even_one_written_as_a_line_before() {
     assert_eq!(item.public()["refused"], json!({"coach": "agent_refused", "vie": "agent_refused"}));
     assert!(!item.public().to_string().contains("Hermes"));
 }
+
+/// The place on the Rust engine, its Hermes gone: its bridge started again.
+fn on_rust(h: &mut Fixture) {
+    h.config.hermes.rust_agent = true;
+    h.config.agents.values_mut().for_each(|a| a.python.clear());
+    bipbridge::hermes_copies::forget_checked(&h.place.data);
+}
+
+/// A copy on `agent`'s disk as the real Hermes writes it (a Hermes sent to the place).
+fn sent(h: &Fixture, agent: &str, items: Value) {
+    let _ = std::fs::remove_file(h.link(agent));
+    std::fs::create_dir_all(h.link(agent)).unwrap();
+    let key = fernet::Fernet::generate_key();
+    let text = json!({"items": items}).to_string();
+    std::fs::write(h.link(agent).join("vault.key"), &key).unwrap();
+    std::fs::write(h.link(agent).join("vault.json.enc"), fernet::Fernet::new(&key).unwrap().encrypt(text.as_bytes())).unwrap();
+}
+
+/// A place whose keys are sealed, once on the Rust engine (its Hermes gone): no copy anywhere any more, what a Hermes
+/// sent to it brought taken in, everything given, changed and taken back without running Hermes.
+#[tokio::test]
+async fn on_the_rust_engine_a_sealed_place_keeps_no_copy_and_runs_no_hermes() {
+    let _guard = SERIAL.lock().await;
+    let mut h = fixture();
+    given(&h).await;
+    h.enrol().await;
+    assert!(h.vault.copies_ready_all(&h.config).await.failed.is_empty());
+    let (runs, before) = (h.hermes.count(), h.handles("vie"));
+    on_rust(&mut h);
+    sent(&h, "coach", json!([{"id": "h1", "kind": "login", "label": "Ameli", "origin": "https://ameli.fr",
+        "identifier_type": "email", "identifier": "a@b.org", "secret": {"password": "p"}}]));
+    let report = h.vault.copies_ready_all(&h.config).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    let nothing_left = |h: &Fixture| {
+        let root = bipbridge::hermes_copies::root(&h.place.data, false).unwrap();
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 0, "none in memory");
+        assert!(h.vault_folders_on_disk().is_empty(), "none on the disk");
+        assert!(!h.files_on_disk().iter().any(|f| f.ends_with("vault.key")), "no key in clear: {:?}", h.files_on_disk());
+    };
+    nothing_left(&h);
+    let reads = |h: &Fixture, agent: &str| -> BTreeMap<String, String> {
+        let text = |v: &Value| v.as_str().unwrap().to_string();
+        h.vault.items_for_agent(agent).unwrap().iter().map(|i| (text(&i["label"]), text(&i["secret"]["password"]))).collect()
+    };
+    assert_eq!(h.handles("vie"), before);
+    assert_eq!(reads(&h, "vie").len(), 2);
+    assert_eq!(reads(&h, "coach"), BTreeMap::from([("Ameli".to_string(), "p".to_string())]));
+
+    let id = |h: &Fixture, label: &str| h.vault.items().into_iter().find(|i| i.label == label).unwrap().id;
+    h.vault.update(&h.config, &id(&h, "SNCF"), json!({"password": "new"}).as_object().unwrap()).await.unwrap();
+    assert_eq!((reads(&h, "vie")["SNCF"].as_str(), reads(&h, "budget")["SNCF"].as_str()), ("new", "new"));
+    h.vault.update(&h.config, &id(&h, "Impots"), json!({"agents": []}).as_object().unwrap()).await.unwrap();
+    h.vault.copies_ready_all(&h.config).await;
+    assert_eq!(reads(&h, "vie").into_keys().collect::<Vec<_>>(), vec!["SNCF".to_string()]);
+    assert!(h.vault.removing().is_empty());
+    nothing_left(&h);
+    assert_eq!(h.hermes.count(), runs, "Hermes never asked");
+    // its vault closed: nothing given, nothing lost
+    h.reboot();
+    assert!(h.vault.update(&h.config, "item_x", json!({"password": "x"}).as_object().unwrap()).await.is_err());
+    assert!(h.vault.items_for_agent("vie").is_err());
+}
+
+#[tokio::test]
+async fn what_only_a_hermes_copy_holds_is_taken_in_once_and_never_lost() {
+    let _guard = SERIAL.lock().await;
+    let mut h = fixture();
+    h.give("SNCF", "sncf-connect.com", &["vie"]).await;
+    h.enrol().await;
+    assert!(h.vault.copies_ready_all(&h.config).await.failed.is_empty());
+    on_rust(&mut h);
+    let secret = json!({"identifier_type": "email", "identifier": "a@b.org", "password": "p"});
+    sent(&h, "coach", json!([
+        {"id": "h1", "kind": "login", "label": "Shop", "origin": "https://shop.example", "secret": secret},
+        {"id": "h2", "kind": "payment", "label": "Visa", "secret": {"card_number": "4111111111111111", "cvc": "123"}},
+        {"id": "h3", "kind": "passkey", "label": "Odd", "secret": {"x": "y"}},
+    ]));
+    let read = |name: &str| std::fs::read(h.link("coach").join(name)).unwrap();
+    let left = || {
+        let key = String::from_utf8(read("vault.key")).unwrap();
+        let text = fernet::Fernet::new(&key).unwrap().decrypt(&String::from_utf8(read("vault.json.enc")).unwrap()).unwrap();
+        let doc: Value = serde_json::from_slice(&text).unwrap();
+        doc["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(h.vault.copies_ready_all(&h.config).await.failed, vec!["coach".to_string()]); // the odd one is said
+    assert_eq!(left(), vec!["h3".to_string()]); // kept: the vault can't take it
+    let shop = h.vault.items().into_iter().find(|i| i.label == "Shop").unwrap();
+    assert_eq!(h.vault.items_for_agent("coach").unwrap().len(), 1);
+    h.vault.update(&h.config, &shop.id, json!({"agents": []}).as_object().unwrap()).await.unwrap();
+    h.vault.copies_ready_all(&h.config).await;
+    assert!(h.vault.items_for_agent("coach").unwrap().is_empty()); // taken back: never given again
+    // a copy that can't be read is left as it is
+    std::fs::write(h.link("coach").join("vault.key"), "broken").unwrap();
+    let before = read("vault.json.enc");
+    assert_eq!(h.vault.copies_ready_all(&h.config).await.failed, vec!["coach".to_string()]);
+    assert_eq!(read("vault.json.enc"), before);
+}
+
+// Second review of 23/12: what Hermes left beside a sealed vault
+fn shop2(id: &str, pw: &str) -> Value {
+    json!({"id": id, "kind": "login", "label": "Shop", "origin": "https://shop.example",
+        "secret": {"identifier_type": "email", "identifier": "a@b.org", "password": pw}})
+}
+fn read2(h: &Fixture, agent: &str) -> BTreeMap<String, String> {
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    h.vault.items_for_agent(agent).unwrap().iter().map(|i| (text(&i["label"]), text(&i["secret"]["password"]))).collect()
+}
+
+#[tokio::test]
+async fn relec2_s1b_must_not_come_back() {
+    let _guard = SERIAL.lock().await;
+    let mut h = fixture();
+    on_rust(&mut h);
+    sent(&h, "coach", json!([shop2("h1", "old")]));
+    bipbridge::agent_runtime::migrate::merge_hermes_vault_copies(&h.config).unwrap();
+    let id = h.vault.items()[0].id.clone();
+    h.vault.delete(&h.config, &id).await.unwrap();
+    h.enrol().await;
+    h.vault.copies_ready_all(&h.config).await;
+    assert!(read2(&h, "coach").is_empty(), "deleted under this version, given again once sealed");
+}
+
+#[tokio::test]
+async fn relec2_s3_sealed_sequences() {
+    let _guard = SERIAL.lock().await;
+    for seed in 0..8u64 {
+        let mut h = fixture();
+        given(&h).await;
+        h.enrol().await;
+        assert!(h.vault.copies_ready_all(&h.config).await.failed.is_empty());
+        on_rust(&mut h);
+        sent(&h, "coach", json!([shop2("h1", "old")]));
+        assert!(h.vault.copies_ready_all(&h.config).await.failed.is_empty());
+        let mut truth: BTreeMap<String, (String, String, Vec<String>)> = BTreeMap::new();
+        for i in h.vault.items() {
+            let pw = if i.label == "Shop" { "old".into() } else { format!("pw-{}-0123456789", i.label) };
+            truth.insert(i.id.clone(), (i.label.clone(), pw, i.agents.keys().cloned().collect()));
+        }
+        assert_eq!(truth.len(), 3);
+        let mut x = (seed + 1).wrapping_mul(0x9E3779B97F4A7C15);
+        let mut next = |n: u64| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x % n };
+        for step in 0..40 {
+            let k: Vec<String> = truth.keys().cloned().collect();
+            let to: Vec<String> = AGENTS.iter().filter(|_| next(2) == 0).map(|a| a.to_string()).collect();
+            let op = if k.is_empty() { 0 } else { next(6) };
+            let id = if k.is_empty() { String::new() } else { k[next(k.len() as u64) as usize].clone() };
+            match op {
+                0 => {
+                    let b = json!({"label": format!("n{step}"), "site": format!("s{step}.example"), "identifier": "a@b.org", "password": format!("p{step}"), "agents": to});
+                    let i = h.vault.create(&h.config, b.as_object().unwrap()).await.unwrap();
+                    truth.insert(i.id, (format!("n{step}"), format!("p{step}"), to));
+                }
+                1 => { h.vault.update(&h.config, &id, json!({"password": format!("q{step}")}).as_object().unwrap()).await.unwrap(); truth.get_mut(&id).unwrap().1 = format!("q{step}"); }
+                2 => { h.vault.update(&h.config, &id, json!({"label": format!("r{step}")}).as_object().unwrap()).await.unwrap(); truth.get_mut(&id).unwrap().0 = format!("r{step}"); }
+                3 => { h.vault.update(&h.config, &id, json!({"agents": to}).as_object().unwrap()).await.unwrap(); truth.get_mut(&id).unwrap().2 = to; }
+                4 => { h.vault.delete(&h.config, &id).await.unwrap(); truth.remove(&id); }
+                _ => {
+                    h.vault = Vault::with_run(&h.root.join("data").join("vault").to_string_lossy(), fake_run(h.hermes.clone()));
+                    bipbridge::hermes_copies::forget_checked(&h.place.data);
+                    assert!(h.vault.copies_ready_all(&h.config).await.failed.is_empty());
+                    assert_eq!(h.vault.retry_removals(&h.config).await, 0);
+                    h.vault.follow_browsers(&h.config).await;
+                }
+            }
+            for a in AGENTS {
+                let want: BTreeMap<String, String> = truth.values().filter(|t| t.2.iter().any(|n| n == a)).map(|t| (t.0.clone(), t.1.clone())).collect();
+                assert_eq!(read2(&h, a), want, "{seed} {step} {a}");
+            }
+            assert!(h.vault_folders_on_disk().is_empty() && !h.files_on_disk().iter().any(|f| f.ends_with("vault.key")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn relec2_s4_only_a_card_sent_to_an_empty_sealed_place() {
+    let _guard = SERIAL.lock().await;
+    let mut h = fixture();
+    h.enrol().await;
+    on_rust(&mut h);
+    sent(&h, "coach", json!([{"id": "h2", "kind": "payment", "label": "Visa", "secret": {"card_number": "4111111111111111", "cvc": "123"}}]));
+    let report = h.vault.copies_ready_all(&h.config).await;
+    println!("S4 failed={:?} left={:?}", report.failed, h.vault_folders_on_disk());
+    assert!(h.vault_folders_on_disk().is_empty(), "a card's number and code left on the disk with its key");
+}
+
+#[tokio::test]
+async fn relec2_s6_cut_between_the_vault_and_the_copy() {
+    let _guard = SERIAL.lock().await;
+    let mut h = fixture();
+    h.enrol().await;
+    on_rust(&mut h);
+    sent(&h, "coach", json!([shop2("h1", "p")]));
+    h.vault.import_hermes_items(&h.config, "coach", &[shop2("h1", "p")]).unwrap(); // then the power goes
+    for _ in 0..2 {
+        assert!(h.vault.copies_ready_all(&h.config).await.failed.is_empty());
+        assert_eq!((h.vault.items().len(), read2(&h, "coach").len()), (1, 1));
+        assert!(h.vault_folders_on_disk().is_empty());
+    }
+    let id = h.vault.items()[0].id.clone();
+    h.vault.delete(&h.config, &id).await.unwrap();
+    h.vault.copies_ready_all(&h.config).await;
+    assert!(h.vault.items().is_empty() && read2(&h, "coach").is_empty());
+}
+
+#[tokio::test]
+async fn relec2_s8_the_same_login_with_another_password_at_each_start() {
+    let _guard = SERIAL.lock().await;
+    let mut h = fixture();
+    h.enrol().await;
+    on_rust(&mut h);
+    let mine = json!({"label": "Shop", "site": "shop.example", "identifier": "a@b.org", "password": "new", "agents": ["coach"]});
+    h.vault.create(&h.config, mine.as_object().unwrap()).await.unwrap();
+    sent(&h, "coach", json!([shop2("h1", "old")]));
+    let mut counts = Vec::new();
+    for _ in 0..4 {
+        let report = h.vault.copies_ready_all(&h.config).await;
+        counts.push((h.vault.items().len(), report.failed.len(), h.vault_folders_on_disk().len()));
+    }
+    println!("S8 (items, failed, copies on the disk) at each start: {counts:?}");
+    let old: Vec<String> = h.vault.items().into_iter().filter(|i| i.duplicate_of.is_some()).map(|i| i.id).collect();
+    for id in old { h.vault.delete(&h.config, &id).await.unwrap(); }
+    h.vault.copies_ready_all(&h.config).await;
+    println!("S8 the old one deleted, a start later: {}", h.vault.items().len());
+    assert_eq!((counts[3], h.vault.items().len()), ((2, 0, 0), 1));
+}

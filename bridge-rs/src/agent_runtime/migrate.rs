@@ -374,7 +374,9 @@ pub fn finalize_after_verify(config: &Config, backup_dir: Option<&Path>) -> Resu
     for dir in dirs {
         let vdir = dir.join("vault");
         if vdir.join("vault.json.enc").is_file() {
-            match super::browser_vault::purge_payment_cards_from_hermes_vault(&vdir) {
+            // `payment` entries held a card's number and its security code (Alex 17/11)
+            let keep = |i: &serde_json::Value| !matches!(i["kind"].as_str(), Some("payment" | "card"));
+            match super::browser_vault::retain_in_hermes_vault(&vdir, keep) {
                 Ok(n) => purged_cards += n,
                 Err(e) => errors.push(format!("purge cards in {}: {e}", vdir.display())),
             }
