@@ -2350,7 +2350,7 @@ async fn a_bot_check_that_stays_is_handed_to_the_person_and_its_site_is_not_open
     let stop = &lines[1];
     assert!(stop.starts_with(browser_mcp::CHECK_STOP_START), "{stop}");
     assert!(stop.contains("decathlon.fr") && stop.contains("Cloudflare challenge"), "{stop}");
-    assert!(stop.contains("« Prendre la main »") && stop.contains("Don't try again"), "{stop}");
+    assert!(stop.contains("take over your browser") && stop.contains("Don't try again"), "{stop}");
     for word in ["headless", "proxy", "captcha service"] {
         assert!(stop.contains(word), "{word}: {stop}");
     }
@@ -2803,7 +2803,7 @@ async fn a_ban_without_the_phone_exit_is_said_at_once_never_handed_over() {
     assert!(started.elapsed() < Duration::from_secs(3), "no wait: {:?}", started.elapsed());
     let last = said(&out).last().unwrap().clone();
     assert!(last.contains("vinted.fr") && last.contains("refuses servers"), "{last}");
-    assert!(!last.contains("Prendre la main") && !last.starts_with(browser_mcp::CHECK_STOP_START), "{last}");
+    assert!(!last.contains("take over your browser") && !last.starts_with(browser_mcp::CHECK_STOP_START), "{last}");
     assert!(!tmp.join(browser_mcp::CHECK_FILE).exists(), "no Boîte line, no push");
     proxy.stop_child().await;
 }
@@ -2827,7 +2827,7 @@ async fn a_ban_with_the_phone_exit_asks_its_card_and_waits_for_no_hand() {
     proxy.handle(go(1, "https://www.vinted.fr/catalog")).await;
     assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
     let last = said(&out).last().unwrap().clone();
-    assert!(last.contains("got a card") && !last.contains("Prendre la main"), "{last}");
+    assert!(last.contains("got a card") && !last.contains("take over your browser"), "{last}");
     assert!(!tmp.join(browser_mcp::CHECK_FILE).exists());
     let asks: Vec<String> = asked.lock().unwrap().iter().filter(|l| l.starts_with("ASK")).cloned().collect();
     assert_eq!(asks, vec!["ASK vie www.vinted.fr Cloudflare challenge".to_string()]);

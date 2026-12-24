@@ -56,7 +56,7 @@ def test_a_widget_on_a_page_read_is_said_sending_its_form_is_handed_over(browser
     assert PRESENT in said and "Cloudflare Turnstile" in said and STOP not in said, said
     assert not (b.dir / "challenge.json").exists()
     said = b.tool("click_element", selector="form button")
-    assert FORM in said and STOP in said and "« Prendre la main »" in said, said
+    assert FORM in said and STOP in said and "take over your browser" in said, said
     assert b.page("location.pathname") == "/turnstile.html", "never sent"
     note = json.loads((b.dir / "challenge.json").read_text())
     assert note["agent"] == "vie" and note["site"] == "127.0.0.1" and note["kind"] == "Cloudflare Turnstile"
@@ -102,7 +102,7 @@ def test_the_access_denied_bans_are_said_at_once_never_handed_over(browser):
         b = browser(clear=5, wait=30)
         started = time.time()
         said = b.tool("navigate", url=f"{b.base}/{page}")
-        assert "refuses servers" in said and STOP not in said and "Prendre la main" not in said, (page, said)
+        assert "refuses servers" in said and STOP not in said and "take over your browser" not in said, (page, said)
         assert time.time() - started < 5, (page, time.time() - started)
         assert not (b.dir / "challenge.json").exists(), page
 
@@ -111,7 +111,7 @@ def test_review_ban_without_phone_exit(browser):
     """The review's red test (01/12): no exit_sock, a place where the phone exit is off."""
     b = browser(wait=5)
     said = b.tool("navigate", url=f"{b.base}/block_cloudflare.html")
-    assert "« Prendre la main »" not in said, "a ban no hand can pass: the person is told to take over"
+    assert "take over your browser" not in said, "a ban no hand can pass: the person is told to take over"
 
 
 def test_a_sites_own_access_denied_page_is_neither_a_ban_nor_a_check(browser):

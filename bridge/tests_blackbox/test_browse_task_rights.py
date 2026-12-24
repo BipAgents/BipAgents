@@ -213,7 +213,7 @@ def test_the_way_to_take_over_stays_after_a_bot_check(web):
     """Nobody came within the wait, the task is over: the released apps still find « Prendre la main » where they read it
     (BrowserCards `asksHand`: the last page step since the person's last message), until they write again."""
     stop = ("Stopped: a bot check (DataDome) on trains.fr still blocks your browser. Your person was told and can take over "
-            "your browser (« Prendre la main ») to pass it. Tell them in one short sentence, then stop.")
+            "your browser to pass it. Tell them in one short sentence, then stop.")
 
     def script(turn, n, whole):
         if turn == "chat":

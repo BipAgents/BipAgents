@@ -391,7 +391,7 @@ const GO_ROUND: &str =
 pub const CHECK_FORM_START: &str = "Not done: this form's captcha";
 /// The answer to the other conversations' calls while this browser waits for the person to pass a check (in place of
 /// `BUSY`, review 1 R1).
-pub const BUSY_HAND: &str = "Not done: your browser is waiting for your person to pass a bot check on a site (« Prendre la main »); nothing was done. Try again later, or tell your person.";
+pub const BUSY_HAND: &str = "Not done: your browser is waiting for your person to pass a bot check on a site; nothing was done. Try again later, or tell your person.";
 /// Hermes' timeout for this browser's calls when the settings say none (`hand_wait_seconds` unset: not proxied the
 /// way browsers.rs sets it now).
 pub const UNPROXIED_TIMEOUT: f64 = 120.0;
@@ -414,7 +414,7 @@ pub fn check_site(host: &str) -> String {
 pub fn check_present_text(kind: &str) -> String {
     format!(
         "A captcha ({kind}) is on this page: never answer it yourself. To send the form it guards, ask your person to \
-         take over your browser (« Prendre la main ») and pass it."
+         take over your browser and pass it."
     )
 }
 
@@ -435,7 +435,7 @@ pub fn check_phone_text(site: &str) -> String {
 pub fn check_stop_text(site: &str, kind: &str) -> String {
     format!(
         "{CHECK_STOP_START} ({kind}) on {site} still blocks your browser. Your person was told and can take over your \
-         browser (« Prendre la main ») to pass it. {GO_ROUND} Tell them in one short sentence, then stop."
+         browser to pass it. {GO_ROUND} Tell them in one short sentence, then stop."
     )
 }
 
@@ -443,7 +443,7 @@ pub fn check_stop_text(site: &str, kind: &str) -> String {
 pub fn check_stop_phone_text(site: &str, kind: &str) -> String {
     format!(
         "{CHECK_STOP_START} ({kind}) on {site} still blocks your browser. Your person was told: they can take over \
-         your browser (« Prendre la main ») to pass it, or let the site go through their phone's connection (their \
+         your browser to pass it, or let the site go through their phone's connection (their \
          card). {GO_ROUND} Tell them in one short sentence, then stop."
     )
 }
@@ -509,7 +509,7 @@ pub fn check_held_text(site: &str) -> String {
 pub fn check_refused_text(site: &str) -> String {
     format!(
         "{CHECK_REFUSED_START} on {site} stopped your browser in this turn, so it doesn't open that site again (no \
-         retry). Your person can take over your browser (« Prendre la main ») to pass it; until then do without this \
+         retry). Your person can take over your browser to pass it; until then do without this \
          site and tell them in one short sentence."
     )
 }
@@ -600,8 +600,8 @@ to you: to sign up, vault_create_login has the person's vault make and type it; 
 /// Typing into a card's field, or a card's number anywhere (`guard`).
 pub const CARD_REFUSED: &str = "Not done: this is a payment card's field (its number, expiry, security code or \
 holder), or a card's number: you never type a card's details yourself, and you never ask your person for them. \
-Payments go only through pay_with_card: your person confirms in the app with « Oui, payer ». If pay_with_card can't \
-fill this form, stop and hand the payment over with hand_over_payment (« Panier prêt »): your person pays themselves, \
+Payments go only through pay_with_card: your person confirms in the app. If pay_with_card can't \
+fill this form, stop and hand the payment over with hand_over_payment: your person pays themselves, \
 on their phone or by taking over your browser in the app. Nothing was typed.";
 
 const MISSED_CONTROL: &str = "Not clicked: no visible control matched. Use the current controls below.";
@@ -641,7 +641,7 @@ fn screen_refusal(previous: Option<&Value>, now: &Value, indexed: bool) -> Optio
 macro_rules! nothing_to_pay {
     () => {
         "If there is nothing to pay now (a free order, a contract), give no amount and call \
-no payment tool: ask your person to take over your browser in the app (« Prendre la main ») and press it themselves, \
+no payment tool: ask your person to take over your browser in the app and press it themselves, \
 then stop until they answer."
     };
 }
@@ -656,8 +656,8 @@ const READ_FIRST_START: &str = "Not pressed yet: ";
 /// A script on a card's field, or holding a card's number (`script_card_refusal`).
 pub const SCRIPT_CARD_REFUSED: &str = "Not done: a script never writes or reads a payment card's field (its number, \
 expiry, security code or holder), nor holds a card's number. Payments go only through pay_with_card (your person \
-confirms with « Oui, payer »); if it can't fill the form, hand the payment over with hand_over_payment (« Panier \
-prêt »). Never ask your person for a card's details. Nothing was run.";
+confirms in the app); if it can't fill the form, hand the payment over with hand_over_payment. \
+Never ask your person for a card's details. Nothing was run.";
 
 /// A script sending the tab to a payment service's page (`script_goes_to_provider`): only the shop's own pages send it
 /// there (card_fill.rs `reached_from`).
@@ -669,8 +669,8 @@ a payment page is always the shop's own. Nothing was run.";
 
 /// What the agent reads when the check after its call erased a card's details.
 pub const CARD_UNDONE: &str = "Not done: that put a payment card's details into the page, and you never type them \
-yourself: they were erased. Payments go only through pay_with_card (your person confirms with « Oui, payer »); if it \
-can't fill the form, hand the payment over with hand_over_payment (« Panier prêt »). Never ask your person for a \
+yourself: they were erased. Payments go only through pay_with_card (your person confirms in the app); if it \
+can't fill the form, hand the payment over with hand_over_payment. Never ask your person for a \
 card's details.";
 
 /// Added to `type_text`, `paste_text` and `select_option` in the tool list (`tame_tool_list`).
@@ -11656,7 +11656,7 @@ out of your reach";
         assert!(skill.contains("never changes where a page goes"));
         // card-guards, 14/11: never a card's details typed or asked; the hand-over when the vault can't fill the form
         assert!(skill.contains("never ask the person for them") && skill.contains("`ask_secret` refuses it"));
-        assert!(skill.contains("call `hand_over_payment` (« Panier prêt »)"));
+        assert!(skill.contains("call `hand_over_payment`, the person"));
         // never an argument the relay takes off (tame_call): the agent would say it quit the browser, and it did not
         assert!(!skill.contains("quit_browser:") && !skill.contains("browser_args"), "visible-browser/SKILL.md");
     }
@@ -12257,7 +12257,8 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert!(address_holds_card(&dict(json!({"url": "https://shop.example/?n=4242%204242%204242%204242"}))));
         assert!(!address_holds_card(&dict(json!({"url": "https://shop.example/commande/12345?siret=73282932000074"}))));
         for refusal in [CARD_REFUSED, SCRIPT_CARD_REFUSED, CARD_UNDONE] {
-            assert!(refusal.contains("pay_with_card") && refusal.contains("« Panier prêt »"), "{refusal}");
+            assert!(refusal.contains("pay_with_card") && refusal.contains("hand_over_payment"), "{refusal}");
+            assert!(crate::names::french_in(refusal).is_empty(), "no button by its French name: {refusal}");
             assert!(refusal.contains("Never ask your person") || refusal.contains("never ask your person"), "{refusal}");
         }
     }

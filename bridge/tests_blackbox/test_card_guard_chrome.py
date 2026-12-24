@@ -205,7 +205,7 @@ def test_the_shops_own_card_fields_are_never_typed_into(browser):
         said = browser.tool("select_option", selector=f"#{field}", index=3)
         assert said.startswith(CARD_REFUSED) and value(browser, field) == "", (field, said)
     # what the agent reads says how payments go
-    assert "pay_with_card" in said and "« Oui, payer »" in said and "« Panier prêt »" in said
+    assert "pay_with_card" in said and "confirms in the app" in said and "hand_over_payment" in said
     assert "never ask your person" in said
 
 
