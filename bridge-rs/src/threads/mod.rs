@@ -34,7 +34,6 @@ pub(crate) mod eyes;
 mod instant;
 pub(crate) mod activation;
 pub(crate) mod lab;
-mod lab_cache;
 pub(crate) mod lab_clock;
 mod lab_history;
 mod lab_legacy;
@@ -203,7 +202,6 @@ pub fn work_kind(title: Option<&str>) -> Option<&'static str> {
 pub(crate) enum Projection {
     Items,
     OwnerPage,
-    SyncWindow,
     Attachment,
 }
 
@@ -215,8 +213,6 @@ pub(crate) struct Read {
     /// The conversation has others before these, after these.
     before: bool,
     pub after: bool,
-    /// Its language, when it may be kept for the next read (lab_cache.rs).
-    language: Option<String>,
 }
 
 /// Rows read first: a hundred items and what a page owes to those before them, in most conversations.
@@ -229,7 +225,6 @@ pub struct Threads {
     hermes: HermesClient,
     cache: Arc<ApiCache>,
     lab_readers: Arc<lab_clock::Readers>,
-    lab_views: lab_cache::Cache,
     /// One adoption or resolution at a time (two requests never make two threads for one session).
     registry: tokio::sync::Mutex<()>,
     events: broadcast::Sender<(String, String, Value)>,
@@ -289,7 +284,6 @@ impl Threads {
             hermes,
             cache: Arc::default(),
             lab_readers: Arc::default(),
-            lab_views: Default::default(),
             registry: tokio::sync::Mutex::new(()),
             events,
             checked: Default::default(),
@@ -625,11 +619,9 @@ impl Threads {
         match &gone.of {
             None => {
                 self.cache.forget_agent(&gone.agent);
-                self.lab_views.forget_agent(&gone.agent);
             }
             Some(of) => {
                 of.sessions.iter().for_each(|s| self.cache.forget(&gone.agent, s));
-                self.lab_views.forget(&of.thread);
             }
         }
     }
@@ -1116,7 +1108,7 @@ impl Threads {
         reach: Reach,
     ) -> anyhow::Result<Read> {
         // A native turn may finish while we read its rows. Capture the attempt before that read.
-        let active = if matches!(projection, Projection::OwnerPage | Projection::SyncWindow)
+        let active = if projection == Projection::OwnerPage
             && thread.kind == "main" && !thread.hidden && lab::enabled()
         {
             self.queued.get().and_then(Weak::upgrade)
@@ -1130,16 +1122,9 @@ impl Threads {
         let mut items = Vec::new();
         let mut turn = String::new();
         let mut seen = timeline::Stretch::default();
-        let mut reusable = projection == Projection::SyncWindow && matches!(source, Source::Db(_)) && !before && until.is_none();
         let mut previous: Option<Arc<Vec<source::Row>>> = None;
         for (i, rows, places) in parts {
             let segment = &segments[i];
-            // Tool decorations, vault records and subagents have independent
-            // sources. They must go through the ordinary projection on every read.
-            reusable = reusable && rows.iter().all(|r| {
-                matches!(r.role.as_str(), "user" | "assistant")
-                    && r.tool_calls.as_ref().is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
-            });
             let skip = match (&previous, segment.linked.as_str()) {
                 (Some(parent), "compression") => timeline::copied_tail(&agent.name, &segment.session_id, &rows, parent),
                 _ => HashSet::new(),
@@ -1176,15 +1161,13 @@ impl Threads {
         let mut extra = self.boite(agent, thread, segments, from).await?;
         // Shared feeds, family reads, agent history and attachment routes
         // all use Items or Attachment. Only local app pages opt in.
-        let owner = matches!(projection, Projection::OwnerPage | Projection::SyncWindow)
-            .then(|| (thread.kind == "main", lang.clone()));
+        let owner = (projection == Projection::OwnerPage).then(|| (thread.kind == "main", lang.clone()));
         extra.extend(self.kept(agent, segments, owner).await?);
         extra.retain(|i| i.at >= from && i.at < until);
         // « Prendre la main » after a task: only while the person has said nothing since (`left_checks`)
         let said = |i: &&Item| i.kind() == "message" && i.body.get("role").and_then(Value::as_str) == Some("person");
         let last = items.iter().rev().find(said).map_or(0.0, |i| i.at);
         extra.retain(|i| i.kind() != "tool" || i.at > last);
-        reusable = reusable && extra.is_empty();
         let mut items = timeline::merge(items, extra);
         // a family agent's common conversation shows the messages waiting there among its items too (each with who
         // wrote it), besides the queue (family_thread.rs)
@@ -1192,7 +1175,6 @@ impl Threads {
         let queued: Vec<String> = self.queued.get().and_then(Weak::upgrade).filter(|_| !common).map_or_else(Vec::new, |q| {
             q.get(&agent.name).items.into_iter().filter_map(|i| i.client_id).collect()
         });
-        reusable = reusable && queued.is_empty();
         let shown: Vec<String> = match (self.queued.get().and_then(Weak::upgrade), segments.last()) {
             (Some(q), Some(tip)) if waiting => q.get(&agent.name).waiting_with_eyes(&tip.session_id),
             _ => Vec::new(),
@@ -1202,12 +1184,6 @@ impl Threads {
         self.with_instant(agent, thread, &mut items, &queued).await?;
         self.with_files(agent, thread, &mut items).await?;
         self.with_took(agent, &mut items, from).await?;
-        // Detect pages before filtering: a missing page can reappear with no SQL write.
-        reusable = reusable && !items.iter().any(|item| {
-            item.body.get("attachments").and_then(Value::as_array).into_iter().flatten().any(|a| {
-                a.get("path").and_then(Value::as_str).is_some_and(|p| p.starts_with(crate::pages::PREFIX))
-            })
-        });
         with_maps_once(self.config.get(), agent, &mut items).await;
         without_missing_pages(self.config.get(), &mut items).await;
         // Only JSON responses expose sizes. A redirect or a photo still needs
@@ -1223,7 +1199,7 @@ impl Threads {
         let place = |n: usize| items.get(n).map(|i| (i.pos.0, i.pos.1));
         let waits = seen.waits.iter().any(|p| place(start).is_some_and(|s| *p >= s) && place(end).is_none_or(|e| *p < e));
         let sure = if further && !after || after && waits { 0..0 } else { start..end };
-        Ok(Read { sure, items, before, after, language: reusable.then_some(lang) })
+        Ok(Read { sure, items, before, after })
     }
 
     /// Where a long turn's time went (turn_status.rs `took`, kept by the run hub): on its last reply, for the apps'
@@ -1599,20 +1575,7 @@ fn number(q: &QueryMap, key: &str, default: usize) -> ApiResult<usize> {
 
 /// The thread as served, with its tip, segments and last message.
 async fn served(threads: &Threads, agent: &AgentConfig, thread: &Thread, with_segments: bool) -> anyhow::Result<Value> {
-    let cached = if thread.kind == "main"
-        && !thread.hidden
-        && thread.agent == agent.name
-        && lab::private_native(&threads.config.get(), &threads.hermes, agent)
-    {
-        let stamp = lab_clock::read(threads, agent).await.ok();
-        stamp.and_then(|s| threads.lab_views.find(threads, thread, &s))
-    } else {
-        None
-    };
-    let segments = match cached {
-        Some(view) => view.segments.clone(),
-        None => threads.line(agent, thread).await?,
-    };
+    let segments = threads.line(agent, thread).await?;
     let mut out = thread.to_json();
     out["tip"] = json!(segments.last().map(|s| s.session_id.clone()));
     if with_segments {
@@ -2007,40 +1970,18 @@ async fn local_page(
     let modern = sync || q.get("reply_react") == Some("1");
     let capable = !thread.hidden && !crate::family_thread::is_common(&state.config(), &agent.name);
     // Legacy pages use the ordinary projection, including the original tip
-    // rows. Only /changes needs a history proof or a reusable window.
+    // rows. Only /changes needs a history proof.
     let legacy = if sync { None } else { LegacyRead::begin(state, &threads, &agent, &thread).await };
     target.check(legacy.as_ref())?;
     let stamp = if sync { Some(lab_clock::read(&threads, &agent).await?) } else { None };
     let since = q.get("since");
     let compact = q.get("compact") == Some("1");
-    let mut cached = stamp.as_ref().and_then(|s| threads.lab_views.find(&threads, &thread, s));
-    if let Some(view) = &cached {
-        if !view.current(state, &threads, &agent).await {
-            cached = None;
-        } else if let Some(window) = view.for_zone(zone.name()) {
-            let stamp = stamp.as_ref().unwrap();
-            let answer = lab::changes(&state.store, &thread, window, stamp.clone(), since).await?;
-            return Ok(web::ok(lab::compact(answer, compact, since)));
-        }
-    }
-    let (thread, segments, read) = if let Some(view) = &cached {
-        let (items, language) = (view.items.clone(), Some(view.language.clone()));
-        (thread, view.segments.clone(), Read { sure: 0..items.len(), items, before: false, after: false, language })
-    } else {
-        let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
-        let thread = threads.get(&thread.id).await?.unwrap_or(thread);
-        let projection = if sync { Projection::SyncWindow } else { Projection::OwnerPage };
-        let read = threads
-            .read_page(&agent, &thread, &segments, projection, capable && modern, &want, f64::NEG_INFINITY, |_| true)
-            .await
-            .map_err(unavailable)?;
-        (thread, segments, read)
-    };
-    let Read { items, before, after, language, .. } = read;
-    let mut candidate = stamp.as_ref().and_then(|s| {
-        lab_cache::View::candidate(&threads, &agent, &thread, s, &segments, &items, language)
-    });
-    let mut items = items;
+    let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
+    let thread = threads.get(&thread.id).await?.unwrap_or(thread);
+    let Read { mut items, before, after, .. } = threads
+        .read_page(&agent, &thread, &segments, Projection::OwnerPage, capable && modern, &want, f64::NEG_INFINITY, |_| true)
+        .await
+        .map_err(unavailable)?;
     if thread.kind == "main" && crate::family_thread::is_common(&state.config(), &agent.name) {
         // who wrote each message of the family's conversation, the frames taken off (family_thread.rs)
         let former = crate::family_thread::Former::of(&state.config(), &agent.name);
@@ -2091,12 +2032,11 @@ async fn local_page(
     // (bg_work.rs): its tasks, and the sub-agents Hermes runs for it
     let now = crate::py::time_time();
     let subagents = match tip.as_deref() {
-        // Cached projections contain no tool rows, hence no dispatched subagents.
-        Some(t) if cached.is_none() => {
+        Some(t) => {
             let rows = threads.source(&agent).dispatches(t, now - crate::bg_work::SUBAGENT_MAX).await;
             rows.map(|r| crate::bg_work::subagents(&r, now)).unwrap_or_default()
         }
-        _ => Vec::new(),
+        None => Vec::new(),
     };
     crate::bg_work::saw(&agent.name, &thread.id, subagents.len(), now);
     let background = crate::bg_work::entries(&launched, &subagents, &agent.name, now, |agent, run| state.hub.browsing_line(agent, run));
@@ -2127,18 +2067,11 @@ async fn local_page(
             return Err(HttpError::not_found());
         }
         let observed = stamp.reusable();
-        let window = Arc::new(lab::Window::project(answer, zone.name()).map_err(unavailable)?);
-        answer = lab::changes(&state.store, &thread, window.clone(), stamp, since).await?;
-        if observed && lab_cache::idle(window.pending()) {
-            if let Some(view) = &mut candidate {
-                view.window = Some(window);
-            }
+        let window = lab::Window::project(answer, zone.name()).map_err(unavailable)?;
+        let idle = lab::idle(window.pending());
+        answer = lab::changes(&state.store, &thread, window, stamp, since).await?;
+        if observed && idle {
             answer = lab::compact(answer, compact, since);
-        } else {
-            candidate = None;
-        }
-        if let Some(view) = candidate {
-            threads.lab_views.remember(view);
         }
     } else if let Some(read) = legacy {
         let blocked = read.page(state, &threads, &agent).await?;
@@ -2434,15 +2367,6 @@ async fn all_items(
     }
     let threads = threads_of(state);
     let (agent, thread) = threads.named(agent_param(state, q)?.as_ref(), id).await?;
-    if attachment.is_none() && lab::scope(state, &agent, &thread) {
-        if let Ok(stamp) = lab_clock::read(&threads, &agent).await {
-            if let Some(view) = threads.lab_views.find(&threads, &thread, &stamp) {
-                if view.current(state, &threads, &agent).await {
-                    return Ok((Some(agent), thread.id, view.items.clone(), None));
-                }
-            }
-        }
-    }
     let read = if let Some(target) = attachment {
         let read = LegacyRead::begin(state, &threads, &agent, &thread).await;
         target.check(read.as_ref())?;
@@ -2669,31 +2593,12 @@ fn own_page<'a>(attachment: &'a Value, prefix: &str) -> Option<&'a str> {
     attachment.get("path").and_then(Value::as_str).filter(|p| p.starts_with(prefix))
 }
 
-#[derive(Clone)]
-struct DocumentPath {
-    path: String,
-    upload: String,
-}
-
-impl DocumentPath {
-    // Follow /v1/media's precedence without creating a copy just to list the thread.
-    fn size(&self, config: &crate::config::Config, agent: &str) -> Option<u64> {
-        let size = |path: &std::path::Path| std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
-        if let Some(host) = crate::agent_tools::served_media(config, &self.path) {
-            return size(host.as_ref());
-        }
-        crate::sent_files::copy_path(config, agent, &self.path)
-            .and_then(|copy| size(&copy))
-            .or_else(|| size(self.upload.as_ref()))
-    }
-}
-
-fn document_paths(agent: &AgentConfig, items: &[Item]) -> Vec<(usize, usize, DocumentPath)> {
+async fn with_document_sizes(config: Arc<crate::config::Config>, agent: &AgentConfig, items: &mut [Item]) {
     let (Some(host), Some(seen)) = (
         agent.upload_dir_host.clone().filter(|h| !h.is_empty()),
         agent.upload_dir_container.clone().filter(|c| !c.is_empty()),
     ) else {
-        return Vec::new();
+        return;
     };
     let root = format!("{}/", seen.trim_end_matches('/'));
     let mut wanted = Vec::new();
@@ -2705,15 +2610,9 @@ fn document_paths(agent: &AgentConfig, items: &[Item]) -> Vec<(usize, usize, Doc
             if rest.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
                 continue;
             }
-            let upload = format!("{}/{rest}", host.trim_end_matches('/'));
-            wanted.push((i, n, DocumentPath { path: path.to_owned(), upload }));
+            wanted.push((i, n, path.to_owned(), format!("{}/{rest}", host.trim_end_matches('/'))));
         }
     }
-    wanted
-}
-
-async fn with_document_sizes(config: Arc<crate::config::Config>, agent: &AgentConfig, items: &mut [Item]) {
-    let wanted = document_paths(agent, items);
     if wanted.is_empty() {
         return;
     }
@@ -2721,7 +2620,7 @@ async fn with_document_sizes(config: Arc<crate::config::Config>, agent: &AgentCo
     let sizes = tokio::task::spawn_blocking(move || {
         wanted
             .into_iter()
-            .filter_map(|(i, n, p)| p.size(&config, &name).map(|size| (i, n, size)))
+            .filter_map(|(i, n, path, upload)| document_size(&config, &name, &path, &upload).map(|size| (i, n, size)))
             .collect::<Vec<_>>()
     })
     .await
@@ -2731,6 +2630,15 @@ async fn with_document_sizes(config: Arc<crate::config::Config>, agent: &AgentCo
             atts[n]["size"] = json!(size);
         }
     }
+}
+
+// Follow /v1/media's precedence without creating a copy just to list the thread.
+fn document_size(config: &crate::config::Config, agent: &str, path: &str, upload: &str) -> Option<u64> {
+    let size = |path: &std::path::Path| std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
+    if let Some(host) = crate::agent_tools::served_media(config, path) {
+        return size(host.as_ref());
+    }
+    crate::sent_files::copy_path(config, agent, path).and_then(|copy| size(&copy)).or_else(|| size(upload.as_ref()))
 }
 
 async fn attachment_route(

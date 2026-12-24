@@ -316,7 +316,7 @@ pub(super) struct Window {
     order: Vec<String>,
     rows: IndexMap<String, String>,
     page: String,
-    pub(super) zone: String,
+    zone: String,
 }
 
 impl Window {
@@ -347,7 +347,7 @@ impl Window {
 pub(super) async fn changes(
     store: &Store,
     thread: &Thread,
-    window: Arc<Window>,
+    window: Window,
     stamp: lab_clock::Stamp,
     since: Option<&str>,
 ) -> ApiResult<Value> {
@@ -359,6 +359,16 @@ pub(super) async fn changes(
         .await
         .map_err(super::unavailable)?
         .ok_or_else(changed)
+}
+
+/// Nothing goes on: no turn, task, queue, card or question.
+pub(super) fn idle(p: &Value) -> bool {
+    p["run"].is_null()
+        && p["tasks"] == 0
+        && p["queue"]["running"].is_null()
+        && p["queue"]["paused"] != true
+        && !p["queue"]["items"].as_array().is_some_and(|items| !items.is_empty())
+        && ["background", "approvals", "questions"].iter().all(|k| p[*k].as_array().is_some_and(Vec::is_empty))
 }
 
 pub(super) fn compact(mut answer: Value, requested: bool, since: Option<&str>) -> Value {
