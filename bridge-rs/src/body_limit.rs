@@ -20,10 +20,12 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 
 /// Every route but the ones below.
 pub const DEFAULT_BYTES: u64 = 4 << 20;
+/// A body announced this small is read before its request is answered.
+const SMALL_BYTES: u64 = 64 << 10;
 /// A home's answer relayed by its place (family_relay.rs).
 pub const RELAY_ANSWER_BYTES: u64 = 64 << 20;
 /// The imports sent in one body: 60 MB of files, base64-encoded in JSON (notes_import.rs, whatsapp_import, assistant_import).
@@ -79,7 +81,7 @@ pub fn is_too_large(err: &axum::Error) -> bool {
     false
 }
 
-/// The middleware (app.rs): by Content-Length first, then while the body is read.
+/// The middleware (app.rs): by Content-Length first, then while the body is read (a small one at once).
 pub async fn body_limit(request: Request, next: Next) -> Response {
     let Some(limit) = limit_for(request.uri().path()) else {
         return next.run(request).await;
@@ -93,7 +95,15 @@ pub async fn body_limit(request: Request, next: Next) -> Response {
     if announced.is_some_and(|n| n > limit) {
         return too_large_response();
     }
-    let (parts, body) = request.into_parts();
+    let (parts, mut body) = request.into_parts();
+    // Read before the answer, whoever answers (a 401, a 404 that never looks at it): the server closes a connection
+    // whose request was not read to its end, and the client's next one on it is lost.
+    if announced.is_some_and(|n| n <= SMALL_BYTES) {
+        body = match axum::body::to_bytes(body, SMALL_BYTES as usize).await {
+            Ok(bytes) => Body::from(bytes),
+            Err(_) => return crate::web::HttpError::new(400, "the request did not arrive whole").into_response(),
+        };
+    }
     let body = Body::new(http_body_util::Limited::new(body, limit as usize));
     next.run(Request::from_parts(parts, body)).await
 }
@@ -114,5 +124,26 @@ mod tests {
         assert_eq!(limit_for("/hermes/vie/v1/runs"), Some(DEFAULT_BYTES));
         assert_eq!(limit_for("/v1/threads/t_1/messages"), Some(PHOTOS_BYTES));
         assert_eq!(limit_for("/v1/threads/t_1/stop"), Some(DEFAULT_BYTES));
+    }
+
+    /// 23/12, a flaky release test: a 404 sent before the body came closed the connection the app was about to use again.
+    #[tokio::test]
+    async fn an_answer_that_reads_no_body_keeps_the_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let app = axum::Router::new()
+            .fallback(|| async { StatusCode::NOT_FOUND })
+            .layer(axum::middleware::from_fn(body_limit));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        for turn in 0..2 {
+            stream.write_all(b"PUT /gone HTTP/1.1\r\nhost: b\r\ncontent-length: 4\r\n\r\n").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await; // the body in a packet of its own, late
+            stream.write_all(b"body").await.unwrap();
+            let mut answer = [0; 512];
+            let read = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut answer)).await;
+            let n = read.unwrap().unwrap_or(0);
+            assert!(answer[..n].starts_with(b"HTTP/1.1 404"), "request {turn}: {}", String::from_utf8_lossy(&answer[..n]));
+        }
     }
 }
