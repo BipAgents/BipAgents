@@ -3644,7 +3644,7 @@ async fn tool_catalog() -> ApiResult<Response> {
         .iter()
         .map(|item| {
             let mut out = Dict::new();
-            for k in ["id", "label", "description", "icon", "personal", "fields"] {
+            for k in ["id", "label", "description", "icon", "personal", "fields", "maker", "steps"] {
                 out.insert(k.into(), item.get(k).cloned().unwrap_or(Value::Null));
             }
             Value::Object(out)

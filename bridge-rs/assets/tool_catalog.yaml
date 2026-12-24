@@ -3,6 +3,10 @@
 # token or on a personal account (`personal: true`) needs the agent to have its own space.
 #
 # fields: what the app asks. `url` is built from them ({address}); `token` is the secret.
+# maker, steps: the maker's own pages where the key is made, in the order to open them ({address}: the person's own, as
+# they typed it), from its help (read 24/12/2026: docs.github.com « Managing your personal access tokens », its template
+# URL: the name, reading allowed, the longest life with an end; home-assistant.io/integrations/mcp_server and
+# /docs/authentication, their My links' paths).
 # « Autre service » (« Une adresse à toi », any MCP server by its address) is gone with 1.2 (Alex 28/11): a person
 # asks their agent for a service (a connector it makes), who hosts sets their own MCP servers in Hermes. Those already
 # connected keep working; `catalog_of` still names them `custom`.
@@ -12,6 +16,12 @@
   icon: house
   url: "{address}/api/mcp"
   personal: true
+  maker: Home Assistant
+  steps:
+    - step: mcp_server
+      url: "{address}/config/integrations/dashboard/add?domain=mcp_server"
+    - step: key
+      url: "{address}/profile/security"
   fields:
     - id: address
       label: Adresse de Home Assistant
@@ -26,6 +36,10 @@
   icon: chevron.left.forwardslash.chevron.right
   url: https://api.githubcopilot.com/mcp/
   personal: true
+  maker: GitHub
+  steps:
+    - step: key
+      url: https://github.com/settings/personal-access-tokens/new?name=BipAgents&expires_in=366&contents=read&issues=read&pull_requests=read
   fields:
     - id: token
       label: Jeton personnel GitHub

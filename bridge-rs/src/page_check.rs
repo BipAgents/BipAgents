@@ -199,6 +199,9 @@ fn chrome_flags(profile: &Path, url: &str) -> Vec<String> {
         "--disable-component-update",
         "--disable-sync",
         "--mute-audio",
+        // never the computer's own keychain: each check of a page asked the person for it (Alex's Mac, 24/12)
+        "--use-mock-keychain",
+        "--password-store=basic",
         // nothing reaches the network, whatever the page asks (it has its own policy too)
         "--proxy-server=socks5://127.0.0.1:9",
         "--host-resolver-rules=MAP * ~NOTFOUND",

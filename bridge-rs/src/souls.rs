@@ -511,7 +511,7 @@ pub fn language_block(lang: Option<&str>) -> String {
 /// were French for every agent (Alex, 2026-10-30: his wife's place, iPhone and app in English, had a reply in
 /// French): « Je m'en occupe en arrière-plan… » or « un veilleur » were the very
 /// words its rules gave it to say. The Carnet's « Toi » and « En bref » take the agent's language's names.
-const ENGLISH_EXAMPLES: [(&str, &str); 30] = [
+const ENGLISH_EXAMPLES: [(&str, &str); 43] = [
     (
         "« Je peux payer avec ta carte {card} : tu valideras le montant avant. »",
         "« I can pay with your card {card}: you'll approve the amount first. »",
@@ -520,8 +520,6 @@ const ENGLISH_EXAMPLES: [(&str, &str); 30] = [
         "« Je peux payer moi-même si tu ajoutes une carte pour moi : Réglages › Coffre › Paiements. Tu valides chaque paiement. »",
         "« I can pay myself if you add a card for me: Settings › Vault › Payments. You approve each payment. »",
     ),
-    ("« Panier prêt »", "« Cart ready »"),
-    ("« Oui, payer »", "« Yes, pay »"),
     ("« non attends »", "« wait, no »"),
     ("« Je m'en occupe en arrière-plan, je te dis quand c'est prêt. »", "« I'm on it in the background, I'll tell you when it's ready. »"),
     (
@@ -549,6 +547,22 @@ const ENGLISH_EXAMPLES: [(&str, &str); 30] = [
     ("« ton mot de passe »", "« your password »"),
     ("« préviens-moi quand… »", "« tell me when… »"),
     ("« un veilleur »", "« a watcher »"),
+    // the tools' descriptions (names.rs `localize_tools`)
+    ("« Je regarde les trains, je te dis. »", "« Looking at the trains, I'll tell you. »"),
+    ("« Je te fais la liste de bagages ? »", "« Shall I make your packing list? »"),
+    ("« Me préparer à mon semi-marathon… »", "« Get me ready for my half marathon… »"),
+    ("« Suivre mes colis… »", "« Keep track of my parcels… »"),
+    ("« Préparer le plan de la première semaine »", "« Make the plan for the first week »"),
+    ("« Mettre en place le veilleur du prix du vélo »", "« Set up the watcher on the bike's price »"),
+    ("« je préfère t'appeler <nom> »", "« I'd rather call you <name> »"),
+    ("« d'après la feuille »", "« from the sheet »"),
+    ("« dans 2 minutes »", "« in 2 minutes »"),
+    ("« demain à 8 h »", "« tomorrow at 8 »"),
+    ("« tous les matins »", "« every morning »"),
+    ("« laisse tomber la carte »", "« drop the map »"),
+    ("« c'est férié lundi ? »", "« is Monday a holiday? »"),
+    ("« quand sont les vacances ? »", "« when are the school holidays? »"),
+    ("« Rénovation cuisine »", "« Kitchen renovation »"),
     ("« Toi »", "« {me} »"),
     ("« En bref »", "« {brief} »"),
 ];
@@ -1183,11 +1197,11 @@ mod tests {
         }
         assert!(!BOT_CHECK_RULE.to_lowercase().contains("never get past"));
         for kind in ["daily", "wellness", "finance", "home", "work", "learning", "creative", "tech"] {
-            for lang in ["fr", "en"] {
+            for (lang, button) in [("fr", "« Prendre la main »"), ("en", "« Take over »")] {
                 let soul = soul_for("Vie", kind, Some(lang)).unwrap();
                 assert_eq!(soul.matches("A bot check or captcha blocking your programs").count(), 1, "{kind} {lang}");
                 // the button as the other tools' texts name it (card_pay.rs, phone_exit/agent.rs)
-                assert!(soul.contains("« Prendre la main »"), "{kind} {lang}");
+                assert!(soul.contains(button), "{kind} {lang}");
             }
         }
     }

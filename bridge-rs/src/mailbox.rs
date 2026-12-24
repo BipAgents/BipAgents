@@ -27,7 +27,7 @@
 //!
 //! App routes (the bridge key):
 //!
-//!     GET    /v1/mail/providers                 the presets
+//!     GET    /v1/mail/providers                 the presets, with the maker's pages to open (`steps`)
 //!     GET    /v1/mail/accounts                  [{id, provider, label, username, agents, last_ok, last_error}]
 //!     POST   /v1/mail/accounts                  {provider, username, password, host?, port?, label?, agents}  (tried first)
 //!     PATCH  /v1/mail/accounts/{id}             {agents?, label?, password?, calendar?, calendar_url?}
@@ -116,13 +116,22 @@ pub const PROTON_PORT: u16 = 1143;
 /// The mailboxes' settings (`proton_port`), next to them.
 const SETTINGS_FILE: &str = "settings.json";
 
-/// The presets, in Python's order.
+/// The presets, in Python's order. `maker` and `steps` : where the person makes the password it asks, on
+/// the maker's own pages (its help names them, read 24/12/2026: support.google.com/accounts/answer/185833 and 185839,
+/// support.apple.com/102654, help.yahoo.com/kb/SLN15241). `smtp`: the servers an agent's own address sends through.
 pub fn providers() -> Vec<(&'static str, Dict)> {
     let preset = |v: Value| v.as_object().cloned().unwrap_or_default();
     vec![
-        ("gmail", preset(json!({"label": "Gmail", "host": "imap.gmail.com", "port": 993, "app_password": true}))),
-        ("icloud", preset(json!({"label": "iCloud", "host": "imap.mail.me.com", "port": 993, "app_password": true}))),
-        ("yahoo", preset(json!({"label": "Yahoo", "host": "imap.mail.yahoo.com", "port": 993, "app_password": true}))),
+        ("gmail", preset(json!({"label": "Gmail", "host": "imap.gmail.com", "port": 993, "app_password": true,
+            "smtp_host": "smtp.gmail.com", "smtp_port": 465, "maker": "Google", "steps": [
+                {"step": "two_step", "url": "https://myaccount.google.com/signinoptions/two-step-verification"},
+                {"step": "app_password", "url": "https://myaccount.google.com/apppasswords"}]}))),
+        ("icloud", preset(json!({"label": "iCloud", "host": "imap.mail.me.com", "port": 993, "app_password": true,
+            "smtp_host": "smtp.mail.me.com", "smtp_port": 587, "maker": "Apple", "steps": [
+                {"step": "apple_password", "url": "https://account.apple.com"}]}))),
+        ("yahoo", preset(json!({"label": "Yahoo", "host": "imap.mail.yahoo.com", "port": 993, "app_password": true,
+            "smtp_host": "smtp.mail.yahoo.com", "smtp_port": 465, "maker": "Yahoo", "steps": [
+                {"step": "app_password", "url": "https://login.yahoo.com/account/security"}]}))),
         ("free", preset(json!({"label": "Free", "host": "imap.free.fr", "port": 993}))),
         ("orange", preset(json!({"label": "Orange", "host": "imap.orange.fr", "port": 993}))),
         ("laposte", preset(json!({"label": "La Poste", "host": "imap.laposte.net", "port": 993}))),
@@ -135,6 +144,17 @@ pub fn providers() -> Vec<(&'static str, Dict)> {
         ),
         ("imap", preset(json!({"label": "IMAP", "host": "", "port": 993}))),
     ]
+}
+
+/// A password as it is kept: an app password without the spaces its maker shows it with (« abcd efgh ijkl mnop », Google:
+/// those passwords have none), any other exactly as given. By the IMAP server's address.
+pub fn kept_password(imap_host: &str, given: &str) -> String {
+    let app_password = |p: &Dict| p.contains_key("app_password") && field(p, "host").eq_ignore_ascii_case(imap_host);
+    if providers().iter().any(|(_, preset)| app_password(preset)) {
+        given.split_whitespace().collect()
+    } else {
+        given.to_string()
+    }
 }
 
 /// Python's `MailError` (safe to show: no password in it).
@@ -1701,7 +1721,7 @@ async fn add(
     account.insert("port".into(), port);
     account.insert("starttls".into(), json!(preset.get("starttls").map(py::truthy).unwrap_or(false)));
     account.insert("username".into(), json!(tk::strip(&body.username)));
-    account.insert("password".into(), json!(body.password));
+    account.insert("password".into(), json!(kept_password(&host, &body.password)));
     account.insert("label".into(), json!(tk::strip(&label)));
     account.insert("agents".into(), json!(agents));
     account.insert("created".into(), json!(py::time_time()));
@@ -1835,6 +1855,7 @@ async fn change(
         }
     }
     if let Some(password) = &body.password {
+        let password = kept_password(&field(&found[index], "host"), password);
         let mut trial = found[index].clone();
         trial.insert("password".into(), json!(password));
         login(opener.get(), trial).await.map_err(refused)?;
@@ -1966,6 +1987,16 @@ mod tests {
         assert!(store.set_proton_port(1144).is_err());
         assert_eq!(store.proton_port(), PROTON_PORT);
         assert!(!dir.path().join("mail").join(SETTINGS_FILE).exists());
+    }
+
+    /// Google shows « abcd efgh ijkl mnop »: kept without its spaces; a password of one's own never changes.
+    #[test]
+    fn only_an_app_password_loses_its_spaces() {
+        assert_eq!(kept_password("imap.gmail.com", " abcd efgh\u{a0}ijkl mnop\n"), "abcdefghijklmnop");
+        assert_eq!(kept_password("IMAP.mail.me.com", "abcd-efgh-ijkl-mnop "), "abcd-efgh-ijkl-mnop");
+        for host in ["imap.free.fr", "127.0.0.1", ""] {
+            assert_eq!(kept_password(host, " my own pass "), " my own pass ", "{host}");
+        }
     }
 
     #[test]

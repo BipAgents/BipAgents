@@ -110,7 +110,7 @@ pub async fn call(config: &Config, agent: &str, account: AccountId, api: &Api, w
                 made += 1;
                 texts.push(format!(
                     "Rule card {} made: {} ({} already there). It waits in the person's approvals; nothing changes \
-before their Oui. Tell them in one sentence.",
+before their « Oui ». Tell them in one sentence.",
                     card.id,
                     mail_rules::line("en", &card, true),
                     card.existing

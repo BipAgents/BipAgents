@@ -186,7 +186,12 @@ def maison(bridges, fakes, isolated=False):
 def test_the_catalog(bridge):
     services = bridge.get("/v1/tool-catalog", headers=AUTH).json()["services"]
     assert [s["id"] for s in services] == ["home_assistant", "github"]   # « Autre service » gone with 1.2
-    assert set(services[0]) == {"id", "label", "description", "icon", "personal", "fields"}
+    assert set(services[0]) == {"id", "label", "description", "icon", "personal", "fields", "maker", "steps"}
+    # the pages to open: the person's own Home Assistant, GitHub's page that makes a key, its name filled in
+    assert [s["step"] for s in services[0]["steps"]] == ["mcp_server", "key"]
+    assert all(s["url"].startswith("{address}/") for s in services[0]["steps"])
+    key = services[1]["steps"][0]["url"]
+    assert key.startswith("https://github.com/settings/personal-access-tokens/new?name=BipAgents&")
     assert services[0]["fields"][1] == {"id": "token", "label": "Jeton d'accès longue durée", "secret": True}
     assert bridge.get("/v1/tool-catalog").status_code == 401
 

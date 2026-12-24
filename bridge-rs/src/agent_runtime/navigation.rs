@@ -38,8 +38,9 @@ pub(super) fn on_page(name: &str) -> bool {
 
 /// The browser's place in the prompt of a conversation's turn, instead of how to use it.
 pub(super) const APART: &str = "Your browser works in background tasks only. To open a website, look something up on it, \
-fill in, book, log in or buy there, call start_task with browser true: it has your browser and everything needed, your \
-person watches the page live, and its result comes back here as your message. Never say you can't browse, and never go \
+fill in, book, log in or buy there, call start_task with browser true; but for a table, a visit or an appointment whose \
+day or time they didn't say, ask them that first: no task yet, never choose it for them. The task has your browser and \
+everything needed, your person watches the page live, and its result comes back here as your message. Never say you can't browse, and never go \
 round it (terminal, code, delegate_task). A web search, or a link read with web_extract, stays here; when they fail or don't hold the answer, start that task: \
 never answer that you couldn't check. What follows on a \
 browsing task under way or just over (« et le retour ? », « take that one ») goes to it with tell_task.";
@@ -139,7 +140,7 @@ mod tests {
     #[test]
     fn what_acts_on_a_page_is_told_from_the_rest() {
         for name in [NAVIGATE, "mcp__stealth__click_element", "browser_vault", "mcp__bipagents_vault__vault_login",
-                     "mcp__bipagents_vault__confirm_booking", "mcp__bipagents_pay__pay_with_card",
+                     "mcp__bipagents_pay__pay_with_card",
                      "mcp__bipagents_checkout__hand_over_payment", "mcp__bipagents_link__pay_with_link"] {
             assert!(on_page(name), "{name}");
         }

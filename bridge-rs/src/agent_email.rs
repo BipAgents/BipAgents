@@ -789,9 +789,10 @@ async fn turn_on(
         }
         "own" => {
             record.address = clean(body.address.as_deref()).to_lowercase();
-            record.password = body.password.clone().unwrap_or_default();
             record.username = body.username.as_deref().map(str::trim).filter(|u| !u.is_empty()).map(str::to_string);
             record.imap_host = clean(body.imap_host.as_deref());
+            record.password =
+                crate::mailbox::kept_password(&record.imap_host, body.password.as_deref().unwrap_or_default());
             record.smtp_host = clean(body.smtp_host.as_deref());
             if !looks_like_address(&record.address)
                 || record.password.is_empty()

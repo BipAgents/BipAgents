@@ -1260,7 +1260,7 @@ fn one_rule(
         result: tool_text(
             &format!(
                 "Rule card {} made: {} ({} already there). It waits in the person's approvals; nothing changes before \
-their Oui. Tell them in one sentence.",
+their « Oui ». Tell them in one sentence.",
                 card.id,
                 line("en", &card, true),
                 card.existing

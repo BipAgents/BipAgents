@@ -25,7 +25,8 @@
 //!   line (` Details given to <site>: email, address.`, after « Approve in the BipAgents app… »), for this purchase's
 //!   sites only (`purchase_sites`, the paid site, a hosted payment's shop), kept until a card is answered yes: that
 //!   yes gives the site (review #15).
-//!   Under way too: a purchase watcher's own turns on its shop (`purchase_starts`), before any button.
+//!   Under way too: a purchase watcher's own turns on its shop (`purchase_starts`), before any button; a booking whose
+//!   own form asks them (browser_payment.js `bookingForm`; owner 24/12: a booking the person asked for has no card).
 //! - Given up: details typed key by key (`press_key`) or set by a page script are not seen here, nor what a page's own
 //!   script sends; a purchase started with no button of `cart_action` (a timetable's « Choisir ») asks the card beside
 //!   the payment's; details given outside the browser (a terminal, a web fetch, an outside service's tool) are not
@@ -191,12 +192,12 @@ pub const CART_FILE: &str = "cart-sites.json";
 pub const CART_SECONDS: f64 = 7200.0;
 
 /// A cart or buy button's words (FR, EN, DE, ES, NL), from its start: « Ajouter au panier », « Acheter maintenant »,
-/// « Réserver », « Commander », « Passer commande », « Valider mon panier », « Add to bag », « Buy now », « Book »,
-/// « Checkout », « In den Warenkorb », « Jetzt kaufen », « Zur Kasse », « Añadir al carrito », « Comprar », « Reservar »,
+/// « Réserver », « Prendre rendez-vous », « Termin buchen », « Commander », « Passer commande », « Valider mon panier »,
+/// « Add to bag », « Buy now », « Book », « Checkout », « In den Warenkorb », « Jetzt kaufen », « Zur Kasse », « Añadir al carrito », « Comprar », « Reservar »,
 /// « Tramitar pedido », « In winkelwagen », « Afrekenen »…
 static CART: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r"(?i)^\s*(ajouter (au panier|à la commande|a la commande)|acheter|commander|passer (la |ma |une )?commande|valider (le |mon )?panier|r[ée]server|payer|add to (cart|bag|basket|order|trolley)|buy|book( now)?|reserve|order now|place (my |your )?order|proceed to (checkout|payment)|go to checkout|check ?out|in den (warenkorb|einkaufswagen)|jetzt kaufen|kaufen|buchen|reservieren|bestellen|zur kasse|a[ñn]adir (al carrito|a la cesta)|comprar|reservar|tramitar pedido|realizar pedido|in (de )?winkel(wagen|mand)|afrekenen|boeken|reserveren)\b",
+        r"(?i)^\s*(ajouter (au panier|à la commande|a la commande)|acheter|commander|passer (la |ma |une )?commande|valider (le |mon )?panier|r[ée]server|payer|add to (cart|bag|basket|order|trolley)|buy|book( now)?|reserve|prendre (un )?rendez-vous|(termin|tisch) \w+|pedir cita|order now|place (my |your )?order|proceed to (checkout|payment)|go to checkout|check ?out|in den (warenkorb|einkaufswagen)|jetzt kaufen|kaufen|buchen|reservieren|bestellen|zur kasse|a[ñn]adir (al carrito|a la cesta)|comprar|reservar|tramitar pedido|realizar pedido|in (de )?winkel(wagen|mand)|afrekenen|boeken|reserveren)\b",
     )
     .expect("cart pattern")
 });
@@ -581,11 +582,11 @@ mod tests {
     fn a_purchase_is_a_cart_or_buy_click_on_that_site_never_an_address() {
         for words in ["Ajouter au panier", "Acheter maintenant", "Réserver", "Passer commande", "Valider mon panier",
                       "Add to bag", "Buy now", "Proceed to checkout", "In den Warenkorb", "Jetzt kaufen",
-                      "Añadir al carrito", "Comprar", "In winkelwagen", "Afrekenen", "  commander  "] {
+                      "Añadir al carrito", "Comprar", "In winkelwagen", "Prendre rendez-vous", "Termin buchen", "Pedir cita", "Afrekenen", "  commander  "] {
             assert!(cart_action(words), "{words}");
         }
         for words in ["Se connecter", "S'inscrire à la newsletter", "Envoyer", "Rechercher", "Bookmarks", "Ordre du jour",
-                      "Buyer's guide", "Mes commandes"] {
+                      "Buyer's guide", "Mes commandes", "Voir mes rendez-vous"] {
             assert!(!cart_action(words), "{words}");
         }
         let dir = tempfile::tempdir().unwrap();

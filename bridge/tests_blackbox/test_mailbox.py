@@ -127,7 +127,15 @@ def test_proton_bridge_is_offered_on_ones_own_machine_only(bridges, fakes):
     own, _ = mail_bridge(bridges, fakes)
     providers = own.get("/v1/mail/providers", headers=AUTH).json()["providers"]
     assert [p["id"] for p in providers] == ["gmail", "icloud", "yahoo", "free", "orange", "laposte", "ovh", "proton", "imap"]
-    assert providers[0] == {"id": "gmail", "label": "Gmail", "host": "imap.gmail.com", "port": 993, "app_password": True}
+    # the maker's pages to open, https only, for each box that asks a password made elsewhere, and for no other
+    assert providers[0] == {
+        "id": "gmail", "label": "Gmail", "host": "imap.gmail.com", "port": 993, "app_password": True,
+        "smtp_host": "smtp.gmail.com", "smtp_port": 465, "maker": "Google", "steps": [
+            {"step": "two_step", "url": "https://myaccount.google.com/signinoptions/two-step-verification"},
+            {"step": "app_password", "url": "https://myaccount.google.com/apppasswords"}]}
+    pages = {p["id"]: [s["url"] for s in p["steps"]] for p in providers if p.get("steps")}
+    assert set(pages) == {p["id"] for p in providers if p.get("app_password")} == {"gmail", "icloud", "yahoo"}
+    assert all(url.startswith("https://") for urls in pages.values() for url in urls)
     cloud = bridges.new("cloud", change=lambda c: c.update(cloud=True)).start()
     assert "proton" not in [p["id"] for p in cloud.get("/v1/mail/providers", headers=AUTH).json()["providers"]]
     refused = cloud.post("/v1/mail/accounts", json={"provider": "proton", "username": "a@proton.me", "password": "x",
