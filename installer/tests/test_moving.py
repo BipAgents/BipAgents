@@ -19,6 +19,7 @@ def database(path: Path, rows):
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("CREATE TABLE t (v TEXT)")
         db.executemany("INSERT INTO t VALUES (?)", [(r,) for r in rows])
+    db.close()   # left open, its folder can't be removed on the battery's fuse ext4 (.fuse_hidden files, 24/12)
 
 
 def write(path: Path, text: str, mode: int = 0o644):
