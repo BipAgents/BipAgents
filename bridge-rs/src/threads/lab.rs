@@ -274,45 +274,6 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    // Compare the entire projection, including the order bound into page.
-    // Only zone and the random history marker may differ between idle readers.
-    fn same_idle_projection(&self, other: &Self) -> bool {
-        self.proof.is_some()
-            && self.proof == other.proof
-            && self.history == other.history
-            && self.deleted_through == other.deleted_through
-            && self.page == other.page
-            && self.rows.iter().eq(other.rows.iter())
-    }
-
-    // A cold reader in another zone interposed one identical projection.
-    // Revalidate only its immediate predecessor, never search by since or
-    // carry an append across a zone boundary.
-    fn before_zone_switch(
-        &mut self,
-        tx: &Transaction<'_>,
-        agent: &str,
-        thread: &str,
-        generation: i64,
-        revision: i64,
-    ) -> rusqlite::Result<Option<String>> {
-        let prior: Option<(String, String)> = tx
-            .query_row(
-                "SELECT sync_cursor,snapshot FROM lab_windows
-                 WHERE agent=? AND thread_id=? AND generation=? AND revision=?-1",
-                params![agent, thread, generation, revision],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((known, raw)) = prior else { return Ok(None) };
-        let Ok(other) = serde_json::from_str::<Snapshot>(&raw) else { return Ok(None) };
-        if self.zone != other.zone || !self.same_idle_projection(&other) {
-            return Ok(None);
-        }
-        self.history_cursor = other.history_cursor;
-        Ok(Some(known))
-    }
-
     // Whatever was written since only added at the end, and both windows show it.
     fn continues(&self, old: &Self, tip: &Value) -> bool {
         self.proof.as_ref().is_some_and(|p| self.history == old.history || p.session.as_deref() == tip.as_str())
@@ -435,7 +396,6 @@ fn sync(
         return Ok(None);
     }
     let active = stamp.active();
-    let reusable = stamp.reusable();
     let Window { meta, items, order, rows, page, zone } = window;
     let mut answer = meta.clone();
     let latest_deleted: i64 = tx.query_row(
@@ -457,31 +417,33 @@ fn sync(
     let mut old: Option<Snapshot> = None;
     let mut exact = false;
     if let Some(generation) = active {
-        let last:Option<(i64,String,String)>=tx.query_row("SELECT revision,sync_cursor,snapshot FROM lab_windows WHERE agent=? AND thread_id=? AND generation=? ORDER BY revision DESC LIMIT 1",params![agent,thread,generation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        // The last window of the same zone: a phone elsewhere (other day dividers) has its own in between.
+        let last: Option<(String, String)> = tx
+            .query_row(
+                "SELECT sync_cursor,snapshot FROM lab_windows
+                 WHERE agent=? AND thread_id=? AND generation=? AND json_extract(snapshot,'$.zone')=?
+                 ORDER BY revision DESC LIMIT 1",
+                params![agent, thread, generation, zone],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
         // A checkpoint is canonical across readers. A stale or foreign since
         // must never choose which history cursor the next reader will get.
-        let mut alternate = None;
-        if let Some((revision, previous)) = last
-            .as_ref()
-            .and_then(|(n, _, raw)| serde_json::from_str::<Snapshot>(raw).ok().map(|previous| (*n, previous)))
-        {
-            if reusable
-                && previous.zone != *zone
-                && super::lab_cache::idle(window.pending())
-                && snapshot.same_idle_projection(&previous)
-            {
-                alternate = snapshot.before_zone_switch(tx, agent, thread, generation, revision)?;
-            } else if snapshot.continues(&previous, &meta["thread"]["tip"]) {
+        if let Some(previous) = last.as_ref().and_then(|(_, raw)| serde_json::from_str::<Snapshot>(raw).ok()) {
+            if snapshot.continues(&previous, &meta["thread"]["tip"]) {
                 snapshot.history_cursor = previous.history_cursor;
             }
         }
         let encoded = serde_json::to_string(&snapshot)?;
-        let current = last.as_ref().filter(|(_, _, s)| s == &encoded).map(|(_, known, _)| known);
-        if let Some(known) = current.or(alternate.as_ref()) {
-            token = known.clone();
+        if let Some((known, _)) = last.filter(|(_, s)| *s == encoded) {
             exact = since == Some(known.as_str());
+            token = known;
         } else {
-            let version = last.map_or(1, |(n, _, _)| n + 1);
+            let version: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(revision),0)+1 FROM lab_windows WHERE agent=? AND thread_id=? AND generation=?",
+                params![agent, thread, generation],
+                |r| r.get(0),
+            )?;
             tx.execute(
                 "INSERT INTO lab_windows(agent,thread_id,generation,revision,sync_cursor,snapshot) VALUES(?,?,?,?,?,?)",
                 params![agent, thread, generation, version, token, encoded],
@@ -767,41 +729,6 @@ mod history_tests {
             zone: "UTC".into(),
             deleted_through: 0,
         }
-    }
-
-    #[test]
-    fn interposed_zone_requires_exact_idle_proof() -> anyhow::Result<()> {
-        let mut db = Connection::open_in_memory()?;
-        let tx = db.transaction()?;
-        tx.execute_batch(include_str!("lab.sql"))?;
-        let saved = window(1, 0);
-        tx.execute("INSERT INTO lab_windows VALUES('a','t',1,1,'known',?)", [serde_json::to_string(&saved)?])?;
-        let mut current = window(1, 0);
-        current.history_cursor = "fresh".into();
-        assert_eq!(current.before_zone_switch(&tx, "a", "t", 1, 2)?.as_deref(), Some("known"));
-        assert_eq!(current.history_cursor, "marker");
-        assert!(current.before_zone_switch(&tx, "a", "t", 1, 3)?.is_none());
-        assert!(current.before_zone_switch(&tx, "a", "t", 2, 2)?.is_none());
-        current.zone = "Europe/Paris".into();
-        assert!(current.same_idle_projection(&saved));
-        assert!(current.before_zone_switch(&tx, "a", "t", 1, 2)?.is_none());
-        for field in ["page", "rows", "order", "deleted", "proof", "grant", "tick"] {
-            let mut changed = window(1, 0);
-            match field {
-                "page" => changed.page = "other".into(),
-                "rows" => {
-                    changed.rows.insert("1".into(), "edited".into());
-                }
-                "order" => changed.rows.swap_indices(0, 1),
-                "deleted" => changed.deleted_through = 1,
-                "proof" => changed.proof = None,
-                "grant" => changed.proof.as_mut().unwrap().scope = "new".into(),
-                _ => changed.history = "other".into(),
-            }
-            assert!(!changed.same_idle_projection(&saved), "{field}");
-            assert!(changed.before_zone_switch(&tx, "a", "t", 1, 2)?.is_none(), "{field}");
-        }
-        Ok(())
     }
 
     #[test]
