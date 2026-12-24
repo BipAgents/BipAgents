@@ -89,8 +89,6 @@ pub const CALENDAR_SCOPE: &str = "Calendars.ReadWrite";
 pub const CONTACTS_SCOPE: &str = "Contacts.Read";
 /// The contacts read and written (« Ajouter et changer des contacts » on): asked instead of `Contacts.Read`.
 pub const CONTACTS_WRITE_SCOPE: &str = "Contacts.ReadWrite";
-/// The rights a full sign-in must give (lower case, without Graph's address).
-const NEEDED: [&str; 3] = ["mail.readwrite", "calendars.readwrite", "contacts.read"];
 /// Its name in the agents' tools and on the cards (the same in every language).
 pub const LABEL: &str = "Outlook";
 /// The mailbox part of its mails' ids (`outlook|<folder>|<n>`).
@@ -407,21 +405,6 @@ pub fn chosen(config: &Config, agent: &str) -> bool {
     chosen_checked(config, agent).unwrap_or(false)
 }
 
-/// Whether `agent` is chosen but off for its model ([`kept_on_the_place`] false), propagating store read/decrypt errors
-/// so callers never treat an unreadable/sealed `connections.json.enc` as "not held".
-pub fn held_checked(config: &Config, agent: &str) -> anyhow::Result<bool> {
-    if !config.outlook.enabled || config.agent(Some(agent)).is_none() || kept_on_the_place(config, agent) {
-        return Ok(false);
-    }
-    chosen_checked(config, agent)
-}
-
-/// Whether `agent` is chosen but off for its model ([`kept_on_the_place`] false): fails closed (`true`) when Outlook is
-/// enabled and `connections.json.enc` cannot be read/decrypted.
-pub fn held(config: &Config, agent: &str) -> bool {
-    held_checked(config, agent).unwrap_or(true)
-}
-
 /// An agent of the place off for its model now (outside or unknown, not allowed by the person: [`kept_on_the_place`]).
 fn held_now(config: &Config, agent: &str) -> bool {
     config.agent(Some(agent)).is_some() && !kept_on_the_place(config, agent)
@@ -637,13 +620,6 @@ fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> 
 /// `prompt=select_account`).
 pub fn authorize_url(ep: &drives::Endpoints, state: &str, verifier: &str, parts: Parts) -> String {
     drives::authorize_url_with(ep, state, verifier, drives::Pick::Folders, &scopes_for(parts))
-}
-
-/// Whether Microsoft gave the three rights (its list, by spaces; `https://graph.microsoft.com/Mail.ReadWrite` or
-/// `Mail.ReadWrite`, any case).
-pub fn all_given(scopes: &str) -> bool {
-    let given = scope_words(scopes);
-    NEEDED.iter().all(|want| given.iter().any(|g| g == want))
 }
 
 /// Whether Microsoft gave every right `parts` asked.

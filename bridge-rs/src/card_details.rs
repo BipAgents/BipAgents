@@ -22,7 +22,7 @@ use unicode_normalization::UnicodeNormalization;
 /// network check keeps a French SIRET (14 digits, Luhn by design) or a phone's IMEI (15, Luhn too) from counting. UATP
 /// (15 digits from 1, airlines' cards) counts for what is typed (second review of 14/11) but not for what the agent
 /// reads (`shown_card_numbers`): a man's French social security number reads the same, and a field for one says so
-/// (`other_number`).
+/// (`OTHER_NUMBER_SRC`).
 pub fn is_card_number(digits: &str) -> bool {
     network_number(digits) || is_uatp(digits)
 }
@@ -203,12 +203,6 @@ static NOT_PAYMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(NOT_PAYMENT_SR
 /// A field for a number that is no payment card's and may look like one (a SIRET or an IMEI pass Luhn by design, a
 /// loyalty card's or a parcel's number may): a card's number is typed there (browser_mcp.rs).
 const OTHER_NUMBER_SRC: &str = r"securite sociale|\bsecu\b|\bnir\b|social security|\bssn\b|sozialversicherung|seguridad social|seguranca social|codice fiscale|\binsee\b|siret|siren|imei|\biban\b|\bbic\b|\btva\b|\bvat\b|ust ?id|\bnif\b|fidelit|loyalt|treue|fidelidad|adherent|member|mitglied|socio|suivi|tracking|sendungsnummer|seguimiento|colis|parcel";
-static OTHER_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(OTHER_NUMBER_SRC).expect("valid regex"));
-
-/// A field's words (`card_field`'s) say it holds a number that is no payment card's (`OTHER_NUMBER_SRC`).
-pub fn other_number(text: &str) -> bool {
-    OTHER_NUMBER.is_match(&folded(text))
-}
 
 /// Words that name a payment card itself (« carte bancaire », « Kreditkarte », a network's name with « card »).
 const PAYMENT_CARD_SRC: &str = r"carte (bancaire|de credit|de debit|de paiement|bleue|cb)|\bcb\b|credit ?card|debit ?card|bank ?card|payment ?card|kreditkarte|bankkarte|debitkarte|\bec ?karte|girocard|tarjeta (de credito|de debito|bancaria)|(visa|mastercard|master card|american express|\bamex|maestro) ?(card|carte|karte|tarjeta)|(card|carte|karte|tarjeta) (visa|mastercard|american express|amex|maestro)";
@@ -459,13 +453,14 @@ mod tests {
         }
         // UATP (15 digits from 1, its published test number): never typed (second review of 14/11), but a man's
         // social security number reads the same, so neither is hidden from what the agent reads; a field for one says
-        // so (`other_number`)
+        // so (`OTHER_NUMBER_SRC`)
         for text in ["1354 1001 4004 955", "1 48 10 09 262 121 10", "148100926212110"] {
             assert!(holds_card_number(text), "{text:?}");
             assert_eq!(hide_card_numbers(text), text, "{text:?}");
         }
         assert_eq!(hide_card_numbers("UATP 1354 1001 4004 955, Visa 4242 4242 4242 4242"),
                    format!("UATP 1354 1001 4004 955, Visa {HIDDEN}"));
+        let other_number = |text: &str| Regex::new(OTHER_NUMBER_SRC).unwrap().is_match(&folded(text));
         assert!(other_number("Numéro de sécurité sociale") && other_number("N° de sécu") && other_number("NIR"));
         assert!(other_number("Social Security Number") && other_number("Sozialversicherungsnummer"));
         assert!(holds_card_number("IBAN FR99 0378 3840 1165 3551 5752 774, carte 4242 4242 4242 4242"));
@@ -551,6 +546,7 @@ mod tests {
         assert_eq!(card_field("Titulaire du compte", false), None);
         assert_eq!(card_field("Mois", true), Some("exp"));
         // Not a payment card's.
+        let other_number = |text: &str| Regex::new(OTHER_NUMBER_SRC).unwrap().is_match(&folded(text));
         assert!(other_number("SIRET") && other_number("Numéro de suivi du colis") && other_number("IMEI"));
         assert!(!other_number("Numéro de carte cadeau") && !other_number("Instructions de livraison"));
         for other in [

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+import old_installer
 from bipinstall import existing, hermes, update
 
 
@@ -50,7 +51,7 @@ def account(tmp_path, monkeypatch):
     record = home / ".config" / "bipagents" / existing.RECORD
     runner = hermes.Runner()
     monkeypatch.setattr(runner, "run", lambda args, **kw: runner.log.append(" ".join(args)) or "")
-    existing.apply_changes(runner, [], record, "service", applied)
+    old_installer.apply_changes(runner, [], record, "service", applied)
     return checkout, patches, record
 
 
@@ -188,7 +189,7 @@ def install(record: Path, monkeypatch) -> hermes.Runner:
     runner = hermes.Runner()
     monkeypatch.setattr(runner, "run", lambda args, **kw: runner.log.append(" ".join(args)) or "")
     shown = ["default", "cuisine"]
-    existing.apply_changes(runner, [], record, "service", [], profiles=shown, clarify=existing.clarify_plan(shown))
+    old_installer.apply_changes(runner, [], record, "service", [], profiles=shown, clarify=old_installer.clarify_plan(shown))
     return runner
 
 
@@ -203,7 +204,7 @@ def test_the_agents_questions_are_one_line_of_each_shown_profile(profiles, monke
         assert (folder / "config.yaml").read_text() == added
         assert (folder / "config.yaml").stat().st_mode & 0o777 == 0o664
     assert not [line for line in runner.log if "tools enable" in line]
-    assert existing.clarify_plan(["default", "cuisine"]) == {}   # once
+    assert old_installer.clarify_plan(["default", "cuisine"]) == {}   # once
 
 
 def test_uninstall_gives_the_config_back_byte_for_byte(profiles, monkeypatch):

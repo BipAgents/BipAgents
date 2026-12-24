@@ -650,7 +650,7 @@ fn review_measure_short_ids_per_item() {
     let started = std::time::Instant::now();
     for i in 0..3000 {
         let v = json!({"id": long(i), "displayName": format!("Contact {i}")});
-        assert!(bipbridge::outlook_contacts::contact_of(&config, 1, &v).is_some());
+        assert!(bipbridge::outlook_contacts::contacts_of(&config, 1, &[v]).len() == 1);
     }
     let known = started.elapsed();
     let started = std::time::Instant::now();

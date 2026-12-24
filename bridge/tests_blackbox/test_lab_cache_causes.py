@@ -120,9 +120,17 @@ def test_cold_interposed_zone(ready):
     changed = resume(b, path, paris)
     assert not changed.get("unchanged") and changed["history_cursor"] != paris["history_cursor"]
     assert changed["version"] == paris["version"] + 2 and changed["order"] == paris["order"]
+    # The phone in the other zone reads, then a message comes: only an addition for the first one too.
+    get(b, path)
+    with closing(sqlite3.connect(profile)) as db, db:
+        db.execute("INSERT INTO messages(id,display_order,session_id,role,content,timestamp,message_uid) "
+                   "SELECT 90,90,session_id,'user','Line 90',timestamp+1,? FROM messages WHERE id=89", (f"msg_{90:032x}",))
+        db.execute("UPDATE sessions SET message_count=message_count+1 WHERE id=(SELECT session_id FROM messages WHERE id=90)")
+    tail = resume(b, path, changed)
+    assert tail["history_cursor"] == changed["history_cursor"] and [i["text"] for i in tail["items"]] == ["Line 90"]
 
 
-def test_zone_boundary_and_eviction_cannot_restore_an_old_cursor(ready):
+def test_zone_boundary_keeps_each_cursor_and_eviction_never_restores_one(ready):
     b, _, path, profile = ready
     fill(profile, 82)
     with closing(sqlite3.connect(profile)) as db, db:
@@ -130,8 +138,7 @@ def test_zone_boundary_and_eviction_cannot_restore_an_old_cursor(ready):
     paris = get(b, path, tz=ZONE)
     utc = get(b, path)
     assert utc["items"][0]["day"] != paris["items"][0]["day"]
-    back = resume(b, path, paris)
-    assert not back.get("unchanged") and back["history_cursor"] != paris["history_cursor"]
+    exact(resume(b, path, paris), paris)   # nothing written: each zone compares with its own last window
     assert get(b, path, tz=ZONE)["items"] == paris["items"]
     with closing(sqlite3.connect(profile)) as db, db:
         db.execute("UPDATE messages SET timestamp=1765022400+id")

@@ -1130,7 +1130,7 @@ pub fn lost_lines(items: &[Item], run_started: Option<f64>) -> HashSet<String> {
 }
 
 /// How long a stored message names the `s_` item it replaces (`Page::replaced`): its send's two days, and a day more.
-pub(super) const REPLACED_SECONDS: f64 = 3.0 * 86_400.0;
+const REPLACED_SECONDS: f64 = 3.0 * 86_400.0;
 
 /// One page of a timeline.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1880,7 +1880,7 @@ mod tests {
     #[test]
     fn navigation_rescue_keeps_one_explanation_even_after_reload() {
         let over = crate::loop_brake::Over::PageReads;
-        let input = crate::loop_brake::rescue_input(&over, "fr");
+        let input = crate::loop_brake::rescue_input_said(&over, "fr", &[], None);
         let answer = "Le site demande un compte pour continuer.";
         let mut rows =
             vec![row(1, "user", json!("Continue")), row(2, "user", json!(input)), row(3, "assistant", json!(answer))];
@@ -1899,7 +1899,7 @@ mod tests {
     #[test]
     fn a_rescue_turn_that_said_nothing_leaves_the_whole_line() {
         let over = crate::loop_brake::Over::Failing("web_search".into());
-        let input = crate::loop_brake::rescue_input(&over, "fr");
+        let input = crate::loop_brake::rescue_input_said(&over, "fr", &[], None);
         let said = |rows: &[Row]| -> Vec<String> {
             items(rows).iter().filter(|i| i.kind() == "notice").map(|i| i.body.get("notice").unwrap()["text"].as_str().unwrap().to_string()).collect()
         };

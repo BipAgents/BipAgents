@@ -31,7 +31,7 @@
 //!   broke the conversation's prompt cache, so the turn read the whole conversation again (a long Bot Chat on a local
 //!   model could pass `turn_max`). It may also run past a task's spent budget (`OVERRUN_MAX`): a task that ended at
 //!   its budget is precisely one worth telling about.
-//! - The template's key points are in plain words (`plain_point`): no ids, codes, paths or technical asides; dates
+//! - The template's key points are in plain words (`plain_point_within`): no ids, codes, paths or technical asides; dates
 //!   said as people say them (« aujourd'hui », « lundi 26 octobre »); whole sentences or phrases, never cut mid-word.
 //! - It goes where the person asked (where the report waits as a note too); the task's own conversation only when
 //!   that one is gone.
@@ -64,8 +64,6 @@ use crate::tools_knowledge::{self as tk, html::escape};
 pub const OVERRUN_MAX: i64 = 150_000;
 /// A report given to the agent's turn, at most.
 pub const NOTE_CHARS: usize = 6000;
-/// Key points in a templated message.
-pub const POINTS_MAX: usize = 3;
 /// Files and pages of the work linked in the message, at most (6 since 2026-11-02: a trip's deck in three styles, its
 /// Word version and its map came back short of one at 4).
 pub const LINKS_MAX: usize = 6;
@@ -416,7 +414,7 @@ fn tidied(text: &str) -> String {
 static BLANK_LINES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").expect("valid regex"));
 
 /// A line of a report as the templated message gives it (`report_body`): its heading or list mark and its bold kept,
-/// its words as `plain_point` keeps them (no id, code, path or tool name: Alex 26/10) but never shortened; a blank line
+/// its words as `plain_point_within` keeps them (no id, code, path or tool name: Alex 26/10) but never shortened; a blank line
 /// as it is; None when nothing readable is left. A capital first only when its first words went.
 fn plain_line(line: &str) -> Option<String> {
     if line.trim().is_empty() {
@@ -470,12 +468,7 @@ fn fit(text: &str, n: usize) -> Option<String> {
 }
 
 /// A key point a person reads: plain words (`without_technical`, dates in words), whole sentences, at most
-/// `POINT_CHARS`; None when nothing readable is left.
-pub fn plain_point(text: &str, lang: &str, today: NaiveDate) -> Option<String> {
-    plain_point_within(text, lang, today, POINT_CHARS)
-}
-
-/// `plain_point`, at most `n` characters (a task's key comment: key_comments.rs `CHARS_MAX`).
+/// `n` characters (a task's key comment: key_comments.rs `CHARS_MAX`); None when nothing readable is left.
 pub fn plain_point_within(text: &str, lang: &str, today: NaiveDate, n: usize) -> Option<String> {
     let text = plain(&MD_LINK.replace_all(text, "$1"));
     let text = PAREN.replace_all(&text, |c: &Captures| if technical(&c[1]) { String::new() } else { c[0].to_string() });
@@ -484,27 +477,6 @@ pub fn plain_point_within(text: &str, lang: &str, today: NaiveDate, n: usize) ->
         return None;
     }
     fit(&text, n)
-}
-
-/// Up to `max` key points of a report in plain words (`plain_point`): its list items, else its first sentences
-/// (headings and links left out).
-pub fn key_points(report: &str, max: usize, lang: &str, today: NaiveDate) -> Vec<String> {
-    let (text, _) = crate::media::extract_media(report);
-    let lines: Vec<&str> = text.lines().filter(|l| !HEADING.is_match(l)).collect();
-    let mut points: Vec<String> = lines
-        .iter()
-        .filter_map(|l| BULLET.captures(l).and_then(|c| plain_point(&c[1], lang, today)))
-        .take(max)
-        .collect();
-    if points.is_empty() {
-        let prose = lines.iter().map(|l| plain(l)).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
-        points =
-            SENTENCE.find_iter(&prose).filter_map(|m| plain_point(m.as_str().trim(), lang, today)).take(max).collect();
-        if points.is_empty() {
-            points.extend(plain_point(&prose, lang, today));
-        }
-    }
-    points
 }
 
 /// The full report as a page of the agent's (simple Markdown: headings, lists, paragraphs, bold).
@@ -1146,34 +1118,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn key_points_from_a_list_or_sentences() {
-        let today = monday();
-        let report = "## Ce que j'ai fait\nJ'ai comparé 12 offres.\n\n- **Free** : 19,99 €, la moins chère\n\
-- Orange : 24,99 €\n* SFR : 22 €\n- Bouygues : 23 €\nMEDIA:/bipagents/pages/vie/box.html";
-        assert_eq!(
-            key_points(report, 3, "fr", today),
-            vec!["Free : 19,99 €, la moins chère", "Orange : 24,99 €", "SFR : 22 €"]
-        );
-        let prose = "# Rapport\nJ'ai lu tes 40 mails. Trois demandent une réponse! Le reste peut attendre.";
-        assert_eq!(key_points(prose, 2, "fr", today), vec!["J'ai lu tes 40 mails.", "Trois demandent une réponse!"]);
-        assert_eq!(key_points("Fini sans point final", 3, "fr", today), vec!["Fini sans point final"]);
-        assert!(key_points("", 3, "fr", today).is_empty());
-        // too long and without a place to stop: left out rather than cut mid-word
-        assert!(key_points(&format!("- {}", "a".repeat(400)), 3, "fr", today).is_empty());
-    }
-
     /// 2026-10-26, Alex's « Corriger le workout Push » template: ids, « HTTP 200 », a raw date, cut mid-word.
     #[test]
     fn key_points_in_plain_words() {
         let today = monday();
-        let report = "Correction faite.\n\n- Correction faite.\n\
-- Le workout planifié du 26/10 est maintenant la version 3 séries.\n\
-- Nouveau workout : 1742306630 « Muscu Push - Pecs/Epaules/Triceps (3 series) », planifié le 2026-10-26 (instance \
+        let report = "Correction faite.\n\
+Le workout planifié du 26/10 est maintenant la version 3 séries.\n\
+Nouveau workout : 1742306630 « Muscu Push - Pecs/Epaules/Triceps (3 series) », planifié le 2026-10-26 (instance \
 de calendrier 1821303040, relue HTTP 200 avec contrôle des 3 séries et des charges, ancienne version supprimée du \
-calendrier Garmin).\n- Ancien workout 1742300001 supprimé, `delete_workout` → HTTP 204.";
+calendrier Garmin).\nAncien workout 1742300001 supprimé, `delete_workout` → HTTP 204.";
         assert_eq!(
-            key_points(report, 4, "fr", today),
+            report.lines().filter_map(|l| plain_point_within(l, "fr", today, POINT_CHARS)).collect::<Vec<_>>(),
             vec![
                 "Correction faite.",
                 "Le workout planifié du 26/10 est maintenant la version 3 séries.",
@@ -1181,9 +1136,6 @@ calendrier Garmin).\n- Ancien workout 1742300001 supprimé, `delete_workout` →
                 "Ancien workout supprimé.",
             ]
         );
-        for point in key_points(report, 4, "fr", today) {
-            assert!(!point.contains('…') && !point.contains("HTTP") && !point.contains("2026-"), "{point}");
-        }
     }
 
     #[test]
@@ -1203,7 +1155,7 @@ calendrier Garmin).\n- Ancien workout 1742300001 supprimé, `delete_workout` →
     #[test]
     fn plain_points_leave_out_what_a_machine_reads() {
         let today = monday();
-        let p = |t: &str| plain_point(t, "fr", today);
+        let p = |t: &str| plain_point_within(t, "fr", today, POINT_CHARS);
         assert_eq!(p("Fichier écrit dans /home/alex/.hermes/x.json, tout est prêt."), Some("Tout est prêt.".into()));
         assert_eq!(
             p("Voir [la page](https://exemple.fr/a) pour le détail."),

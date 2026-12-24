@@ -77,12 +77,6 @@ impl Memory {
         Self { catalog: catalog::Catalog::load(&folder), folder, rejected: false, offered: None, expected: None }
     }
 
-    /// Avoid the extra reads entirely outside the signed host set. Recheck the live host
-    /// inside the isolated world before reading the DOM, including after a redirect.
-    pub fn probe_script(&mut self, host: &str, guard: &str) -> Option<String> {
-        self.probe_navigation(host, guard, None)
-    }
-
     pub fn probe_navigation(&mut self, host: &str, guard: &str, request: Option<&str>) -> Option<String> {
         if !self.catalog.approved(&self.folder, host) {
             self.offered = None;

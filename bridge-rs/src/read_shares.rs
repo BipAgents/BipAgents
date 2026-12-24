@@ -88,11 +88,6 @@ fn hmac(key: &[u8], parts: &[&[u8]]) -> HmacSha256 {
     mac
 }
 
-/// The viewer's proof: HMAC-SHA256(S, "bipagents-view-v1" · 0 · invite id · 0 · public key raw).
-pub fn proof(secret: &[u8], invite: &str, public_key: &[u8]) -> String {
-    hex::encode(hmac(secret, &[b"bipagents-view-v1", invite.as_bytes(), public_key]).finalize().into_bytes())
-}
-
 pub fn proof_ok(secret: &[u8], invite: &str, public_key: &[u8], given: &str) -> bool {
     let Ok(given) = hex::decode(given.trim()) else { return false };
     hmac(secret, &[b"bipagents-view-v1", invite.as_bytes(), public_key]).verify_slice(&given).is_ok()
@@ -1366,11 +1361,11 @@ mod tests {
         let secret = [1u8; 32];
         let mut public = vec![4u8];
         public.extend([2u8; 64]);
-        let p = proof(&secret, "abcdefghijklmnop0123", &public);
-        assert_eq!(p, "169681e562378f18a491b705c3ea695d61b812c20b0c97eaa0f173f40c59e679");
-        assert!(proof_ok(&secret, "abcdefghijklmnop0123", &public, &p));
-        assert!(!proof_ok(&[9u8; 32], "abcdefghijklmnop0123", &public, &p));
-        assert!(!proof_ok(&secret, "abcdefghijklmnop0124", &public, &p));
+        // the viewer's own, as the apps make it
+        let p = "169681e562378f18a491b705c3ea695d61b812c20b0c97eaa0f173f40c59e679";
+        assert!(proof_ok(&secret, "abcdefghijklmnop0123", &public, p));
+        assert!(!proof_ok(&[9u8; 32], "abcdefghijklmnop0123", &public, p));
+        assert!(!proof_ok(&secret, "abcdefghijklmnop0124", &public, p));
         assert_eq!(
             key_tag(&secret, "share0123456789abcdef", 1, &[3u8; 32]),
             "d54377bf85358afa38c7bcaf98f871e8cf4746d98620ee6c5b57d9abe2409c1b"
@@ -1478,12 +1473,12 @@ mod tests {
         let folder = crate::pages::root(&config).join("bip");
         std::fs::create_dir_all(&folder).unwrap();
         let source = "<h1>Courses</h1><ul id=\"l\"></ul><script>Bip.store.ready</script>";
-        let (plain, _) = crate::pages::lock(source, "Courses");
+        let (plain, _) = crate::pages::lock_with(source, "Courses", None);
         assert!(plain.contains("bipmap:"), "the kit is in the kept page");
         std::fs::write(folder.join("courses.html"), &plain).unwrap();
         let card = crate::maps::figure_of(&json!({"id": "m-0123456789", "type": "map", "points": [
             {"name": "Belém", "lat": 38.6916, "lon": -9.2160, "x": 10, "y": 20}]}));
-        let (with_map, _) = crate::pages::lock(&format!("<h1>Lisbonne</h1>{card}"), "Lisbonne");
+        let (with_map, _) = crate::pages::lock_with(&format!("<h1>Lisbonne</h1>{card}"), "Lisbonne", None);
         std::fs::write(folder.join("lisbonne.html"), &with_map).unwrap();
         let path = |page: &str| format!("{}/bip/{page}.html", crate::pages::PREFIX);
         let (_, courses) = media_item(&config, "bip", &path("courses"), false).unwrap();

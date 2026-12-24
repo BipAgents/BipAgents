@@ -58,7 +58,6 @@ pub const TOKENS_PER_CALL: i64 = 600;
 pub const HEADER_CHUNK: usize = 400;
 pub const BULK_HEADERS: [&str; 5] =
     ["list-unsubscribe", "list-id", "precedence", "auto-submitted", "x-auto-response-suppress"];
-pub const SKIP_FOLDERS: [&str; 4] = ["\\Trash", "\\Junk", "\\Drafts", "\\Flagged"];
 pub const MEMORY_LINE: &str =
     "La boîte mail de la personne est résumée dans tes connaissances (knowledge/mail) : lis d'abord index.md \
 avec knowledge_read, cherche avec knowledge_search.";

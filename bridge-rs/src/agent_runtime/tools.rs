@@ -285,15 +285,7 @@ pub struct ResolvedToolset {
 /// - Suppresses built-in `message_agent` whenever an MCP `message_agent` exists (patch 0016).
 /// - Orders direct tools with `tools.order_first` first, then alphabetical (patch 0022).
 /// - Appends any deferred tools directly called in conversation history at the tail (patch 0035).
-pub fn resolve_toolset(
-    profile: &LoadedProfile,
-    all_tools: Vec<ToolDef>,
-    guest_allow: Option<&HashSet<String>>,
-    history_called_tools: &HashSet<String>,
-) -> ResolvedToolset {
-    resolve_for_turn(profile, all_tools, guest_allow, history_called_tools, false)
-}
-
+///
 /// Use a single resolver for both the initial turn and a switch after the first real gesture. Only adjust the bridge-managed
 /// catalogue. A misprediction still leaves all tools searchable and callable, including in batches.
 pub(super) fn resolve_for_turn(

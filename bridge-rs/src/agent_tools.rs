@@ -3222,7 +3222,6 @@ mod tests {
             let family = crate::souls::split_language(&soul).1;
             let mut texts = vec![
                 ("soul", soul.clone()),
-                ("compact", crate::souls::language_block_compact(Some(lang))),
                 ("tools", serde_json::to_string(&tools).unwrap()),
                 ("task", crate::names::localize(crate::jobs::INSTRUCTIONS, lang)),
                 ("fill", crate::names::localize(crate::notebook::fill::PROMPT, lang)),

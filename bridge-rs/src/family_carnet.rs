@@ -981,11 +981,6 @@ fn kept_counted(config: &Config, f: &Finder, today: NaiveDate, caller: Option<&s
         .collect()
 }
 
-/// `KeptList`: the household's kept searches, each with what it finds now.
-pub fn kept_at(config: &Config, langs: &[String], today: NaiveDate) -> Value {
-    kept_for(config, langs, today, None)
-}
-
 fn kept_for(config: &Config, langs: &[String], today: NaiveDate, caller: Option<&str>) -> Value {
     let (f, _, _, _) = current(config, langs);
     json!({"kept": kept_counted(config, &f, today, caller), "max": KEPT_MAX})

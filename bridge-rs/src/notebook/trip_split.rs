@@ -650,7 +650,7 @@ fn split_locked(config: &Config, path: &str, page: &Page, trips: &[Trip], who: &
                          "end": trip.end.format("%Y-%m-%d").to_string()}));
     }
     // the page: what has no date stays, a subject its trips point back to (`split_from`: the app lists them on it,
-    // api.rs `page_view`). No line per trip on it: in « Où on en est » they read as the subject's status (Alex,
+    // api.rs `page_view_in`). No line per trip on it: in « Où on en est » they read as the subject's status (Alex,
     // 2026-11-03: « Amsterdam, déc. 2021 : 31 déc. 2021 », by « toi »). A page left with nothing goes (its trips are
     // in « Voyages »; the history keeps it).
     let Some(before) = super::read_page_text(config, Part::Main, path) else { return Ok(json!(made)) };

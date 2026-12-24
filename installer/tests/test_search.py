@@ -59,7 +59,7 @@ def test_render_searxng_systemd_unit_enforces_1_process_loopback_memory_cap_and_
     assert "PYTHONOPTIMIZE=2" in unit
     assert "MALLOC_ARENA_MAX=2" in unit
     assert "StandardOutput=null" in unit
-    assert search.SEARXNG_IMAGE in unit
+    assert search.load_searxng_pin()["image"] in unit
 
     with pytest.raises(ValueError, match="non-loopback"):
         search.render_searxng_systemd_unit(settings_path=tmp_path / "settings.yml", host="0.0.0.0")
@@ -175,18 +175,6 @@ def test_system_service_start_failure_cleans_up_or_restores_previous_unit(tmp_pa
         assert commands[-2:] == [["systemctl", "disable", "--now", search.SERVICE_NAME], ["systemctl", "daemon-reload"]]
         assert not unit.exists()
     assert all(cmd[:2] != ["systemctl", "show"] for cmd in commands)
-
-
-def test_render_config_lua_enforces_loopback_and_zero_logging():
-    lua = search.render_config_lua(port=8888, enabled_engines=("DuckDuckGo", "Bing", "Wikipedia"))
-    assert "logging = false" in lua
-    assert "debug = false" in lua
-    assert 'binding_ip = "127.0.0.1"' in lua
-    assert 'port = "8888"' in lua
-    assert "production_use = false" in lua
-
-    with pytest.raises(ValueError, match="non-loopback"):
-        search.render_config_lua(host="0.0.0.0")
 
 
 @pytest.mark.parametrize("offer", [False, True])

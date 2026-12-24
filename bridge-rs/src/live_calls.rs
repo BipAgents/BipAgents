@@ -425,17 +425,13 @@ fn raw_text(message: &Dict) -> String {
     }
 }
 
-/// What the call said (the person's and the agent's words, the opening and tools left out) and the files the agent
-/// made in it (its `MEDIA:` paths, in order, once each).
-pub fn call_lines(messages: &[Dict]) -> (Vec<(String, String)>, Vec<String>) {
-    call_lines_with(messages, &[])
-}
-
 /// Hermes' words after a stop of the brake (`Operation interrupted: waiting for model response (…)`).
 const INTERRUPTED: &str = "Operation interrupted: waiting for model response";
 
-/// `call_lines` with what the brake said (`said`: when, line) in its place among them, as the agent's: after the
-/// messages written before it; Hermes' interruption line right after it (the stop's) left out.
+/// What the call said (the person's and the agent's words, the opening and tools left out) and the files the agent made
+/// in it (its `MEDIA:` paths, in order, once each). With what the brake said (`said`: when, line) in its place among
+/// them, as the agent's: after the messages written before it; Hermes' interruption line right after it (the stop's)
+/// left out.
 pub fn call_lines_with(messages: &[Dict], said: &[(f64, String)]) -> (Vec<(String, String)>, Vec<String>) {
     let mut lines = Vec::new();
     let mut media: Vec<String> = Vec::new();
@@ -1432,7 +1428,7 @@ mod tests {
 making progress. The last result above shows what blocked it. Tell me how you'd like to proceed, or send `continue` and \
 I'll try a different approach."})),
         ];
-        let lines = halts_in_plain_words(call_lines(&messages).0, "fr");
+        let lines = halts_in_plain_words(call_lines_with(&messages, &[]).0, "fr");
         assert!(lines[1].1.starts_with("J'ai fait beaucoup de recherches sur le web sans trouver de réponse sûre."));
         // the person's own words, even quoting it, as they are
         let quoted = vec![("user".to_string(), "I stopped retrying because I kept running web_search 2 times without making progress".to_string())];
@@ -1467,7 +1463,7 @@ I'll try a different approach."})),
         let (lines, _) = call_lines_with(&messages[..2], &[(200.0, line.to_string())]);
         assert_eq!(lines.last().unwrap().1, line);
         // nothing said: as before
-        assert_eq!(call_lines_with(&messages, &[]), call_lines(&messages));
+        assert_eq!(call_lines_with(&messages, &[]), call_lines_with(&messages, &[]));
         // kept per call until the call is in its conversation
         brake_said("vie", "api_said_test", line);
         assert_eq!(said_in("vie", "api_said_test").len(), 1);
@@ -1485,7 +1481,7 @@ I'll try a different approach."})),
             m(json!({"role": "tool", "content": "{\"ok\": 1}"})),
             m(json!({"role": "assistant", "content": "La voilà.\nMEDIA:/pages/carte.html\n<!--bip:end-->"})),
         ];
-        let (lines, media) = call_lines(&messages);
+        let (lines, media) = call_lines_with(&messages, &[]);
         assert_eq!(
             lines,
             vec![
@@ -1515,7 +1511,7 @@ I'll try a different approach."})),
             m(json!({"role": "user", "content": steer("[bipagents:brake] A note from the app: answer with what you have")})),
             m(json!({"role": "assistant", "content": "En voici deux."})),
         ];
-        let (lines, _) = call_lines(&messages);
+        let (lines, _) = call_lines_with(&messages, &[]);
         let said: Vec<(&str, &str)> = lines.iter().map(|(r, t)| (r.as_str(), t.as_str())).collect();
         assert_eq!(
             said,
@@ -1540,7 +1536,7 @@ I'll try a different approach."})),
             m(json!({"role": "assistant", "content": "De 7 h à 21 h."})),
             m(json!({"role": "user", "content": "<!--bip:now jeudi-->\n[System: test"})),
         ];
-        let (lines, _) = call_lines(&messages);
+        let (lines, _) = call_lines_with(&messages, &[]);
         let said: Vec<(&str, &str)> = lines.iter().map(|(r, t)| (r.as_str(), t.as_str())).collect();
         assert_eq!(
             said,

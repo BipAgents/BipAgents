@@ -461,41 +461,6 @@ pub fn rescue_prompt(request: &str, steps: &[String], said: &str) -> String {
     out
 }
 
-/// A `POST /v1/runs` relayed to an agent's Hermes (the door's relay, lan.rs; a peer's message, peers.rs: `guest`): its
-/// answer (a small JSON) read whole to follow the run it started (`RunHub::keep`, for the brake), and given back
-/// unchanged.
-pub async fn keep_started(
-    hub: &Arc<RunHub>,
-    agent: &AgentConfig,
-    request: &[u8],
-    response: axum::response::Response,
-    guest: bool,
-) -> axum::response::Response {
-    if !response.status().is_success() {
-        return response;
-    }
-    let (parts, body) = response.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 4 << 20).await else {
-        let mut failed = axum::response::Response::new(axum::body::Body::from("Hermes' answer was lost"));
-        *failed.status_mut() = axum::http::StatusCode::BAD_GATEWAY;
-        return failed;
-    };
-    let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let answer = answer.get("run").filter(|r| r.is_object()).unwrap_or(&answer);
-    let run_id = answer.get("run_id").or_else(|| answer.get("id")).and_then(Value::as_str);
-    let session = serde_json::from_slice::<Value>(request)
-        .ok()
-        .and_then(|b| b.get("session_id").and_then(Value::as_str).map(str::to_string));
-    if let Some(run_id) = run_id.filter(|r| crate::app::RUN_ID.is_match(r)) {
-        let sub = hub.keep(agent, run_id, session.as_deref());
-        if guest {
-            lock(&sub.state).guest = true;
-        }
-        tracing::info!(agent = %agent.name, run_id = %run_id, "relayed run followed");
-    }
-    axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }

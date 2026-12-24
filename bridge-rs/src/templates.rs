@@ -55,7 +55,6 @@ pub const MAX_INTRO: usize = 400;
 pub const MAX_NAME: usize = 40;
 pub const MAX_PROMPT: usize = 4000;
 pub const FIND_TOOL: &str = "find_template";
-pub const LINK_BASE: &str = "https://bipagents.com/m/";
 pub const DEFAULT_GUICHET: &str = "https://guichet.bipagents.com";
 /// A bundle's files decoded: (relative path, executable, content).
 type Files = Vec<(PathBuf, bool, Vec<u8>)>;
@@ -1168,11 +1167,6 @@ pub(crate) fn guichet_url(config: &Config) -> String {
         .filter(|u| u.scheme() == "https")
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_else(|| DEFAULT_GUICHET.to_string())
-}
-
-/// An id the guichet makes: url-safe base64, 16 to 64 signs.
-pub fn id_ok(id: &str) -> bool {
-    (16..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// The catalogue's matches (templates_catalogue.rs) in a few lines for the agent.

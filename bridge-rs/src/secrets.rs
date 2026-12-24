@@ -194,10 +194,6 @@ impl Blanker {
         Blanker { forms }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.forms.is_empty()
-    }
-
     pub fn text(&self, text: &str) -> String {
         let mut out = text.to_string();
         for form in &self.forms {
@@ -966,11 +962,6 @@ async fn answer_route(State(state): State<AppState>, Path(id): Path<String>, bod
 /// `/v1/vault/secrets/requests/{id}` (mounted under /v1 with the bridge key).
 pub fn app_router() -> Router<AppState> {
     Router::new().route("/vault/secrets/requests/{id}", post(answer_route))
-}
-
-/// The agent's identity for a card (tests and connectors.rs).
-pub fn agent_of_card(id: &str) -> Option<String> {
-    cards().get(id).map(|c| c.agent.clone())
 }
 
 /// Cards of a deleted agent go.

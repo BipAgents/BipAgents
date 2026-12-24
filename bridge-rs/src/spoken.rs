@@ -24,8 +24,6 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// The hidden spoken version's mark (`<!--bip:say …-->`), like the apps' other `<!--bip:…-->` notes.
-pub const OPEN: &str = "<!--bip:say";
 const CLOSE: &str = "-->";
 const NAME: &str = "bip:say";
 
@@ -1150,7 +1148,7 @@ chiffres — cela me prend quelques minutes.";
         }
         assert!(radio_rule("fr", true).contains("« environ 420 euros »"));
         assert!(radio_rule("de", true).contains("« etwa 420 Euro »"));
-        assert!(SAY_RULE.contains(OPEN) && SAY_RULE.len() < 420, "{}", SAY_RULE.len());
+        assert!(SAY_RULE.contains("<!--bip:say") && SAY_RULE.len() < 420, "{}", SAY_RULE.len());
         // the reminder names the rule's thing without the mark, one closed note that no reader takes for a spoken version
         assert!(SAY_RULE.contains("hidden spoken version") && REMINDER.contains("hidden spoken version"));
         assert!(!has_mark(REMINDER) && REMINDER.ends_with("-->") && REMINDER.matches("-->").count() == 1);

@@ -111,9 +111,9 @@ fn texts(lang: &str) -> Vec<(&'static str, String)> {
     for minutes in [15, 60, 360, 1440, 2880] {
         add("watcher every", crate::watchers::every_text(lang, minutes));
     }
-    add("watcher card line", crate::watchers::card_text(lang, &watch));
+    add("watcher card line", crate::watchers::card_text_in(lang, &watch, chrono_tz::Tz::UTC));
     let plain = Watch { notify: "on_change".into(), once: false, ..watch };
-    add("watcher card line", crate::watchers::card_text(lang, &plain));
+    add("watcher card line", crate::watchers::card_text_in(lang, &plain, chrono_tz::Tz::UTC));
     let purchase = Purchase { site: "shop.test".into(), what: "Tickets".into(), cents: 4500, currency: "EUR".into() };
     add("purchase line", crate::watchers::purchase_text(lang, &purchase));
     add("watcher message", crate::watchers::template(lang, "Tickets", "", true));

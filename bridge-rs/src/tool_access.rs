@@ -71,7 +71,7 @@ pub const VERSION: u32 = 1;
 pub const BASE: [&str; 7] = ["web", "weather", "memory", "notebook", "cronjob", "file", "archives"];
 /// Hermes' toolsets of the socle: never turned off from the settings.
 pub const BASE_TOOLSETS: [&str; 3] = ["web", "memory", "file"];
-/// The ones turned back on at start where a profile had them off (« Fichiers » follows the install: `file_kept_off`).
+/// The ones turned back on at start where a profile had them off (« Fichiers » follows the install).
 pub const BASE_TURNED_ON: [&str; 2] = ["web", "memory"];
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -128,12 +128,6 @@ pub fn change<T>(config: &Config, edit: impl FnOnce(&mut Stored) -> T) -> std::i
         save(config, &after)?;
     }
     Ok(out)
-}
-
-/// Whether the bridge keeps « Fichiers » (Hermes' `file`) off for `agent` itself: the family's agent and a project
-/// agent always, and every agent of an install not isolated from the bridge (agents_admin::DISK_TOOLS).
-pub fn file_kept_off(config: &Config, agent: &str) -> bool {
-    !config.hermes.isolated || crate::family_agent::is_family(config, agent) || crate::project_agent::is_project(config, agent)
 }
 
 /// Why the settings refuse a change of the socle (None: not one of them). `toolsets`: Hermes' toolsets asked on or

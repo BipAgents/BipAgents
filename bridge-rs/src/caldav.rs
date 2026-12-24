@@ -193,10 +193,6 @@ pub fn unescape(text: &str) -> String {
     out
 }
 
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
 fn local_name(name: &str) -> String {
     name.rsplit(':').next().unwrap_or(name).to_string()
 }
@@ -1325,11 +1321,6 @@ and added again",
     }
 }
 
-/// `escape` for the tests' own answers.
-pub fn xml_escape(text: &str) -> String {
-    escape(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1672,7 +1663,7 @@ SUMMARY:Dentiste\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             "/dav/cal/old/" => reply("308 Permanent Redirect", "Location: /dav/cal/new/\r\n", ""),
             "/dav/cal/new/" => multistatus(&format!(
                 "<d:response><d:href>/dav/cal/new/n1.ics</d:href><d:propstat><d:prop><cal:calendar-data>{}</cal:calendar-data></d:prop></d:propstat></d:response>",
-                escape(event)
+                event.replace('&', "&amp;").replace('<', "&lt;")
             )),
             "/dav/cal/away/" => {
                 reply("307 Temporary Redirect", &format!("Location: http://localhost:{b}/dav/cal/away/\r\n"), "")

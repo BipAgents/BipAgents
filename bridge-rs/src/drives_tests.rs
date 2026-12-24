@@ -386,11 +386,12 @@ fn kerfy_clients_by_default_still_off() {
 fn the_sign_in_addresses() {
     let (_dir, config) = setup("http://127.0.0.1:9");
     let google = endpoints(&config, Provider::Google).unwrap();
-    let q = connections::callback_query(&authorize_url(
+    let q = connections::callback_query(&authorize_url_with(
         &google,
         "st",
         "verifier-verifier-verifier-verifier-verifier",
         Pick::Folders,
+        google.provider.scope(),
     ));
     // the Picker in the sign-in, drive.file alone, PKCE, a renewal
     assert_eq!(q["scope"], "https://www.googleapis.com/auth/drive.file");
@@ -401,14 +402,14 @@ fn the_sign_in_addresses() {
     assert_eq!(q["code_challenge_method"], "S256");
     assert_eq!(q["redirect_uri"], "com.googleusercontent.apps.g-1:/oauth2redirect");
     let ms = endpoints(&config, Provider::Microsoft).unwrap();
-    let url = authorize_url(&ms, "st", "v", Pick::Folders);
+    let url = authorize_url_with(&ms, "st", "v", Pick::Folders, ms.provider.scope());
     assert!(url.starts_with("https://login.example/authorize?"));
     // reading until a folder has a writer (review C6, as Dropbox): drives_write_tests.rs asks the write right
     assert_eq!(connections::callback_query(&url)["scope"], "Files.Read offline_access User.Read");
     assert_eq!(ms.client.auth_method, "none");
     let dbx = endpoints(&config, Provider::Dropbox).unwrap();
     assert_eq!(
-        connections::callback_query(&authorize_url(&dbx, "s", "v", Pick::Folders))["token_access_type"],
+        connections::callback_query(&authorize_url_with(&dbx, "s", "v", Pick::Folders, dbx.provider.scope()))["token_access_type"],
         "offline"
     );
     // Dropbox's downloads go to its content address (here the same fake)
@@ -657,7 +658,7 @@ fn google_picks_files_only() {
     let (_dir, config) = setup("http://127.0.0.1:9");
     let google = endpoints(&config, Provider::Google).unwrap();
     for pick in [Pick::Files, Pick::Folders] {
-        let asked = connections::callback_query(&authorize_url(&google, "st", "v", pick));
+        let asked = connections::callback_query(&authorize_url_with(&google, "st", "v", pick, google.provider.scope()));
         assert_eq!((asked["trigger_onepick"].as_str(), asked["allow_multiple"].as_str()), ("true", "true"));
         assert!(!asked.contains_key("allow_folder_selection"), "files only: {pick:?}");
         let started = start(&config, "google_drive", &["vie".into()], pick, "ios").unwrap();
@@ -1391,8 +1392,8 @@ fn private_temp_drive_reads_without_disk_and_keeps_limits() {
         use crate::doc_text::tests::{zipped, DOCX};
         let doc = zipped(&[("word/document.xml", DOCX)]);
         assert!(text_of_download(doc, "a.docx", "").unwrap().contains("Inscription"));
-        assert!(text_of_bytes(b"broken", "bad.docx", "").is_err());
-        assert!(text_of_bytes(b" ", "a.txt", "").is_err());
+        assert!(text_of_download(b"broken".to_vec(), "bad.docx", "").is_err());
+        assert!(text_of_download(b" ".to_vec(), "a.txt", "").is_err());
         let mut bytes = vec![b' '; 2 * 1024 * 1024];
         bytes[..4].copy_from_slice(b"keep");
         bytes.extend_from_slice(b"beyond-limit");

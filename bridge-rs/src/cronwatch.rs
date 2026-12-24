@@ -28,7 +28,6 @@ use crate::push::PushService;
 use crate::runs::RunHub;
 use crate::Dict;
 
-pub use crate::background_turn::SILENT;
 pub const REPORT_PREFIXES: [&str; 3] = ["[ASYNC DELEGATION", "[DELEGATION", "[SUBAGENT"];
 
 /// `^cron_(?P<job>.+?)_(?P<date>\d{8})_(?P<time>\d{6})$` (Python's `$` also matches before a final newline).
@@ -149,12 +148,6 @@ pub fn subtask_reports(messages: &[Dict]) -> Vec<String> {
     }
     out.reverse();
     out
-}
-
-/// `subtask_reports` as one text, oldest first; None when the conversation does not end on one.
-pub fn subtask_report(messages: &[Dict]) -> Option<String> {
-    let reports = subtask_reports(messages);
-    (!reports.is_empty()).then(|| reports.join("\n\n"))
 }
 
 /// When the sub-task whose report ends `messages` was handed off: the last `delegate_task` call before the report
@@ -679,6 +672,13 @@ async fn origin_of(threads: Option<&crate::threads::Threads>, agent: &AgentConfi
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// `subtask_reports` as one text, oldest first; None when the conversation does not end on one.
+    fn subtask_report(messages: &[Dict]) -> Option<String> {
+        let reports = subtask_reports(messages);
+        (!reports.is_empty()).then(|| reports.join("\n\n"))
+    }
+
 
     fn dict(value: Value) -> Dict {
         value.as_object().cloned().unwrap()

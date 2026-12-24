@@ -222,7 +222,7 @@ pub fn build(config: &Config, arguments: &Dict) -> Result<Dict, String> {
             return Err(format!("only {left} more agent(s) fit on their place: propose fewer"));
         }
     }
-    // the place's own limit, never told (agents_admin::agents_max)
+    // the place's own limit, never told (agents_admin::agents_max_on)
     if !crate::agents_admin::room_for(config, given.len()) {
         return Err(crate::agents_admin::TOO_MANY_AGENTS_TOOL.into());
     }

@@ -29,12 +29,6 @@ pub const CHUNK: usize = 16 * 1024;
 /// A frame's payload at most (anything bigger ends the tunnel).
 pub const MAX_PAYLOAD: usize = 64 * 1024;
 
-/// The first label under a site that marks a host of static files, sent direct by the minimal route.
-pub const STATIC_LABELS: [&str; 18] = [
-    "assets", "static", "statics", "cdn", "img", "images", "image", "media", "medias", "fonts", "font", "css", "js",
-    "pics", "photos", "thumbs", "video", "videos",
-];
-
 const LOCAL_SUFFIXES: [&str; 9] =
     ["localhost", "local", "internal", "lan", "home", "arpa", "test", "invalid", "localdomain"];
 
@@ -147,17 +141,6 @@ pub fn site_key(host: &str) -> String {
 /// The host is the site or one of its subdomains.
 pub fn covers(site: &str, host: &str) -> bool {
     host == site || (host.len() > site.len() + 1 && host.ends_with(site) && host.as_bytes()[host.len() - site.len() - 1] == b'.')
-}
-
-/// A host of static files under the site (`assets.doctolib.fr`, `x.img.leboncoin.fr`): the minimal route sends it
-/// direct. The site itself and `www` never are.
-pub fn is_static(site: &str, host: &str) -> bool {
-    if !covers(site, host) || host == site {
-        return false;
-    }
-    let under = &host[..host.len() - site.len() - 1];
-    let label = under.rsplit('.').next().unwrap_or("");
-    STATIC_LABELS.contains(&label)
 }
 
 /// What the first bytes of a stream say about its TLS server name.
@@ -379,11 +362,6 @@ mod tests {
         assert_eq!(site_of("nas.local"), Err("local_name"));
         assert!(covers("ameli.fr", "ameli.fr") && covers("ameli.fr", "assure.ameli.fr"));
         assert!(!covers("ameli.fr", "evil-ameli.fr") && !covers("ameli.fr", "ameli.fr.evil.com"));
-        assert!(is_static("doctolib.fr", "assets.doctolib.fr") && is_static("leboncoin.fr", "img.leboncoin.fr"));
-        assert!(is_static("leboncoin.fr", "x.img.leboncoin.fr"));
-        assert!(!is_static("leboncoin.fr", "leboncoin.fr") && !is_static("leboncoin.fr", "www.leboncoin.fr"));
-        assert!(!is_static("leboncoin.fr", "dd.leboncoin.fr") && !is_static("leboncoin.fr", "img.other.fr"));
-        assert!(!is_static("leboncoin.fr", "img.x.leboncoin.fr")); // the label right under the site decides
     }
 
     /// A minimal TLS 1.2/1.3-shaped ClientHello with an optional server name.

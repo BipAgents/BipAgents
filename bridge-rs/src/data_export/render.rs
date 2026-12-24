@@ -3,7 +3,6 @@
 //! approvals answered, the Live calls, the bridge's notices. The agents' work (tool calls, steps, the vault's and the
 //! Carnet's lines) is left out, as the apps fold it away.
 
-use std::path::Path;
 
 use chrono::TimeZone;
 use chrono_tz::Tz;
@@ -355,11 +354,6 @@ pub fn base_name(title: &str, first_at: Option<f64>, created_at: &str, zone: Tz)
     let title = super::plan::clean(title);
     let title: String = title.chars().take(70).collect();
     format!("{date} {}", title.trim()).trim().to_string()
-}
-
-/// Folder of an archive name.
-pub fn folder_of(name: &str) -> &str {
-    Path::new(name).parent().and_then(|p| p.to_str()).unwrap_or("")
 }
 
 #[cfg(test)]

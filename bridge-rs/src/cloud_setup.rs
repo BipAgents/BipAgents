@@ -446,12 +446,6 @@ fn object(value: &Value) -> Result<&Dict, String> {
 }
 
 impl ClaimRequest {
-    /// `ClaimRequest.model_validate_json(text)`; Err: the first error's message.
-    pub fn from_json(text: &str) -> Result<ClaimRequest, String> {
-        let value: Value = serde_json::from_str(text).map_err(|e| format!("Invalid JSON: {e}"))?;
-        Self::from_value(&value)
-    }
-
     pub fn from_value(value: &Value) -> Result<ClaimRequest, String> {
         let root = object(value)?;
         let model = match root.get("model") {
@@ -1670,6 +1664,11 @@ pub fn router() -> Router<AppState> {
 mod tests {
     use super::*;
 
+    fn read(text: &str) -> Result<ClaimRequest, String> {
+        ClaimRequest::from_value(&serde_json::from_str(text).unwrap())
+    }
+
+
     #[test]
     fn the_gateway_is_restarted_by_its_unit_when_there_is_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -1734,19 +1733,19 @@ mod tests {
 
     #[test]
     fn claim_requests_as_pydantic_reads_them() {
-        let ok = ClaimRequest::from_json(r#"{"model": {"provider": "custom", "name": "glm", "key": "sk-0123456789", "base_url": "https://x/v1", "vision": "yes"}, "agents": [{"name": "Q"}], "language": "fr"}"#).unwrap();
+        let ok = read(r#"{"model": {"provider": "custom", "name": "glm", "key": "sk-0123456789", "base_url": "https://x/v1", "vision": "yes"}, "agents": [{"name": "Q"}], "language": "fr"}"#).unwrap();
         assert!(ok.model.vision && ok.agents[0].kind.is_none());
-        assert_eq!(ClaimRequest::from_json("[]").unwrap_err(), "Input should be an object");
+        assert_eq!(read("[]").unwrap_err(), "Input should be an object");
         assert_eq!(
-            ClaimRequest::from_json(r#"{"model": {"provider": "x"}}"#).unwrap_err(),
+            read(r#"{"model": {"provider": "x"}}"#).unwrap_err(),
             "String should match pattern '^(openrouter|custom)$'"
         );
         assert_eq!(
-            ClaimRequest::from_json(r#"{"model": {"provider": "custom", "name": "a", "key": "short"}}"#).unwrap_err(),
+            read(r#"{"model": {"provider": "custom", "name": "a", "key": "short"}}"#).unwrap_err(),
             "String should have at least 8 characters"
         );
         assert_eq!(
-            ClaimRequest::from_json(
+            read(
                 r#"{"model": {"provider": "custom", "name": "a", "key": "kkkkkkkkk", "vision": 2}}"#
             )
             .unwrap_err(),

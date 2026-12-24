@@ -29,7 +29,7 @@ async fn one_live_reply_and_one_history_row_after_local_compaction() {
     let yaml = std::fs::read_to_string(&path).unwrap();
     std::fs::write(path, format!("{yaml}\ncompression:\n  threshold_tokens: 100000\n")).unwrap();
     let db = StateDb::open(&dir).unwrap();
-    let sid = db.create_session("", "bip", None).unwrap();
+    let sid = db.create_session_for("", "bip", None, false).unwrap();
     db.set_llm_title(&sid, "Running").unwrap();
 
     // 100 messages x 150 repetitions x 9 Tekken tokens = 135,000 text tokens.

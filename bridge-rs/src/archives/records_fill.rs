@@ -101,8 +101,6 @@ pub const MAX_TRIES: i64 = 2;
 pub const MAX_FAILURES: usize = 3;
 pub const JOB_KIND: &str = "archive_extract";
 pub const TOOL: &str = "archive_records";
-/// Bookings from this many days ago on start their trip's page.
-pub const TRIP_DAYS: i64 = 365;
 
 pub const INSTRUCTIONS: &str = "You extract precise records from a person's documents (e-mails, invoices, notes) for \
 their notebook. Five record types, with these fields only (all strings; dates YYYY-MM-DD, a booking's time as \
@@ -654,13 +652,6 @@ pub fn sensitive(value: &str) -> bool {
 const VERBATIM: [&str; 2] = ["number", "reference"];
 /// Fields with a name that must be in the document (one of its words of four letters or more).
 const NAMED: [&str; 6] = ["item", "store", "service", "provider", "document", "what"];
-
-/// One record of the answer checked against its document: Ok((type, fields)) or Err(why). A field that tells health is
-/// never in it ([`check_split`]).
-pub fn check(value: &Value, text: &str, doc_date: &str) -> Result<(&'static Kind, Dict), String> {
-    let (kind, shared, _) = check_split(value, text, doc_date)?;
-    shared.map(|fields| (kind, fields)).ok_or_else(|| format!("{} without its main fields", kind.id))
-}
 
 /// One record of the answer checked against its document: (type, the record for the shared records, the record whole
 /// when a field of it tells health). Health, anyone's (notebook::lexicon::extracted_health: carnet-no-health, model

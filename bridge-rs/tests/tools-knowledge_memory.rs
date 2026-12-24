@@ -209,7 +209,7 @@ async fn keep_s_takeout_and_text_notes_become_knowledge_pages() {
 
 fn call(config: &Config, agent: &str, name: &str, arguments: Value) -> Value {
     let arguments: Dict = serde_json::from_value(arguments).unwrap();
-    Value::Object(reminders::call(config, agent, name, &arguments, None, None).unwrap())
+    Value::Object(reminders::call_from(config, agent, name, &arguments, None, None, None).unwrap())
 }
 
 #[tokio::test]

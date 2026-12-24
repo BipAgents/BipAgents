@@ -1038,15 +1038,10 @@ const CLONED_PROFILE_KEYS: &[&str] = &[
 
 /// Native Rust equivalent of `hermes profile create <profile> --clone-from default --no-alias --description=...`.
 /// Creates `<hub>/profiles/<profile>/` with `config.yaml`, `profile.yaml` (D-c), `.env` (model keys inherited,
-/// `API_SERVER_KEY` omitted), `uploads/`, and `memories/`, without spawning `hermes`.
-pub fn create_profile_native(hub_home: &Path, profile: &str, description: &str) -> anyhow::Result<PathBuf> {
-    create_profile_native_for(hub_home, profile, description, false)
-}
-
-/// Same as [`create_profile_native`], with `strip_disk_tools` removing `agents_admin::DISK_TOOLS`
-/// (`terminal`, `file`, `code_execution`, `browser`) from the newly created profile's `platform_toolsets.api_server`
-/// BEFORE writing `config.yaml` (Point 6: prevents newly created BipAgents agents in cohabitation from
-/// inheriting unsandboxed host terminal/file tools from the person's `~/.hermes/config.yaml`).
+/// `API_SERVER_KEY` omitted), `uploads/`, and `memories/`, without spawning `hermes`. With `strip_disk_tools` removing
+/// `agents_admin::DISK_TOOLS` (`terminal`, `file`, `code_execution`, `browser`) from the newly created profile's
+/// `platform_toolsets.api_server` BEFORE writing `config.yaml` (Point 6: prevents newly created BipAgents agents in
+/// cohabitation from inheriting unsandboxed host terminal/file tools from the person's `~/.hermes/config.yaml`).
 pub fn create_profile_native_for(
     hub_home: &Path,
     profile: &str,

@@ -1907,26 +1907,6 @@ pub fn trim_logs(kind: &str, lang: &str, body: &str) -> (String, Vec<String>) {
     (lines.join("\n").trim_matches('\n').to_string() + "\n", removed)
 }
 
-/// The tool's description of the outlines (the ids an agent gives as `section`).
-pub fn described() -> String {
-    let list = |kind: &str| ids(kind).iter().filter(|id| **id != "other").copied().collect::<Vec<_>>().join(", ");
-    format!(
-        "the page's section, by its id. person: {} (who: how they relate to the person, how they met, contact details \
-if useful; dates: birthday, name day, important dates; tastes: likes, dislikes, food allergies as everyday facts; \
-agreed: promises, loans, appointments; exchanges: short dated lines, the latest few). subject: {} (status: where it \
-stands now, one or two lines; a new state replaces the one before, which goes to history by itself; history: short \
-dated lines). area: {}. \
-self (your person themself): {} (agents: how their agents should behave with them). trip: {} (itinerary: one \
-line a day, « J1 · 12/11 : … »; transport: flights and trains with times and booking numbers; packing: one thing to \
-take a line). other only when nothing fits.",
-        list("person"),
-        list("subject"),
-        list("area"),
-        list("self"),
-        list("trip")
-    )
-}
-
 /// Every section id, for the tool's enum.
 pub fn all_ids() -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();

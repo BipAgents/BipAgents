@@ -321,11 +321,6 @@ impl AnswerOpener {
             None => Ok(None),
         }
     }
-
-    /// Whether the last frame came.
-    pub fn ended(&self) -> bool {
-        self.framer.as_ref().is_some_and(|f| f.ended)
-    }
 }
 
 /// Requests seen (their salt, until when it is kept), in memory and in a file next to the database.
@@ -480,7 +475,7 @@ mod tests {
                 got.push(data);
             }
         }
-        assert!(opener.ended());
+        assert!(opener.framer.as_ref().unwrap().ended);
         assert_eq!(got[1..].concat(), b"hello world");
         // another call's answer (another salt), or the request's way of keys: refused
         let (_, other_salt) = seal_request(&key, Way::InviterCalls, &json!({}), b"");
@@ -491,7 +486,7 @@ mod tests {
         let mut cut = AnswerOpener::new(&key, &salt, Way::InviterCalls);
         cut.push(&wire[..wire.len() - 5]);
         while let Ok(Some(_)) = cut.next_frame() {}
-        assert!(!cut.ended());
+        assert!(!cut.framer.as_ref().unwrap().ended);
     }
 
     #[test]

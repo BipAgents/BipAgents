@@ -605,11 +605,6 @@ pub fn dump(data: &Yaml) -> String {
     emitter.out
 }
 
-/// `yaml.safe_dump(json_value, allow_unicode=True, sort_keys=False)`.
-pub fn dump_json(data: &Value) -> String {
-    dump(&from_json(data))
-}
-
 const BREAKS: [char; 4] = ['\n', '\u{85}', '\u{2028}', '\u{2029}'];
 
 fn is_break(c: char) -> bool {

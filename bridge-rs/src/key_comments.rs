@@ -7,7 +7,7 @@
 //! - only from a task's run (any other turn: refused, it talks to its person itself);
 //! - `PER_TASK` per task, at most one per `GAP` per conversation whatever the task (questions, the payment's card and
 //!   the result are not counted: they are not this);
-//! - `CHARS_MAX` characters, in plain words (handback.rs `plain_point`: no id, path, code);
+//! - `CHARS_MAX` characters, in plain words (handback.rs `plain_point_within`: no id, path, code);
 //! - never what was said already (`too_close`);
 //! - held `HOLD` before it is written: a task over meanwhile says it in its result, so it is dropped then.
 //!

@@ -58,18 +58,6 @@ fn the_sign_in_asks_mail_calendar_and_contacts_with_kerfys_client() {
 }
 
 #[test]
-fn the_three_rights_must_be_given() {
-    assert!(all_given("Mail.ReadWrite Calendars.ReadWrite Contacts.Read User.Read profile openid"));
-    assert!(all_given(
-        "https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Calendars.ReadWrite \
-         https://graph.microsoft.com/Contacts.Read"
-    ));
-    assert!(!all_given("Mail.ReadWrite Calendars.ReadWrite User.Read"));
-    assert!(!all_given("Files.ReadWrite User.Read"));
-    assert!(!all_given(""));
-}
-
-#[test]
 fn only_the_rights_of_what_is_switched_on_are_asked() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_with(true, dir.path());
@@ -266,7 +254,7 @@ fn graphs_message_as_a_tidying_row() {
     let v = json!({"id": "AAMk-9", "subject": "  Votre   facture ", "receivedDateTime": "2026-11-20T08:00:00Z",
                    "isRead": false, "isDraft": false, "flag": {"flagStatus": "flagged"},
                    "from": {"emailAddress": {"name": "EDF", "address": "Factures@EDF.fr"}}});
-    let r = crate::outlook_mail::row_of(&config, FIRST, &v);
+    let r = crate::outlook_mail::rows_of(&config, FIRST, &[v]).remove(0);
     assert_eq!((r.from.as_str(), r.subject.as_str(), r.date.as_str()), ("factures@edf.fr", "Votre facture", "2026-11-20"));
     assert!(r.flagged && !r.seen && !r.draft);
     assert_eq!(r.message_id, "AAMk-9");
@@ -373,7 +361,7 @@ fn the_cards_words_and_their_kinds() {
 
 #[test]
 fn graphs_contacts_in_the_phone_copys_shape() {
-    use crate::outlook_contacts::{contact_of, groups_of};
+    use crate::outlook_contacts::{contacts_of, groups_of};
     let dir = tempfile::tempdir().unwrap();
     let config = config_with(true, dir.path());
     let v = json!({"id": "AAMkC1", "displayName": "Léa Martin", "nickName": "Lélé", "companyName": "Kerfy",
@@ -382,7 +370,7 @@ fn graphs_contacts_in_the_phone_copys_shape() {
                    "birthday": "1990-05-12T11:59:00Z", "categories": ["Famille"],
                    "homeAddress": {"street": "1 rue X", "city": "Lyon", "postalCode": "69001", "countryOrRegion": "France"},
                    "personalNotes": "never read"});
-    let c = contact_of(&config, FIRST, &v).unwrap();
+    let c = contacts_of(&config, FIRST, &[v]).remove(0);
     assert_eq!(c["id"], format!("outlook:{}", short_id(&config, FIRST, "AAMkC1")));
     assert_eq!(c["name"], "Léa Martin");
     assert_eq!(c["phones"], json!([{"label": "mobile", "value": "+33 6 12 34 56 78"}, {"label": "work", "value": "+33 1 23 45 67 89"}]));
@@ -463,8 +451,8 @@ fn outlooks_contacts_follow_the_agents_rights_on_the_address_book() {
     crate::contacts::write(&config, &data).unwrap();
     let given = crate::contacts::details_given(&config, "vie");
     assert!(!crate::contacts::birthdays_given(&given));
-    let c = crate::outlook_contacts::contact_of(&config, FIRST, &json!({"id": "C1", "displayName": "Léa", "mobilePhone": "+33 6",
-        "birthday": "1990-05-12T00:00:00Z", "emailAddresses": [{"address": "lea@example.org"}]})).unwrap();
+    let c = crate::outlook_contacts::contacts_of(&config, FIRST, &[json!({"id": "C1", "displayName": "Léa", "mobilePhone": "+33 6",
+        "birthday": "1990-05-12T00:00:00Z", "emailAddresses": [{"address": "lea@example.org"}]})]).remove(0);
     let seen = crate::contacts::without_details(c, &given);
     assert!(seen.get("phones").is_none() && seen.get("birthday").is_none(), "{seen}");
     assert_eq!(seen["emails"], json!([{"value": "lea@example.org"}]));

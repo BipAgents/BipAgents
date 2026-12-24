@@ -18,8 +18,50 @@ use chrono::{Duration, NaiveDate};
 use serde_json::{json, Value};
 
 use super::categories as c;
+use super::finder::{Entry, Tables};
 use super::{fold, records, Part};
 use crate::Dict;
+
+/// The kinds of notes the personal copy holds (sommaire.json `IndexItem`), and the family's (`FamilyIndexItem`).
+const KINDS: [&str; 5] = ["page", "line", "task", "record", "document"];
+const FAMILY_KINDS: [&str; 2] = ["page", "list_item"];
+
+/// A copy (`Index` or `FamilyIndex`) as the phone keeps it: Santé never there, only its own kinds (the parity cases'
+/// `allowed`).
+pub(super) fn read_copy(copy: &Value, family: bool) -> (Vec<Entry>, Tables) {
+    let kinds: &[&str] = if family { &FAMILY_KINDS } else { &KINDS };
+    let items: Vec<Entry> = copy["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| serde_json::from_value::<Entry>(i.clone()).ok())
+        .filter(|e| allowed(e, kinds))
+        .collect();
+    let strings = |v: &Value| -> Vec<String> {
+        v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+    };
+    let neighbours = copy["neighbours"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), strings(v)))
+        .collect();
+    let dates = serde_json::from_value(copy["dates"].clone()).unwrap_or_default();
+    let dated = (
+        copy["dated"]["before"].as_i64().unwrap_or(c::DATED_BEFORE),
+        copy["dated"]["after"].as_i64().unwrap_or(c::DATED_AFTER),
+    );
+    (items, Tables { stop: strings(&copy["stop"]), neighbours, dates, dated })
+}
+
+/// Whether an item may be in a copy: the main part, a kind the copy holds, never filed in Santé, never an archived
+/// mail's link.
+fn allowed(e: &Entry, kinds: &[&str]) -> bool {
+    e.part.as_deref().unwrap_or("main") == "main"
+        && kinds.contains(&e.kind.as_str())
+        && !e.categories.iter().any(|c| c == "health")
+        && !e.line.contains("[[archive:")
+}
 
 const LANGS: [&str; 2] = ["fr", "en"];
 
@@ -360,7 +402,7 @@ fn fake_bridge(lang: &str) -> BTreeMap<String, Value> {
     super::search_bench::write_demo_for(&config, lang, today());
     // and a page the person just made in the app: no « En bref » yet, so its item has no `line`
     let garden = if lang == "fr" { "Jardin" } else { "Garden" };
-    super::new_page(&config, Part::Main, "subject", garden, &super::Who::you(&config)).unwrap().unwrap();
+    super::new_page_in(&config, Part::Main, "subject", garden, None, &super::Who::you(&config)).unwrap().unwrap();
     let items = demo_index(&config, lang);
     // the live answers (search, sommaire, a category's page): Dates on the bridge's day
     let shown: Vec<Value> = items.iter().map(live).collect();
@@ -412,7 +454,7 @@ fn fake_bridge(lang: &str) -> BTreeMap<String, Value> {
     // the sommaire: each category's count (the pages its screen lists: structure.rs, Alex 26/11) and grey words (the
     // titles of its pages last written in), Santé locked, « Autres » when not empty; made on the copy as the phones
     // make it without a network
-    let (entries, copy_tables) = super::finder::read_copy(&out["index.json"], false);
+    let (entries, copy_tables) = read_copy(&out["index.json"], false);
     let copy = super::finder::Finder::new(entries, &copy_tables);
     let line = |id: &str, space: &str, f: &super::finder::Finder| -> Option<Value> {
         if id == "health" {
@@ -473,7 +515,7 @@ fn fake_bridge(lang: &str) -> BTreeMap<String, Value> {
         .collect();
     let pro_copy = {
         let sent: Vec<Value> = pro_items.iter().map(compact).collect();
-        let (entries, pro_tables) = super::finder::read_copy(&json!({"items": sent, "dated": {"before": 90, "after": 730}}), false);
+        let (entries, pro_tables) = read_copy(&json!({"items": sent, "dated": {"before": 90, "after": 730}}), false);
         super::finder::Finder::new(entries, &pro_tables)
     };
     let pro_lines: Vec<Value> =

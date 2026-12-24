@@ -58,8 +58,6 @@ pub const TOOL_NAME: &str = "health";
 /// What an agent may read, in the apps' order. The apps show the same list (« Activité », « Sommeil », « Cœur »,
 /// « Corps », « Alimentation et eau », « Bien-être », « Glycémie », « Cycle »).
 pub const CATEGORIES: [&str; 8] = ["activity", "sleep", "heart", "body", "food", "wellbeing", "glucose", "cycle"];
-/// Off unless the person turns them on, one by one (« Tout partager » leaves them out).
-pub const SENSITIVE: [&str; 2] = ["glucose", "cycle"];
 /// A switch turned on: these.
 pub const DEFAULT_CATEGORIES: [&str; 3] = ["activity", "sleep", "heart"];
 /// An agent whose switch was on before the categories (2026-10-22): what it read then (weight included).

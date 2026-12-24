@@ -2796,13 +2796,6 @@ pub fn thread_view(room: &Room) -> Value {
            "last_active": room.updated})
 }
 
-/// `GET /v1/threads/room:<id>/timeline` (§6.2): its messages as items, paged as a conversation's (`latest`, `before`,
-/// `after`, `around`); `pending.room` the room as it is now (participants, who answers and the approval each waits
-/// for, goal, progress, tasks) with its last relays (`handoffs`).
-pub fn timeline(config: &Config, room: &Room, hub: Option<&RunHub>, want: &Want) -> Value {
-    bubble_page(config, room, hub, want, false)
-}
-
 pub(crate) fn forget_bubbles(state: &AppState, target: &crate::notebook::forget::Target) -> anyhow::Result<()> {
     for room in all(&state.config()) {
         // Rooms keep up to MESSAGES_KEPT records. Only inspect the

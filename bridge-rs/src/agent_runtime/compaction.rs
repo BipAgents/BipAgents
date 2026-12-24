@@ -238,7 +238,7 @@ mod tests {
     fn framed_excerpts_keep_their_speaker_across_summaries() {
         let home = tempfile::tempdir().unwrap();
         let db = StateDb::open(home.path()).unwrap();
-        let sid = db.create_session("Test", "bip", None).unwrap();
+        let sid = db.create_session_for("Test", "bip", None, false).unwrap();
         let append = |text: &str| {
             db.append_message(&sid, "user", Some(text), None, None, None, None, None, None, None).unwrap();
         };
@@ -270,7 +270,7 @@ mod tests {
     fn personal_constraints_and_pending_work_outrank_repetitive_reports() {
         let home = tempfile::tempdir().unwrap();
         let db = StateDb::open(home.path()).unwrap();
-        let sid = db.create_session("Test", "bip", None).unwrap();
+        let sid = db.create_session_for("Test", "bip", None, false).unwrap();
         let facts = "ma fille ne supporte pas les champignons\nMon code de casier est 4471.";
         db.append_message(&sid, "user", Some(facts), None, None, None, None, None, None, None).unwrap();
         let mut reports = "Il reste à confirmer la prise de sang avec Biolab.\n".to_string();
@@ -288,7 +288,7 @@ mod tests {
     fn facts_survive_two_compactions_and_tool_heavy_turns_stay_whole() {
         let home = tempfile::tempdir().unwrap();
         let db = StateDb::open(home.path()).unwrap();
-        let sid = db.create_session("Test", "bip", None).unwrap();
+        let sid = db.create_session_for("Test", "bip", None, false).unwrap();
         let append = |role: &str, text: &str| {
             db.append_message(&sid, role, Some(text), None, None, None, None, None, None, None).unwrap()
         };
@@ -329,7 +329,7 @@ mod tests {
     fn tool_heavy_replay_fits_even_when_all_turns_are_protected() {
         let home = tempfile::tempdir().unwrap();
         let db = StateDb::open(home.path()).unwrap();
-        let sid = db.create_session("Test", "bip", None).unwrap();
+        let sid = db.create_session_for("Test", "bip", None, false).unwrap();
         let output = "é".repeat(3000);
         let mut sizes = Vec::new();
         for turn in 0..30 {

@@ -1595,7 +1595,7 @@ number (an e-mail address, a login or a date is fine).");
         assert!(super::super::read_page_text(&config, Part::Main, path).unwrap().contains("Aime le rock"), "nothing lost");
         super::super::edit(&config, &[Part::Main], path, "", "", "tastes", Some("- Aime le jazz"), "", Some(&now), &you).unwrap();
         // a new page from the app; one of that name already there: that one
-        assert_eq!(super::super::new_page(&config, Part::Main, "subject", "Jardin", &you).unwrap(), Ok("Sujets/Jardin.md".to_string()));
-        assert_eq!(super::super::new_page(&config, Part::Main, "person", "Léa Martin", &you).unwrap(), Err(path.to_string()));
+        assert_eq!(super::super::new_page_in(&config, Part::Main, "subject", "Jardin", None, &you).unwrap(), Ok("Sujets/Jardin.md".to_string()));
+        assert_eq!(super::super::new_page_in(&config, Part::Main, "person", "Léa Martin", None, &you).unwrap(), Err(path.to_string()));
     }
 }

@@ -140,11 +140,6 @@ impl Plan {
         self.parts.iter().map(|p| p.bytes).sum()
     }
 
-    /// The part (0-based) a planned file goes in.
-    pub fn part_of(&self, index: usize) -> usize {
-        self.parts.iter().position(|p| p.files.contains(&index)).unwrap_or(0)
-    }
-
     /// The archive name of the file at `host` (a real path), when the archive takes it.
     pub fn name_of_host(&self, host: &Path) -> Option<&str> {
         self.by_host.get(host).map(|i| self.files[*i].name.as_str())

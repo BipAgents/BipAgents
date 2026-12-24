@@ -138,7 +138,7 @@ fn drop_last_char(text: &str) -> &str {
     }
 }
 
-/// `spell_ordinal(int(digits), feminine)`.
+/// The ordinal of a digit string (`feminine`: « première »).
 pub fn spell_ordinal_digits(digits: &str, feminine: bool) -> String {
     let n = canonical(digits);
     if n == "1" {
@@ -159,10 +159,6 @@ pub fn spell_ordinal_digits(digits: &str, feminine: bool) -> String {
         return format!("{}ième", drop_last_char(&words));
     }
     words + "ième"
-}
-
-pub fn spell_ordinal(n: u64, feminine: bool) -> String {
-    spell_ordinal_digits(&n.to_string(), feminine)
 }
 
 /// A digit string: leading zeros are read ("06" -> "zéro six"), huge numbers digit by digit.
@@ -573,7 +569,7 @@ mod tests {
             (80, "quatre-vingtième"),
             (1000, "millième"),
         ] {
-            assert_eq!(spell_ordinal(n, false), words, "{n}");
+            assert_eq!(spell_ordinal_digits(&n.to_string(), false), words, "{n}");
         }
     }
 

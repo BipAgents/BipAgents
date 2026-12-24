@@ -1106,11 +1106,6 @@ fn symlink(target: &Path, link: &Path) -> Result<()> {
 const ROLLBACK_REFUSED: &str =
     "rollback refused: the originals may be stale; restoring them could lose new files or bring back deleted data";
 
-/// Compatibility entry point. Even a freshly loaded, closed space cannot prove that no writer has resumed.
-pub async fn rollback(_space: &mut Space, _mounter: &dyn Mounter, _exec: &Exec) -> Result<()> {
-    bail!("{ROLLBACK_REFUSED}")
-}
-
 /// Only the running enable owns this list. Never reconstruct it from space.json or a directory scan.
 struct Moved {
     path: PathBuf,

@@ -431,15 +431,11 @@ fn chars_of(entries: &[String]) -> usize {
     tk::chars(&entries.join(DELIMITER))
 }
 
-/// One round, on the entries read now (`current`: agent -> its USER.md's entries; an agent missing from it is
-/// skipped this round). Changes `stored` (the common list, `last` and `seen` as if every write succeeds: `undo`
-/// puts an agent back when its write did not happen).
-pub fn plan(stored: &mut Stored, members: &[Member], current: &BTreeMap<String, Vec<String>>, now: f64) -> Round {
-    plan_edited(stored, members, current, now, None)
-}
-
-/// The same, `edited` the agent whose USER.md the person just edited in the app: its new entries are the person's, the
-/// others' are the agents' own (an entry of theirs with a link is not made common, `carries_link`).
+/// One round, on the entries read now (`current`: agent -> its USER.md's entries; an agent missing from it is skipped
+/// this round). Changes `stored` (the common list, `last` and `seen` as if every write succeeds: `undo` puts an agent
+/// back when its write did not happen). `edited`: the agent whose USER.md the person just edited in the app: its new
+/// entries are the person's, the others' are the agents' own (an entry of theirs with a link is not made common,
+/// `carries_link`).
 pub fn plan_edited(
     stored: &mut Stored,
     members: &[Member],
@@ -1138,6 +1134,14 @@ pub async fn run_forever(state: AppState) {
 mod tests {
     use super::*;
     use crate::config::AgentConfig;
+
+    /// One round, on the entries read now (`current`: agent -> its USER.md's entries; an agent missing from it is
+    /// skipped this round). Changes `stored` (the common list, `last` and `seen` as if every write succeeds: `undo`
+    /// puts an agent back when its write did not happen).
+    fn plan(stored: &mut Stored, members: &[Member], current: &BTreeMap<String, Vec<String>>, now: f64) -> Round {
+        plan_edited(stored, members, current, now, None)
+    }
+
 
     fn member(name: &str, gives: bool, limit: usize) -> Member {
         Member { name: name.into(), folder: PathBuf::new(), gives, limit }

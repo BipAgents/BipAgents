@@ -752,10 +752,6 @@ pub fn search(
     result
 }
 
-pub fn read(account: &Dict, folder: &str, uid: &str, opener: &Connect) -> anyhow::Result<Dict> {
-    read_listed(account, folder, uid, None, opener)
-}
-
 /// `read`, the message found again by its Message-ID (`expected`, as mail_search listed it) when its uid changed.
 pub fn read_listed(
     account: &Dict,

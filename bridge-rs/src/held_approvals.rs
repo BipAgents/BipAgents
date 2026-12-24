@@ -687,8 +687,9 @@ mod tests {
                     let args = json!({"to": recipient, "message": "Meeting at 10"});
                     gate.insert("command".into(), json!(format!("{head}\n\nArguments:\n{args}")));
                 }
-                let shown = crate::approval_text::describe(
+                let shown = crate::approval_text::describe_titled(
                     "Vie", "fr", &gate, None, crate::approval_text::Place::Own,
+                    None,
                 ).unwrap();
                 gate.insert("bip_detail".into(), json!(shown.detail));
                 let (card, _) = hold(&config, "vie", "run_1", Some("s_rout"), &gate, Some("r1"), until);

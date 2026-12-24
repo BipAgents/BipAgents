@@ -1348,7 +1348,7 @@ mod tests {
         ])).unwrap();
         let expected = vec![("user".to_owned(), words.to_owned()), ("assistant".to_owned(), "Paris → Da Nang.".to_owned())];
         assert_eq!(exchanges(&messages), expected);
-        assert_eq!(crate::live_calls::call_lines(&messages).0, expected);
+        assert_eq!(crate::live_calls::call_lines_with(&messages, &[]).0, expected);
         let framed = crate::family_thread::framed(&crate::family_thread::Author::creator("Alex"), words);
         assert_eq!(crate::family_thread::unframe(&framed).unwrap().1, words);
     }

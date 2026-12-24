@@ -1,7 +1,7 @@
 //! agents_admin::pyyaml against PyYAML's own results (tests/golden/pyyaml.json, frozen): safe_load's
 //! values and safe_dump(allow_unicode=True, sort_keys=False)'s text, byte for byte.
 
-use bipbridge::agents_admin::pyyaml::{dump, dump_json, load, to_json};
+use bipbridge::agents_admin::pyyaml::{dump, from_json, load, to_json};
 use serde_json::Value;
 
 #[test]
@@ -27,7 +27,7 @@ fn load_and_dump_match_pyyaml() {
                 failures.push(format!("case {i}: dump\n  got      {got:?}\n  expected {expected:?}"));
             }
         } else {
-            let got = dump_json(&case["input"]);
+            let got = dump(&from_json(&case["input"]));
             if got != expected {
                 failures.push(format!("case {i}: dump\n  got      {got:?}\n  expected {expected:?}"));
             }

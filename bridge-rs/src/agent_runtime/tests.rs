@@ -15,11 +15,11 @@ use tokio::net::TcpListener;
 use crate::config::{AgentConfig, Config, SharedConfig};
 
 use super::llm::{is_glm_model, recover_leaked_tool_calls};
-use super::profile::{self, load_profile, write_memory_entries, ModelEndpoint};
+use super::profile::{self, load_profile, ModelEndpoint};
 use super::prompt::build_prompt;
 use super::state_db::{strip_bip_now_prefix, StateDb};
 use super::tools::{
-    parse_guest_turn, resolve_toolset, run_tool_search, scrub_vault_secrets, ClosedTools, ToolDef, ToolSource,
+    parse_guest_turn, resolve_for_turn, run_tool_search, scrub_vault_secrets, ClosedTools, ToolDef, ToolSource,
 };
 use super::{is_enabled, is_engine_http_error, RustAgentRuntime};
 
@@ -95,6 +95,16 @@ mcp_servers:
     (config, agent)
 }
 
+/// Writes memory entries atomically under an exclusive `flock` on `<file>.lock`, matching `memory_edit.rs:98-124`.
+fn write_memory_entries(profile_dir: &std::path::Path, filename: &str, entries: &[String], char_limit: usize) -> Result<(), String> {
+    let owned = entries.to_vec();
+    profile::update_memory_entries_locked(profile_dir, filename, char_limit, move |cur| {
+        *cur = owned;
+        Ok(())
+    })?;
+    Ok(())
+}
+
 #[test]
 fn hidden_switch_is_off_by_default() {
     let cfg = Config::with_key("test-bridge-key");
@@ -118,7 +128,7 @@ fn state_db_matches_bridge_schema_and_strips_bip_now() {
     assert!(missing.is_empty(), "missing columns in state.db: {missing:?}");
 
     // Verify Bot Chat session is never hijacked and preview strips <!--bip:now ...--> (patches 0015 & 0021)
-    let sid = db.create_session("Bot Chat", "bip", Some("glm-5.3-flash")).unwrap();
+    let sid = db.create_session_for("Bot Chat", "bip", Some("glm-5.3-flash"), false).unwrap();
     db.append_message(
         &sid,
         "user",
@@ -210,7 +220,7 @@ fn tool_diet_order_first_guest_turn_closed_tools_and_vault_scrub() {
     // Patch 0022 order_first + patch 0009 !name opt-out + patch 0035 history-called deferred at tail
     let mut hist_called = HashSet::new();
     hist_called.insert("mcp__bipagents__rare_tool".to_string());
-    let resolved = resolve_toolset(&prof, tools.clone(), None, &hist_called);
+    let resolved = resolve_for_turn(&prof, tools.clone(), None, &hist_called, false);
     let direct_names: Vec<&str> = resolved
         .direct_schemas
         .iter()
@@ -229,7 +239,7 @@ fn tool_diet_order_first_guest_turn_closed_tools_and_vault_scrub() {
     // Patch 0018: guest_turn fail-closed validation
     assert!(parse_guest_turn(Some(&json!({"tools": ["terminal"]}))).is_err());
     let allow = parse_guest_turn(Some(&json!({"tools": ["web_search", "mcp__bipagents__ping_tool"]}))).unwrap().unwrap();
-    let guest_resolved = resolve_toolset(&prof, tools, Some(&allow), &HashSet::new());
+    let guest_resolved = resolve_for_turn(&prof, tools, Some(&allow), &HashSet::new(), false);
     assert_eq!(guest_resolved.by_name.len(), 2);
     assert!(!guest_resolved.by_name.contains_key("memory"));
 
@@ -606,7 +616,7 @@ async fn empty_reply_triggers_changed_retries_and_never_finishes_empty() {
     for reasoning in [None, Some(json!({"enabled":true, "effort":"high"}))] {
         calls.store(0, Ordering::SeqCst);
         let mut usage_calls = 0usize;
-        let resp = super::llm::chat_with_resilience(
+        let resp = super::llm::chat_with_resilience_interruptible(
             &reqwest::Client::new(),
             &ep,
             &[json!({"role": "user", "content": "Bonjour"})],
@@ -616,9 +626,8 @@ async fn empty_reply_triggers_changed_retries_and_never_finishes_empty() {
             true,
             &HashSet::new(),
             None,
-            |_| {},
-            |_| usage_calls += 1,
-        )
+            None, || None, |_| {},
+            |_| usage_calls += 1)
         .await
         .unwrap();
 
@@ -1423,7 +1432,7 @@ fn migration_merges_vault_skipping_cards_and_personal_import_is_strictly_readonl
     std::fs::write(src_prof.join("skills").join("cuisine").join("SKILL.md"), "---\nname: cuisine\n---\nRecettes").unwrap();
     std::fs::write(src_prof.join("skills").join("cuisine").join("evil.sh"), "#!/bin/sh\necho nope").unwrap();
     let src_db = StateDb::open(&src_prof).unwrap();
-    let s1 = src_db.create_session("Historique perso", "perso", Some("glm-5.3-flash")).unwrap();
+    let s1 = src_db.create_session_for("Historique perso", "perso", Some("glm-5.3-flash"), false).unwrap();
     src_db.append_message(&s1, "user", Some("Bonjour depuis Python Hermes"), None, None, None, None, None, None, None).unwrap();
     drop(src_db);
 
@@ -1798,14 +1807,14 @@ async fn claude_review_finding10_11_12_session_busy_409_schema_live_delta_and_br
          BEGIN SELECT RAISE(ABORT, 'runtime ledger active'); END;",
     )
     .unwrap();
-    let sid_del = db.create_session("To delete", "bip", None).unwrap();
+    let sid_del = db.create_session_for("To delete", "bip", None, false).unwrap();
     conn.execute("INSERT INTO session_runtime_events (session_id) VALUES (?1)", [&sid_del]).unwrap();
     db.append_message(&sid_del, "user", Some("hi"), None, None, None, None, None, None, None).unwrap();
     db.delete_session(&sid_del).expect("delete_session must clean runtime ledger and delete atomically");
     assert!(db.get_session(&sid_del).unwrap().is_none());
 
     // 2. Bracketed user text `[1, 2, 3]` must remain a plain string (not corrupted into OpenAI content parts!)
-    let sid_b = db.create_session("Brackets", "bip", None).unwrap();
+    let sid_b = db.create_session_for("Brackets", "bip", None, false).unwrap();
     db.append_message(&sid_b, "user", Some("[1, 2, 3]"), Some("[1, 2, 3]"), None, None, None, None, None, None).unwrap();
     let loaded = db.load_active_messages(&sid_b).unwrap();
     let api_msg = super::stored_to_api_message(&loaded[0], false);
@@ -2025,7 +2034,7 @@ async fn claude_remeasurement_2_to_10_catalog_stealth_taming_untrusted_glm_skill
         untrusted: false,
         read_only_hint: false,
     });
-    let resolved = resolve_toolset(&prof, all_tools, None, &HashSet::new());
+    let resolved = resolve_for_turn(&prof, all_tools, None, &HashSet::new(), false);
     let ts_def = resolved.by_name.get("tool_search").expect("tool_search present");
     assert!(ts_def.description.contains("mcp__bipagents__contacts_search"), "catalog must list contacts_search");
     assert!(ts_def.description.contains("mcp__bipagents_pay__hand_over_payment"), "catalog must list hand_over_payment");
@@ -2098,7 +2107,7 @@ async fn claude_remeasurement_2_to_10_catalog_stealth_taming_untrusted_glm_skill
 
     // #8: Sessions created via `create_session("Bonjour...")` (title_source='api') STILL trigger LLM auto-titling!
     let db = StateDb::open(&prof.profile_dir).unwrap();
-    let s_api = db.create_session("Premier message brut", "bip", Some("z-ai/glm-5.3-flash")).unwrap();
+    let s_api = db.create_session_for("Premier message brut", "bip", Some("z-ai/glm-5.3-flash"), false).unwrap();
     assert!(db.needs_llm_title(&s_api), "api-sourced placeholder title must still trigger LLM title generation");
     db.set_llm_title(&s_api, "Résumé clair").unwrap();
     assert!(!db.needs_llm_title(&s_api), "once title_source='llm', do not regenerate");
@@ -2170,7 +2179,7 @@ async fn claude_step3_review_all_probes_closed() {
          BEGIN SELECT RAISE(ABORT, 'Refused to delete a session with runtime ledger rows'); END;",
     )
     .unwrap();
-    let sid_old = db.create_session("Old Hermes session", "bip", Some("glm-5.3-flash")).unwrap();
+    let sid_old = db.create_session_for("Old Hermes session", "bip", Some("glm-5.3-flash"), false).unwrap();
     conn.execute(
         "INSERT INTO session_admissions (admission_id, request_id, principal_id, target_session_id, lineage_json, payload_json, payload_digest, intent, status)
          VALUES ('adm1', 'req1', 'api', ?1, '{}', '{}', 'd', 'queue', 'terminal')",
@@ -2391,7 +2400,7 @@ async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_not
         build_prompt, newest_note_in_history, INSTRUCTIONS_NOTE_END, INSTRUCTIONS_NOTE_PREFIX,
         MEMORY_NOTE_END, MEMORY_NOTE_PREFIX,
     };
-    use super::tools::{resolve_toolset, run_tool_describe_multi};
+    use super::tools::{resolve_for_turn, run_tool_describe_multi};
 
     // 1. Exact GLM prompt rules: `# Tool-use enforcement` (826 chars), full `# Parallel tool calls` (1,746 chars),
     //    `# Execution discipline`, SOUL.md first, and exact Hermes patch 0023 memory note + `_newest_note` dedup!
@@ -2492,7 +2501,7 @@ async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_not
     assert!(exec_web_search_with_config(&reqwest::Client::new(), &cfg_ws, &prof_ws, &ws_args).await.is_err());
 
     // 3. Batch `tool_describe(names: [...])` + directory listing & 1-indexed `read_file`.
-    let ts = resolve_toolset(&prof0, super::builtin_tools::builtin_tool_defs(&prof0), None, &HashSet::new());
+    let ts = resolve_for_turn(&prof0, super::builtin_tools::builtin_tool_defs(&prof0), None, &HashSet::new(), false);
     let desc_multi = run_tool_describe_multi(&ts, &["skill_manage".into(), "web_search".into()]);
     assert!(desc_multi.contains("\"skill_manage\"") && desc_multi.contains("\"web_search\""));
     std::fs::write(prof0.terminal.cwd.join("lines.txt"), "alpha\nbeta\ngamma\n").unwrap();
@@ -3060,10 +3069,10 @@ async fn step3e_verify_post_switch_checks_conversations_vault_tools_and_fr_en_se
 
     // Seed 2 REAL conversations + 1 empty GHOST session (D3) + 1 Live SCRATCH session with messages (N7)
     let db = StateDb::open(&prof_dir).unwrap();
-    let s1 = db.create_session("Conv 1", "vie", Some("glm-5.3-flash")).unwrap();
-    let s2 = db.create_session("Conv 2", "vie", Some("glm-5.3-flash")).unwrap();
-    let s_ghost = db.create_session("Ghost Empty", "vie", Some("glm-5.3-flash")).unwrap();
-    let s_scratch = db.create_session("Live Scratch", "vie", Some("glm-5.3-flash")).unwrap();
+    let s1 = db.create_session_for("Conv 1", "vie", Some("glm-5.3-flash"), false).unwrap();
+    let s2 = db.create_session_for("Conv 2", "vie", Some("glm-5.3-flash"), false).unwrap();
+    let s_ghost = db.create_session_for("Ghost Empty", "vie", Some("glm-5.3-flash"), false).unwrap();
+    let s_scratch = db.create_session_for("Live Scratch", "vie", Some("glm-5.3-flash"), false).unwrap();
     db.append_message(&s1, "user", Some("Bonjour"), None, None, None, None, None, None, None).unwrap();
     db.append_message(&s2, "user", Some("Salut"), None, None, None, None, None, None, None).unwrap();
     db.append_message(&s_scratch, "user", Some("warm up"), None, None, None, None, None, None, None).unwrap();
@@ -3304,7 +3313,7 @@ async fn n10_hermes_session_meta_rows_never_sent_to_llm() {
     let prof_dir = tmp.path().join("hermes").join("profiles").join("bip");
     let db = StateDb::open(&prof_dir).unwrap();
     let sid = "hermes_pre_switch_conv";
-    db.ensure_session(sid, "bip", Some("test-model")).unwrap();
+    db.ensure_session_for(sid, "bip", Some("test-model"), false).unwrap();
     // Insert Hermes 0.23.6 `session_meta` rows alongside real user/assistant turns!
     db.append_message(sid, "session_meta", Some(r#"{"system_prompt":"old hermes prompt"}"#), None, None, None, None, None, None, None).unwrap();
     db.append_message(sid, "user", Some("Je prépare un voyage à Testville."), None, None, None, None, None, None, None).unwrap();
@@ -3684,7 +3693,7 @@ async fn coexist_hermes_unknown_newer_schema_switches_to_read_only_with_notice()
 
     // Seed a valid Hermes state.db with one conversation, then bump `schema_version` to 99 (simulating future Hermes).
     let db_rw = StateDb::open(&pdir).unwrap();
-    db_rw.ensure_session("sess_future", &agent.name, Some("test-model")).unwrap();
+    db_rw.ensure_session_for("sess_future", &agent.name, Some("test-model"), false).unwrap();
     db_rw
         .append_message("sess_future", "user", Some("Salut depuis Hermes futur"), None, None, None, None, None, None, None)
         .unwrap();
@@ -3702,7 +3711,7 @@ async fn coexist_hermes_unknown_newer_schema_switches_to_read_only_with_notice()
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].content.as_deref(), Some("Salut depuis Hermes futur"));
     // Writes MUST fail closed.
-    assert!(db_ro.create_session("Nouvelle", &agent.name, None).is_err());
+    assert!(db_ro.create_session_for("Nouvelle", &agent.name, None, false).is_err());
     assert!(db_ro
         .append_message("sess_future", "user", Some("should fail"), None, None, None, None, None, None, None)
         .is_err());
@@ -3727,8 +3736,8 @@ async fn coexist_hermes_unknown_newer_schema_switches_to_read_only_with_notice()
         (out.contains("read-only") || out.contains("lecture seule")) && !out.contains("v99"),
         "C-n3: expected plain-language read-only notice with zero technical v99 jargon, got: {out}"
     );
-    assert!(db_ro.read_only_notice(true).unwrap().contains("lecture seule"));
-    assert!(db_ro.read_only_notice(false).unwrap().contains("read-only"));
+    assert!(db_ro.read_only_notice_in("fr").unwrap().contains("lecture seule"));
+    assert!(db_ro.read_only_notice_in("en").unwrap().contains("read-only"));
     assert_eq!(
         db_ro.load_active_messages("sess_future").unwrap().len(),
         1,
@@ -3897,7 +3906,7 @@ async fn coexist_hermes_concurrent_memory_merge_and_turn_lease() {
     cfg.hermes.coexist_hermes = true;
     let pdir = profile::resolve_profile_dir(&cfg, &agent).0;
     let db = StateDb::open(&pdir).unwrap();
-    db.ensure_session("sess_shared", &agent.name, Some("test-model")).unwrap();
+    db.ensure_session_for("sess_shared", &agent.name, Some("test-model"), false).unwrap();
     assert!(db.acquire_turn_lease("sess_shared", "hermes-gateway:1234", 120.0).unwrap());
 
     let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
@@ -4233,7 +4242,7 @@ fn b3_default_primary_hermes_profile_resolves_directly_to_hub_dir() {
     std::fs::write(hub.join("config.yaml"), "model:\n  provider: custom\n  default: test-m\n").unwrap();
     std::fs::write(hub.join("memories/USER.md"), "Nom du chat: Pixel").unwrap();
     let db = StateDb::open(&hub).unwrap();
-    db.ensure_session("local-root-1", "default", Some("test-m")).unwrap();
+    db.ensure_session_for("local-root-1", "default", Some("test-m"), false).unwrap();
 
     let mut cfg = Config::with_key("k");
     cfg.hermes.home = hub.to_string_lossy().into_owned();
@@ -4339,7 +4348,7 @@ fn c4_cloud_config_ignores_coexist_hermes() {
 fn c5_turn_lease_keys_by_lineage_root_and_renews() {
     let tmp = tempfile::tempdir().unwrap();
     let db = StateDb::open(tmp.path()).unwrap();
-    db.ensure_session("sess_root", "coach", None).unwrap();
+    db.ensure_session_for("sess_root", "coach", None, false).unwrap();
     {
         let conn = rusqlite::Connection::open(tmp.path().join("state.db")).unwrap();
         conn.execute(
@@ -5507,7 +5516,7 @@ impl ReplyPlace {
         let (mut cfg, agent) = make_test_place(&tmp, &format!("http://{addr}/v1"), "test-model");
         cfg.agents.insert(agent.name.clone(), agent.clone());
         let db = StateDb::open(&tmp.path().join("hermes/profiles/bip")).unwrap();
-        db.ensure_session("api_uid", "bip", Some("test-model")).unwrap();
+        db.ensure_session_for("api_uid", "bip", Some("test-model"), false).unwrap();
         let config = SharedConfig::new(cfg);
         let runtime = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), config.clone()));
         Self { _tmp: tmp, config, agent, db, runtime, answer, server }
@@ -5776,7 +5785,7 @@ async fn reply_uid_survives_summary_and_session_change_without_crossing_threads(
     let uid = place.uid();
     let keep = place.db.append_message("api_uid", "user", Some("Suite"), None, None, None, None, None, None, None).unwrap();
     place.db.compact_old_messages("api_uid", keep, "Résumé").unwrap();
-    place.db.ensure_session("api_new", "bip", None).unwrap();
+    place.db.ensure_session_for("api_new", "bip", None, false).unwrap();
     let (pipe, store, threads) = place.delivery().await;
     store.run(
         "INSERT INTO thread_segments (agent,session_id,thread_id,position,linked,added_at) \
@@ -6016,7 +6025,7 @@ include!("lab_task_alert_tests.rs");
 fn model_usage_keeps_session_and_model_totals_in_sync() {
     let tmp = tempfile::tempdir().unwrap();
     let db = StateDb::open(tmp.path()).unwrap();
-    let session = db.create_session("Lab", "bip", Some("main")).unwrap();
+    let session = db.create_session_for("Lab", "bip", Some("main"), false).unwrap();
     check_usage_rows(&db, tmp.path(), &session);
 }
 
@@ -6054,7 +6063,7 @@ fn check_usage_rows(db: &StateDb, dir: &std::path::Path, session: &str) {
 fn model_usage_keeps_the_session_and_logs_a_broken_breakdown() {
     let tmp = tempfile::tempdir().unwrap();
     let db = StateDb::open(tmp.path()).unwrap();
-    let session = db.create_session("Lab", "bip", Some("main")).unwrap();
+    let session = db.create_session_for("Lab", "bip", Some("main"), false).unwrap();
     let conn = rusqlite::Connection::open(tmp.path().join("state.db")).unwrap();
     conn.execute("DROP TABLE session_model_usage", []).unwrap();
     let path = tmp.path().join("usage.log");
@@ -6158,7 +6167,7 @@ fn deepseek_routes_replay_after_compaction_without_leaking_into_the_summary() {
     let (cfg, agent) = make_test_place(&tmp, "http://localhost/v1", "deepseek-flash");
     let profile = load_profile(&cfg, &agent);
     let db = StateDb::open(&profile.profile_dir).unwrap();
-    let sid = db.create_session("Compact", "bip", None).unwrap();
+    let sid = db.create_session_for("Compact", "bip", None, false).unwrap();
     for _ in 0..2 {
         db.append_message(&sid, "user", Some("old"), None, None, None, None, None, None, None).unwrap();
         db.append_message(&sid, "assistant", Some("ok"), None, None, None, None, None, Some("archived"), None).unwrap();
@@ -6535,7 +6544,7 @@ fn navigation_blocker_is_explained_once_even_on_rescue_and_handback() {
         handback::stopped_note("Order", "loop", "", &[]),
         handback::note("task", "Order", "A login is required.", &[]),
         handback::note("task", "Order", "", &["/bipagents/pages/test/p.html".into()]),
-        loop_brake::rescue_input(&loop_brake::Over::PageReads, "fr"),
+        loop_brake::rescue_input_said(&loop_brake::Over::PageReads, "fr", &[], None),
     ] {
         for rule in ["one short sentence", "what is missing", "never guess", "do not repeat", "20 words", "No recap"] {
             assert!(text.contains(rule), "{rule} missing from {text}");
@@ -6675,7 +6684,7 @@ fn navigation_handoff_waits_for_preceding_actions_but_independent_reads_overlap(
             read_only_hint: false,
         });
     }
-    let set = super::tools::resolve_toolset(&profile, defs, None, &HashSet::new());
+    let set = super::tools::resolve_for_turn(&profile, defs, None, &HashSet::new(), false);
     for action in [
         call("mcp__stealth__click_element", json!({})),
         call("mcp__stealth__type_text", json!({"tab":"other"})),
@@ -6755,7 +6764,7 @@ fn navigation_parallel_wrapped_reads_preserve_order_for_writes_and_unknown_tools
     let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
     let profile = load_profile(&cfg, &agent);
     let defs = super::builtin_tools::builtin_tool_defs(&profile);
-    let set = super::tools::resolve_toolset(&profile, defs, None, &HashSet::new());
+    let set = super::tools::resolve_for_turn(&profile, defs, None, &HashSet::new(), false);
     let independent = |names: &[&str]| {
         let calls = names.iter().map(|name| json!({"name":name})).collect::<Vec<_>>();
         let tc = super::llm::ToolCall {
@@ -6888,7 +6897,7 @@ async fn navigation_preserves_cached_pages_prices_and_links_in_chat_and_tasks() 
     std::fs::write(path, yaml).unwrap();
     std::fs::write(dir.join("browser.json"), "{}").unwrap();
     let db = StateDb::open(&dir).unwrap();
-    let sid = db.create_session("Listings", "bip", Some("glm-5.3-flash")).unwrap();
+    let sid = db.create_session_for("Listings", "bip", Some("glm-5.3-flash"), false).unwrap();
     let name = "mcp__stealth__get_page_content";
     let mut pages = Vec::new();
     for (id, price) in [("first", "89,50 €"), ("second", "$102"), ("third", "CHF 75.–"), ("last", "86 €")] {
@@ -7039,7 +7048,7 @@ async fn a_page_opens_in_a_task_only_and_each_turn_keeps_one_model() {
     ];
     let mut lists: std::collections::HashMap<String, Value> = Default::default();
     for (i, (more, words, model, browser, calls)) in turns.iter().enumerate() {
-        let sid = db.create_session(&format!("Prices {i}"), "bip", None).unwrap();
+        let sid = db.create_session_for(&format!("Prices {i}"), "bip", None, false).unwrap();
         let mut options = levels.clone();
         options.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         let id = rt.start_run(&agent, json!(words), &sid, None, Some(options), None).unwrap();
@@ -7123,7 +7132,7 @@ async fn a_conversation_goes_from_glm_to_nano_at_its_next_turn_and_back() {
         let yaml = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
         std::fs::write(dir.join("config.yaml"), yaml.replace("api_key: test-key", "api_key: test-key\n  supports_vision: true")).unwrap();
         let db = StateDb::open(&dir).unwrap();
-        let sid = db.create_session("Photo", "bip", Some("glm-5.3-flash")).unwrap();
+        let sid = db.create_session_for("Photo", "bip", Some("glm-5.3-flash"), false).unwrap();
         let shared = SharedConfig::new(cfg);
         *to_switch.lock().unwrap() = switches.then(|| shared.clone());
         let rt = Arc::new(RustAgentRuntime::new(http.clone(), shared.clone()));
@@ -7208,7 +7217,7 @@ async fn native_task_stops_on_three_equal_browser_reads_despite_planning() {
     let dir = profile::resolve_profile_dir(&cfg, &agent).0;
     fake_price_browser(&dir);
     let db = StateDb::open(&dir).unwrap();
-    let sid = db.create_session("Prices", "bip", Some("glm-5.3-flash")).unwrap();
+    let sid = db.create_session_for("Prices", "bip", Some("glm-5.3-flash"), false).unwrap();
     let hermes = crate::hermes::HermesClient::of_place(reqwest::Client::new(), SharedConfig::new(cfg));
     let hub = Arc::new(crate::runs::RunHub::new(hermes.clone(), None, 60, None));
     let rt = hermes.rust_runtime().unwrap();
@@ -7802,7 +7811,7 @@ async fn malformed_batch_gets_one_retry_instruction_and_no_partial_write() {
     let (cfg, agent) = make_test_place(&tmp, &url, "glm-5.3-flash");
     let dir = profile::resolve_profile_dir(&cfg, &agent).0;
     let db = StateDb::open(&dir).unwrap();
-    let session = db.create_session("Batch", "bip", None).unwrap();
+    let session = db.create_session_for("Batch", "bip", None, false).unwrap();
     let runtime = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
     let id = runtime.start_run(&agent, json!("Read my notes"), &session, None, None, None).unwrap();
     let mut events = runtime.run_events(&id).unwrap();
@@ -8221,7 +8230,7 @@ async fn batch_brake_rescue_ignores_background_prompts_and_never_dispatches_call
         for words in ["Original request", "Private job A\n\n<!--bip:routine\nRun it.\n-->", "Private job B\n\n<!--bip:task-rules\nRun it.\n-->"] {
             place.db.append_message("api_uid", "user", Some(words), None, None, None, None, None, None, None).unwrap();
         }
-        let input = crate::loop_brake::rescue_input(&crate::loop_brake::Over::TooMany, "en");
+        let input = crate::loop_brake::rescue_input_said(&crate::loop_brake::Over::TooMany, "en", &[], None);
         let run = place.runtime.start_run(&place.agent, json!(input), "api_uid", None, Some(json!({"bip_loop_rescue":true})), None).unwrap();
         place.runtime.steer_run(&run, "Next message").unwrap();
         let mut events = place.runtime.run_events(&run).unwrap();

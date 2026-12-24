@@ -1336,7 +1336,7 @@ mod tests {
         // made by the work agent, deleted, then made again by the person at the same path (review 1, R6): theirs
         note(&config, Part::Main, "subject", "Bilan", "status", &strings(&["Rapport livré"]), &[], "", "", &pro).unwrap();
         crate::notebook::delete_page(&config, Part::Main, "Sujets/Bilan.md", &Who::you(&config)).unwrap();
-        crate::notebook::new_page(&config, Part::Main, "subject", "Bilan", &Who::you(&config)).unwrap().unwrap();
+        crate::notebook::new_page_in(&config, Part::Main, "subject", "Bilan", None, &Who::you(&config)).unwrap().unwrap();
         // made by the work agent, then deleted and written again by hand
         note(&config, Part::Main, "subject", "Atelier", "status", &strings(&["Lancé"]), &[], "", "", &pro).unwrap();
         crate::notebook::delete_page(&config, Part::Main, "Sujets/Atelier.md", &Who::you(&config)).unwrap();
@@ -1525,7 +1525,7 @@ mod tests {
             note(&config, Part::Main, "person", name, "dates", &strings(&["Anniversaire : 3 mai"]), &[], "", "", &agent).unwrap();
         }
         for title in ["Idées", "Brouillon"] {
-            crate::notebook::new_page(&config, Part::Main, "subject", title, &agent).unwrap().unwrap();
+            crate::notebook::new_page_in(&config, Part::Main, "subject", title, None, &agent).unwrap().unwrap();
         }
         assert!(sort(&config).unwrap().done);
         for path in ["Personnes/Paul.md", "Sujets/Idées.md"] {
@@ -1655,7 +1655,7 @@ mod tests {
             "text": null, "other": 0, "see": null, "ok": "OK", "open": {"category": "other"}})));
         assert_eq!(card(&config, "fr", &[]).unwrap()["other"], 0);
         // one note (made by the bridge: the count is kept until the Carnet changes)
-        crate::notebook::new_page(&config, Part::Main, "subject", "Divers", &agent).unwrap().unwrap();
+        crate::notebook::new_page_in(&config, Part::Main, "subject", "Divers", None, &agent).unwrap().unwrap();
         assert_eq!(card(&config, "fr", &all_pages(&config, Part::Main)).unwrap()["text"], "1 note dans Autres");
     }
 

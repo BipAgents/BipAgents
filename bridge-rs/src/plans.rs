@@ -4,7 +4,7 @@
 //! whole plan, its moments one per line, what it watches, « Prévoir » / « Non merci ». Nothing runs before « Prévoir ».
 //!
 //! - **The moments** are written beforehand (`say`, plain text, links in https only) and become one-time routines on
-//!   « Prévoir » (routines.rs `create_said`): at its time the bridge delivers the words as written, one Boîte line,
+//!   « Prévoir » (routines.rs `said`): at its time the bridge delivers the words as written, one Boîte line,
 //!   WITHOUT the model; an urgent one at the system's urgent level (background_turn.rs `deliver_urgent`). A habit is one moment on a rhythm: one routine on a clock per time of day, « vers » that time
 //!   (a stable shift of −10 to +10 min from the plan's id, Alex Q7 A), ending after its weeks (its number of runs).
 //! - **A route moment** is written by the bridge, and found and timed only once the person says « Prévoir » (reviews 1
@@ -1439,11 +1439,6 @@ pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
 }
 
 // -- the tool -----------------------------------------------------------------------------------------------------------
-
-/// `plan_propose` without offers.
-pub fn tool() -> Value {
-    tool_with(&[])
-}
 
 /// `plan_propose`, its offers of `kinds` (what offer_act lists for this agent, plans/offers.rs `kinds_for`): on its
 /// card (`offers`) and at a moment (a moment's `offer`); none: neither.

@@ -5,7 +5,7 @@
 //!   by default, new ones included: nothing to tick.
 //! - **« Isoler »** (`isolated`): an isolated agent reads no one and no one reads it, receives no message from the
 //!   others and writes to none, and is out of the shared memory (agent_shared_memory.rs keeps its `off` with it). The
-//!   protection of an outside model isolates the agent (agent_shared_memory.rs `guard`).
+//!   protection of an outside model isolates the agent (agent_shared_memory.rs `guard_full`).
 //! - **No rule of its own for health or a share** (Alex 05/12: « Il faut demander si on isole l'agent ou pas, pas
 //!   l'isoler par défaut »): the agent the person gave their health to (health.rs) and one shared with a relative
 //!   (agent_shares.rs) are « tes agents » like the others; the apps ask « Isoler cet agent ? » when « Santé » is turned

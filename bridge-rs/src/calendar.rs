@@ -877,21 +877,6 @@ pub fn deletable(config: &Config, agent: &str, id: &str) -> Option<(String, Stri
     Some((text(event, "title"), when(event)))
 }
 
-/// The card before an event is deleted (audit 1.3, Alex 17/11: as `mail_trash`), in the agent's language.
-pub fn delete_sentence(lang: &str, shown: &str, title: &str) -> String {
-    let title = crate::cards::quoted(title, 120);
-    let said = crate::person_ok::pick(lang, "{n} veut supprimer un événement de ton calendrier",
-                                      "{n} wants to delete an event from your calendar",
-                                      "{n} möchte einen Termin aus deinem Kalender löschen",
-                                      "{n} quiere borrar un evento de tu calendario")
-        .replace("{n}", shown);
-    match (title.is_empty(), lang.starts_with("fr")) {
-        (true, _) => said,
-        (false, true) => format!("{said} : « {title} »"),
-        (false, false) => format!("{said}: « {title} »"),
-    }
-}
-
 pub const DELETE_REFUSED: &str = "Your person said no: the event is not deleted. Tell them plainly; don't ask again \
 unless they tell you to.";
 pub const DELETE_NO_ANSWER: &str = "Your person did not answer in time: nothing was deleted. Tell them their « Oui » \
@@ -1585,14 +1570,6 @@ mod tests {
         assert_eq!(data["events"].as_array().map(Vec::len), Some(1)); // still read by someone: kept
         set_agents_in(&mut data, &[]);
         assert_eq!(Value::Object(data), json!({"agents": [], "queue": [{"id": "q1", "op": "add", "state": "done"}]}));
-    }
-
-    #[test]
-    fn a_deletion_is_said_plainly_in_four_languages() {
-        assert_eq!(delete_sentence("fr", "Vie", "Salon"), "Vie veut supprimer un événement de ton calendrier : « Salon »");
-        assert_eq!(delete_sentence("en", "Vie", "Salon"), "Vie wants to delete an event from your calendar: « Salon »");
-        assert!(delete_sentence("de", "Vie", "").starts_with("Vie möchte einen Termin"));
-        assert!(delete_sentence("es", "Vie", "x").starts_with("Vie quiere borrar un evento"));
     }
 
     #[test]

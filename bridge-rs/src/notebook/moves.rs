@@ -684,7 +684,7 @@ mod tests {
         let text = "---\ntype: area\n---\n# Famille\n\n## BipAgents\n- Promotion : Buffer, plan gratuit — *Kerfy Studio, 2026-10-25*\n- Pas en France : Grok Bot — *Kerfy Studio, 2026-10-25*\n";
         std::fs::create_dir_all(super::super::part_root(&config, Part::Main).join("Domaines")).unwrap();
         std::fs::write(super::super::part_root(&config, Part::Main).join("Domaines/Famille.md"), text).unwrap();
-        let shown = super::super::api::page_view(&config, Part::Main, "Domaines/Famille.md").unwrap();
+        let shown = super::super::api::page_view_in(&config, Part::Main, "Domaines/Famille.md", "fr").unwrap();
         let other = shown["sections"]
             .as_array()
             .unwrap()

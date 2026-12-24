@@ -1193,11 +1193,6 @@ pub fn figure_of(map: &Value) -> String {
     )
 }
 
-/// The card of a map as `map_image` gave it (for tests and old callers).
-pub fn figure(id: &str, drawn: &Drawn, line: bool, directions: Option<&str>) -> String {
-    figure_of(&data(id, "", drawn, line, directions))
-}
-
 /// A kept map's data (`<id>.json`), if any.
 pub fn kept(config: &Config, agent: &str, id: &str) -> Option<Value> {
     let picture = file(config, agent, id)?;
@@ -1401,7 +1396,7 @@ mod tests {
             area: "Lyon".into(),
             route: None,
         };
-        let card = figure("m-1", &drawn, true, Some("walking"));
+        let card = figure_of(&data("m-1", "", &drawn, true, Some("walking")));
         assert!(card.starts_with(
             "<figure class=\"map-card\" data-map=\"m-1\" data-line=\"1\" data-directions=\"walking\"><img src=\"map:m-1\" \
 alt=\"Carte\"><ol>\
@@ -1423,7 +1418,7 @@ alt=\"Carte\"><ol>\
         assert_eq!(card.matches("<li ").count(), 2);
         // an unknown mode, or a single place: no directions, no line
         let alone = Drawn { places: vec![place("A", 1.0)], ..drawn };
-        let card = figure("m-1", &alone, true, Some("walking"));
+        let card = figure_of(&data("m-1", "", &alone, true, Some("walking")));
         assert!(!card.contains("data-line") && !card.contains("data-directions") && card.contains("\"route\":null"));
         let empty = Drawn {
             png: Vec::new(),
@@ -1435,7 +1430,7 @@ alt=\"Carte\"><ol>\
             area: String::new(),
             route: None,
         };
-        assert!(figure("m-2", &empty, false, Some("teleport")).starts_with(
+        assert!(figure_of(&data("m-2", "", &empty, false, Some("teleport"))).starts_with(
             "<figure class=\"map-card\" data-map=\"m-2\" data-center=\"45.500000,4.250000\" data-zoom=\"12\"><img"
         ));
     }

@@ -226,7 +226,7 @@ fn waiting_task(config: &Config, agent: &str, tasks: &[String]) -> Option<String
     tasks.iter().find(|name| waits_for_hand(config, name)).cloned()
 }
 
-/// The browser the Bureau shows when nothing follows work in the background (desktop.rs `viewed_browser`): the agent's
+/// The browser the Bureau shows when nothing follows work in the background (desktop.rs `viewed_browser_for`): the agent's
 /// own, unless a task's browser is already held from the top Bureau (D4, `bureau_held` — never a hold taken from the
 /// conversation's `follow=1`, 09/12 decision) or a task's bot check waits for the hand there (review of 11/12: the
 /// push says « Prends la main dans le Bureau »). Never diverts to a task's ephemeral browser while the agent's own is

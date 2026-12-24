@@ -90,19 +90,15 @@ pub const TOO_MANY_AGENTS: &str = "too_many_agents";
 pub const TOO_MANY_AGENTS_TOOL: &str =
     "This place already has many agents: suggest reusing or removing one the person no longer uses; don't create another.";
 
-/// A new agent refused: the place already has its agents at most (`agents_max`). Routes answer 409 with
+/// A new agent refused: the place already has its agents at most (`agents_max_on`). Routes answer 409 with
 /// `TOO_MANY_AGENTS` (web.rs turns it into that answer wherever it ends up).
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("this place already has many agents")]
 pub struct TooManyAgents;
 
 /// The place's agents at most (None: no limit): `[place] agents_max` when written (0: none), else
-/// `OFFER_AGENTS_MAX` on a place of the offer (its guichet token, handover::on_offer) and no limit on a self-install.
-pub fn agents_max(config: &Config) -> Option<usize> {
-    agents_max_on(config, crate::handover::on_offer())
-}
-
-/// `agents_max`, with whether this is a place of the offer given.
+/// `OFFER_AGENTS_MAX` on a place of the offer (`offer`: its guichet token, handover::on_offer) and no limit on a
+/// self-install.
 pub fn agents_max_on(config: &Config, offer: bool) -> Option<usize> {
     match config.place_agents_max {
         Some(0) => None,
@@ -572,19 +568,6 @@ pub const DISK_TOOLS: [&str; 4] = ["terminal", "file", "code_execution", "browse
 fn load_yaml_file(path: &Path) -> anyhow::Result<Yaml> {
     let text = std::fs::read_to_string(path)?;
     Ok(pyyaml::load(&text)?)
-}
-
-/// Hermes' Bot Mode mark on a profile (`ui_meta.hermes-bots`): only for an agent that writes to another household
-/// (peers.rs `mark_bots`).
-pub fn mark_as_bot(folder: &Path) -> anyhow::Result<()> {
-    crate::profile_files::try_edit(&folder.join("profile.yaml"), |data| {
-        let meta = data.entry_map("ui_meta").filter(|m| m.is_map());
-        match meta.and_then(|m| m.entry_map("hermes-bots")) {
-            Some(_) => Ok(()),
-            None => anyhow::bail!("AttributeError: 'ui_meta' is not a dict"),
-        }
-    })?;
-    Ok(())
 }
 
 fn line_key(line: &str) -> String {
@@ -2015,11 +1998,6 @@ pub const MANAGED_KEYS: [&str; 15] = [
     "desktop_vnc",
     "desktop_vnc_password_file",
 ];
-
-/// The lines of `[agents.<name>]` in the bridge's config file, its header and blank lines left out.
-pub fn agent_section_lines(config_path: &str, name: &str) -> std::io::Result<Vec<String>> {
-    Ok(section_lines(&std::fs::read_to_string(config_path)?, name))
-}
 
 fn section_lines(text: &str, name: &str) -> Vec<String> {
     let mut lines = Vec::new();

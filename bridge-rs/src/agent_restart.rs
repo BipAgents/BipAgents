@@ -524,11 +524,6 @@ pub fn records(config: &Config) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-/// The agent's last restart `{at, reason}`, if any.
-pub fn last_restart(config: &Config, agent: &str) -> Option<Value> {
-    records(config).get(agent).cloned()
-}
-
 /// A restart other code did (agents_admin.rs `tools_loaded`), `upto` the [`asks_so_far`] taken right before it began:
 /// recorded and the agents' requests asked by then done, as the loop's.
 pub fn restarted(config: &Config, agents: &[String], reason: &str, upto: u64) {

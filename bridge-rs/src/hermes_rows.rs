@@ -14,7 +14,7 @@
 //!   « wrote since »;
 //! - the agent's reply: a turn Hermes ended in its store (cronwatch.rs `final_reply`, its push), a read-only share,
 //!   search, a Live call's record and brief, a hand-back's « answered », the calendar's last words;
-//! - the Carnet's nightly pass (notebook/tidy.rs `turns`) and the offer ideas (offer_ideas.rs `new_turns`).
+//! - the Carnet's nightly pass (notebook/tidy.rs `turns`) and the offer ideas (offer_ideas.rs `person_turns`).
 //!
 //! A sub-agent's report is Hermes' row too, but told, not hidden ([`report`]): one, or several sub-agents' that finished
 //! together behind Hermes' batch header, read from the first report on (the apps' card, the hand-back, 05/12).

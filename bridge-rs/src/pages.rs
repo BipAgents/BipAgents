@@ -497,12 +497,8 @@ pub fn draws_typed_link(source: &str) -> Option<&'static str> {
     LINK_SINK.is_match(source).then_some(TYPED_AS_LINK)
 }
 
-/// The kit as it goes in a page's head, in the colours of the agent's kind (`daily`, `wellness`…; else the app's).
-pub fn kit(tint: Option<&str>) -> String {
-    kit_with(tint, false)
-}
-
-/// [`kit`], with its store when `store` (a page that uses `Bip.store`).
+/// The kit as it goes in a page's head, in the colours of the agent's kind (`daily`, `wellness`…; else the app's). With
+/// its store when `store` (a page that uses `Bip.store`).
 pub fn kit_with(tint: Option<&str>, store: bool) -> String {
     let tint = tint.filter(|t| crate::souls::CATEGORIES.contains(t)).unwrap_or("");
     // the guard last: it wraps what store.js wraps (its fields' marks still made), then nothing can unwrap it
@@ -588,12 +584,7 @@ pub fn media_path(agent: &str, page: &str) -> String {
 
 /// The page as kept: the policy first in its head (before anything that could run), a whole document even when the
 /// agent wrote a fragment, the kit then Chart.js inline. With what it asks from the network (it will not load: the
-/// agent hears).
-pub fn lock(source: &str, title: &str) -> (String, Vec<String>) {
-    lock_with(source, title, None)
-}
-
-/// [`lock`] in the colours of the agent's kind.
+/// agent hears). In the colours of the agent's kind.
 pub fn lock_with(source: &str, title: &str, tint: Option<&str>) -> (String, Vec<String>) {
     let without_chart = CHART.replace_all(source, "");
     let mut outside: Vec<String> = OUTSIDE.captures_iter(&without_chart).map(|c| c[2].to_string()).collect();

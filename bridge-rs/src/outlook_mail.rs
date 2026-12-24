@@ -646,11 +646,6 @@ pub fn rows_of(config: &Config, account: AccountId, items: &[Value]) -> Vec<Row>
     items.iter().zip(shorts).map(|(v, n)| row_with(v, n)).collect()
 }
 
-/// One message as a row (`rows_of` for a page).
-pub fn row_of(config: &Config, account: AccountId, v: &Value) -> Row {
-    row_with(v, outlook::short_id(config, account, &text(v, "id")))
-}
-
 fn row_with(v: &Value, n: u64) -> Row {
     let from = v.pointer("/from/emailAddress/address").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
     Row {

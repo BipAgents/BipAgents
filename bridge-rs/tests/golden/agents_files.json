@@ -1,40 +1,5 @@
 [
  {
-  "fn": "mark_as_bot",
-  "input": null,
-  "output": "ui_meta:\n  hermes-bots: {}\n"
- },
- {
-  "fn": "mark_as_bot",
-  "input": "",
-  "output": "ui_meta:\n  hermes-bots: {}\n"
- },
- {
-  "fn": "mark_as_bot",
-  "input": "description: Recettes et menus\n",
-  "output": "description: Recettes et menus\nui_meta:\n  hermes-bots: {}\n"
- },
- {
-  "fn": "mark_as_bot",
-  "input": "name: cuisine\nui_meta:\n  color: '#ffaa00'\n",
-  "output": "name: cuisine\nui_meta:\n  color: '#ffaa00'\n  hermes-bots: {}\n"
- },
- {
-  "fn": "mark_as_bot",
-  "input": "ui_meta:\n  hermes-bots:\n    since: 2026-10-01\n",
-  "output": "ui_meta:\n  hermes-bots:\n    since: 2026-10-01\n"
- },
- {
-  "fn": "mark_as_bot",
-  "input": "description: \"Une description très longue qui dépasse la largeur de quatre-vingts colonnes pour voir le pliage\"\nyes: no\n",
-  "output": "description: Une description très longue qui dépasse la largeur de quatre-vingts colonnes\n  pour voir le pliage\ntrue: false\nui_meta:\n  hermes-bots: {}\n"
- },
- {
-  "fn": "mark_as_bot",
-  "input": "- not a dict\n",
-  "output": "ui_meta:\n  hermes-bots: {}\n"
- },
- {
   "fn": "set_thinking",
   "input": "model:\n  provider: custom\n  default: glm\n  base_url: http://gpu:8888/v1\nagent:\n  max_turns: 60\n",
   "arg": "none",

@@ -15,7 +15,6 @@
 
 use chrono::{DateTime, Offset, Utc};
 use chrono_tz::Tz;
-use serde_json::Value;
 
 use crate::config::{AgentConfig, Config};
 
@@ -100,42 +99,6 @@ pub fn stamped(config: &Config, agent: &AgentConfig, text: &str) -> String {
         return text.to_string();
     }
     format!("{}\n{text}", head(config, agent))
-}
-
-/// Whether a Hermes request's JSON body has a text without the line (`stamped_body` would change it).
-pub fn wants_line(body: &[u8]) -> bool {
-    let Ok(Value::Object(data)) = serde_json::from_slice::<Value>(body) else { return false };
-    ["input", "message"]
-        .iter()
-        .any(|f| matches!(data.get(*f), Some(Value::String(text)) if !text.trim_start().starts_with(OPEN)))
-}
-
-/// `stamped_body` with the agent's `head` (its Carnet news taken only when the body gets it).
-pub fn stamped_body_for(config: &Config, agent: &AgentConfig, body: &[u8]) -> Vec<u8> {
-    if !wants_line(body) {
-        return body.to_vec();
-    }
-    stamped_body(body, &head(config, agent))
-}
-
-/// A Hermes request's JSON body (`/v1/runs`' `input`, a session chat's `message`) with the line at the top of its
-/// text; anything else as it is.
-pub fn stamped_body(body: &[u8], line: &str) -> Vec<u8> {
-    let Ok(Value::Object(mut data)) = serde_json::from_slice::<Value>(body) else { return body.to_vec() };
-    let mut changed = false;
-    for field in ["input", "message"] {
-        if let Some(Value::String(text)) = data.get(field) {
-            if !text.trim_start().starts_with(OPEN) {
-                let text = format!("{line}\n{text}");
-                data.insert(field.to_string(), Value::String(text));
-                changed = true;
-            }
-        }
-    }
-    if !changed {
-        return body.to_vec();
-    }
-    crate::py::dumps(&Value::Object(data)).into_bytes()
 }
 
 #[cfg(test)]
@@ -232,24 +195,5 @@ mod tests {
         let text = stamped(&config, &agent, "Salut");
         assert!(text.starts_with(OPEN) && text.contains(", Asia/Tokyo (UTC+09:00)-->\nSalut"), "{text}");
         assert_eq!(stamped(&config, &agent, &text), text, "never twice");
-    }
-
-    #[test]
-    fn a_request_body_gets_the_line_once() {
-        let line = "<!--bip:now jeudi 29 octobre 2026, 08:40, Europe/Paris (UTC+01:00)-->";
-        let out: Value =
-            serde_json::from_slice(&stamped_body(br#"{"input": "salut", "session_id": "s"}"#, line)).unwrap();
-        assert_eq!(out["input"], format!("{line}\nsalut"));
-        assert_eq!(out["session_id"], "s");
-        let again = stamped_body(&serde_json::to_vec(&out).unwrap(), line);
-        assert_eq!(serde_json::from_slice::<Value>(&again).unwrap()["input"], format!("{line}\nsalut"));
-        let chat: Value = serde_json::from_slice(&stamped_body(br#"{"message": "ok"}"#, line)).unwrap();
-        assert_eq!(chat["message"], format!("{line}\nok"));
-        // parts (pictures), not JSON: as they are
-        let parts = br#"{"input": [{"type": "text", "text": "x"}]}"#;
-        assert_eq!(stamped_body(parts, line), parts.to_vec());
-        assert_eq!(stamped_body(b"not json", line), b"not json".to_vec());
-        // the apps' and shares' reader leaves it out
-        assert_eq!(crate::live_brief::visible(&format!("{line}\nsalut")), "salut");
     }
 }

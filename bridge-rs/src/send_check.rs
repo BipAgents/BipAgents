@@ -7,7 +7,7 @@
 //!
 //! - **a known-bad site**: the host, or one of its parent domains, on the public phishing, scam and ransomware lists
 //!   (`DANGER_URLS`, The Block List Project, fetched weekly by send_guard.rs), kept as sorted 8-byte digests
-//!   (`danger_bin`, about 1.6 MB for 200 000 names) that the proxy and the browser look up by binary search;
+//!   (`danger_bin_of`, about 1.6 MB for 200 000 names) that the proxy and the browser look up by binary search;
 //! - **what the agent typed or put in an address carries a secret**: a card's number (Luhn), an API key or access token
 //!   of a known shape (`TOKEN_SHAPES`), a private key;
 //! - **an exfiltration shape**: a long encoded blob (base64 or hex) in a form field the agent filled or in an address
@@ -246,15 +246,6 @@ pub fn digest(name: &str) -> u64 {
     u64::from_be_bytes(sum[..8].try_into().expect("8 bytes"))
 }
 
-/// The digests' file's body for the public lists `lists` as published (send_guard.rs `parse_list` reads them).
-pub fn danger_bin(lists: &[String]) -> Vec<u8> {
-    let mut names = std::collections::BTreeSet::new();
-    for list in lists {
-        crate::send_guard::parse_list(list, &mut names);
-    }
-    danger_bin_of(names.iter().map(String::as_str))
-}
-
 /// The digests' file's body for `names`: sorted, without repeats.
 pub fn danger_bin_of<'a>(names: impl Iterator<Item = &'a str>) -> Vec<u8> {
     let mut all: Vec<u64> = names.map(digest).collect();
@@ -342,8 +333,9 @@ mod tests {
     fn a_known_bad_site_and_its_subdomains_are_refused_others_never() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DANGER_FILE);
-        let lists = vec!["# phishing\npaypa1-login.example\n0.0.0.0 scam.example.net\n".to_string()];
-        std::fs::write(&path, danger_bin(&lists)).unwrap();
+        let mut names = std::collections::BTreeSet::new();
+        crate::send_guard::parse_list("# phishing\npaypa1-login.example\n0.0.0.0 scam.example.net\n", &mut names);
+        std::fs::write(&path, danger_bin_of(names.iter().map(String::as_str))).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 16);
         assert!(danger_listed(&path, "paypa1-login.example"));
         assert!(danger_listed(&path, "www.PAYPA1-login.example."));

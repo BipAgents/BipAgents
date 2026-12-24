@@ -294,16 +294,11 @@ def sqlite_path(path: Path, stage: Path) -> Path:
     return stage / "sqlite" / hashlib.sha256(os.fsencode(path)).hexdigest()
 
 
-def sqlite_copy(path: Path, stage: Path, seen: Dict[str, List[int]]) -> Optional[Path]:
+def _staged(path: Path, stage: Path, seen: Dict[str, List[int]], attempt: bool = True) -> Tuple[Optional[Path], bool]:
     """A consistent copy of a database in the stage (SQLite's backup), made again only when it changed. None when it
     can't be read, or its program keeps it locked (a running Chrome: moving.sqlite_backup gives up within seconds,
-    never holding the server's backup lock): the caller decides whether to defer."""
-    return _staged(path, stage, seen)[0]
-
-
-def _staged(path: Path, stage: Path, seen: Dict[str, List[int]], attempt: bool = True) -> Tuple[Optional[Path], bool]:
-    """`sqlite_copy`, and whether its program keeps the database locked. Without `attempt`, only the copy made before
-    when the database hasn't changed since (its browser's other databases are locked: not tried)."""
+    never holding the server's backup lock): the caller decides whether to defer. And whether it is locked. Without
+    `attempt`, only the copy made before when the database hasn't changed since (its browser's other databases are locked: not tried)."""
     from .moving import COPIED, LOCKED, sqlite_backup
     target = sqlite_path(path, stage)
     if target.parent.is_symlink() or target.is_symlink():

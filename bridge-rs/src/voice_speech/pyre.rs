@@ -115,7 +115,6 @@ enum First {
 /// A compiled pattern.
 #[derive(Debug, Clone)]
 pub struct Regex {
-    pattern: String,
     flags: u8,
     groups: usize,
     prog: Vec<Inst>,
@@ -701,21 +700,12 @@ impl Regex {
             _ => None,
         };
         Regex {
-            pattern: pattern.to_string(),
             flags,
             groups: parser.groups,
             prog: compiler.prog,
             classes: compiler.classes,
             first,
         }
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.pattern
-    }
-
-    pub fn groups(&self) -> usize {
-        self.groups
     }
 
     fn ignorecase(&self) -> bool {

@@ -378,14 +378,14 @@ fn keep_garder_gives_90_days_more_and_le_laisser_s_arreter_ends_it_at_its_date()
     let id_of = |account: &str| mailbox_of(&config, account).fix.unwrap().id;
     let (kept, let_go) = (id_of("kept"), id_of("let"));
     // an unknown card, another agent's: nothing
-    assert!(crate::task_frame::settle(&config, "budget", &kept, true).is_none());
-    let settled = crate::task_frame::settle(&config, "vie", &kept, true).expect("its « Garder »");
+    assert!(crate::task_frame::try_settle(&config, "budget", &kept, true).unwrap().is_none());
+    let settled = crate::task_frame::try_settle(&config, "vie", &kept, true).unwrap().expect("its « Garder »");
     assert_eq!((settled.variant.as_str(), settled.yes, settled.id.as_str()), (crate::task_frame::KEEP, true, "kept"));
     let m = mailbox_of(&config, "kept");
     assert_eq!(m.ends, n + 2.0 * DAY + crate::task_frame::KEEP_DAYS_MORE * DAY);
     assert!(m.fix.is_none() && !m.keep_asked && !m.reminded && !m.person_end, "{m:?}");
-    assert!(crate::task_frame::settle(&config, "vie", &kept, true).is_none(), "answered twice");
-    assert!(crate::task_frame::settle(&config, "vie", &let_go, false).is_some());
+    assert!(crate::task_frame::try_settle(&config, "vie", &kept, true).unwrap().is_none(), "answered twice");
+    assert!(crate::task_frame::try_settle(&config, "vie", &let_go, false).unwrap().is_some());
     let m = mailbox_of(&config, "let");
     assert!(m.person_end && m.fix.is_none() && m.state == ON, "{m:?}");
     assert!(keep_items(&config).is_empty());

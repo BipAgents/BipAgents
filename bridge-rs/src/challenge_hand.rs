@@ -78,12 +78,6 @@ fn plain_site(raw: &str) -> Option<String> {
     ok.then_some(site)
 }
 
-/// The notes of the agents' browsers, each taken once (the file removed): the lines to post, by agent, not posted for
-/// that agent and site within `KEEP_SECONDS` (`seen`: agent and site → when). Never through a link.
-pub fn take(config: &Config, seen: &mut HashMap<(String, String), f64>, now: f64) -> Vec<(String, BoiteMessage)> {
-    take_lines(config, seen, now).into_iter().map(|t| (t.agent, t.message)).collect()
-}
-
 /// `take`, each line with whether it is pushed: the first of a check (`line`, or `phone_line` when the person's phone
 /// is offered too), then, once the agent stopped waiting, `stopped_line` without a push.
 pub fn take_lines(config: &Config, seen: &mut HashMap<(String, String), f64>, now: f64) -> Vec<Told> {
@@ -211,6 +205,13 @@ pub async fn run_forever(state: AppState) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The notes of the agents' browsers, each taken once (the file removed): the lines to post, by agent, not posted for
+    /// that agent and site within `KEEP_SECONDS` (`seen`: agent and site → when). Never through a link.
+    fn take(config: &Config, seen: &mut HashMap<(String, String), f64>, now: f64) -> Vec<(String, BoiteMessage)> {
+        take_lines(config, seen, now).into_iter().map(|t| (t.agent, t.message)).collect()
+    }
+
 
     fn config(dir: &std::path::Path, lang: &str) -> Config {
         crate::config::parse_config(

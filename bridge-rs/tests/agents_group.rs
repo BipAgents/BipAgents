@@ -115,10 +115,9 @@ async fn an_agent_moves_into_its_own_space_and_keeps_everything() {
     .await;
     let http = reqwest::Client::builder().proxy(reqwest::Proxy::http(&gateway).unwrap()).build().unwrap();
     let c = config.get();
-    let moved = bipbridge::spaces::Spaces::new(run.clone())
-        .move_agent(&config, c.agent(Some("budget")).unwrap(), &http)
-        .await
-        .unwrap();
+    let spaces = bipbridge::spaces::Spaces::new(run.clone());
+    let moved = spaces.move_agent_keeping_hub(&c, c.agent(Some("budget")).unwrap(), &http).await.unwrap();
+    spaces.forget_in_hub(&c, "budget").await.unwrap();
     assert!(keys.lock().unwrap().iter().all(|k| *k == format!("Bearer {}", "b".repeat(32))));
     let space = tmp.join("spaces/budget");
     let port = moved.hermes_url.split(':').nth(2).unwrap().split('/').next().unwrap().parse::<u16>().unwrap();

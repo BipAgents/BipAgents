@@ -399,7 +399,7 @@ pub(crate) mod tests {
                 python("from pathlib import Path\nfrom bipinstall import backup\nassert backup._check_staging(Path.home(), backup.STAGE) is None");
 
                 space::enable(&options, &dir, &source, &fake, &exec).await.unwrap();
-                let mut s = space::Space::load(&dir).unwrap().unwrap();
+                let s = space::Space::load(&dir).unwrap().unwrap();
                 let service = fs::read(dir.join("keyservice.json")).unwrap();
                 python(r#"from pathlib import Path
 from test_space_roots import layout, restore_from, backup
@@ -428,9 +428,6 @@ restore_from(layout(base.parent / "source", "custom.db"), base)"#);
                 check(Place::of(&restored));
                 python("from pathlib import Path\nfrom bipinstall import backup\nassert backup.back_to_fresh(Path.home())");
                 check(Place::of(&load()));
-                let fresh = fs::read(&config).unwrap();
-                assert!(space::rollback(&mut s, &fake, &exec).await.is_err());
-                assert_eq!(fs::read(&config).unwrap(), fresh);
                 assert_eq!(fs::read_to_string(s.rollback_dir().join("config/bridge.toml")).unwrap(), original);
                 assert!(s.settings.enabled && s.is_open());
                 assert_eq!(Place::of(&load()), before);

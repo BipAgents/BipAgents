@@ -60,9 +60,9 @@ async fn the_target_answers_in_the_pairs_own_conversation() {
     let target = config.agent(Some("coach")).unwrap().clone();
     let http = reqwest::Client::new();
 
-    let answer = agent_pairs::ask(&http, None, &config, &asker, &target, "Combien d'heures ?", 30.0).await;
+    let answer = agent_pairs::ask_from_origin(&http, None, &config, &asker, &target, "Combien d'heures ?", 30.0, None, None, None).await;
     assert_eq!(answer, Answer::Text("Sept heures.".into()));
-    let answer = agent_pairs::ask(&http, None, &config, &asker, &target, "Et hier ?", 30.0).await;
+    let answer = agent_pairs::ask_from_origin(&http, None, &config, &asker, &target, "Et hier ?", 30.0, None, None, None).await;
     assert_eq!(answer, Answer::Text("Sept heures.".into()));
 
     let calls = fake.calls.lock().unwrap().clone();
@@ -172,7 +172,7 @@ async fn a_reply_back_never_waits_on_the_pair_and_a_cycle_is_told_at_once() {
     let Step::Go { chain, hop: 1 } = agent_hops::step("quotidien", Some(&root), "coach", 1.0) else { panic!("refused") };
     let first = {
         let (http, config, q, c, chain) = (http.clone(), config.clone(), quotidien.clone(), coach.clone(), chain.clone());
-        tokio::spawn(async move { agent_pairs::ask_in(&http, None, &config, &q, &c, "Combien ?", 30.0, Some(&chain)).await })
+        tokio::spawn(async move { agent_pairs::ask_from_origin(&http, None, &config, &q, &c, "Combien ?", 30.0, Some(&chain), None, None).await })
     };
     let since = std::time::Instant::now();
     while started_by(&fake.calls, "coach") == 0 {
@@ -183,13 +183,13 @@ async fn a_reply_back_never_waits_on_the_pair_and_a_cycle_is_told_at_once() {
     // from that turn, Coach writes back to Quotidien (A → B → A): answered in Quotidien's conversation of the pair,
     // at once, never waiting on Coach's turn (until 6/11: the pair's lock, 600 s)
     let back = std::time::Instant::now();
-    let answer = agent_pairs::ask_in(&http, None, &config, &coach, &quotidien, "Le menu ?", 30.0, Some(&chain)).await;
+    let answer = agent_pairs::ask_from_origin(&http, None, &config, &coach, &quotidien, "Le menu ?", 30.0, Some(&chain), None, None).await;
     assert_eq!(answer, Answer::Text("Oui, le menu est prêt.".into()));
     assert!(back.elapsed().as_secs_f64() < 5.0, "waited {:?}", back.elapsed());
 
     // and Quotidien writing to Coach again in this exchange (B → A → B): Coach waits for it, told at once
     let cycle = std::time::Instant::now();
-    let answer = agent_pairs::ask_in(&http, None, &config, &quotidien, &coach, "Et hier ?", 30.0, Some(&chain)).await;
+    let answer = agent_pairs::ask_from_origin(&http, None, &config, &quotidien, &coach, "Et hier ?", 30.0, Some(&chain), None, None).await;
     assert_eq!(answer, Answer::Cycle);
     assert!(cycle.elapsed().as_secs_f64() < 1.0, "waited {:?}", cycle.elapsed());
     assert_eq!(started_by(&fake.calls, "coach"), 1, "nothing sent to Coach");
@@ -201,7 +201,7 @@ async fn a_reply_back_never_waits_on_the_pair_and_a_cycle_is_told_at_once() {
     let kinds: Vec<_> = pair.messages.iter().map(|m| (m.from.as_str(), m.kind.as_str())).collect();
     assert_eq!(kinds, [("quotidien", "ask"), ("coach", "ask"), ("quotidien", "answer"), ("coach", "answer")]);
     // the conversation free again: a new message of the chain goes
-    let answer = agent_pairs::ask_in(&http, None, &config, &quotidien, &coach, "Et hier ?", 30.0, Some(&chain)).await;
+    let answer = agent_pairs::ask_from_origin(&http, None, &config, &quotidien, &coach, "Et hier ?", 30.0, Some(&chain), None, None).await;
     assert_eq!(answer, Answer::Text("Sept heures.".into()));
 }
 
@@ -265,7 +265,7 @@ async fn a_busy_target_is_never_cut_nor_said_unreachable() {
     let http = reqwest::Client::new();
 
     // its turn ends after ~3 s, past the call's 1 s: its answer, never « couldn't answer »
-    let answer = agent_pairs::ask(&http, None, &config, &asker, &target, "Tu as trouvé quoi ?", 1.0).await;
+    let answer = agent_pairs::ask_from_origin(&http, None, &config, &asker, &target, "Tu as trouvé quoi ?", 1.0, None, None, None).await;
     assert_eq!(answer, Answer::Text("Trois offres sous 900 €.".into()));
     let calls = fake.calls.lock().unwrap().clone();
     assert!(!calls.iter().any(|(m, p, _)| m == "POST" && p.ends_with("/stop")), "the busy turn was stopped");
@@ -336,13 +336,13 @@ async fn a_conversation_that_fails_every_turn_is_replaced_once() {
     let target = config.agent(Some("chasseur")).unwrap().clone();
     let http = reqwest::Client::new();
 
-    let answer = agent_pairs::ask(&http, None, &config, &bip, &target, "Tu as trouvé quoi ?", 30.0).await;
+    let answer = agent_pairs::ask_from_origin(&http, None, &config, &bip, &target, "Tu as trouvé quoi ?", 30.0, None, None, None).await;
     assert_eq!(answer, Answer::Text("Trois offres sous 900 €.".into()));
     let pair = agent_pairs::get(&config, &agent_pairs::pair_id("bip", "chasseur")).unwrap();
     let kept = pair.sessions.get("chasseur").cloned().unwrap();
     assert_ne!(kept, "s1", "the failing conversation is replaced");
     // and the next message goes to the new one at once
-    let answer = agent_pairs::ask(&http, None, &config, &bip, &target, "Et le budget ?", 30.0).await;
+    let answer = agent_pairs::ask_from_origin(&http, None, &config, &bip, &target, "Et le budget ?", 30.0, None, None, None).await;
     assert_eq!(answer, Answer::Text("Trois offres sous 900 €.".into()));
     let created = fake.calls.lock().unwrap().iter().filter(|(m, p, _)| m == "POST" && p.ends_with("/api/sessions")).count();
     assert_eq!(created, 2, "one new conversation, kept");
@@ -389,7 +389,7 @@ async fn a_couldnt_answer_notice_says_why() {
     let http = reqwest::Client::new();
 
     let failing = config.agent(Some("failing")).unwrap().clone();
-    assert_eq!(agent_pairs::ask(&http, None, &config, &asker, &failing, "Tu es là ?", 30.0).await, Answer::Unreachable);
+    assert_eq!(agent_pairs::ask_from_origin(&http, None, &config, &asker, &failing, "Tu es là ?", 30.0, None, None, None).await, Answer::Unreachable);
     let pair = agent_pairs::get(&config, &agent_pairs::pair_id("ask", "failing")).unwrap();
     let notice = pair.messages.last().unwrap();
     assert_eq!((notice.kind.as_str(), notice.text.as_str(), notice.cause.as_deref()), ("notice", "couldn't answer", Some("failed")));
@@ -399,10 +399,9 @@ async fn a_couldnt_answer_notice_says_why() {
     assert!(serde_json::to_value(&pair.messages[0]).unwrap().get("cause").is_none());
 
     let gone = config.agent(Some("gone")).unwrap().clone();
-    assert_eq!(agent_pairs::ask(&http, None, &config, &asker, &gone, "Tu es là ?", 30.0).await, Answer::Unreachable);
+    assert_eq!(agent_pairs::ask_from_origin(&http, None, &config, &asker, &gone, "Tu es là ?", 30.0, None, None, None).await, Answer::Unreachable);
     let pair = agent_pairs::get(&config, &agent_pairs::pair_id("ask", "gone")).unwrap();
     assert_eq!(pair.messages.last().unwrap().cause.as_deref(), Some("restarting"));
-    assert!(agent_pairs::CAUSES.contains(&"restarting") && agent_pairs::CAUSES.contains(&"failed"));
 }
 
 /// A fake Hermes whose turns end on its explanation of a turn without an answer (« ⚠️ No reply: … »): `/p/wellness`
@@ -474,7 +473,7 @@ async fn hermes_no_reply_is_never_the_other_agents_answer() {
 
     // English explanation, then an answer on « continue »: Vie gets the answer
     let wellness = config.agent(Some("wellness")).unwrap().clone();
-    let answer = agent_pairs::ask(&http, None, &config, &vie, &wellness, "Les chiffres de la nuit ?", 30.0).await;
+    let answer = agent_pairs::ask_from_origin(&http, None, &config, &vie, &wellness, "Les chiffres de la nuit ?", 30.0, None, None, None).await;
     assert_eq!(answer, Answer::Text("Nuit du 7 au 8 : 7 h 12, dont 1 h 40 de sommeil profond.".into()));
     let runs: Vec<_> = fake
         .calls
@@ -493,7 +492,7 @@ async fn hermes_no_reply_is_never_the_other_agents_answer() {
 
     // French explanation every time: no answer, a plain notice
     let mute = config.agent(Some("mute")).unwrap().clone();
-    let answer = agent_pairs::ask(&http, None, &config, &vie, &mute, "Tu es là ?", 30.0).await;
+    let answer = agent_pairs::ask_from_origin(&http, None, &config, &vie, &mute, "Tu es là ?", 30.0, None, None, None).await;
     assert_eq!(answer, Answer::Empty);
     let started = fake.calls.lock().unwrap().iter().filter(|(m, p, _)| m == "POST" && p == "/p/mute/v1/runs").count();
     assert_eq!(started, 2, "asked once more, never again and again");

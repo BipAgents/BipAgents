@@ -35,11 +35,6 @@ const COMMON_TXT: [(&str, &str); 3] = [
     ("es", include_str!("../assets/pronunciation/common_es.txt")),
 ];
 
-/// The lexicon file of a language as it is embedded (for the apps' offline copy).
-pub fn lexicon_json(lang: &str) -> Option<&'static str> {
-    SOURCES.iter().find(|(l, _)| *l == lang).map(|(_, json)| *json)
-}
-
 #[derive(Deserialize)]
 struct LexiconFile {
     #[serde(default)]
@@ -373,12 +368,12 @@ mod tests {
 
     #[test]
     fn lexicons_load_and_keys_are_lower_case() {
-        for (lang, _) in SOURCES {
+        for (lang, source) in SOURCES {
             let lexicon = &LEXICONS[lang];
             // Dutch has no 3.3.0 voice, so no respellings (`words`)
             assert!(lang == "nl" || lexicon.words.len() >= 20, "{lang}");
             assert!(lang == "en" || !lexicon.letters.is_empty(), "{lang}");
-            let file: serde_json::Value = serde_json::from_str(lexicon_json(lang).unwrap()).unwrap();
+            let file: serde_json::Value = serde_json::from_str(source).unwrap();
             for key in file["words"].as_object().unwrap().keys() {
                 assert_eq!(key, &key.to_lowercase(), "{lang}: {key}");
             }

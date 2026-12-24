@@ -1350,16 +1350,6 @@ where
     Ok((entries, out))
 }
 
-/// Writes memory entries atomically under an exclusive `flock` on `<file>.lock`, matching `memory_edit.rs:98-124`.
-pub fn write_memory_entries(profile_dir: &Path, filename: &str, entries: &[String], char_limit: usize) -> Result<(), String> {
-    let owned = entries.to_vec();
-    update_memory_entries_locked(profile_dir, filename, char_limit, move |cur| {
-        *cur = owned;
-        Ok(())
-    })?;
-    Ok(())
-}
-
 /// SHA-256 digest of a normalized memory entry, used to distinguish BipAgents' own memory writes from external
 /// Hermes-written entries without modifying `~/.hermes/memories/{MEMORY,USER}.md`.
 pub fn memory_entry_digest(entry: &str) -> String {

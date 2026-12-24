@@ -711,13 +711,6 @@ pub fn apply(config: &Config, agent: &str, page: &str, op: &Op, act: Option<&str
     apply_locked(&path(config, agent, page), op, act, by)
 }
 
-/// A write to the store in `file`, whatever holds it (the core: ops, versions, write ids, limits, a whole file):
-/// what a « living » card could keep the same way. Under `LOCK`.
-pub fn apply_file(file: &std::path::Path, op: &Op, act: Option<&str>, by: &str) -> Result<Value, Refused> {
-    let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    apply_locked(file, op, act, by)
-}
-
 fn apply_locked(file: &std::path::Path, op: &Op, act: Option<&str>, by: &str) -> Result<Value, Refused> {
     let mut store = read_file(file);
     let seen = act.is_some_and(|a| {

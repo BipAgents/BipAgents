@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Request, State};
@@ -23,7 +23,6 @@ use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 use bytes::Bytes;
-use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::app::AppState;
@@ -31,8 +30,6 @@ use crate::config::{AgentConfig, Config};
 use crate::households::{own_url, split, HouseholdError, Households};
 use crate::web::{self, ApiResult, HttpError};
 use crate::Dict;
-
-pub use crate::households::SEPARATOR;
 
 /// What agents see in their contacts: message_agent target "bip/<agent>".
 pub const PEER_NAME: &str = "bip";
@@ -93,10 +90,6 @@ pub fn managed_home(config: &Config, agent: &AgentConfig) -> Option<PathBuf> {
     }
     None
 }
-
-/// How Hermes and this bridge sign an agent's message to another agent: « Message from Vie (@vie): … ».
-pub static SIGNATURE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^Message from .{0,200}? \(@([A-Za-z0-9_-]{1,64})\):").expect("valid regex"));
 
 
 /// What the rules give, set up: the skills that list whom each agent may write to ([`write_contacts`]). Returns
@@ -1130,12 +1123,5 @@ mod tests {
         // no file: none made
         assert!(!drop_env_line(&dir.path().join("missing.env"), key).unwrap());
         assert!(!dir.path().join("missing.env").exists());
-    }
-
-    #[test]
-    fn signatures_are_read() {
-        let found = SIGNATURE.captures("Message from Vie (Alex) (@vie__alex): bonjour").unwrap();
-        assert_eq!(&found[1], "vie__alex");
-        assert!(SIGNATURE.captures("bonjour").is_none());
     }
 }

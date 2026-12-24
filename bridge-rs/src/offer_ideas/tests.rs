@@ -5,6 +5,10 @@ use super::*;
 const PARIS: Tz = chrono_tz::Europe::Paris;
 const HOUR: f64 = 3600.0;
 
+fn new_turns(messages: &[Dict]) -> Vec<String> {
+    person_turns(messages).map(|(_, text)| text).collect()
+}
+
 fn now() -> f64 {
     py::time_time().floor()
 }
@@ -196,7 +200,7 @@ fn a_routine_or_watcher_offer_prints_its_rhythm_and_end_and_yes_starts_it() {
     grant_run(&config, "o1", "run-yes");
     assert!(yes_scope(&offer).contains("your person's yes starts it"));
     let make_words = |schedule: &str, until: &str, run: &str, words: &str| {
-        let made = crate::routines::call_in_turn(
+        let made = crate::routines::call_for_household(
             &config,
             "vie",
             &json!({"action": "create", "name": format!("Point {schedule}"), "schedule": schedule,
@@ -205,6 +209,7 @@ fn a_routine_or_watcher_offer_prints_its_rhythm_and_end_and_yes_starts_it() {
             false,
             false,
             Some(run),
+            None,
         );
         let name = format!("Point {schedule}");
         (made, crate::routines::list(&config, Some("vie")).into_iter().find(|r| r.name == name).unwrap())
@@ -674,7 +679,7 @@ fn review_b1_a_routine_made_outside_the_yes_turn_never_uses_the_offers_grant() {
     let mut offer = offer_of(&c, "vie", now());
     offer.id = "o1".into();
     grant(&config, &offer, now());
-    let made = crate::routines::call_asked(
+    let made = crate::routines::call_for_household(
         &config,
         "vie",
         &json!({"action": "create", "name": "Transfert du dimanche", "schedule": "every sunday at 19:00",
@@ -684,6 +689,7 @@ fn review_b1_a_routine_made_outside_the_yes_turn_never_uses_the_offers_grant() {
         .clone(),
         Some("trigger-session-from-outside"),
         false,
+        false, None, None,
     );
     let r = crate::routines::list(&config, Some("vie")).into_iter().find(|r| r.name == "Transfert du dimanche").unwrap();
     assert!(

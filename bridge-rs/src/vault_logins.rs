@@ -333,21 +333,6 @@ pub fn generate(rules: &Rules) -> Result<Zeroizing<String>, String> {
     Ok(Zeroizing::new(chars.iter().collect()))
 }
 
-/// Whether `password` keeps `rules` (tests, and a check before typing).
-pub fn satisfies(password: &str, rules: &Rules) -> bool {
-    let count = password.chars().count();
-    let has = |f: fn(&char) -> bool| password.chars().any(|c| f(&c));
-    let symbols = rules.allowed_symbols.clone().unwrap_or_else(|| SYMBOLS.to_string());
-    count >= rules.min_length.unwrap_or(0).max(SHORTEST)
-        && count <= rules.max_length.unwrap_or(LONGEST).min(LONGEST)
-        && (!rules.require_lowercase || has(char::is_ascii_lowercase))
-        && (!rules.require_uppercase || has(char::is_ascii_uppercase))
-        && (!rules.require_digit || has(char::is_ascii_digit))
-        && (!rules.require_symbol || has(char::is_ascii_punctuation))
-        && !password.chars().any(|c| rules.forbidden.contains(c))
-        && password.chars().all(|c| c.is_ascii_alphanumeric() || symbols.contains(c))
-}
-
 // --- its line -------------------------------------------------------------------------------------------------------
 
 /// The kind of its line in « Ce que tes agents font tout seuls » (approval_level.rs).
@@ -970,6 +955,22 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether `password` keeps `rules` (tests, and a check before typing).
+    fn satisfies(password: &str, rules: &Rules) -> bool {
+        let count = password.chars().count();
+        let has = |f: fn(&char) -> bool| password.chars().any(|c| f(&c));
+        let symbols = rules.allowed_symbols.clone().unwrap_or_else(|| SYMBOLS.to_string());
+        count >= rules.min_length.unwrap_or(0).max(SHORTEST)
+            && count <= rules.max_length.unwrap_or(LONGEST).min(LONGEST)
+            && (!rules.require_lowercase || has(char::is_ascii_lowercase))
+            && (!rules.require_uppercase || has(char::is_ascii_uppercase))
+            && (!rules.require_digit || has(char::is_ascii_digit))
+            && (!rules.require_symbol || has(char::is_ascii_punctuation))
+            && !password.chars().any(|c| rules.forbidden.contains(c))
+            && password.chars().all(|c| c.is_ascii_alphanumeric() || symbols.contains(c))
+    }
+
 
     fn rules(value: Value) -> Rules {
         parse_rules(Some(&value)).unwrap()

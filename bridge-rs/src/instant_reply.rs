@@ -184,11 +184,6 @@ pub fn with_standing_note(words: &str) -> String {
     format!("{}\n\n{}", words.trim_end(), standing_note())
 }
 
-/// A first message's words with the line's note after them.
-pub fn with_first_note(words: &str, line: &str) -> String {
-    format!("{}\n\n{}", words.trim_end(), first_note(line))
-}
-
 /// Words that need no line (thanks, ok, a greeting, an emoji): no call at all. A message with a file always gets one.
 pub fn trivial(words: &str, files: bool) -> bool {
     const SMALL: &[&str] = &[
@@ -448,13 +443,6 @@ static UNSAFE: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("valid regex")
 });
-
-/// A line never shown, whatever the prompt said (Relecture 1, B3): a link, a domain, an e-mail address, a phone
-/// number (a quoted page could have put them there), something « done », advice on money, health or law, or words
-/// about the agent itself (`about_itself`).
-pub fn unsafe_line(line: &str) -> bool {
-    UNSAFE.is_match(line) || about_itself(line)
-}
 
 static ABOUT_ITSELF: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -1140,7 +1128,7 @@ Their new message: plutôt le samedi");
 
     #[test]
     fn the_first_note_carries_the_line_and_is_hidden_like_the_others() {
-        let words = with_first_note("Trouve-moi un train pour samedi", "Je regarde les trains de samedi -- matin.");
+        let words = format!("Trouve-moi un train pour samedi\n\n{}", first_note("Je regarde les trains de samedi -- matin."));
         assert!(words.starts_with("Trouve-moi un train pour samedi\n\n<!--bip:answered "));
         assert!(words.contains("« Je regarde les trains de samedi – matin. »") && words.ends_with("-->"));
         assert_eq!(words.matches("-->").count(), 1, "the line never closes the note early");

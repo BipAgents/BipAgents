@@ -65,7 +65,7 @@ def test_late_sqlite_snapshot_includes_wal_under_open_state(layout):
         writer.execute("INSERT INTO messages VALUES ('synthetic-wal-message')")
         writer.commit()
         assert db.with_name("bridge.db-wal").is_file()
-        copied = backup.sqlite_copy(db, stage, {})
+        copied = backup._staged(db, stage, {})[0]
         assert copied.resolve().is_relative_to((mount / "state").resolve())
         reader = sqlite3.connect(copied)
         try:
@@ -197,7 +197,7 @@ def test_snapshot_refuses_a_redirect_below_the_stage(layout):
     (stage / "sqlite").mkdir(parents=True)
     backup.sqlite_path(Path("profiles/synthetic/state.db"), stage).symlink_to(base / "outside")
     with pytest.raises(backup.BackupError, match="staging folder"):
-        backup.sqlite_copy(Path("profiles/synthetic/state.db"), stage, {})
+        backup._staged(Path("profiles/synthetic/state.db"), stage, {})[0]
     assert not (base / "synthetic").exists()
 
 

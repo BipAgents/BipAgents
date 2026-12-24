@@ -8,8 +8,8 @@
 //! message_agent`) to an agent that may write to another agent of this place (the links of « Qui peut écrire à
 //! qui », peers.rs; the same ones as `send_files_to_agent`). It checks the link and asks the target in the two agents'
 //! own conversation « A ⇄ B » (agent_pairs.rs, since 2026-10-29: not in the target's Bot Chat any more, the person's
-//! main conversation with it), signed as Hermes signs a peer's message (« Message from Quotidien (@quotidien): … »,
-//! peers.rs `SIGNATURE`), and gives back the target's answer in the same call: the asker can answer its person in
+//! main conversation with it), signed as Hermes signs a peer's message (« Message from Quotidien (@quotidien): … »),
+//! and gives back the target's answer in the same call: the asker can answer its person in
 //! the same turn. **Another household's agent** too, where both households' rules allow it (Alex 21/11): through the
 //! two bridges (household_asks.rs), its answer back in the same call, never Hermes' Bot Mode (off everywhere since,
 //! peers.rs `drop_bot_mode`: no agent leaves the shared hub for it). During a relative's turn or in a shared
@@ -187,7 +187,7 @@ pub(crate) fn speaker_name(name: &str) -> String {
     if matches!(name.to_lowercase().as_str(), "person" | "your person" | "you") { format!("Agent {name}") } else { name }
 }
 
-/// The message as the target reads it: signed like a peer's (peers.rs `SIGNATURE`).
+/// The message as the target reads it: signed like a peer's.
 pub fn signed(sender: &AgentConfig, message: &str) -> String {
     let name = speaker_name(crate::agent_files::shown(sender));
     format!("Message from {name} (@{}): {}", sender.name, agent_words(message.trim()))
@@ -841,7 +841,6 @@ mod tests {
         let sender = AgentConfig { name: "quotidien".into(), display_name: "Quotidien".into(), ..Default::default() };
         let text = signed(&sender, "  combien d'heures ?  ");
         assert_eq!(text, "Message from Quotidien (@quotidien): combien d'heures ?");
-        assert_eq!(&crate::peers::SIGNATURE.captures(&text).unwrap()[1], "quotidien");
         assert_eq!(tool()["inputSchema"]["required"], json!(["target", "message"]));
     }
 
