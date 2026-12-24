@@ -14,6 +14,9 @@
 //! - One per turn, from its successful calls of the help on a topic with a screen and its reply (`choose`): the call
 //!   whose topic's screen the reply names by its label, else the first call. The reply's words only ever choose among
 //!   those topics' fixed screens.
+//! - Never beside « Vie demande un outil » (Alex 24/12): a question on connecting or opening something is the help's,
+//!   this card; a task that needs a tool the agent has off is `ask_for_tool`'s (tool_asks.rs), and a turn that raised
+//!   that card gets none here.
 //!
 //! Rust bridge only (owner group: tools-knowledge).
 
@@ -62,10 +65,13 @@ pub fn label(screen: &str, lang: &str) -> Option<&'static str> {
     labels.get(lang).or_else(|| labels.get("en"))?.as_str()
 }
 
-/// What `app_help`'s answer adds about the card.
+/// What `app_help`'s answer adds about the card (its way in words is left out, app_help.rs `call`).
 pub fn note(screen: &str, lang: &str) -> String {
     let label = label(screen, lang).unwrap_or(screen);
-    format!("The app shows a card under your reply that opens « {label} »; still say where it is in words.")
+    format!(
+        "Under your reply the app puts the card « {label} », one tap opens it. So reply with the answer itself, in one or \
+         two short sentences, and never tell the way: no menu, no button, no page to go to, no steps."
+    )
 }
 
 /// The call of the bridge's tool `tool` a tool item makes (its own name, or wrapped in `tool_call`): its status and
@@ -92,6 +98,8 @@ pub fn with_open_screens(config: &Config, items: &mut Vec<Item>) {
         last: usize,
         calls: Vec<(String, Option<String>, String)>,
         reply: String,
+        /// Its own card « Vie demande un outil » (a refused call raised none).
+        asks: bool,
     }
     let mut turns: Vec<(String, Turn)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -101,12 +109,13 @@ pub fn with_open_screens(config: &Config, items: &mut Vec<Item>) {
         let at = match turns.iter().position(|(t, _)| *t == item.turn) {
             Some(at) => at,
             None => {
-                turns.push((item.turn.clone(), Turn { last: i, calls: Vec::new(), reply: String::new() }));
+                turns.push((item.turn.clone(), Turn { last: i, calls: Vec::new(), reply: String::new(), asks: false }));
                 turns.len() - 1
             }
         };
         let turn = &mut turns[at].1;
         turn.last = i;
+        turn.asks |= call_of(item, crate::tool_asks::TOOL_NAME).is_some_and(|(status, _)| status != "failed");
         if let Some(args) = (item.kind() == "tool").then(|| help_call(item)).flatten() {
             let field = |k: &str| args.get(k).and_then(Value::as_str).map(|v| v.trim().to_string());
             let topic = field("topic").unwrap_or_default();
@@ -123,7 +132,7 @@ pub fn with_open_screens(config: &Config, items: &mut Vec<Item>) {
     }
     let mut cards: Vec<(usize, Item)> = Vec::new();
     for (id, turn) in turns {
-        if turn.calls.is_empty() || turn.reply.trim().is_empty() {
+        if turn.asks || turn.calls.is_empty() || turn.reply.trim().is_empty() {
             continue;
         }
         let Some((screen, lang)) = choose(config, &turn.calls, &turn.reply) else { continue };
@@ -280,6 +289,19 @@ mod tests {
             let mut items = list.clone();
             with_open_screens(&Config::with_key("k"), &mut items);
             assert_eq!(items, list);
+        }
+    }
+
+    /// Alex, 24/12: never this card and « Vie demande un outil » for one question.
+    #[test]
+    fn no_card_beside_the_agents_own_ask_for_a_tool() {
+        let ask = |status: &str| item("m.t1", "m", json!({"kind": "tool", "tool": {"name": "mcp_bipagents_ask_for_tool",
+                                                           "arguments": "{\"tool\":\"mail\"}", "status": status}}));
+        for (status, cards) in [("done", 0), ("running", 0), ("failed", 1)] {
+            let mut items = vec![help("m.t0", "m", json!({"topic": "apps_tools", "lang": "fr", "screen": "tools.mail"}), "done"),
+                                 ask(status), says("m1", "m", "agent", "Oui, dans Mails.")];
+            with_open_screens(&Config::with_key("k"), &mut items);
+            assert_eq!(items.iter().filter(|i| i.kind() == KIND).count(), cards, "{status}");
         }
     }
 

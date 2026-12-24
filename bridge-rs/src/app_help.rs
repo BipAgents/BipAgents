@@ -91,10 +91,13 @@ pub fn call(config: &Config, agent: &AgentConfig, arguments: &crate::Dict) -> cr
     };
     match text(topic, &lang) {
         Some(found) => {
-            // the screen the card under the reply opens (open_screen.rs), when the topic has one
+            // the screen the card under the reply opens (open_screen.rs), when the topic has one: no way in words then
             let asked = arguments.get("screen").and_then(Value::as_str);
             match crate::open_screen::target(config, topic, asked) {
-                Some(screen) => tool_text(&format!("{found}\n{}", crate::open_screen::note(screen, &lang)), false),
+                Some(screen) => {
+                    let facts: Vec<&str> = found.lines().filter(|l| !l.starts_with("Where")).collect();
+                    tool_text(&format!("{}\n{}", facts.join("\n"), crate::open_screen::note(screen, &lang)), false)
+                }
                 None => tool_text(&found, false),
             }
         }
@@ -125,6 +128,22 @@ mod tests {
         assert!(fr.contains("« Remettre à zéro »") && fr.contains("is not a way to start over"), "{fr}");
         assert!(text("start_over", "de").unwrap().contains("« Auf null zurücksetzen »"));
         assert!(text("delete_account", "es").unwrap().contains("« Empezar de cero »"));
+    }
+
+    /// Alex, 24/12: « pas besoin d'expliquer où c'est » when a card opens it; a topic without one keeps its way.
+    #[test]
+    fn no_way_in_words_when_a_card_opens_it() {
+        let answer = |topic: &str| {
+            let arguments = json!({"topic": topic, "lang": "fr"}).as_object().cloned().unwrap();
+            let answer = call(&Config::with_key("k"), &AgentConfig::default(), &arguments);
+            answer["content"][0]["text"].as_str().unwrap().to_string()
+        };
+        for topic in ["apps_tools", "language_voice", "vault"] {
+            let said = answer(topic);
+            assert!(!said.contains("Where") && !said.contains("⊞+") && said.contains("puts the card"), "{said}");
+        }
+        let gesture = answer("groups");
+        assert!(gesture.contains("Where") && !gesture.contains("puts the card"), "{gesture}");
     }
 
     #[test]

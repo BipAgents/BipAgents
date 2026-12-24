@@ -1,6 +1,6 @@
 """The card under an answer about the app (bridge-rs open_screen.rs; Alex 24/12: « On peut se connecter à Gmail ? » opened
 the calendar), the engine's own turn end to end: the agent reads `app_help`, the page then has one `open_screen` item under
-its reply; the call only lists the screens this place has."""
+its reply; the help gives it no way in words when a card opens it; the call only lists the screens this place has."""
 import json
 
 import pytest
@@ -34,9 +34,10 @@ def test_the_tool_asked_about_opens_under_the_reply(bridges, asked):
         items = page(b, root)["items"]
     finally:
         fake.stop()
-    schema = seen[0]
+    schema, answer = seen[0], seen[1]
     screens = schema["parameters"]["properties"]["screen"]["enum"]
     assert "tools.notion" in screens and "tools.google_calendar" not in screens   # off on this place
+    assert "puts the card" in answer and "Where" not in answer and "⊞+" not in answer
     cards = [i for i in items if i["kind"] == "open_screen"]
     assert [(c["screen"], c["text"]) for c in cards] == [("tools.mail", "Mails")]
     assert items.index(cards[0]) == len(items) - 1
