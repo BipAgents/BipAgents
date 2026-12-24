@@ -52,7 +52,7 @@ pub fn tool(config: Option<&Config>) -> Value {
             "topic": {"type": "string", "enum": topics()},
             "lang": {"type": "string", "enum": ["fr", "en", "de", "es"], "description": "the language your person wrote in"},
             "screen": {"type": "string", "enum": crate::open_screen::ids(config),
-                       "description": "the screen your answer is about, the app opens it; for an app or tool, its own (tools.…)"},
+                       "description": "the screen your answer is about, a card under your reply opens it; for an app or tool, its own (tools.…)"},
         }, "required": ["topic", "lang", "screen"]},
         "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false},
     })
@@ -94,9 +94,9 @@ pub fn call(config: &Config, agent: &AgentConfig, arguments: &crate::Dict) -> cr
             // the screen the card under the reply opens (open_screen.rs), when the topic has one: no way in words then
             let asked = arguments.get("screen").and_then(Value::as_str);
             match crate::open_screen::target(config, topic, asked) {
-                Some(_) => {
+                Some(screen) => {
                     let facts: Vec<&str> = found.lines().filter(|l| !l.starts_with("Where")).collect();
-                    tool_text(&format!("{}\n{}", facts.join("\n"), crate::open_screen::NOTE), false)
+                    tool_text(&format!("{}\n{}", facts.join("\n"), crate::open_screen::note(screen, &lang)), false)
                 }
                 None => tool_text(&found, false),
             }
@@ -140,10 +140,10 @@ mod tests {
         };
         for topic in ["apps_tools", "language_voice", "vault"] {
             let said = answer(topic);
-            assert!(!said.contains("Where") && !said.contains("⊞+") && said.contains(crate::open_screen::NOTE), "{said}");
+            assert!(!said.contains("Where") && !said.contains("⊞+") && said.contains("shows the card"), "{said}");
         }
         let gesture = answer("groups");
-        assert!(gesture.contains("Where") && !gesture.contains(crate::open_screen::NOTE), "{gesture}");
+        assert!(gesture.contains("Where") && !gesture.contains("shows the card"), "{gesture}");
     }
 
     #[test]
