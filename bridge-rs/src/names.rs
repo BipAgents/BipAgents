@@ -266,9 +266,7 @@ pub const LABELS: [[&str; 4]; 24] = [
     ["Non merci", "No thanks", "Nein danke", "No, gracias"],
     ["Prévoir", "Set it up", "Einplanen", "Programarlo"],
     ["Panier prêt", "Cart ready", "Warenkorb fertig", "Carrito listo"],
-    // jobs.rs' example of the sentence a task starts with
-    ["Je regarde les trains, je te dis.", "Looking at the trains, I’ll tell you.", "Ich schaue nach den Zügen und sage dir Bescheid.",
-        "Miro los trenes y te digo."],
+    ["Prendre la main", "Take over", "Übernehmen", "Tomar el control"],
 ];
 
 /// A quoted label of `LABELS` (its spaces kept).
@@ -331,7 +329,9 @@ pub fn localize_tools(tools: &mut [serde_json::Value], lang: &str) {
             serde_json::Value::Object(map) => {
                 for (key, v) in map.iter_mut() {
                     match v {
-                        serde_json::Value::String(s) if key == "description" => *s = localize(s, lang),
+                        serde_json::Value::String(s) if key == "description" => {
+                            *s = localize(&crate::souls::for_language(s, Some(lang)), lang);   // its examples too
+                        }
                         _ => walk(v, lang),
                     }
                 }
