@@ -254,6 +254,29 @@ mod tests {
         assert!(crate::health::eu_refusal_on(true, &config, &bip).is_some(), "the guichet never read");
     }
 
+    /// « Santé » on, on the offer: no turn through Entrim, its fallbacks included; off or at home, the request of before.
+    #[test]
+    fn an_agent_with_health_never_goes_through_entrim() {
+        let dir = tempfile::tempdir().unwrap();
+        let order = Config::with_key("k").model_provider_order;
+        let routed = crate::model_route::with_routing(&pyyaml::load(GLM).unwrap(), &order, None).unwrap();
+        let (mut config, bip) = place(&dir, &pyyaml::dump(&routed), block("glm-5.3-flash", true));
+        let health = |config: &Config, on: bool| crate::health::set_enabled(config, "bip", on).unwrap();
+        let sent = |config: &Config| load_profile(config, &bip).model.extra_body["provider"].to_string();
+        let before = sent(&config);
+        assert!(before.contains(r#"["entrim","greenpt","inceptron"]"#) && !before.contains("ignore"), "{before}");
+        health(&config, true);
+        let without: Value = serde_json::from_str(&sent(&config)).unwrap();
+        assert_eq!(without, json!({"order": ["greenpt", "inceptron"], "allow_fallbacks": true, "ignore": ["entrim"],
+            "data_collection": "deny", "max_retention_days": 0}));
+        assert_eq!(crate::model_route::order_of(&config, "other"), order, "another agent of the place");
+        let list = config.jobs.catalogue.take();
+        assert_eq!(sent(&config), before, "at home");
+        config.jobs.catalogue = list;
+        health(&config, false);
+        assert_eq!(sent(&config), before, "off again");
+    }
+
     #[test]
     fn the_thinking_levels_follow_the_model() {
         use crate::agents_admin::{auto_thinking, task_turn_options};

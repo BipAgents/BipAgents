@@ -7044,7 +7044,7 @@ async fn page_in_a_task(main: &str, browsing: &str, host: &str) {
     fake_price_browser(&dir);
     let db = StateDb::open(&dir).unwrap();
     let http = reqwest::Client::builder().no_proxy().resolve("eurouter.test", addr).build().unwrap();
-    let rt = Arc::new(RustAgentRuntime::new(http, SharedConfig::new(cfg)));
+    let rt = Arc::new(RustAgentRuntime::new(http, SharedConfig::new(cfg.clone())));
     let levels = json!({"reasoning":{"effort":"low"},"browser_reasoning":{"effort":"high"}});
     // (what the turn is, its request) → its model, whether it has the browser, its requests
     let turns = [
@@ -7059,6 +7059,9 @@ async fn page_in_a_task(main: &str, browsing: &str, host: &str) {
     ];
     let mut lists: std::collections::HashMap<String, Value> = Default::default();
     for (i, (more, words, model, browser, calls)) in turns.iter().enumerate() {
+        // « Santé » turned on before the last two (one browses): neither goes through Entrim
+        let health = i >= 5;
+        crate::health::set_enabled(&cfg, &agent.name, health).unwrap();
         let sid = db.create_session_for(&format!("Prices {i}"), "bip", None, false).unwrap();
         let plain = more["plain"] == true;
         let mut options = if plain { json!({}) } else { levels.clone() };
@@ -7079,6 +7082,7 @@ async fn page_in_a_task(main: &str, browsing: &str, host: &str) {
             if *model == "flash" {
                 assert_eq!(request["provider"]["order"][0], host);
             }
+            assert_eq!(request["provider"]["ignore"], if health { json!(["entrim"]) } else { Value::Null }, "turn {i}");
             let high = if plain { host == "inceptron" } else { *model == "flash" || (*browser && request != &requests[0]) };
             assert_eq!(request["reasoning_effort"], if high { "high" } else { "low" }, "turn {i}");
             assert_eq!(request["tools"].to_string().contains("mcp__stealth__"), *browser, "turn {i}");

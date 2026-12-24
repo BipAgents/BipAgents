@@ -335,7 +335,7 @@ pub async fn follow(config: &Config, http: &reqwest::Client, agent: &AgentConfig
                           "messages": [{"role": "system", "content": INSTRUCTIONS.replace("{LANGUAGE}", language)},
                                        {"role": "user", "content": user}]});
     crate::model_route::short_effort(&model["base_url"], &mut body);
-    crate::model_route::add_to_body(&config.model_provider_order, &model["base_url"], &mut body);
+    crate::model_route::add_to_body(&crate::model_route::order_of(config, &agent.name), &model["base_url"], &mut body);
     let mut request =
         http.post(format!("{}/chat/completions", model["base_url"])).json(&body).timeout(Duration::from_secs(120));
     if !model["key"].is_empty() {

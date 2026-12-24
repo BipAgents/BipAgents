@@ -1036,7 +1036,7 @@ on an iPhone).",
 // -- the offer: the models the guichet opened --------------------------------------------------------------------------
 
 /// On the offer's places, « Santé » is read only through the models of the guichet's `health_models` (run in the
-/// European Union, the privacy policy's section 3): one line there
+/// European Union, the privacy policy's section 3), and never through Entrim (model_route.rs `order_of`): one line there
 /// opens and closes it. The apps follow the same line when the switch is turned on; the place checks it again at each
 /// call, in the catalogue it reads every ten minutes (task_cost.rs), the last one kept while the guichet is away. Absent
 /// or empty: none. On the person's own server, always (their choice, legal review of 2026-11-01, A3).

@@ -70,6 +70,18 @@ pub fn order_for(order: &[String], model: &str) -> Vec<String> {
     }
 }
 
+/// The place's order for `agent`'s own calls. On the offer (its guichet's list read), an agent with « Santé » on never
+/// goes through Entrim, whose cache may stay seven days on disk (Alex, 24/12): `!entrim`, that [`routing`] writes as
+/// the router's `ignore`, its fallbacks included. GreenPT is then first: about a third more an exchange, calculated.
+pub fn order_of(config: &crate::config::Config, agent: &str) -> Vec<String> {
+    let mut order = config.model_provider_order.clone();
+    if (config.jobs.catalogue.is_some() || crate::handover::on_offer()) && crate::health::enabled(config, agent) {
+        order.retain(|p| p != "entrim");
+        order.push("!entrim".into());
+    }
+    order
+}
+
 /// What every call to EUrouter asks, pinned or not: no training on it, zero retention (EUrouter then routes only to
 /// the providers whose terms say so; a request can't loosen it, an account rule can only make it stricter).
 pub fn privacy() -> Value {
@@ -82,8 +94,12 @@ pub fn routing(order: &[String], base_url: &str, model: &str) -> Option<Value> {
     if !pins(base_url) {
         return None;
     }
-    let order = order_for(order, model);
+    let (never, order): (Vec<String>, Vec<String>) = order.iter().cloned().partition(|p| p.starts_with('!'));
+    let order = order_for(&order, model);
     let mut provider = if order.is_empty() { json!({}) } else { json!({"order": order, "allow_fallbacks": true}) };
+    if !never.is_empty() {
+        provider["ignore"] = never.iter().map(|p| &p[1..]).collect();
+    }
     if let (Some(map), Value::Object(extra)) = (provider.as_object_mut(), privacy()) {
         map.extend(extra);
     }
