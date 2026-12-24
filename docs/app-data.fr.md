@@ -378,11 +378,15 @@ Il n’est utilisé que si la version de l’app définit un hôte de relais (`B
 **Les apps n’appellent jamais un fournisseur de modèle** : aucune adresse d’OpenAI, Anthropic, EUrouter, OpenRouter ou
 autre n’apparaît dans le code des apps. Les messages arrivent au modèle par le moteur de BipAgents. Le fournisseur
 voit ce que l’agent met dans sa requête : la conversation, les fichiers et les résultats de ses outils, y compris **les
-résumés de santé quand un agent qui a « Santé » utilise son outil `health`**. Sur l’offre, l’app ne permet d’activer
-« Santé » qu’avec un modèle que le guichet marque `eu_hosted` (`ToolStates.swift`, `AppsTools.kt`), et le bridge de la
-place refuse l’outil `health` à un agent dont le modèle n’est pas dans `[model] eu_hosted` de sa configuration, à
-chaque appel : un modèle changé après coup (le guichet, le catalogue, SSH) ne lit plus rien de la santé, et l’agent dit
-pourquoi (`bridge-rs/src/health.rs`, `eu_refusal`; 2026-11-01). Depuis `c7535789`, l’offre n’a plus de choix de modèle
+résumés de santé quand un agent qui a « Santé » utilise son outil `health`**. Sur l’offre, une seule liste
+décide, au guichet, `health_models` : l’app ne permet d’activer « Santé » qu’avec un modèle qui y est (`eu_hosted` dans la
+réponse du guichet ; `ToolStates.swift`, `AppsTools.kt`), et le bridge de la place, qui lit cette liste toutes les dix
+minutes, refuse l’outil `health` à chaque appel à un agent dont le modèle ou le modèle de navigation n’y est pas ; l’agent
+le dit (`bridge-rs/src/health.rs`, `eu_refusal`). Livrée vide, elle ferme « Santé ». « Santé » ouvre
+le jour de la sortie de la 1.3.2, par décision du président du 24/12/2026 ; EUrouter, dont les conditions demandent un
+accord écrit pour des données de santé, a été sollicité par écrit le même jour, et la même ligne referme « Santé » s’il
+refuse. Les appels d’un agent qui a « Santé », navigation comprise, demandent à EUrouter de ne jamais passer par
+l’hébergeur Entrim, dont le cache peut rester sept jours sur disque (`model_route.rs`). Depuis `c7535789`, l’offre n’a plus de choix de modèle
 dans l’app.
 La clé d’IA d’une place de l’offre est créée par le guichet et passe par le téléphone pour aller au bridge (§1).
 
@@ -478,10 +482,9 @@ téléphone).
   ne peut pas vérifier la reconnaissance sur l’appareil : la dictée n’y fonctionne qu’avec ce oui.
 - **Le scanner de documents ML Kit** sur Android peut envoyer des données d’usage et de diagnostic à Google, selon
   Google. L’app ne modifie pas ce comportement.
-- **« Santé » et le modèle :** la vérification « hébergé dans l’UE » est faite par les apps quand on active
-  l’interrupteur (la marque `eu_hosted` du guichet) et par le bridge de la place à chaque appel de l’outil `health`
-  (`[model] eu_hosted` de sa configuration, vide par défaut : aucun modèle). Les deux listes doivent dire la même chose :
-  marquer un modèle `eu_hosted` au guichet sans l’ajouter aux places laisse « Santé » activable mais muet.
+- **« Santé » refermée au guichet** (`health_models` vidée) arrête la lecture par les agents en dix minutes environ, pas
+  le téléphone : il continue d’envoyer ses résumés à la place de la personne tant qu’elle ne désactive pas « Santé », et
+  une place qui ne joint plus le guichet garde la dernière liste lue.
 - **L’adresse e-mail de Kerfy Studio d’un agent** garde ses e-mails sur le serveur de messagerie de Kerfy Studio (un
   serveur chez Hetzner, à part des places), stockés comme sur tout serveur de messagerie, sans chiffrement pour la
   personne : celui qui exploite ce serveur peut les lire. Les e-mails sont effacés au bout de 90 jours, et la boîte
