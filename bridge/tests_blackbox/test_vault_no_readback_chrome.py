@@ -392,9 +392,9 @@ def test_the_page_readers_and_their_selectors(filled):
             assert not found, (tool, selector, said[:200])
     # what a page reads normally still comes back, a field by its own value attribute included
     said = filled.tool("query_elements", selector="input[name=login]")
-    assert '"tag_name"' in said and '"autocomplete": "username"' in said, said[:300]
-    said = filled.tool("query_elements", selector="input[value='c5rf-t0ken-3361']")
-    assert '"name": "csrf"' in said, said[:300]
+    assert '"tag_name"' in said and '"autocomplete":"username"' in said, said[:300]
+    said = filled.tool("query_elements", selector="input[value='c5rf-t0ken-3361']", visible_only=False)
+    assert '"name":"csrf"' in said, said[:300]
 
 
 def test_the_accessibility_tree_has_only_dots(filled):
