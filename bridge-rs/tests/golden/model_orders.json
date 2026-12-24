@@ -8,6 +8,8 @@
     {"model": "DeepSeek-V4", "order": ["greenpt"]},
     {"model": "deepseek-v4-flash-0731", "order": ["greenpt"]},
     {"model": "my-org/DeepSeek-V4.1-Flash", "order": ["greenpt"]},
+    {"model": "deepseek-v4.1-flash-1214", "order": ["inceptron", "tensorix"]},
+    {"model": "deepseek/DeepSeek-V4.1-Flash-1214", "order": ["inceptron", "tensorix"]},
     {"model": "mistral-5-nano", "order": ["mistral"]},
     {"model": "mistralai/Mistral-5-Flash", "order": ["mistral"]},
     {"model": "mistral-large-4", "order": ["entrim", "greenpt", "inceptron"]},

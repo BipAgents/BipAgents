@@ -19,9 +19,9 @@ from urllib.parse import urlparse
 import yaml
 
 DEFAULT_ORDER = ["entrim", "greenpt", "inceptron"]   # bridge-rs/src/model_route.rs DEFAULT_ORDER (2026-10-31)
-# Models with an order of their own, by a part of their name (model_route.rs MODEL_ORDERS, cache audit 2026-11-03):
-# Entrim doesn't serve DeepSeek, GreenPT caches it.
-MODEL_ORDERS: Dict[str, List[str]] = {"deepseek": ["greenpt"], "mistral-5": ["mistral"]}
+# Models with an order of their own, by a part of their name, the first that matches (model_route.rs MODEL_ORDERS says why)
+MODEL_ORDERS: Dict[str, List[str]] = {"deepseek-v4.1-flash-1214": ["inceptron", "tensorix"], "deepseek": ["greenpt"],
+                                      "mistral-5": ["mistral"]}
 ROUTE_ENTRY = "bipagents-route"
 THINKING_ENTRY = "bipagents-thinking"
 # no training on the request, zero retention (EUrouter docs « Routing › Data controls »; model_route.rs privacy)

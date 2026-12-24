@@ -6996,6 +6996,12 @@ for line in sys.stdin:
 #[cfg(unix)]
 #[tokio::test]
 async fn a_page_opens_in_a_task_only_and_each_turn_keeps_one_model() {
+    page_in_a_task("mistral-5-nano", "mistral-5-flash", "mistral").await;
+    page_in_a_task("glm-5.3-flash", "deepseek-v4.1-flash-1214", "inceptron").await;
+}
+
+#[cfg(unix)]
+async fn page_in_a_task(main: &str, browsing: &str, host: &str) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     let server = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
@@ -7026,11 +7032,14 @@ async fn a_page_opens_in_a_task_only_and_each_turn_keeps_one_model() {
     let addr = socket.local_addr().unwrap();
     let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
     let tmp = tempfile::tempdir().unwrap();
-    let (mut cfg, agent) = make_test_place(&tmp, &format!("http://eurouter.test:{}/v1", addr.port()), "mistral-5-nano");
+    let (mut cfg, agent) = make_test_place(&tmp, &format!("http://eurouter.test:{}/v1", addr.port()), main);
     let (dir, _) = profile::resolve_profile_dir(&cfg, &agent);
-    cfg.jobs.catalogue = Some((1.0, json!({"offer_model":{"id":"mistral-5-nano","vision":false,
+    // as the bridge writes it for GLM: the browsing model doesn't take it for its own
+    let yaml = std::fs::read_to_string(dir.join("config.yaml")).unwrap().replace("agent:\n", "agent:\n  reasoning_effort: low\n");
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+    cfg.jobs.catalogue = Some((1.0, json!({"offer_model":{"id":main,"vision":false,
         "input_eur_per_mtok":0.1,"output_eur_per_mtok":0.3,"navigation_model":{
-        "id":"mistral-5-flash","input_eur_per_mtok":0.2,"cached_eur_per_mtok":0.04,"output_eur_per_mtok":0.6
+        "id":browsing,"input_eur_per_mtok":0.2,"cached_eur_per_mtok":0.04,"output_eur_per_mtok":0.6
     }}})));
     fake_price_browser(&dir);
     let db = StateDb::open(&dir).unwrap();
@@ -7045,11 +7054,14 @@ async fn a_page_opens_in_a_task_only_and_each_turn_keeps_one_model() {
         (json!({"bip_task":true}), "Sort my notes", "nano", true, 2),
         (json!({crate::agent_runtime::KEEPS_BROWSER:true}), "Open https://prices.example in the browser", "flash", true, 2),
         (json!({crate::agent_runtime::KEEPS_BROWSER:true}), "Sort my notes", "nano", true, 2),
+        // a routine's or a watcher's, no level said
+        (json!({crate::agent_runtime::KEEPS_BROWSER:true,"plain":true}), "Open https://prices.example in the browser", "flash", true, 2),
     ];
     let mut lists: std::collections::HashMap<String, Value> = Default::default();
     for (i, (more, words, model, browser, calls)) in turns.iter().enumerate() {
         let sid = db.create_session_for(&format!("Prices {i}"), "bip", None, false).unwrap();
-        let mut options = levels.clone();
+        let plain = more["plain"] == true;
+        let mut options = if plain { json!({}) } else { levels.clone() };
         options.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         let id = rt.start_run(&agent, json!(words), &sid, None, Some(options), None).unwrap();
         let mut events = rt.run_events(&id).unwrap();
@@ -7063,8 +7075,12 @@ async fn a_page_opens_in_a_task_only_and_each_turn_keeps_one_model() {
         let last = sent.iter().rfind(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap();
         assert_eq!(last.contains("17 h 40 875 €"), *browser, "turn {i}: no page read in a conversation: {last}");
         for request in &requests {
-            assert_eq!(request["model"], format!("mistral-5-{model}"), "turn {i}");
-            assert_eq!(request["reasoning_effort"], if *model == "flash" || (*browser && request != &requests[0]) { "high" } else { "low" });
+            assert_eq!(request["model"], if *model == "flash" { browsing } else { main }, "turn {i}");
+            if *model == "flash" {
+                assert_eq!(request["provider"]["order"][0], host);
+            }
+            let high = if plain { host == "inceptron" } else { *model == "flash" || (*browser && request != &requests[0]) };
+            assert_eq!(request["reasoning_effort"], if high { "high" } else { "low" }, "turn {i}");
             assert_eq!(request["tools"].to_string().contains("mcp__stealth__"), *browser, "turn {i}");
             let system = request["messages"][0]["content"].as_str().unwrap();
             assert_eq!(system.contains("Your browser works in background tasks only"), !browser);
