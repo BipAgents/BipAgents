@@ -163,6 +163,10 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   the agent’s version no longer matches. Even programs that compute its path can only read it or append
   to it. Read-only folders stay read-only.
 
+  A folder you mount writable under `/workspace` is part of the agent’s workspace: its tools and programs write,
+  replace and rename there without asking, whatever wrote the file first. A delete command the bridge recognizes
+  still asks. A program that computes its target can delete there without approval.
+
   When the guard first runs, the bridge recognizes existing drafts in the agent’s own Podman volumes
   (`/envoi` and `/partage`). It skips received files and manually mounted folders. The agent can rewrite a
   report in `/envoi` after delivery. To delete it, the agent must ask for approval through `file_change`.

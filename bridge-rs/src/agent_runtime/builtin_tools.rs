@@ -1089,39 +1089,42 @@ pub(super) fn workspace_relative(profile: &LoadedProfile, raw: &str) -> Option<P
     relative_within_root(&profile.terminal.cwd, raw, true)
 }
 
-/// Opens a regular file strictly beneath `profile.terminal.cwd`, any host-mounted volume from `docker_volumes`
-/// (e.g. `/partage`, `/envoi`, `/fichiers`, `/lecture`), or `profile.read_only_paths` via `crate::beneath::Dir`
+/// Where `raw` is: in the folder mounted there (the most specific one, what the agent's programs see), else in its
+/// workspace. The open folder and the name inside it. To write: the workspace only, with the folders mounted in it.
+pub(super) fn placed(profile: &LoadedProfile, raw: &str, write: bool) -> Result<(crate::beneath::Dir, PathBuf), String> {
+    let refused = || format!("path `{raw}` escapes the {}agent workspace", if write { "writable " } else { "" });
+    let inside = workspace_relative(profile, raw);
+    let path = inside.as_ref().map_or_else(|| raw.trim().into(), |rel| Path::new("/workspace").join(rel));
+    let (dir, rel) = if let Some(v) = super::file_change::Volume::at(profile, &path) {
+        // A named volume elsewhere is only read in the container.
+        if profile.coexist_without_sandbox() || !(v.own() || (!write && v.source.starts_with('/'))) {
+            return Err(refused());
+        }
+        let outputs = crate::authored_files::Outputs::new(&profile.data_dir, &profile.agent_name);
+        let dir = v.folder(&profile.agent_name, &outputs)
+            .and_then(|folder| crate::beneath::Dir::open(&folder).map_err(|e| format!("mount root invalid: {e}")))?;
+        (dir, path.strip_prefix(v.target).map_err(|e| e.to_string())?.to_owned())
+    } else {
+        let rel = inside.ok_or_else(refused)?;
+        (profile.workspace().map_err(|e| format!("workspace root invalid: {e}"))?, rel)
+    };
+    if write && rel.as_os_str().is_empty() {
+        return Err(refused());
+    }
+    Ok((dir, rel))
+}
+
+/// Opens a regular file strictly beneath its place (`placed`) or `profile.read_only_paths` via `crate::beneath::Dir`
 /// (zero TOCTOU symlink race!).
 fn open_readable_file_beneath(profile: &LoadedProfile, raw: &str) -> Result<std::fs::File, String> {
-    if let Some(rel) = workspace_relative(profile, raw) {
+    let place = placed(profile, raw, false);
+    if let Ok((dir, rel)) = &place {
         if !rel.as_os_str().is_empty() {
-            let dir = profile.workspace()
-                .map_err(|e| format!("workspace root invalid: {e}"))?;
-            return dir.open_file(&rel).map_err(|e| format!("read_file refused/failed for `{raw}`: {e}"));
+            return dir.open_file(rel).map_err(|e| format!("read_file refused/failed for `{raw}`: {e}"));
         }
     }
     if profile.coexist_without_sandbox() {
         return Err(format!("path `{raw}` escapes the agent workspace"));
-    }
-    // Check host bind-mounted sandbox volumes (`/partage`, `/envoi`, `/fichiers`, `/lecture/...`) via `beneath::Dir`.
-    for spec in &profile.terminal.docker_volumes {
-        let parts: Vec<&str> = spec.split(':').collect();
-        if parts.len() >= 2 && Path::new(parts[0]).is_absolute() {
-            let host_root = Path::new(parts[0]);
-            let container_prefix = parts[1].trim_end_matches('/');
-            if !container_prefix.is_empty()
-                && (raw == container_prefix || raw.starts_with(&format!("{container_prefix}/")))
-            {
-                let suffix = raw.strip_prefix(container_prefix).unwrap_or("").trim_start_matches('/');
-                if let Some(rel) = relative_within_root(host_root, suffix, false) {
-                    if !rel.as_os_str().is_empty() {
-                        let dir = crate::beneath::Dir::open(host_root)
-                            .map_err(|e| format!("mount root invalid: {e}"))?;
-                        return dir.open_file(&rel).map_err(|e| format!("read_file refused/failed for `{raw}`: {e}"));
-                    }
-                }
-            }
-        }
     }
     for ro in &profile.read_only_paths {
         if ro.exists() {
@@ -1194,25 +1197,16 @@ pub async fn exec_read_file(profile: &LoadedProfile, args: &Map<String, Value>) 
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
         // Support listing a workspace directory cleanly when `path` is a folder (matching Hermes `read_file`).
-        if let Some(rel) = workspace_relative(&prof, &raw) {
-            if let Ok(root) = prof.workspace() {
-                let target_dir = if rel.as_os_str().is_empty() {
-                    Ok(root)
-                } else {
-                    root.sub(&rel)
-                };
-                if let Ok(d) = target_dir {
-                    if let Ok(entries) = d.entries() {
-                        let names: Vec<String> = entries
-                            .into_iter()
-                            .map(|(name, st)| {
-                                let n = name.to_string_lossy().to_string();
-                                if st.kind == crate::beneath::Kind::Dir { format!("{n}/") } else { n }
-                            })
-                            .collect();
-                        return Ok(names.join("\n"));
-                    }
-                }
+        if let Ok((root, rel)) = placed(&prof, &raw, false) {
+            if let Ok(entries) = root.sub(&rel).and_then(|d| d.entries()) {
+                let names: Vec<String> = entries
+                    .into_iter()
+                    .map(|(name, st)| {
+                        let n = name.to_string_lossy().to_string();
+                        if st.kind == crate::beneath::Kind::Dir { format!("{n}/") } else { n }
+                    })
+                    .collect();
+                return Ok(names.join("\n"));
             }
         }
         let file = open_readable_file_beneath(&prof, &raw)?;
@@ -1250,11 +1244,7 @@ pub async fn exec_write_file(profile: &LoadedProfile, args: &Map<String, Value>)
     let prof = profile.clone();
     tokio::task::spawn_blocking(move || {
         use std::io::Write;
-        let rel = workspace_relative(&prof, &raw)
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| format!("path `{raw}` escapes the writable agent workspace"))?;
-        let root = prof.workspace()
-            .map_err(|e| format!("workspace root invalid: {e}"))?;
+        let (root, rel) = placed(&prof, &raw, true)?;
         let parent_dir = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(p) => root.make_dirs(p, Some(0o755)).map_err(|e| format!("write_file mkdir failed: {e}"))?,
             None => root,
@@ -1282,11 +1272,7 @@ pub async fn exec_patch_file(profile: &LoadedProfile, args: &Map<String, Value>)
     let prof = profile.clone();
     tokio::task::spawn_blocking(move || {
         use std::io::{Read, Write};
-        let rel = workspace_relative(&prof, &raw)
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| format!("path `{raw}` escapes the writable agent workspace"))?;
-        let root = prof.workspace()
-            .map_err(|e| format!("workspace root invalid: {e}"))?;
+        let (root, rel) = placed(&prof, &raw, true)?;
         let file = root.open_file(&rel).map_err(|e| format!("patch read failed: {e}"))?;
         let meta = file.metadata().map_err(|e| format!("patch stat failed: {e}"))?;
         if meta.len() > MAX_FILE_READ_BYTES {
@@ -1317,10 +1303,9 @@ pub async fn exec_search_files(profile: &LoadedProfile, args: &Map<String, Value
     let sub = args.get("path").and_then(Value::as_str).unwrap_or(".").to_string();
     let prof = profile.clone();
     tokio::task::spawn_blocking(move || {
-        let start_dir = if let Some(rel) = workspace_relative(&prof, &sub) {
-            let root = prof.workspace()
-                .map_err(|e| format!("workspace root invalid: {e}"))?;
-            root.sub(&rel).map_err(|e| format!("search_files path error: {e}"))?
+        let place = placed(&prof, &sub, false);
+        let start_dir = if let Ok((root, rel)) = &place {
+            root.sub(rel).map_err(|e| format!("search_files path error: {e}"))?
         } else if prof.coexist_without_sandbox() {
             return Err(format!("path `{sub}` escapes the agent workspace"));
         } else {
@@ -1338,7 +1323,13 @@ pub async fn exec_search_files(profile: &LoadedProfile, args: &Map<String, Value
             found.ok_or_else(|| format!("path `{sub}` escapes the agent workspace"))?
         };
         let mut hits = Vec::new();
-        walk_search_beneath(&start_dir, "", &re, &mut hits, 0);
+        // The folders mounted below, by their name from there: searched in place of what they hide.
+        let start = Path::new("/workspace").join(workspace_relative(&prof, &sub).unwrap_or_else(|| sub.trim().into()));
+        let mounts: Vec<_> = prof.terminal.docker_volumes.iter().filter_map(|spec| {
+            let target = super::file_change::Volume::parse(spec).ok()?.target;
+            Some((target.strip_prefix(&start).ok()?.to_owned(), placed(&prof, target.to_str()?, false).ok()?.0))
+        }).collect();
+        walk_search_beneath(&start_dir, "", &mounts, &re, &mut hits, 0);
         if hits.is_empty() {
             Ok("No matches found.".into())
         } else {
@@ -1349,7 +1340,8 @@ pub async fn exec_search_files(profile: &LoadedProfile, args: &Map<String, Value
     .map_err(|e| format!("search_files join failed: {e}"))?
 }
 
-fn walk_search_beneath(dir: &crate::beneath::Dir, prefix: &str, re: &Regex, hits: &mut Vec<String>, depth: usize) {
+fn walk_search_beneath(dir: &crate::beneath::Dir, prefix: &str, mounts: &[(PathBuf, crate::beneath::Dir)], re: &Regex,
+                       hits: &mut Vec<String>, depth: usize) {
     use std::io::Read;
     if hits.len() >= 100 || depth > 24 {
         return;
@@ -1364,8 +1356,10 @@ fn walk_search_beneath(dir: &crate::beneath::Dir, prefix: &str, re: &Regex, hits
         };
         match st.kind {
             crate::beneath::Kind::Dir => {
-                if let Ok(sub) = dir.sub_one(&name) {
-                    walk_search_beneath(&sub, &rel, re, hits, depth + 1);
+                if let Some((_, mount)) = mounts.iter().find(|(at, _)| at == Path::new(&rel)) {
+                    walk_search_beneath(mount, &rel, mounts, re, hits, depth + 1);
+                } else if let Ok(sub) = dir.sub_one(&name) {
+                    walk_search_beneath(&sub, &rel, mounts, re, hits, depth + 1);
                 }
             }
             crate::beneath::Kind::File if st.size <= MAX_SEARCH_FILE_BYTES => {

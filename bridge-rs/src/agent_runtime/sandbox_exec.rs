@@ -377,7 +377,7 @@ pub(super) fn sensitive_dirs(home: &Path) -> Vec<PathBuf> {
 /// Builds a strict Apple Seatbelt (SBPL v1) profile for macOS without Docker/VM:
 /// - Default deny;
 /// - Read-only access to minimal system toolchains (`/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/opt/homebrew`);
-/// - Full writes in workspace and agent_tmp, creation only on writable shares;
+/// - Full writes in workspace, `own` (the folders mounted in it) and agent_tmp, creation only on other writable shares;
 /// - Read-only access to ro shared folders (`/lecture/...`);
 /// - Explicit deny on sensitive personal/BipAgents paths (`~/.hermes`, `~/.config/bipagents`, `~/.ssh`, Keychain, `vault`).
 ///
@@ -388,6 +388,7 @@ pub fn build_macos_seatbelt_profile(
     canon_ws: &Path,
     agent_tmp: &Path,
     shares: &[(PathBuf, bool)],
+    own: &[PathBuf],
     allow_network: bool,
 ) -> String {
     let home = PathBuf::from(crate::py::expanduser("~"));
@@ -431,12 +432,15 @@ pub fn build_macos_seatbelt_profile(
 
     // Shared folders authorized by the person (`shares.rs`).
     // Apply read-only rules last when a read-only child overlaps a share.
-    for (path, read_only) in shares.iter().filter(|s| !s.1).chain(shares.iter().filter(|s| s.1)) {
+    let mut shares: Vec<_> = shares.iter().collect();
+    shares.sort_by_key(|(path, read_only)| (*read_only, own.contains(path)));
+    for (path, read_only) in shares {
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
         let paths = format!("(subpath \"{}\") (subpath \"{}\")", sbpl_escape(path), sbpl_escape(&canon));
         sb.push_str(&format!("(allow file-read* {paths})\n(deny file-write* {paths})\n"));
         if !read_only {
-            sb.push_str(&format!("(allow file-write-create {paths})\n"));
+            let write = if own.contains(path) { "file-write*" } else { "file-write-create" };
+            sb.push_str(&format!("(allow {write} {paths})\n"));
             kept.push_str(&keep(&canon));
         }
     }
@@ -554,6 +558,17 @@ fn overlaps_mount(profile: &LoadedProfile, target: &Path) -> bool {
     })
 }
 
+/// The folders the person mounted writable in the workspace: the agent's own (`Volume::own`).
+fn own_folders(profile: &LoadedProfile) -> impl Iterator<Item = super::file_change::Volume<'_>> {
+    profile.terminal.docker_volumes.iter().filter_map(|s| super::file_change::Volume::parse(s).ok()).filter(|v| v.own())
+}
+
+/// `path` is in one of them or holds one, by its name in the sandbox or, for Seatbelt, on the computer.
+fn touches_own_folder(profile: &LoadedProfile, path: &str) -> bool {
+    let path = Path::new("/workspace").join(path);
+    own_folders(profile).any(|v| [v.target, Path::new(v.source)].iter().any(|d| path.starts_with(d) || d.starts_with(&path)))
+}
+
 /// A label changes an entire tree, but cleanup concerns only the files
 /// named. An unrelated mount or a pre-existing Hermes installation does
 /// not change the ownership of a sibling draft.
@@ -608,9 +623,9 @@ pub(super) fn needs_file_approval(config: &Config, profile: &LoadedProfile, root
             // Moving within a private tree keeps the original. The destination
             // still gets its own overwrite check, including links and mounts.
             let private = |p: &str| !p.contains(['$', '`', '*', '?', '['])
-                && super::work_files::relative(space.cwd, p).is_some_and(|rel| {
+                && (super::work_files::relative(space.cwd, p).is_some_and(|rel| {
                     super::work_files::private_output(profile, root, &rel)
-                });
+                }) || (mode != SandboxMode::ExpertUnsandboxed && !p.contains("..") && touches_own_folder(profile, p)));
             if (private(&op.path) && private(dest)) || (space.own_outbox(Path::new(&op.path))
                 && space.own_outbox(Path::new(dest)) && !dest.contains(['$', '`', '*', '?', '['])
                 && !Path::new(dest).components().any(|c| c == std::path::Component::ParentDir)) {
@@ -639,7 +654,8 @@ fn protected_operand(space: &super::work_files::FileSpace<'_>, profile: &LoadedP
         if space.own_outbox(path) {
             return !replace && space.outbox_delivery(path);
         }
-        if replace && !op.unresolved && (space.creation(path) || space.own_shared_output(path)) {
+        if replace && (touches_own_folder(profile, target)
+            || (!op.unresolved && (space.creation(path) || space.own_shared_output(path)))) {
             return false;
         }
     }
@@ -944,8 +960,8 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
             continue;
         }
         // Docker's daemon cannot bind a rootless Podman FUSE view. Keep its
-        // direct mounts and the pre-execution approval policy together.
-        if is_docker(bin) {
+        // direct mounts and the pre-execution approval policy together. The agent's own folder needs no view.
+        if is_docker(bin) || volume.own() {
             start.args(["-v", spec]);
             continue;
         }
@@ -1106,8 +1122,8 @@ pub(super) async fn exec_local_or_sandboxed(
             volumes: &profile.terminal.docker_volumes };
         let targets = space.resolve(super::work_files::file_operands(cwd, source));
         let shares = shared_folder_mounts(profile);
-        let mounted = |op: &super::work_files::Operand| overlaps_mount(profile, Path::new(&op.path))
-            || shares.iter().any(|(host,_)| Path::new(&op.path).starts_with(host));
+        let mounted = |op: &super::work_files::Operand| !op.path.contains("..") && !touches_own_folder(profile, &op.path)
+            && (overlaps_mount(profile, Path::new(&op.path)) || shares.iter().any(|(host,_)| Path::new(&op.path).starts_with(host)));
         if targets.iter().any(mounted) {
             ask = targets.iter().any(|op| !mounted(op) && protected_operand(&space, profile, &root, mode, op));
         }
@@ -1164,7 +1180,8 @@ pub(super) async fn exec_local_or_sandboxed(
             let agent_tmp = private_temp(&root)?;
             let shares = shared_folder_mounts(profile);
             let (skills, _) = refresh_skills(profile).await?;
-            let mut sbpl = build_macos_seatbelt_profile(&profile.terminal.cwd, &at, &agent_tmp, &shares, false);
+            let mut sbpl = build_macos_seatbelt_profile(&profile.terminal.cwd, &at, &agent_tmp, &shares,
+                &own_folders(profile).map(|v| v.source.into()).collect::<Vec<_>>(), false);
             sbpl.push_str(&format!("(allow file-read* (subpath \"{}\"))\n", sbpl_escape(&skills)));
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.kill_on_drop(true);
@@ -1444,6 +1461,7 @@ fn guarded_seatbelt_profile() {
         Path::new("/test/work"),
         Path::new("/test/tmp"),
         &[(path, false), ("/test/read".into(), true)],
+        &[],
         false,
     );
     assert!(profile.contains("(deny file-write* (subpath \"/test/share\")"));
@@ -1462,7 +1480,7 @@ fn guarded_seatbelt_live() {
     std::fs::create_dir(&share).unwrap();
     std::fs::create_dir(share.join("empty")).unwrap();
     std::fs::write(share.join("old"), "original").unwrap();
-    let profile = build_macos_seatbelt_profile(&work, &work, &work, &[(share.clone(), false)], false);
+    let profile = build_macos_seatbelt_profile(&work, &work, &work, &[(share.clone(), false)], &[], false);
     let status = std::process::Command::new("/usr/bin/sandbox-exec")
         .current_dir(&work)
         .env_clear()
