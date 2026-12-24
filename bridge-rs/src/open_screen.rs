@@ -1,23 +1,28 @@
 //! An agent's answer about the app opens the right screen (Alex, 09/12: « amener directement de l'agent vers le bon
 //! endroit dans les options / outils »). Under a turn that read the app's help (`app_help`, app_help.rs) and replied,
 //! one `open_screen` item (`{screen, text}`, id `<turn>.open`, right after the turn's last item), made when the thread
-//! is read, like the vault's line: the apps draw a button with `text` that opens `screen`.
+//! is read, like the vault's line: the apps draw a card (its picture, its name, « Connecter » or « Ouvrir »), a tap
+//! opens `screen`.
 //!
-//! - `screen` is one id of the fixed list in `assets/app_help.json` `screens` (scripts/app_help_topics.py `SCREENS`,
-//!   the apps' `AppScreen`): the help's topic gives it (its first screen), or the call's `screen` when it is one of
-//!   that topic's. Anything else the model wrote is ignored: no address, no words of the model's reach the button.
-//! - A button only navigates (the apps open a screen, never change a setting); an unknown id, an older app: no button,
-//!   the answer stays as it is.
-//! - `text`: « Ouvrir : Coordonnées » in the language of the call (fr, en, de, es; English for another), the label
-//!   being the apps' own (the help's catalogs).
+//! - `screen` is one id of the fixed list in `assets/app_help.json` `screens` (scripts/app_help_topics.py `SCREENS`, the
+//!   apps' `AppScreen`; `tools.<tile>` for every tool of « Applis et outils »): the help's topic gives it (its first
+//!   screen), or the call's `screen` when it is one of that topic's. Anything else the model wrote is ignored: no
+//!   address, no words of the model's reach the card.
+//! - A card only navigates (the apps open a screen, never change a setting); an id an app doesn't know: no card.
+//! - `text`: the screen's name (« Coordonnées ») in the language of the call (fr, en, de, es; English for another), the
+//!   label being the apps' own (the help's catalogs).
 //! - One per turn, from its successful calls of the help on a topic with a screen and its reply (`choose`): the call
 //!   whose topic's screen the reply names by its label, else the first call. The reply's words only ever choose among
 //!   those topics' fixed screens.
+//! - Never beside « Vie demande un outil » (Alex 24/12): a question on connecting or opening something is the help's,
+//!   this card; a task that needs a tool the agent has off is `ask_for_tool`'s (tool_asks.rs), and a turn that raised
+//!   that card gets none here.
 //!
 //! Rust bridge only (owner group: tools-knowledge).
 
 use serde_json::{json, Value};
 
+use crate::config::Config;
 use crate::threads::timeline::Item;
 
 /// The item's kind.
@@ -27,23 +32,31 @@ fn screens() -> Option<&'static serde_json::Map<String, Value>> {
     crate::app_help::help().get("screens").and_then(Value::as_object)
 }
 
-/// The screens' ids, in the help's order (`app_help`'s `screen` enum).
-pub fn ids() -> Vec<String> {
-    screens().map(|s| s.keys().cloned().collect()).unwrap_or_default()
+/// The screens' ids, in the help's order (`app_help`'s `screen` enum): those the place of `config` has (a tool it
+/// doesn't offer isn't in the apps' list either, its route answers 404), else every one.
+pub fn ids(config: Option<&Config>) -> Vec<&'static str> {
+    let has = |id: &str| config.is_none_or(|config| match id {
+        "tools.google_calendar" => config.google_calendar.enabled,
+        "tools.outlook" => config.outlook.enabled,
+        "tools.drives" => config.drives.on(),
+        "tools.obsidian" => config.obsidian.enabled,
+        "tools.link" => config.link.enabled,
+        _ => true,
+    });
+    screens().into_iter().flat_map(|s| s.keys()).map(String::as_str).filter(|id| has(id)).collect()
 }
 
-fn of_topic(screen: &Value, topic: &str) -> bool {
-    screen.get("topics").and_then(Value::as_array).is_some_and(|t| t.iter().any(|x| x.as_str() == Some(topic)))
+/// `topic`'s screens this place has.
+fn of_topic(config: &Config, topic: &str) -> Vec<&'static str> {
+    let opens = |id: &str| screens()?.get(id)?.get("topics")?.as_array().map(|t| t.iter().any(|x| x.as_str() == Some(topic)));
+    ids(Some(config)).into_iter().filter(|id| opens(id) == Some(true)).collect()
 }
 
 /// The screen an answer on `topic` opens: `asked` when it is a screen of that topic, else the topic's first; None
 /// for a topic without a screen (or unknown).
-pub fn target(topic: &str, asked: Option<&str>) -> Option<&'static str> {
-    let all = screens()?;
-    if let Some((id, _)) = asked.and_then(|a| all.get_key_value(a.trim())).filter(|(_, s)| of_topic(s, topic)) {
-        return Some(id.as_str());
-    }
-    all.iter().find(|(_, s)| of_topic(s, topic)).map(|(id, _)| id.as_str())
+pub fn target(config: &Config, topic: &str, asked: Option<&str>) -> Option<&'static str> {
+    let all = of_topic(config, topic);
+    all.iter().find(|id| asked.map(str::trim) == Some(**id)).or(all.first()).copied()
 }
 
 /// The screen's label in `lang` (English for a language the apps don't speak).
@@ -52,37 +65,32 @@ pub fn label(screen: &str, lang: &str) -> Option<&'static str> {
     labels.get(lang).or_else(|| labels.get("en"))?.as_str()
 }
 
-/// The button's words: « Ouvrir : Coordonnées ».
-pub fn button_text(screen: &str, lang: &str) -> Option<String> {
-    let label = label(screen, lang)?;
-    Some(match lang {
-        "fr" => format!("Ouvrir : {label}"),
-        "de" => format!("Öffnen: {label}"),
-        "es" => format!("Abrir: {label}"),
-        _ => format!("Open: {label}"),
-    })
+/// What `app_help`'s answer adds about the card (its way in words is left out, app_help.rs `call`).
+pub fn note(screen: &str, lang: &str) -> String {
+    let label = label(screen, lang).unwrap_or(screen);
+    format!(
+        "Under your reply the app shows the card « {label} », one tap opens it; they see it, so don't describe it. Reply \
+         in their language with the answer and what it gives them, in one short sentence, like « Yes, connect your \
+         mailbox and I'll read and search your mail. » No menu, no page, no steps."
+    )
 }
 
-/// What `app_help`'s answer adds about the button (the agent still gives the way in words: an older app has none).
-pub fn note(screen: &str) -> String {
-    let label = label(screen, "en").unwrap_or(screen);
-    format!("The app shows a button under your reply that opens « {label} » (newer apps); still say where it is in words.")
+/// The call of the bridge's tool `tool` a tool item makes (its own name, or wrapped in `tool_call`): its status and
+/// arguments.
+fn call_of(item: &Item, tool: &str) -> Option<(String, Value)> {
+    let field = |k: &str| item.body.get("tool")?.get(k)?.as_str();
+    let (name, arguments) = crate::vault_line::wrapped_call(field("name")?, field("arguments").unwrap_or(""));
+    (crate::loop_brake::bare(&name) == tool)
+        .then(|| (field("status").unwrap_or("").to_string(), serde_json::from_str(&arguments).unwrap_or_default()))
 }
 
-/// The help's call a tool item makes (its own name, or wrapped in `tool_call`), done: its arguments.
+/// The help's call, done: its arguments.
 fn help_call(item: &Item) -> Option<Value> {
-    let tool = item.body.get("tool")?;
-    if tool.get("status").and_then(Value::as_str) != Some("done") {
-        return None;
-    }
-    let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
-    let arguments = tool.get("arguments").and_then(Value::as_str).unwrap_or("");
-    let (name, arguments) = crate::vault_line::wrapped_call(name, arguments);
-    (crate::loop_brake::bare(&name) == crate::app_help::TOOL_NAME).then(|| serde_json::from_str(&arguments).ok())?
+    call_of(item, crate::app_help::TOOL_NAME).filter(|(status, _)| status == "done").map(|(_, args)| args)
 }
 
 /// Under each turn that called the help on a topic with a screen and then replied, its `open_screen` item.
-pub fn with_open_screens(items: &mut Vec<Item>) {
+pub fn with_open_screens(config: &Config, items: &mut Vec<Item>) {
     if !items.iter().any(|i| i.kind() == "tool" && help_call(i).is_some()) {
         return;
     }
@@ -91,6 +99,8 @@ pub fn with_open_screens(items: &mut Vec<Item>) {
         last: usize,
         calls: Vec<(String, Option<String>, String)>,
         reply: String,
+        /// Its own card « Vie demande un outil » (a refused call raised none).
+        asks: bool,
     }
     let mut turns: Vec<(String, Turn)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -100,16 +110,17 @@ pub fn with_open_screens(items: &mut Vec<Item>) {
         let at = match turns.iter().position(|(t, _)| *t == item.turn) {
             Some(at) => at,
             None => {
-                turns.push((item.turn.clone(), Turn { last: i, calls: Vec::new(), reply: String::new() }));
+                turns.push((item.turn.clone(), Turn { last: i, calls: Vec::new(), reply: String::new(), asks: false }));
                 turns.len() - 1
             }
         };
         let turn = &mut turns[at].1;
         turn.last = i;
+        turn.asks |= call_of(item, crate::tool_asks::TOOL_NAME).is_some_and(|(status, _)| status != "failed");
         if let Some(args) = (item.kind() == "tool").then(|| help_call(item)).flatten() {
             let field = |k: &str| args.get(k).and_then(Value::as_str).map(|v| v.trim().to_string());
             let topic = field("topic").unwrap_or_default();
-            if target(&topic, None).is_some() {
+            if target(config, &topic, None).is_some() {
                 turn.calls.push((topic, field("screen"), crate::souls::agent_language(field("lang").as_deref())));
             }
         } else if !turn.calls.is_empty()
@@ -120,22 +131,22 @@ pub fn with_open_screens(items: &mut Vec<Item>) {
             turn.reply.push('\n');
         }
     }
-    let mut buttons: Vec<(usize, Item)> = Vec::new();
+    let mut cards: Vec<(usize, Item)> = Vec::new();
     for (id, turn) in turns {
-        if turn.calls.is_empty() || turn.reply.trim().is_empty() {
+        if turn.asks || turn.calls.is_empty() || turn.reply.trim().is_empty() {
             continue;
         }
-        let Some((screen, lang)) = choose(&turn.calls, &turn.reply) else { continue };
-        let Some(text) = button_text(screen, &lang) else { continue };
+        let Some((screen, lang)) = choose(config, &turn.calls, &turn.reply) else { continue };
+        let Some(text) = label(screen, &lang) else { continue };
         let at = &items[turn.last];
         let Value::Object(body) = json!({"kind": KIND, "screen": screen, "text": text}) else { continue };
         let pos = (at.pos.0, at.pos.1, at.pos.2 + 1);
         let item = Item { id: format!("{id}.open"), pos, at: at.at, turn: id, segment: at.segment.clone(), row: at.row, body };
-        buttons.push((turn.last, item));
+        cards.push((turn.last, item));
     }
     // from the end, so each index still points at its turn's last item
-    buttons.sort_by_key(|b| std::cmp::Reverse(b.0));
-    for (index, item) in buttons {
+    cards.sort_by_key(|b| std::cmp::Reverse(b.0));
+    for (index, item) in cards {
         items.insert(index + 1, item);
     }
 }
@@ -144,46 +155,42 @@ pub fn with_open_screens(items: &mut Vec<Item>) {
 /// topic's screens the reply names first, else the first call (bench 09/12: models also read a second topic, before or after
 /// the one asked — « carnet » then « vault », « isolate » then « privacy »). Its screen: the one asked (else the
 /// topic's first), or a screen below it the reply names (« Coffre › Coordonnées »: models pick `screen` before they
-/// read the help); with nothing asked, the screen the reply names. The reply's words only choose among the topics'
-/// fixed screens.
-fn choose(calls: &[(String, Option<String>, String)], reply: &str) -> Option<(&'static str, String)> {
+/// read the help), the first it names; with nothing asked, the screen the reply names first. The reply's words only
+/// choose among the topics' fixed screens.
+fn choose(config: &Config, calls: &[(String, Option<String>, String)], reply: &str) -> Option<(&'static str, String)> {
     let pick = |(topic, asked, lang): &(String, Option<String>, String)| {
-        let own = target(topic, asked.as_deref())?;
-        let asked_ok = asked.as_deref() == Some(own);
-        let named = named(topic, lang, reply);
-        let below = named.iter().filter(|id| id.starts_with(&format!("{own}."))).max_by_key(|id| id.len());
-        let screen = match (below, named.first()) {
-            (Some(id), _) => *id,
-            (None, Some(id)) if !asked_ok => *id,
-            _ => own,
-        };
+        let own = target(config, topic, asked.as_deref())?;
+        let named = named(config, topic, lang, reply);
+        let below = named.iter().find(|(_, id)| id.starts_with(&format!("{own}.")));
+        let free = asked.as_deref() != Some(own);
+        let screen = below.or(named.first().filter(|_| free)).map_or(own, |(_, id)| *id);
         Some((screen, lang.clone()))
     };
     // the call whose screen the reply names first
-    let lower = reply.to_lowercase();
-    let first_named = |(topic, _, lang): &(String, Option<String>, String)| {
-        named(topic, lang, reply).iter().filter_map(|id| lower.find(&label(id, lang)?.to_lowercase())).min()
-    };
     calls
         .iter()
-        .filter_map(|c| Some((first_named(c)?, c)))
+        .filter_map(|c| Some((named(config, &c.0, &c.2, reply).first()?.0, c)))
         .min_by_key(|(at, _)| *at)
         .and_then(|(_, c)| pick(c))
         .or_else(|| calls.first().and_then(pick))
 }
 
-/// The screens of `topic` whose label `text` names (in `lang`), the longest label first.
-fn named(topic: &str, lang: &str, text: &str) -> Vec<&'static str> {
+/// The screens of `topic` whose label `text` names in whole words (in `lang`), each with where: the first named first
+/// (at one place the longest: « Google Calendar » before « Google »).
+fn named(config: &Config, topic: &str, lang: &str, text: &str) -> Vec<(usize, &'static str)> {
     let text = text.to_lowercase();
-    let mut found: Vec<(&'static str, &'static str)> = screens()
+    let mut found: Vec<(usize, std::cmp::Reverse<usize>, &'static str)> = of_topic(config, topic)
         .into_iter()
-        .flatten()
-        .filter(|(_, s)| of_topic(s, topic))
-        .filter_map(|(id, _)| Some((id.as_str(), label(id, lang)?)))
-        .filter(|(_, l)| text.contains(&l.to_lowercase()))
+        .filter_map(|id| {
+            let label = label(id, lang)?.to_lowercase();
+            let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+            let whole = |at: usize| !word(text[..at].chars().next_back()) && !word(text[at + label.len()..].chars().next());
+            let at = text.match_indices(&label).map(|(at, _)| at).find(|at| whole(*at))?;
+            Some((at, std::cmp::Reverse(label.len()), id))
+        })
         .collect();
-    found.sort_by_key(|(_, l)| std::cmp::Reverse(l.len()));
-    found.into_iter().map(|(id, _)| id).collect()
+    found.sort();
+    found.into_iter().map(|(at, _, id)| (at, id)).collect()
 }
 
 #[cfg(test)]
@@ -206,44 +213,49 @@ mod tests {
 
     #[test]
     fn the_topic_gives_the_screen() {
-        assert_eq!(target("vault", None), Some("settings.vault"));
-        assert_eq!(target("language_voice", None), Some("settings.language_voice"));
-        assert_eq!(target("isolate", None), Some("agent.isolate"));
-        assert_eq!(target("apps_tools", None), Some("tools"));
+        assert_eq!(target(&Config::with_key("k"), "vault", None), Some("settings.vault"));
+        assert_eq!(target(&Config::with_key("k"), "language_voice", None), Some("settings.language_voice"));
+        assert_eq!(target(&Config::with_key("k"), "isolate", None), Some("agent.isolate"));
+        assert_eq!(target(&Config::with_key("k"), "apps_tools", None), Some("tools"));
         // a screen of that topic, asked
-        assert_eq!(target("vault", Some("settings.vault.contact")), Some("settings.vault.contact"));
-        assert_eq!(target("apps_tools", Some(" tools.mail ")), Some("tools.mail"));
+        assert_eq!(target(&Config::with_key("k"), "vault", Some("settings.vault.contact")), Some("settings.vault.contact"));
+        assert_eq!(target(&Config::with_key("k"), "apps_tools", Some(" tools.mail ")), Some("tools.mail"));
         // topics that are a gesture, not a screen: none
+        // a tool this place doesn't offer (off until Google has verified it): the whole list
+        assert_eq!(target(&Config::with_key("k"), "apps_tools", Some("tools.google_calendar")), Some("tools"));
+        let mut offers = Config::with_key("k");
+        offers.google_calendar.enabled = true;
+        assert_eq!(target(&offers, "apps_tools", Some("tools.google_calendar")), Some("tools.google_calendar"));
         for topic in ["delete_agent", "live_call", "search", "groups", "nope", ""] {
-            assert_eq!(target(topic, None), None, "{topic}");
+            assert_eq!(target(&Config::with_key("k"), topic, None), None, "{topic}");
         }
     }
 
     #[test]
     fn an_unknown_or_foreign_screen_is_rejected() {
         // never the model's words: an unknown id, an address, another topic's screen → the topic's own
-        assert_eq!(target("vault", Some("settings.vault.cards")), Some("settings.vault"));
-        assert_eq!(target("vault", Some("https://evil.example/x")), Some("settings.vault"));
-        assert_eq!(target("vault", Some("tools.mail")), Some("settings.vault"));
-        assert_eq!(target("delete_agent", Some("settings.account")), None);
+        assert_eq!(target(&Config::with_key("k"), "vault", Some("settings.vault.cards")), Some("settings.vault"));
+        assert_eq!(target(&Config::with_key("k"), "vault", Some("https://evil.example/x")), Some("settings.vault"));
+        assert_eq!(target(&Config::with_key("k"), "vault", Some("tools.mail")), Some("settings.vault"));
+        assert_eq!(target(&Config::with_key("k"), "delete_agent", Some("settings.account")), None);
     }
 
     #[test]
     fn every_screen_has_a_label_in_every_language_and_a_known_topic() {
         let topics = crate::app_help::topics();
-        assert!(ids().len() >= 20, "{:?}", ids());
-        for id in ids() {
+        assert!(ids(None).len() >= 20, "{:?}", ids(None));
+        for id in ids(None) {
             for lang in ["fr", "en", "de", "es", "nl"] {
-                assert!(button_text(&id, lang).is_some_and(|t| t.len() > 6), "{id} {lang}");
+                assert!(label(id, lang).is_some_and(|t| !t.is_empty()), "{id} {lang}");
             }
-            let screen = &screens().unwrap()[&id];
+            let screen = &screens().unwrap()[id];
             for t in screen["topics"].as_array().unwrap() {
                 assert!(topics.contains(&t.as_str().unwrap().to_string()), "{id}: {t}");
             }
         }
-        assert_eq!(button_text("settings.vault.contact", "fr").unwrap(), "Ouvrir : Coordonnées");
-        assert_eq!(button_text("settings.language_voice", "de").unwrap(), "Öffnen: Sprache und Stimme");
-        assert_eq!(button_text("tools.mail", "nl").unwrap(), "Open: Mail");
+        assert_eq!(label("settings.vault.contact", "fr").unwrap(), "Coordonnées");
+        assert_eq!(label("settings.language_voice", "de").unwrap(), "Sprache und Stimme");
+        assert_eq!(label("tools.mail", "nl").unwrap(), "Mail");
     }
 
     #[test]
@@ -255,13 +267,13 @@ mod tests {
             says("m_4", "m_4", "person", "merci"),
             says("m_5", "m_4", "agent", "De rien"),
         ];
-        with_open_screens(&mut items);
+        with_open_screens(&Config::with_key("k"), &mut items);
         let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["m_1", "m_2.t0", "m_3", "m_1.open", "m_4", "m_5"]);
         let open = &items[3];
         assert_eq!(open.body["kind"], KIND);
         assert_eq!(open.body["screen"], "settings.vault.contact");
-        assert_eq!(open.body["text"], "Ouvrir : Coordonnées");
+        assert_eq!(open.body["text"], "Coordonnées");
         assert_eq!(open.pos, (items[2].pos.0, items[2].pos.1, items[2].pos.2 + 1)); // just after the turn's last item
     }
 
@@ -276,9 +288,30 @@ mod tests {
                  says("d1", "d", "agent", "x")],
         ] {
             let mut items = list.clone();
-            with_open_screens(&mut items);
+            with_open_screens(&Config::with_key("k"), &mut items);
             assert_eq!(items, list);
         }
+    }
+
+    /// Alex, 24/12: never this card and « Vie demande un outil » for one question.
+    #[test]
+    fn no_card_beside_the_agents_own_ask_for_a_tool() {
+        let ask = |status: &str| item("m.t1", "m", json!({"kind": "tool", "tool": {"name": "mcp_bipagents_ask_for_tool",
+                                                           "arguments": "{\"tool\":\"mail\"}", "status": status}}));
+        for (status, cards) in [("done", 0), ("running", 0), ("failed", 1)] {
+            let mut items = vec![help("m.t0", "m", json!({"topic": "apps_tools", "lang": "fr", "screen": "tools.mail"}), "done"),
+                                 ask(status), says("m1", "m", "agent", "Oui, dans Mails.")];
+            with_open_screens(&Config::with_key("k"), &mut items);
+            assert_eq!(items.iter().filter(|i| i.kind() == KIND).count(), cards, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_label_is_named_in_whole_words() {
+        let named = |text: &str| named(&Config::with_key("k"), "apps_tools", "en", text).into_iter().map(|(_, id)| id).collect::<Vec<_>>();
+        assert_eq!(named("your e-mails and calendars"), Vec::<&str>::new());
+        assert_eq!(named("Mail, then « Calendar »"), ["tools.mail", "tools.calendar"]);
+        assert_eq!(named("Contacts."), ["tools.contacts"]);
     }
 
     #[test]
@@ -291,9 +324,9 @@ mod tests {
             help("m.t2", "m", json!({"topic": "carnet", "lang": "es"}), "done"),
             says("m1", "m", "agent", "Ve a Apps y herramientas."),
         ];
-        with_open_screens(&mut items);
+        with_open_screens(&Config::with_key("k"), &mut items);
         assert_eq!(items.last().unwrap().body["screen"], "tools.mail");
-        assert_eq!(items.last().unwrap().body["text"], "Abrir: Correo");
+        assert_eq!(items.last().unwrap().body["text"], "Correo");
     }
 
     #[test]
@@ -301,7 +334,7 @@ mod tests {
         let run = |calls: Vec<Value>, reply: &str| {
             let mut items: Vec<Item> = calls.into_iter().enumerate().map(|(n, a)| help(&format!("m.t{n}"), "m", a, "done")).collect();
             items.push(says("m1", "m", "agent", reply));
-            with_open_screens(&mut items);
+            with_open_screens(&Config::with_key("k"), &mut items);
             items.last().unwrap().body["screen"].clone()
         };
         let (carnet, vault) = (json!({"topic": "carnet", "lang": "fr"}), json!({"topic": "vault", "lang": "fr"}));
@@ -320,7 +353,7 @@ mod tests {
     fn the_reply_names_a_finer_screen_of_the_topic_only() {
         let run = |args: Value, reply: &str| {
             let mut items = vec![help("m.t0", "m", args, "done"), says("m1", "m", "agent", reply)];
-            with_open_screens(&mut items);
+            with_open_screens(&Config::with_key("k"), &mut items);
             items.last().unwrap().body["screen"].clone()
         };
         let vault = json!({"topic": "vault", "lang": "fr"});
@@ -333,6 +366,19 @@ mod tests {
         assert_eq!(run(json!({"topic": "apps_tools", "lang": "fr", "screen": "tools.mail"}), "Applis et outils"), "tools.mail");
         assert_eq!(run(json!({"topic": "start_over", "lang": "fr", "screen": "settings.account"}), "Sa mémoire"), "settings.account");
         assert_eq!(run(json!({"topic": "start_over", "lang": "fr"}), "ouvre « Sa mémoire »"), "agent.memory");
-        assert_eq!(run(json!({"topic": "apps_tools", "lang": "en"}), "Apps and tools › Mail and calendar › Calendar"), "tools.calendar");
+        assert_eq!(run(json!({"topic": "apps_tools", "lang": "en"}), "Apps and tools › Calendar"), "tools.calendar");
+    }
+
+    /// Alex, 24/12: « On peut se connecter à Gmail ? » opened the calendar, the longer id of the two the reply named.
+    #[test]
+    fn of_two_tools_the_reply_names_the_first_one_wins() {
+        for args in [json!({"topic": "apps_tools", "lang": "fr"}), json!({"topic": "apps_tools", "lang": "fr", "screen": "tools"})] {
+            let mut items = vec![
+                help("m.t0", "m", args, "done"),
+                says("m1", "m", "agent", "Oui ! « Mails et agenda » › « Mails ». Tu y trouveras aussi « Calendrier »."),
+            ];
+            with_open_screens(&Config::with_key("k"), &mut items);
+            assert_eq!(items.last().unwrap().body["screen"], "tools.mail");
+        }
     }
 }

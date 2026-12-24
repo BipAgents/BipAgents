@@ -257,7 +257,7 @@ static TOOL_LIST: LazyLock<Vec<Value>> = LazyLock::new(|| {
     tools.push(crate::dates::tool());
     tools.push(crate::storage_watch::tool()); // the space a recurring production takes, and what to keep
     tools.push(crate::give_file::tool()); // a file it made, to the person's drive or the conversation (give_file.rs)
-    tools.push(crate::app_help::tool()); // the app's help: where a setting is, what it does (app_help.rs)
+    tools.push(crate::app_help::tool(None)); // the app's help: where a setting is, what it does (app_help.rs)
     tools.push(crate::rooms_memory::tool()); // its group discussions, read from a one-to-one turn
     tools.push(crate::triggers::tool()); // routines started by an e-mail or a link (triggers.rs)
     tools.push(crate::routines::tool()); // routines on a clock (routines.rs; Hermes' cronjob tool is off), the tile's
@@ -402,6 +402,9 @@ pub fn tools_for(config: &Config, agent: &AgentConfig) -> Vec<Value> {
 /// agent's language (names.rs: « Notebook », not « Carnet »).
 pub fn tools_for_at(config: &Config, agent: &AgentConfig, offer: bool) -> Vec<Value> {
     let mut tools = own_tools(config, agent, offer);
+    if let Some(help) = tools.iter_mut().find(|t| t["name"] == crate::app_help::TOOL_NAME) {
+        *help = crate::app_help::tool(Some(config)); // the screens this place has
+    }
     crate::names::localize_tools(&mut tools, &crate::handback::language_of(config, agent));
     tools
 }

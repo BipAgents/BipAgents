@@ -40,18 +40,20 @@ pub fn topics() -> Vec<String> {
     HELP.get("topics").and_then(Value::as_object).map(|t| t.keys().cloned().collect()).unwrap_or_default()
 }
 
-pub fn tool() -> Value {
+/// `config`: its screens are those this place has (None: every one).
+pub fn tool(config: Option<&Config>) -> Value {
     json!({
         "name": TOOL_NAME,
         "description": "The BipAgents app's help: where a setting or feature is (exact labels, iPhone and Android) and \
     what it does. Read it before answering any question about the app (where to change something, how to do it), \
-    even about your own voice, name or settings.",
+    even about your own voice, name or settings, or when asked whether or how to connect or open something (Gmail, a \
+    calendar, a drive, Notion…).",
         "inputSchema": {"type": "object", "properties": {
             "topic": {"type": "string", "enum": topics()},
             "lang": {"type": "string", "enum": ["fr", "en", "de", "es"], "description": "the language your person wrote in"},
-            "screen": {"type": "string", "enum": crate::open_screen::ids(),
-                       "description": "optional: the exact screen your answer points to (a button under your reply opens it)"},
-        }, "required": ["topic", "lang"]},
+            "screen": {"type": "string", "enum": crate::open_screen::ids(config),
+                       "description": "the screen your answer is about, a card under your reply opens it; for an app or tool, its own (tools.…)"},
+        }, "required": ["topic", "lang", "screen"]},
         "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false},
     })
 }
@@ -89,10 +91,13 @@ pub fn call(config: &Config, agent: &AgentConfig, arguments: &crate::Dict) -> cr
     };
     match text(topic, &lang) {
         Some(found) => {
-            // the screen the button under the reply opens (open_screen.rs), when the topic has one
+            // the screen the card under the reply opens (open_screen.rs), when the topic has one: no way in words then
             let asked = arguments.get("screen").and_then(Value::as_str);
-            match crate::open_screen::target(topic, asked) {
-                Some(screen) => tool_text(&format!("{found}\n{}", crate::open_screen::note(screen)), false),
+            match crate::open_screen::target(config, topic, asked) {
+                Some(screen) => {
+                    let facts: Vec<&str> = found.lines().filter(|l| !l.starts_with("Where")).collect();
+                    tool_text(&format!("{}\n{}", facts.join("\n"), crate::open_screen::note(screen, &lang)), false)
+                }
                 None => tool_text(&found, false),
             }
         }
@@ -123,6 +128,22 @@ mod tests {
         assert!(fr.contains("« Remettre à zéro »") && fr.contains("is not a way to start over"), "{fr}");
         assert!(text("start_over", "de").unwrap().contains("« Auf null zurücksetzen »"));
         assert!(text("delete_account", "es").unwrap().contains("« Empezar de cero »"));
+    }
+
+    /// Alex, 24/12: « pas besoin d'expliquer où c'est » when a card opens it; a topic without one keeps its way.
+    #[test]
+    fn no_way_in_words_when_a_card_opens_it() {
+        let answer = |topic: &str| {
+            let arguments = json!({"topic": topic, "lang": "fr"}).as_object().cloned().unwrap();
+            let answer = call(&Config::with_key("k"), &AgentConfig::default(), &arguments);
+            answer["content"][0]["text"].as_str().unwrap().to_string()
+        };
+        for topic in ["apps_tools", "language_voice", "vault"] {
+            let said = answer(topic);
+            assert!(!said.contains("Where") && !said.contains("⊞+") && said.contains("shows the card"), "{said}");
+        }
+        let gesture = answer("groups");
+        assert!(gesture.contains("Where") && !gesture.contains("shows the card"), "{gesture}");
     }
 
     #[test]
@@ -224,11 +245,11 @@ mod tests {
 
     #[test]
     fn the_schema_lists_every_topic() {
-        let tool = tool();
+        let tool = tool(None);
         let listed = tool["inputSchema"]["properties"]["topic"]["enum"].as_array().unwrap().len();
         assert_eq!(listed, topics().len());
         let screens = tool["inputSchema"]["properties"]["screen"]["enum"].as_array().unwrap().len();
-        assert_eq!(screens, crate::open_screen::ids().len());
-        assert!(!tool["inputSchema"]["required"].as_array().unwrap().contains(&json!("screen")));
+        assert_eq!(screens, crate::open_screen::ids(None).len());
+        assert_eq!(tool["inputSchema"]["required"], json!(["topic", "lang", "screen"])); // asked first, it says the tool
     }
 }
