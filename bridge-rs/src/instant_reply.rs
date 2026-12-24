@@ -561,7 +561,7 @@ pub fn first(state: &AppState, agent: &AgentConfig, thread: &Thread, client_id: 
             let now = crate::dates::now::line(&config, &agent);
             let now = now.trim_start_matches(crate::dates::now::OPEN).trim_end_matches("-->");
             let system = first_system(&shown, agent.category.as_deref().unwrap_or(""), crate::souls::language_name(&lang), now);
-            let body = body(&call, &system, &user_message(&lines, &words), &config.model_provider_order);
+            let body = body(&call, &system, &user_message(&lines, &words), &crate::model_route::order_of(&config, &agent.name));
             ask_raw(&state.http, &call, &body).await
         };
         let got = tokio::time::timeout(LATE, asked).await;
@@ -939,7 +939,7 @@ pub fn answer(state: &AppState, agent: &AgentConfig, thread: &Thread, client_id:
             let lines = if common { Vec::new() } else { last_lines(&state, &agent, &thread, &client_id, false).await };
             let shown = if agent.display_name.is_empty() { agent.name.clone() } else { agent.display_name.clone() };
             let system = system(&shown, crate::souls::language_name(&lang), mode);
-            let body = body(&call, &system, &user_message(&lines, &words), &config.model_provider_order);
+            let body = body(&call, &system, &user_message(&lines, &words), &crate::model_route::order_of(&config, &agent.name));
             ask(&state.http, &call, &body).await
         };
         let (said, by_model) = match tokio::time::timeout(TIMEOUT, asked).await.ok().flatten() {

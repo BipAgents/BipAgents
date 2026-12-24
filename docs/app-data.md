@@ -351,11 +351,14 @@ Used only when the build sets a relay host (`BIPPushRelayHost` / `push.relayHost
 **The apps never call a model provider** (no OpenAI, Anthropic, EUrouter, OpenRouter or similar address in the app
 code). Messages reach the model through the BipAgents engine. What the provider sees is whatever the agent puts in its
 request: the conversation, the files, and the results of its tools, including **health summaries when an agent with
-"Santé" uses its `health` tool**. On the offer, the app allows turning "Santé" on only with a model the guichet marks
-as `eu_hosted` (`ToolStates.swift`, `AppsTools.kt`), and the server's bridge refuses the `health` tool to an agent whose
-model is not in its config's `[model] eu_hosted`, at every call: a model changed afterwards (the guichet, the catalog,
-SSH) reads nothing more of the person's health, and the agent says why (`bridge-rs/src/health.rs`, `eu_refusal`;
-2026-11-01). Since `c7535789`, the offer has no model choice in the app. The AI key of an offer server is created by the
+"Santé" uses its `health` tool**. On the offer, one list at the guichet decides, `health_models`: the app allows turning
+"Santé" on only with a model in it (`eu_hosted` in the guichet's answer; `ToolStates.swift`, `AppsTools.kt`), and the
+server's bridge, which reads that list every ten minutes, refuses the `health` tool at every call to an agent whose model
+or browsing model is not in it, and the agent says so (`bridge-rs/src/health.rs`, `eu_refusal`). As
+delivered the list is empty: "Santé" is closed. It opens on the day 1.3.2 is released, by the company president's
+decision of 2026-12-24; EUrouter, whose terms ask for a written agreement for health data, was asked for it in writing
+the same day, and the same line closes "Santé" again if it refuses. The calls of an agent with "Santé" on, its browsing
+included, ask EUrouter never to use the host Entrim, whose cache may stay seven days on disk (`model_route.rs`). Since `c7535789`, the offer has no model choice in the app. The AI key of an offer server is created by the
 guichet and goes through the phone to the bridge (§1).
 
 **The Carnet's nightly sorting** (bridge, `notebook/tidy.rs`): once a night at most, the person's own bridge sends
@@ -442,10 +445,9 @@ store alone (StoreKit products and storefront, Play Billing products and country
   support, so dictation there works only with that yes.
 - **ML Kit's document scanner** on Android may send usage and diagnostic data to Google, according to Google. The app
   does not change this.
-- **"Santé" and the model:** the EU-hosted check is done by the apps when the switch is turned on (the guichet's
-  `eu_hosted` mark) and by the server's bridge at every call of the `health` tool (its config's `[model] eu_hosted`,
-  empty by default: no model). The two lists must agree: a model marked `eu_hosted` at the guichet but not added to the
-  servers leaves "Santé" switchable but silent.
+- **"Santé" closed again at the guichet** (`health_models` emptied) stops the agents' reading within about ten minutes,
+  not the phone: it goes on sending its summaries to the person's own server until they turn "Santé" off, and a server
+  that no longer reaches the guichet keeps the last list it read.
 - **An agent's Kerfy Studio e-mail address** keeps its mail on Kerfy Studio's mail server (a Hetzner server, apart
   from the places), stored as any mail server stores mail, not encrypted for the person: whoever runs that server can
   read it. Mails are deleted after 90 days, and the whole mailbox when the address goes. Between mail servers, mail is

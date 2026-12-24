@@ -10,7 +10,7 @@
 //! agent here reads (`shared` in the status), never more; the bridge keeps only those (a category no agent reads any
 //! more is wiped from the days kept) and serves each agent only its own categories: the tool reads each day through
 //! `Day::restricted`, whatever else the file holds.
-//! On the offer's places, the tool answers only an agent whose model runs in the European Union (`eu_refusal`).
+//! On the offer's places, the tool answers only an agent whose models the guichet opened to it (`eu_refusal`).
 //!
 //!     health    the person's days for a period: summaries by default, or one line per day
 //!
@@ -1033,19 +1033,22 @@ on an iPhone).",
     )
 }
 
-// -- the offer: a model run in the Union -------------------------------------------------------------------------------
+// -- the offer: the models the guichet opened --------------------------------------------------------------------------
 
-/// On the offer's places, « Santé » is read only through a model run in the European Union (the privacy policy,
-/// section 3; legal review of 2026-11-01, B4). The apps check it when the switch is turned on (the guichet's
-/// `eu_hosted`), but the model may change afterwards (the guichet's default, its catalog, a change by SSH): the place
-/// checks it again at each call, against `[model] eu_hosted` (config.rs). Since 2026-11-01 (c7535789) the offer has
-/// no model choice: a safety net. On the person's own server, always (their choice, A3 in the review).
+/// On the offer's places, « Santé » is read only through the models of the guichet's `health_models` (run in the
+/// European Union, the privacy policy's section 3), and never through Entrim (model_route.rs `order_of`): one line there
+/// opens and closes it. The apps follow the same line when the switch is turned on; the place checks it again at each
+/// call, in the catalogue it reads every ten minutes (task_cost.rs), the last one kept while the guichet is away. Absent
+/// or empty: none. On the person's own server, always (their choice, legal review of 2026-11-01, A3).
 pub fn eu_refusal(config: &Config, agent: &crate::config::AgentConfig) -> Option<String> {
     eu_refusal_on(crate::handover::on_offer(), config, agent)
 }
 
 pub(crate) fn eu_refusal_on(offer: bool, config: &Config, agent: &crate::config::AgentConfig) -> Option<String> {
-    let refused = |model: Option<&str>| eu_refusal_at(offer, model, &config.model_eu_hosted);
+    let open: Vec<String> = config.jobs.catalogue.iter()
+        .filter_map(|(_, list)| list["health_models"].as_array()).flatten()
+        .filter_map(|m| Some(m.as_str()?.trim().to_lowercase())).collect();
+    let refused = |model: Option<&str>| eu_refusal_at(offer, model, &open);
     // what it read stays in the conversation, which its browsing model reads too
     refused(model_of(config, agent).as_deref()).or_else(|| {
         let browsing = offer.then(|| crate::agent_runtime::profile::load_profile(config, agent).navigation_model)??;
@@ -1055,17 +1058,17 @@ pub(crate) fn eu_refusal_on(offer: bool, config: &Config, agent: &crate::config:
 
 /// `eu_refusal`, `offer` saying whether this place is one of the offer's and `model` the agent's model (None:
 /// unknown). Some(what the agent tells the person) when it may not read « Santé ».
-pub fn eu_refusal_at(offer: bool, model: Option<&str>, eu_hosted: &[String]) -> Option<String> {
+pub fn eu_refusal_at(offer: bool, model: Option<&str>, open: &[String]) -> Option<String> {
     if !offer {
         return None;
     }
     let model = model.map(|m| m.trim().to_lowercase()).filter(|m| !m.is_empty());
-    if model.as_ref().is_some_and(|m| eu_hosted.iter().any(|e| e == m)) {
+    if model.as_ref().is_some_and(|m| open.contains(m)) {
         return None;
     }
     let which = model.map(|m| format!(" ({m})")).unwrap_or_default();
     Some(format!(
-        "You can't read the person's health data now: on the all-included offer, « Santé » is read only by an AI model hosted in the European Union, and your model{which} isn't one of them. Nothing of their health was read or sent to it. Tell the person simply, in their language: « I can't read your health data at the moment: my AI model isn't hosted in Europe, and on this offer your health data only goes to an AI hosted in Europe. Your data stays in your space. » Don't guess their figures."
+        "You can't read the person's health data now: on the all-included offer, « Santé » is read only by the AI models it was opened for, and your model{which} isn't one of them. Nothing of their health was read or sent to it. Tell the person simply, in their language: « I can't read your health data: Health isn't available here yet. Your data stays in your space. » Don't guess their figures."
     ))
 }
 
@@ -1151,19 +1154,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn on_the_offer_only_a_model_run_in_the_union_reads_health() {
-        let eu = vec!["glm-5.3-flash".to_string()];
+    fn on_the_offer_only_a_model_the_guichet_opened_reads_health() {
+        let open = vec!["glm-5.3-flash".to_string()];
         // the person's own server: their choice
         assert_eq!(eu_refusal_at(false, Some("gpt-5"), &[]), None);
         assert_eq!(eu_refusal_at(false, None, &[]), None);
-        // the offer: a model the place marks as run in the Union (as its profile names it, any case)
-        assert_eq!(eu_refusal_at(true, Some("glm-5.3-flash"), &eu), None);
-        assert_eq!(eu_refusal_at(true, Some(" GLM-5.3-Flash "), &eu), None);
-        // another model, no model known, or none marked: refused, and said why in plain words
-        let why = eu_refusal_at(true, Some("deepseek/deepseek-v4.1-flash"), &eu).unwrap();
-        assert!(why.contains("hosted in the European Union") && why.contains("(deepseek/deepseek-v4.1-flash)"));
+        // the offer: a model the guichet opened (as its profile names it, any case)
+        assert_eq!(eu_refusal_at(true, Some("glm-5.3-flash"), &open), None);
+        assert_eq!(eu_refusal_at(true, Some(" GLM-5.3-Flash "), &open), None);
+        // another model, no model known, or none opened: refused, and said why in plain words
+        let why = eu_refusal_at(true, Some("deepseek/deepseek-v4.1-flash"), &open).unwrap();
+        assert!(why.contains("Health isn't available here yet") && why.contains("(deepseek/deepseek-v4.1-flash)"));
         assert!(why.contains("Nothing of their health was read"));
-        assert!(eu_refusal_at(true, None, &eu).unwrap().contains("your model isn't one of them"));
+        assert!(eu_refusal_at(true, None, &open).unwrap().contains("your model isn't one of them"));
         assert!(eu_refusal_at(true, Some("glm-5.3-flash"), &[]).is_some());
     }
 

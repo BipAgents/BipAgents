@@ -900,12 +900,6 @@ pub struct Config {
     /// `[model] provider_order`: the providers EUrouter tries first for every model call, so their prompt cache works
     /// (model_route.rs; default entrim, greenpt, inceptron; `[]`: EUrouter picks per call).
     pub model_provider_order: Vec<String>,
-    /// `[model] eu_hosted`: on the offer's places, the models (their router id, as an agent's profile names it) that
-    /// run in the Union, as the guichet marks them `eu_hosted`. Only an agent on one of them reads « Santé » there
-    /// (health.rs, 2026-11-01); empty (the default): none does. Not in the serialized form (the Python's has no such
-    /// key: the golden config).
-    #[serde(skip)]
-    pub model_eu_hosted: Vec<String>,
     /// `[model] instant_line` (and `instant_line_url`, `instant_line_key`): another model for the line said at once to
     /// a first message (instant_reply.rs `line_call`), a self-install's small model; none: the agent's own. Not in the
     /// serialized form (the golden config).
@@ -1027,7 +1021,6 @@ impl Config {
             model_health_url: None,
             model_health_key: None,
             model_provider_order: crate::model_route::DEFAULT_ORDER.iter().map(|s| s.to_string()).collect(),
-            model_eu_hosted: Vec::new(),
             model_instant_line: None,
             model_instant_line_url: None,
             model_instant_line_key: None,
@@ -2124,12 +2117,6 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
                 items.iter().map(|p| py::py_str(p).trim().to_lowercase()).filter(|p| !p.is_empty()).collect()
             }
             _ => crate::model_route::DEFAULT_ORDER.iter().map(|s| s.to_string()).collect(),
-        },
-        model_eu_hosted: match get(model_t, "eu_hosted") {
-            Some(Value::Array(items)) => {
-                items.iter().map(|m| py::py_str(m).trim().to_lowercase()).filter(|m| !m.is_empty()).collect()
-            }
-            _ => Vec::new(),
         },
         model_instant_line: {
             let line = opt_s(model_t, "instant_line");

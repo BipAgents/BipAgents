@@ -2065,7 +2065,7 @@ async fn pass(state: &AppState, config: &Config, g: &mut Gathered, now: f64, zon
         return record;
     }
     record["model_called"] = json!(true);
-    let body = pass_body(g.reading, &name, &base, &user, &config.model_provider_order);
+    let body = pass_body(g.reading, &name, &base, &user, &crate::model_route::order_of(config, &agent.name));
     let request = state.http.post(format!("{base}/chat/completions"))
         .bearer_auth(key)
         .timeout(Duration::from_secs(if local { 180 } else { 60 }));
