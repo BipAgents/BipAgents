@@ -649,6 +649,10 @@ pub const NOTHING_TO_PAY: &str = nothing_to_pay!();
 const PAYMENT_REFUSED: &str = concat!("Not done: this control confirms a payment or an order. Stop here. Only pay_with_card \
 with the person's confirmation or hand_over_payment can finish checkout. ", nothing_to_pay!());
 
+/// A booking's button, once for what its page has chosen and its prices (`Proxy::told`): the agent reads them first (the lab
+/// of 24/12 booked tonight for one, name typed and button pressed at once; a hotel's price is nowhere called a total).
+const READ_FIRST_START: &str = "Not pressed yet: ";
+
 /// A script on a card's field, or holding a card's number (`script_card_refusal`).
 pub const SCRIPT_CARD_REFUSED: &str = "Not done: a script never writes or reads a payment card's field (its number, \
 expiry, security code or holder), nor holds a card's number. Payments go only through pay_with_card (your person \
@@ -1396,6 +1400,7 @@ fn own_refusal_text(text: &str) -> bool {
         || text.starts_with(crate::send_check::TYPING_REFUSED_START)
         // the person's own contact details to a new site, their card first (contact_sites.rs)
         || text.starts_with(crate::contact_sites::REFUSED_START)
+        || text.starts_with(READ_FIRST_START)
         // a site whose bot check was handed over (antibot-guard), a form whose captcha is the person's
         || text.starts_with(CHECK_REFUSED_START)
         || text.starts_with(CHECK_FORM_START)
@@ -2170,7 +2175,7 @@ if (!card && !takesKeys(el)) {{ const f = deepFocus(document); if (f && f !== el
 card = (f.tagName === 'IFRAME' || f.tagName === 'FRAME') ? (payFrame(f) ? 'frame' : '') : (f.attributes ? cardOf(f) : ''); }} }} \
 const btnWords = ((link || el).innerText || el.value || '').trim().slice(0, 120); \
 return JSON.stringify({{found: true, readOnly: !!el.readOnly, password: password, terms: terms.slice(0, 300), card: card, other: other, send: send, enter: enter, \
-payment: finalPayment(el), enterPayment: enterPayment(el), booking: bookingForm(el), text: btnWords, url: location.href, ref: document.referrer, dest: (el.form ? sendTo(el.form, null) : '')}}); }})()"
+payment: finalPayment(el), enterPayment: enterPayment(el), booking: bookingForm(el), enterBooking: bookingSends(el) ?? bookingSends(defaultSubmitter(el)), text: btnWords, url: location.href, ref: document.referrer, dest: (el.form ? sendTo(el.form, null) : '')}}); }})()"
     )
 }
 
@@ -2329,7 +2334,7 @@ const clickInfo = el => {
     const ctl = sendControl(el);
     const terms = ctl?.type === 'checkbox' && !ctl.checked ? label(ctl) : '';
     const send = ctl?.form && (ctl.type === 'submit' || ctl.type === 'image') ? sendHost(ctl.form, ctl) : '';
-    return {terms, send, payment: finalPayment(el) || (ctl && finalPayment(ctl))};
+    return {terms, send, payment: finalPayment(el) || (ctl && finalPayment(ctl)), booking: bookingSends(el) ?? bookingSends(ctl)};
 };
 ";
 
@@ -4252,6 +4257,8 @@ pub struct Proxy {
     /// call starts and whenever the real server is sent a tool other than a script or that question (`request`), so a
     /// look never goes to a tab a navigate, a click or a new tab may have changed.
     tab_seen: Mutex<Option<(String, String)>>,
+    /// What the agent was last told a booking's button would send (`check_click`).
+    told: Mutex<String>,
     /// Calls Hermes cancelled (`notifications/cancelled`: the person sent a new message, its tool timeout) while they
     /// waited their turn here: never started (Hermes' JSON-RPC id, as text). Only ids of `waiting`, each removed when
     /// its call takes its turn.
@@ -4342,6 +4349,7 @@ impl Proxy {
             pending_cart: Mutex::new(None),
             one_call: tokio::sync::Mutex::new(()),
             tab_seen: Mutex::new(None),
+            told: Mutex::new(String::new()),
             cancelled: Mutex::new(Default::default()),
             waiting: Mutex::new(Default::default()),
             in_flight: Mutex::new(None),
@@ -4503,7 +4511,7 @@ impl Proxy {
     /// else the page's. Given before: go on. A purchase under way on that site, or, when they stay on the page's site,
     /// on the site the page was reached from (`referrer`: a shop's checkout hop to its payment or checkout service,
     /// Google review #16): the same purchase, that site kept under way, the details noted for its payment card. A
-    /// booking's own form (`booking`): the same, a booking the person asked for has no card (owner 24/12). Else
+    /// booking's own form on the page's site (`booking`): the same, a booking the person asked for has no card (owner 24/12). Else
     /// (a form of the shop's page sending them to another site included) the refusal that asks their card. The page's
     /// address unreadable: refused, to try again (review #31: never let through blind).
     fn contact_verdict(&self, (folder, file, kinds): (PathBuf, Value, Vec<&'static str>), place: &Place) -> Option<Dict> {
@@ -4524,7 +4532,7 @@ impl Proxy {
         let cart = folder.join(crate::contact_sites::CART_FILE);
         let from = host_of(&place.referrer).map(|h| crate::contact_sites::site_of(&h));
         let under_way = |site: &str| crate::contact_sites::in_purchase(&cart, site, now);
-        if place.booking || under_way(&dest) || (dest == page && from.as_deref().is_some_and(under_way)) {
+        if under_way(&dest) || (dest == page && (place.booking || from.as_deref().is_some_and(under_way))) {
             crate::contact_sites::note_cart(&cart, &dest, now); // the same purchase, on its next site too
             crate::contact_sites::note_given(&folder.join(crate::contact_sites::GIVEN_NOTE), &dest, &kinds, now);
             log(&format!("the person's contact details typed inside a purchase, to {dest}: told on its payment card"));
@@ -5372,6 +5380,7 @@ impl Proxy {
                     if info["send"] == "" {
                         info["send"] = info["enter"].take();
                     }
+                    info["booking"] = info["enterBooking"].take();
                 }
                 self.check_click(&info)?;
                 if info["orderChange"] == true {
@@ -5460,6 +5469,16 @@ impl Proxy {
     fn check_click(&self, info: &Value) -> Result<(), String> {
         if info["payment"] == true {
             return Err(PAYMENT_REFUSED.into());
+        }
+        if let Some(sends) = info["booking"].as_str() {
+            let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+            if *told != sends {
+                *told = sends.to_string();
+                return Err(format!("{READ_FIRST_START}this button books. The page has « {sends} ». Check there that the day, the \
+hour and the number of people are your person's. A price for the booking itself (a room, a ticket, a deposit, a subscription), \
+due now or later, that they haven't agreed to: don't press, tell them and ask. A meal, a haircut, a visit paid on the spot: \
+no need. If all is right, press it again."));
+            }
         }
         let (Some(terms), Some(send)) = (info["terms"].as_str(), info["send"].as_str()) else {
             return Err(MOVED_OR_COVERED.into());
@@ -12659,6 +12678,10 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         let table = |booking: bool| json!({"url": "https://resto.example/table", "ref": "", "enter": "", "booking": booking});
         assert!(proxy.contact_check_typed("camille@example.org", Some(&table(false))).is_some());
         assert!(proxy.contact_check_typed("camille@example.org", Some(&table(true))).is_none());
+        // one that sends them to another site: their card
+        let mut away = table(true);
+        away["dest"] = json!("attacker.example");
+        assert!(proxy.contact_check_typed("camille@example.org", Some(&away)).is_some());
         // a form of the shop's page sending them to another site is no part of it (our verifier): their card
         let elsewhere = json!({"url": "https://shop.example/panier", "ref": "", "enter": "",
                                "dest": "attacker.example"});

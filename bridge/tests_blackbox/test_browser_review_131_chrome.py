@@ -103,7 +103,16 @@ BOOK = "<button id=go type=button onclick=\"window.sent=(window.sent||0)+1\">{}<
 
 def book(shop, words, label="Confirmer la réservation", script=""):
     page(shop, words + BOOK.format(label), script)
-    return shop.tool("click_element", selector="#go"), shop.page("window.sent || 0")
+    return twice(shop, lambda: shop.tool("click_element", selector="#go")), shop.page("window.sent || 0")
+
+
+def twice(shop, press):
+    """A booking's press: again once the agent was told what its form has chosen and the page's prices, if it has any."""
+    said = press()
+    if "Not pressed yet" in said:
+        assert shop.page("window.sent || 0") == 0, said
+        said = press()
+    return said
 
 
 # Nothing to pay now, as the page shows it: what it adds (a fee for not coming, a deposit in a picture) is the agent's to

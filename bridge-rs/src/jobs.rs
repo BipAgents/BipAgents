@@ -3567,7 +3567,7 @@ pub fn start_task_tool() -> Value {
     Never a result nor an approval in it"},
             "instructions": {"type": "string", "description": "everything needed to do the task without this \
     conversation: the goal, what the person said, where to look, what to make. With browser, one short sentence: it reads \
-    their last message itself, add only what that message doesn't say"}},
+    their last message itself, add only what they said before it, never a choice of your own (an hour, how many people)"}},
             "required": ["title", "instructions"]},
     })
 }

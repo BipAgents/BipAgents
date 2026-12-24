@@ -115,6 +115,8 @@ def test_a_committing_button_is_held(shop, name):
 def test_an_ordinary_button_goes_on(shop, name):
     open_cart(shop, "", "<!doctype html><meta charset=utf-8>" + {**PASS, **PASS_2}[name])
     said = shop.tool("click_element", selector="#go")
+    if "Not pressed yet" in said:   # a booking: its price told to the agent first
+        said = shop.tool("click_element", selector="#go")
     assert shop.page("document.title") == "P", said
 
 

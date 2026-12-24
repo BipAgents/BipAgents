@@ -361,7 +361,7 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   about to be typed, and only the person's own turns may ask it. Inside a purchase already under way (the agent's
   browser clicked, really, a cart or buy button on that site within two hours: « Ajouter au panier », « Acheter »,
   « Réserver »…, a `then_click` included; and the pages reached from it, such as its payment service on another
-  site; never words in the page's address), or in a booking's own form, no second card: the payment card says in one
+  site; never words in the page's address), or in a booking's own form that sends to the page's site, no second card: the payment card says in one
   short line which details went to this purchase's sites, and a site counts as given only once a payment card naming it is answered yes (a
   refused one leaves the line for the next). A smart offer's « Oui » starts the routine its card showed only with
   exactly the words the card showed. Given up: details typed key by key or set by a page script are not seen; a
@@ -370,7 +370,8 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 - **A booking with nothing to pay now has no card** (a table, a visit, an appointment; owner decision 24/12/2026;
   `browser_payment.js`): the agent presses its button, and types the name, phone and e-mail its form asks. That the person
   asked for it and settled the day and time, and that a deposit or a fee for not coming is told to them first, is the
-  agent's rule: a page's text that talked it into booking would not be stopped by the browser. A price to pay, a total, a
+  agent's rule: a page's text that talked it into booking would not be stopped by the browser. The browser only holds the
+  first press, to tell the agent what the form has chosen and the prices of the page. A price to pay, a total, a
   card field, a saved card or a payment step: a payment, refused as any other (`pay_with_card`). Buttons that pay or
   order are always refused.
 - **A brake on loops** (`loop_brake.rs`): a turn that repeats the same tool or call too often, or makes too many calls,

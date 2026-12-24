@@ -133,6 +133,23 @@ const freeBooking = /(?<!\b(?:no|not|non|pas|keine?|sans) )\b(?:reservation(?: e
 // What books: « Réserver une table », « Termin buchen »; not what orders, pays or only looks.
 const books = new RegExp(String.raw`^(?!(?:next|continu|proceed|suivant|weiter|verder|request|demand)|.*\b(?:${verbs}|kostenpflichtig)\b).*\b(?:(?:reserv|prenot|book(?!mark)|buch)\w*|rendez-vous|termin|cita|appointment)\b`, 'i');
 const isBooking = names => names.some(s => books.test(s) && !harmless.test(s));
+// A link to another page.
+const opensPage = button => {
+  const raw = (button.getAttribute('href') || '').trim();
+  return button.matches('a[href]') && raw && !raw.startsWith('#') && /^https?:$/.test(button.protocol) &&
+    button.href.split('#')[0] !== button.ownerDocument.URL.split('#')[0] && !button.hasAttribute('onclick');
+};
+// Where `e` ends a booking (who comes is asked, or it confirms): what its form has chosen (a day, an hour, how many) and the
+// page's prices, for the agent to read before the press (browser_mcp.rs `check_click`); null for any other.
+const bookingSends = e => {
+  const button = paymentButton(e), names = button ? paymentLabels(button).map(paymentText) : [], at = button?.form || button?.getRootNode();
+  if (!isBooking(names) || opensPage(button) || !(names.some(s => finalBooking.test(s)) || [...at.querySelectorAll('input,textarea')].some(f => isContact(f)))) return null;
+  const {step, text} = readPage();
+  if (step === 'pay') return null;   // held as a payment
+  const chosen = [...at.querySelectorAll('select,[type=radio]:checked,[type=date],[type=time],[type=datetime-local],[type=number],[aria-pressed=true],[aria-checked=true],[aria-selected=true]')]
+    .filter(f => [f, ...f.labels || []].some(shownHere)).map(f => f.selectedOptions?.[0]?.text || (f.type === 'radio' && f.labels[0]?.innerText) || f.value || f.innerText || '');
+  return [...new Set([...chosen, ...amounts(text).map(m => m[0])].map(s => s.replace(/\s+/g, ' ').trim()).filter(Boolean))].join(', ').slice(0, 300);
+};
 // Whether this field is in a booking's own form: the person's details go there with no card (contact_sites.rs).
 const bookingForm = e => [...(e.form || e.getRootNode()).querySelectorAll('button,[role=button],input[type=submit]')]
   .some(b => isBooking(paymentLabels(b, false).map(paymentText)));
@@ -152,9 +169,7 @@ const finalPayment = (e, step = '', axName = '') => {
   if (!button) return false;
   // A hosted checkout often starts with a link labelled "Pay". Keep guarding
   // scripted buttons and placeholder links which do not open another page.
-  const raw = (button.getAttribute('href') || '').trim();
-  if (button.matches('a[href]') && raw && !raw.startsWith('#') && /^https?:$/.test(button.protocol) &&
-      button.href.split('#')[0] !== button.ownerDocument.URL.split('#')[0] && !button.hasAttribute('onclick')) return false;
+  if (opensPage(button)) return false;
   if (!button.form && button.matches('[role=tab],[role=radio],[role=option]')) return false;
   const submit = button.form && (button.type === 'submit' || button.type === 'image');
   const names = paymentLabels(button).concat(axName).map(paymentText).filter(Boolean);
