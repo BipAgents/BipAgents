@@ -237,7 +237,7 @@ static FRENCH: LazyLock<Regex> = LazyLock::new(|| {
 /// shows them (Localizable.xcstrings, values*/strings.xml), in `NAMES`' order: fr, en, de, es (Alex, 2026-11-01: an
 /// English agent told of the card « Essayer / Plus tard / Pas pour moi » said it so). Only a whole quote changes:
 /// « Santé » the switch, not « Domaines/Santé » a Carnet page.
-pub const LABELS: [[&str; 4]; 17] = [
+pub const LABELS: [[&str; 4]; 24] = [
     ["Essayer / Plus tard / Pas pour moi", "Try it / Later / Not for me", "Ausprobieren / Später / Nichts für mich",
         "Probar / Más tarde / No es para mí"],
     ["Essayer", "Try it", "Ausprobieren", "Probar"],
@@ -259,6 +259,16 @@ pub const LABELS: [[&str; 4]; 17] = [
     ["Routines", "Routines", "Routinen", "Rutinas"],
     ["Paiements", "Payments", "Zahlungen", "Pagos"],
     ["Ajouter des fichiers", "Add files", "Dateien hinzufügen", "Añadir archivos"],
+    // the cards' answers (Alex 24/12, his phone in English: « it's waiting for your « Oui » in the app »)
+    ["Oui", "Yes", "Ja", "Sí"],
+    ["Non", "No", "Nein", "No"],
+    ["Oui, payer", "Yes, pay", "Ja, bezahlen", "Sí, pagar"],
+    ["Non merci", "No thanks", "Nein danke", "No, gracias"],
+    ["Prévoir", "Set it up", "Einplanen", "Programarlo"],
+    ["Panier prêt", "Cart ready", "Warenkorb fertig", "Carrito listo"],
+    // jobs.rs' example of the sentence a task starts with
+    ["Je regarde les trains, je te dis.", "Looking at the trains, I’ll tell you.", "Ich schaue nach den Zügen und sage dir Bescheid.",
+        "Miro los trenes y te digo."],
 ];
 
 /// A quoted label of `LABELS` (its spaces kept).
@@ -375,7 +385,7 @@ pub fn agent_language(config: &crate::config::Config, agent: &str) -> String {
 /// « Agenda », « Salon » or « Archives » are English too, « carnet » Spanish). The apps' strings have their own check
 /// (scripts/french-names-check.py).
 #[cfg(test)]
-pub const FRENCH_NAMES: [&str; 14] = [
+pub const FRENCH_NAMES: [&str; 18] = [
     "Carnet",
     "Boîte",
     "Tâches de fond",
@@ -390,6 +400,10 @@ pub const FRENCH_NAMES: [&str; 14] = [
     "voir le document",
     "Google Agenda",
     "Paiements par",
+    "Oui",
+    "Non merci",
+    "Prévoir",
+    "Panier prêt",
 ];
 
 /// The `FRENCH_NAMES` found in `text`.

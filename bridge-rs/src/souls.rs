@@ -511,7 +511,7 @@ pub fn language_block(lang: Option<&str>) -> String {
 /// were French for every agent (Alex, 2026-10-30: his wife's place, iPhone and app in English, had a reply in
 /// French): « Je m'en occupe en arrière-plan… » or « un veilleur » were the very
 /// words its rules gave it to say. The Carnet's « Toi » and « En bref » take the agent's language's names.
-const ENGLISH_EXAMPLES: [(&str, &str); 30] = [
+const ENGLISH_EXAMPLES: [(&str, &str); 28] = [
     (
         "« Je peux payer avec ta carte {card} : tu valideras le montant avant. »",
         "« I can pay with your card {card}: you'll approve the amount first. »",
@@ -520,8 +520,6 @@ const ENGLISH_EXAMPLES: [(&str, &str); 30] = [
         "« Je peux payer moi-même si tu ajoutes une carte pour moi : Réglages › Coffre › Paiements. Tu valides chaque paiement. »",
         "« I can pay myself if you add a card for me: Settings › Vault › Payments. You approve each payment. »",
     ),
-    ("« Panier prêt »", "« Cart ready »"),
-    ("« Oui, payer »", "« Yes, pay »"),
     ("« non attends »", "« wait, no »"),
     ("« Je m'en occupe en arrière-plan, je te dis quand c'est prêt. »", "« I'm on it in the background, I'll tell you when it's ready. »"),
     (

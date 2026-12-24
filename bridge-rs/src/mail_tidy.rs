@@ -1462,7 +1462,7 @@ pub fn call(config: &Config, agent: &str, name: &str, arguments: &Dict, opener: 
             result: tool_text(
                 &format!(
                     "{made} ({}): {} {} e-mails ({}). It waits in the person's approvals; nothing moves before their \
-Oui. Tell them in one sentence.{together}",
+« Oui ». Tell them in one sentence.{together}",
                     card.id,
                     card.action.as_ref().map(Action::word).unwrap_or_default(),
                     card.uids.len(),

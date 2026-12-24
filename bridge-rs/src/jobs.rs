@@ -3557,8 +3557,8 @@ pub fn start_task_tool() -> Value {
     validation: the app asks when ready)"},
             "url": {"type": "string", "description": "with browser: the address to open first, one you know (the site's \
     home page, a link they gave), never a guess"},
-            "say": {"type": "string", "description": "your sentence to your person, shown at once (« Je regarde les \
-    trains, je te dis. »): it ends your turn here, so leave it out when you still have something else to do for them. \
+            "say": {"type": "string", "description": "your sentence to your person, in the language of their last \
+    message, shown at once (« Je regarde les trains, je te dis. »): it ends your turn here, so leave it out when you still have something else to do for them. \
     Never a result nor an approval in it"},
             "instructions": {"type": "string", "description": "everything needed to do the task without this \
     conversation: the goal, what the person said, where to look, what to make. With browser, one short sentence: it reads \
