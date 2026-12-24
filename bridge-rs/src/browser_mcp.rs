@@ -5879,6 +5879,11 @@ it again."));
                 if armed["frameEdit"] == true && (checkout_between || state["cart"] == true) {
                     return Err(FRAME_EDIT_REFUSED.into());
                 }
+                // Armed, then checked: what covers the frame before is seen by the check, after gets nothing of the press.
+                let arm = format!("globalThis.__bipClick?.dispose(); ({on_navigation})({x},{y},15000)");
+                for (around, world) in control.between.iter().map(|(s, w)| (s.as_str(), *w)).chain([(session, ctx)]) {
+                    cdp.evaluate(around, world, &arm).await.map_err(|_| CLICK_CHANGED.to_string())?;
+                }
                 let probe = screen_script(json!({"indexed":indexed, "point":[x,y], "frameParent":true}));
                 let check = format!("(() => {{ const now = {probe}; return globalThis.__bipTargetValid?.(now) && \
                     document.elementFromPoint({x},{y}) === globalThis.__bipTopHit?.deref() && now; }})()");
@@ -5938,6 +5943,11 @@ it again."));
         }.await;
         if result.is_err() {
             let _ = cdp.evaluate(frame, control.ctx, "globalThis.__bipClick?.dispose()").await;
+        }
+        if !main {
+            for (around, world) in control.between.iter().map(|(s, w)| (s.as_str(), *w)).chain([(session, ctx)]) {
+                let _ = cdp.evaluate(around, world, "globalThis.__bipNewDocument?.abort()").await;
+            }
         }
         let _ = cdp.call("Page.removeScriptToEvaluateOnNewDocument", script, Some(session)).await;
         let _ = cdp.call("Runtime.removeBinding", json!({"name":"__bipClickReceipt"}), Some(frame)).await;
