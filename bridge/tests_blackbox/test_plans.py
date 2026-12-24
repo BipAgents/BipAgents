@@ -125,7 +125,7 @@ def test_a_trip_is_one_card_with_its_moments_and_nothing_runs_before_yes(bridges
     assert "offers" in tool["inputSchema"]["properties"]   # the kinds offer_act lists for Coach (plans/offers.rs)
     made = propose(bridge, trip(watch={"mail_from": [{"name": "TAP", "domain": "flytap.com"}]}))
     # ONE card, nothing scheduled, no model called by the bridge
-    assert "Prévoir" in text_of(made) and "nothing runs" in text_of(made)
+    assert "Set it up" in text_of(made) and "nothing runs" in text_of(made)
     assert "no mailbox" in text_of(made)   # Coach reads none: made without its watch, and told
     [card] = plan_cards(bridge)
     plan = card["bip_plan"]
@@ -254,7 +254,7 @@ def test_a_route_moment_is_timed_by_the_streets_and_urgent(bridges, fakes):
     refused = call(bridge, "plan_propose", nowhere, token=TOKEN)
     assert not_done(refused) and "route" in text_of(refused), text_of(refused)
     # review 2 (R13): what it invites waits for « Prévoir » too
-    assert "Prévoir" in text_of(refused), text_of(refused)
+    assert "Set it up" in text_of(refused), text_of(refused)
     assert plan_cards(bridge) == []
 
 

@@ -266,7 +266,7 @@ def test_a_payment_nobody_answers_in_time_leaves_a_cart_to_buy_by_hand(bridges, 
         side.answer("accept")
         assert side.done.wait(30)
         text = side.result["content"][0]["text"]
-        assert not_done(side.result) and "10 minutes" in text and "Panier prêt" in text
+        assert not_done(side.result) and "10 minutes" in text and "Cart ready" in text
         assert chrome.typed == [] and chrome.reloads == 0
         # « Panier prêt » in its place: the hand-over's text with the page the bridge read, pushed « trop tard »
         assert wait_until(lambda: [c for c in approvals(bridge) if c["run_id"].startswith("bip-cart-")], timeout=10)
@@ -385,7 +385,7 @@ def test_a_cart_put_away_never_resumes_the_agent_told_it_is_allowed(bridges, fak
         gate = unattended_ask(fakes, bridge, side.asked, "r1")
         assert wait_until(lambda: answered(fakes, "r1") == ["once"], timeout=20)
         side.answer("accept")
-        assert side.done.wait(30) and "Panier prêt" in side.result["content"][0]["text"], side.result
+        assert side.done.wait(30) and "Cart ready" in side.result["content"][0]["text"], side.result
         gate.set()
         assert wait_until(lambda: [c for c in approvals(bridge) if c["run_id"].startswith("bip-cart-")], timeout=10)
         [cart] = [c for c in approvals(bridge) if c["run_id"].startswith("bip-cart-")]

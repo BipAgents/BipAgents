@@ -596,7 +596,16 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
             string_list_at(&hub_cfg, &["model", "provider_order"])
         }
     };
-    let extra_body = resolve_extra_body(&cfg, &hub_cfg, &base_url, &model_name, &provider_order);
+    // « Santé » on, on the offer: a route of its own, whatever the profile's file says
+    let own_route = Some(crate::model_route::order_of(config, &agent.name)).filter(|o| o.iter().any(|p| p.starts_with('!')));
+    let extra_body_of = |url: &str, name: &str, order: &[String]| {
+        let mut body = resolve_extra_body(&cfg, &hub_cfg, url, name, order);
+        if let Some(route) = own_route.as_ref().and_then(|own| crate::model_route::routing(own, url, name)) {
+            body.insert("provider".into(), route);
+        }
+        body
+    };
+    let extra_body = extra_body_of(&base_url, &model_name, &provider_order);
     let max_turns = u64_at(&cfg, &["agent", "max_turns"], 150).clamp(1, 300) as usize;
 
     let hosted = crate::handover::on_offer();
@@ -641,7 +650,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
             .map(|s| expand_env(s, &env))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| resolve_api_key(&p, str_at(v, &["key_env"]), &env, &profile_dir, &hub_dir));
-        let eb = resolve_extra_body(&cfg, &hub_cfg, &u, &m, &model.provider_order);
+        let eb = extra_body_of(&u, &m, &model.provider_order);
         Some(ModelEndpoint {
             wait: ModelWait::for_endpoint(hosted, &p, &u),
             provider: p,

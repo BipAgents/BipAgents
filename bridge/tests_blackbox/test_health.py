@@ -117,15 +117,15 @@ def test_the_new_figures_are_checked_not_refused(bridges, fakes):
     assert f"{today}: HR 70 bpm" in text and "oxygen" not in text and "flow" not in text and "steps" not in text
 
 
-def test_on_the_offer_only_a_model_run_in_the_union_reads_health(bridges, fakes):
-    # A place of the offer (its backup settings name the guichet): « Santé » only through a model the place marks as
-    # run in the European Union (`[model] eu_hosted`), checked at each call, whatever the app checked before.
+def test_on_the_offer_only_the_models_the_guichet_opened_read_health(bridges, fakes):
+    # A place of the offer (its backup settings name the guichet, away here): « Santé » only through the models of the
+    # guichet's `health_models`, checked at each call; the last list read is kept in offer-catalogue.json.
     bridge = bridges.new()
     home = managed_install(bridge, fakes, agents=("coach",))
     folder = profile(home, "coach")
     model = "model:\n  provider: custom\n  default: {}\n  base_url: https://api.eurouter.ai/api/v1\n"
     (folder / "config.yaml").write_text(model.format("deepseek/deepseek-v4.1-flash"))
-    bridge.config["model"] = {"eu_hosted": ["GLM-5.3-Flash"]}
+    bridge.config["model"] = {"eu_hosted": ["GLM-5.3-Flash"]}   # the place's own list, before 1.3.2: read no more
     backup = bridge.home / ".config" / "bipagents" / "backup.json"
     backup.parent.mkdir(parents=True, exist_ok=True)
     backup.write_text(json.dumps({"url": "https://guichet.example/v1/backup", "token": "place-token"}))
@@ -138,15 +138,33 @@ def test_on_the_offer_only_a_model_run_in_the_union_reads_health(bridges, fakes)
     sent = bridge.put("/v1/health-data/days", headers=AUTH, json={"days": [{"date": today, "steps": 9000}]})
     assert sent.json()["stored"] == 1
 
-    give_token(bridge, "coach", COACH)
-    refused = mcp_call(bridge, "health", {"detail": "days"}, token=COACH)
-    assert not_done(refused) and "hosted in the European Union" in text_of(refused)
-    assert "(deepseek/deepseek-v4.1-flash)" in text_of(refused) and "9000 steps" not in text_of(refused)
+    def refused(name):
+        give_token(bridge, "coach", COACH)
+        answer = mcp_call(bridge, "health", {"detail": "days"}, token=COACH)
+        said = text_of(answer)
+        assert not_done(answer) is ("9000 steps" not in said), said
+        if not_done(answer):
+            assert f"({name})" in said and "Health isn't available here yet" in said, said
+        return not_done(answer)
 
-    # Its model changed to one run in the Union: read again.
+    def guichet_said(**line):
+        listed = {"default": "glm-5.3-flash", "models": [], **line}
+        (bridge.state_dir / "offer-catalogue.json").write_text(json.dumps({"region": "eu", "list": listed}))
+        bridge.restart()
+        wait_registered(bridge, ["coach"])
+
+    assert refused("deepseek/deepseek-v4.1-flash")
     (folder / "config.yaml").write_text(model.format("glm-5.3-flash"))
-    read = mcp_call(bridge, "health", {"detail": "days"}, token=COACH)
-    assert not read["isError"] and "9000 steps" in text_of(read)
+    assert refused("glm-5.3-flash")   # never told anything
+    guichet_said(health_models=["glm-5.3-flash", "deepseek-v4.1-flash-1214"])
+    assert not refused("glm-5.3-flash")
+    # Its model changed to one that isn't in the list: refused at the next call.
+    (folder / "config.yaml").write_text(model.format("deepseek/deepseek-v4.1-flash"))
+    assert refused("deepseek/deepseek-v4.1-flash")
+    (folder / "config.yaml").write_text(model.format("glm-5.3-flash"))
+    for closed in ({}, {"health_models": []}):   # a guichet of before, the line emptied
+        guichet_said(**closed)
+        assert refused("glm-5.3-flash")
 
 
 def test_isoler_then_sante_works_like_sante_then_isoler(bridges, fakes):

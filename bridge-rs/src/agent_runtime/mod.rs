@@ -1867,7 +1867,7 @@ impl RustAgentRuntime {
         .await;
         if let Some(name) = profile.navigation_model.take().filter(|_| browses) {
             profile.model.extra_body.remove("model");
-            if let Some(route) = crate::model_route::routing(&cfg.model_provider_order, &profile.model.base_url, &name) {
+            if let Some(route) = crate::model_route::routing(&crate::model_route::order_of(&cfg, &agent.name), &profile.model.base_url, &name) {
                 profile.model.extra_body.insert("provider".into(), route);
             }
             profile.model.model = name;

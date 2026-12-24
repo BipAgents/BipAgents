@@ -1195,7 +1195,7 @@ impl Scans {
                 let Extraction { facts, spent, completed } = if mails.is_empty() {
                     Extraction::default()
                 } else {
-                    extract(&http, &model, &mails, &config.model_provider_order).await?
+                    extract(&http, &model, &mails, &crate::model_route::order_of(config, &agent.name)).await?
                 };
                 for (i, key) in ["input", "output", "cached"].iter().enumerate() {
                     for holder in ["step", "job"] {

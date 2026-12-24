@@ -137,7 +137,8 @@ async fn escalate_route(State(state): State<AppState>, Json(ask): Json<Ask>) -> 
         Ok(model) => {
             let language = crate::souls::language_name(&crate::handback::language_of(&config, &agent));
             let call = ModelCall { base_url: &model["base_url"], key: &model["key"], model: &model["model"] };
-            let asked = ask_model(&state.http, &call, &config.model_provider_order, &ask, &shown, language);
+            let order = crate::model_route::order_of(&config, &agent.name);
+            let asked = ask_model(&state.http, &call, &order, &ask, &shown, language);
             tokio::time::timeout(TIMEOUT, asked).await.ok().flatten()
         }
         Err(_) => None,

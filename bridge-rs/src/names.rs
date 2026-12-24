@@ -330,7 +330,8 @@ pub fn localize_tools(tools: &mut [serde_json::Value], lang: &str) {
                 for (key, v) in map.iter_mut() {
                     match v {
                         serde_json::Value::String(s) if key == "description" => {
-                            *s = localize(&crate::souls::for_language(s, Some(lang)), lang);   // its examples too
+                            // its examples too (once: `localize` takes `own`'s marks out)
+                            *s = if names(lang).lang == "fr" { localize(s, lang) } else { crate::souls::for_language(s, Some(lang)) };
                         }
                         _ => walk(v, lang),
                     }
@@ -431,6 +432,9 @@ mod tests {
         let mut tools = vec![serde_json::json!({"name": "t", "description": text})];
         localize_tools(&mut tools, "fr");
         assert!(!tools[0]["description"].as_str().unwrap().contains(OWN));
+        let mut tools = vec![serde_json::json!({"name": "t", "description": text})];
+        localize_tools(&mut tools, "en");
+        assert_eq!(tools[0]["description"], en, "once: never the person's own name");
         let mut result = crate::Dict::new();
         result.insert("content".into(), serde_json::json!([{"type": "text", "text": format!("Nothing found in {}.", own("Mails"))}]));
         localize_result(&mut result, "en");

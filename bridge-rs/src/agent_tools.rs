@@ -1860,9 +1860,9 @@ BipAgents app (Applis et outils › « Santé »).",
                     true,
                 ));
             }
-            // On the offer, only through a model run in the Union: checked here at each call (health.rs).
+            // On the offer, only through the models the guichet opened: checked here at each call (health.rs).
             if let Some(why) = crate::health::eu_refusal(&config, &agent_c) {
-                tracing::info!(agent = %agent_c.name, "health refused: the agent's model isn't marked as run in the EU");
+                tracing::info!(agent = %agent_c.name, "health refused: the agent's model isn't in the guichet's health_models");
                 return Ok(tool_text(&why, true));
             }
             Ok(crate::health::call(&config, &agent_c.name, &arguments_c))

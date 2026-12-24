@@ -268,12 +268,12 @@ def test_nothing_to_pay_is_left_to_the_person_without_an_amount(shop, orders, br
     shop.port = json.loads((shop.dir / "config.json").read_text())["cdp_port"]
     shop.tool("navigate", url=f"{base}/{kind.replace(' ', '-')}")
     said = shop.tool("click_element", selector="#go")
-    assert "Prendre la main" in said and "give no amount" in said, said
+    assert "Take over" in said and "give no amount" in said, said
     bridge = pay_bridge(bridges, fakes, shop)
     turn_on(bridge)
     arguments = {"site": "127.0.0.1", "amount": amount, "currency": "EUR", "items": "Essai", "checkout_url": "https://127.0.0.1/x"}
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "hand_over_payment", "arguments": arguments}}
     answer = bridge.post("/v1/agent-tools/checkout", json=body, headers={"Authorization": f"Bearer {TOKEN}"}, timeout=60).json()["result"]
     told = answer["content"][0]["text"]
-    assert not answer.get("isError") and "Prendre la main" in told and "more than 0" not in told, answer
+    assert not answer.get("isError") and "Take over" in told and "more than 0" not in told, answer
     assert settled(shop, received, 0) == 0
