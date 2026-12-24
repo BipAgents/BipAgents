@@ -275,5 +275,5 @@ def test_nothing_to_pay_is_left_to_the_person_without_an_amount(shop, orders, br
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "hand_over_payment", "arguments": arguments}}
     answer = bridge.post("/v1/agent-tools/checkout", json=body, headers={"Authorization": f"Bearer {TOKEN}"}, timeout=60).json()["result"]
     told = answer["content"][0]["text"]
-    assert not answer.get("isError") and "Take over" in told and "more than 0" not in told, answer
+    assert not answer.get("isError") and "take over your browser" in told and "more than 0" not in told, answer
     assert settled(shop, received, 0) == 0
