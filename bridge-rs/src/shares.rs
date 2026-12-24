@@ -391,13 +391,9 @@ async fn mount(config: &Config, before: &[(String, String)], wanted: &[(String, 
 
 /// At start: the shared folders' mounts of every managed agent the bridge sets up without isolating them (an install
 /// that stepped back from isolation, a sandbox holding its desktop), where they differ from what the links want
-/// (including agents that no longer read or share anything, so stale `/lecture/<source>` mounts are dropped).
-pub async fn heal_mounts(config: &Config, run: &Run) {
-    heal_mounts_with(config, run, true).await;
-}
-
-/// [`heal_mounts`], told whether the isolated sandboxes (`sandbox::isolate` via `agents_admin::mount_all_uploads`) all
-/// succeeded; `applied_reads` is updated only when every agent's mounts were reconciled without error.
+/// (including agents that no longer read or share anything, so stale `/lecture/<source>` mounts are dropped). Told
+/// whether the isolated sandboxes (`sandbox::isolate` via `agents_admin::mount_all_uploads`) all succeeded;
+/// `applied_reads` is updated only when every agent's mounts were reconciled without error.
 pub async fn heal_mounts_with(config: &Config, run: &Run, isolated_ok: bool) {
     let reads = load(config);
     let mut all_ok = isolated_ok;
@@ -1203,7 +1199,7 @@ pub async fn mirror_forever(config: SharedConfig) {
 }
 
 /// Isolation turned off (`[sandbox] isolate = "off"`, or no podman any more): each volume's content back in its
-/// folder of this machine (when its folder is still there), which the sandboxes mount again (`heal_mounts`); the
+/// folder of this machine (when its folder is still there), which the sandboxes mount again (`heal_mounts_with`); the
 /// volumes stay. Blocking.
 pub fn revert_volumes(config: &Config) {
     if in_volumes(config) {
@@ -1643,7 +1639,7 @@ mod tests {
             kept.lock().unwrap().push(args);
             Box::pin(async { Ok(String::new()) })
         });
-        heal_mounts(&config, &run).await;
+        heal_mounts_with(&config, &run, true).await;
         sync(&config, &run).await.unwrap();
         let cmds = seen.lock().unwrap().clone();
         // written into its config.yaml and .env as Hermes' `config set` writes them, no `hermes` command

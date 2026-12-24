@@ -90,7 +90,7 @@ fn french_spell_int() {
 #[test]
 fn french_spell_ordinal() {
     check("fr.spell_ordinal", |i| {
-        Value::from(numbers_fr::spell_ordinal(i[0].as_u64().unwrap(), i[1].as_bool().unwrap()))
+        Value::from(numbers_fr::spell_ordinal_digits(&i[0].to_string(), i[1].as_bool().unwrap()))
     });
 }
 

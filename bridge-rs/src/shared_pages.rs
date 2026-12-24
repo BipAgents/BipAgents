@@ -172,16 +172,6 @@ pub fn made_for(config: &Config, agent: &str, page: &str, household: &str) -> bo
     load(&path(config)).iter().any(|m| s(m, "agent") == agent && s(m, "page") == page && s(m, "household") == household)
 }
 
-/// The pages of `agent` made for `household` (the timeline shows those to her).
-pub fn pages_for(config: &Config, agent: &str, household: &str) -> Vec<String> {
-    let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    load(&path(config))
-        .iter()
-        .filter(|m| s(m, "agent") == agent && s(m, "household") == household)
-        .map(|m| s(m, "page"))
-        .collect()
-}
-
 /// A new page made for a relative, noted.
 pub fn note(config: &Config, agent: &str, page: &str, asker: &Asker) {
     let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());

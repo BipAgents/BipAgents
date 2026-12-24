@@ -482,18 +482,6 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
     tools
 }
 
-/// Web search for BipAgents 1.3 (local-first, zero third-party keyless leaks):
-/// 1. User's own explicit API key / endpoint in their profile `.env` (`TAVILY_API_KEY`, `EXA_API_KEY`,
-///    `BRAVE_API_KEY` / `BRAVE_SEARCH_API_KEY`, `FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL`, `SEARXNG_URL`, `WEBSURFX_URL`),
-/// 2. The account's local search engine (`[search]` in `bridge.toml`, default SearXNG).
-///    Only the hosted offer uses the server-wide service on 8888.
-///
-/// NEVER falls back to keyless third-party services (Exa, Parallel, Firecrawl, Keenable, etc.): if the local search
-/// engine is down or returns an error, report it clearly to the agent instead of sending user queries elsewhere.
-pub async fn exec_web_search(http: &reqwest::Client, profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
-    exec_web_search_with_config(http, &crate::config::Config::with_key(""), profile, args).await
-}
-
 async fn query_websurfx(http: &reqwest::Client, base: &str, query: &str, limit: usize) -> Result<String, String> {
     let url = format!("{}/search", base.trim_end_matches('/'));
     let resp = http

@@ -1844,43 +1844,6 @@ where
     Ok(resp)
 }
 
-/// Calls the model with automatic empty-reply & swallowed-stream resilience (patch 0010).
-#[allow(clippy::too_many_arguments)]
-pub async fn chat_with_resilience<F, U>(
-    http: &reqwest::Client,
-    endpoint: &ModelEndpoint,
-    messages: &[Value],
-    direct_tools: &[Value],
-    all_tools_expanded: &[Value],
-    base_reasoning: Option<Value>,
-    stream: bool,
-    allowed_recovery_tools: &HashSet<String>,
-    dump_ctx: Option<(&std::path::Path, &str)>,
-    on_delta: F,
-    on_usage: U,
-) -> Result<LlmResponse, String>
-where
-    F: FnMut(&str),
-    U: FnMut(&CallUsage),
-{
-    chat_with_resilience_interruptible(
-        http,
-        endpoint,
-        messages,
-        direct_tools,
-        all_tools_expanded,
-        base_reasoning,
-        stream,
-        allowed_recovery_tools,
-        dump_ctx,
-        None,
-        || None,
-        on_delta,
-        on_usage,
-    )
-    .await
-}
-
 /// Fallback deterministic short title from the person's first message when the title model returns a bad/trivial title.
 fn fallback_title_from_message(clean: &str) -> Option<String> {
     let flat = crate::threads::timeline::title_text(clean)?;

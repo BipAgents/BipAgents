@@ -28,9 +28,6 @@ use super::fold;
 
 /// The most terms a query looks for (a long dictated sentence is cut).
 pub const MAX_TERMS: usize = 12;
-/// The kinds of notes the personal copy holds (sommaire.json `IndexItem`), and the family's (`FamilyIndexItem`).
-pub const KINDS: [&str; 5] = ["page", "line", "task", "record", "document"];
-pub const FAMILY_KINDS: [&str; 2] = ["page", "list_item"];
 
 // -- the copy ---------------------------------------------------------------------------------------------------------
 
@@ -154,43 +151,6 @@ pub struct Tables {
     pub dates: DatePhrases,
     /// Days back and ahead an item with a `date` is in `dates` for.
     pub dated: (i64, i64),
-}
-
-/// A copy (`Index` or `FamilyIndex`) as the phone keeps it: Santé never there, only its own kinds (the parity cases'
-/// `allowed`).
-pub fn read_copy(copy: &Value, family: bool) -> (Vec<Entry>, Tables) {
-    let kinds: &[&str] = if family { &FAMILY_KINDS } else { &KINDS };
-    let items: Vec<Entry> = copy["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|i| serde_json::from_value::<Entry>(i.clone()).ok())
-        .filter(|e| allowed(e, kinds))
-        .collect();
-    let strings = |v: &Value| -> Vec<String> {
-        v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
-    };
-    let neighbours = copy["neighbours"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(k, v)| (k.clone(), strings(v)))
-        .collect();
-    let dates = serde_json::from_value(copy["dates"].clone()).unwrap_or_default();
-    let dated = (
-        copy["dated"]["before"].as_i64().unwrap_or(super::categories::DATED_BEFORE),
-        copy["dated"]["after"].as_i64().unwrap_or(super::categories::DATED_AFTER),
-    );
-    (items, Tables { stop: strings(&copy["stop"]), neighbours, dates, dated })
-}
-
-/// Whether an item may be in a copy: the main part, a kind the copy holds, never filed in Santé, never an archived
-/// mail's link.
-pub fn allowed(e: &Entry, kinds: &[&str]) -> bool {
-    e.part.as_deref().unwrap_or("main") == "main"
-        && kinds.contains(&e.kind.as_str())
-        && !e.categories.iter().any(|c| c == "health")
-        && !e.line.contains("[[archive:")
 }
 
 // -- days -------------------------------------------------------------------------------------------------------------
@@ -628,23 +588,6 @@ impl Finder {
         ids
     }
 
-    /// About how many bytes it holds in memory (the bench: the bridge's RAM for one Carnet's copy).
-    pub fn footprint(&self) -> usize {
-        let text = |t: &str| t.len() + 24;
-        let items: usize = self
-            .items
-            .iter()
-            .map(|e| {
-                text(&e.id) + text(&e.title) + text(&e.line) + text(&e.fold) + e.path.as_deref().map_or(0, text)
-                    + e.categories.iter().map(|c| text(c)).sum::<usize>() + 200
-            })
-            .sum();
-        let words: usize = self.words.iter().map(|w| text(w) * 2 + 8 + 24).sum();
-        let postings: usize = self.postings.iter().map(|p| p.len() * 4 + 24).sum();
-        let per_item: usize = self.titles.iter().map(|t| text(t)).sum::<usize>() + self.items.len() * (4 * 3 + 1 + 24 * 2);
-        items + words + postings + per_item
-    }
-
     fn intern(&mut self, word: &str) -> u32 {
         if let Some(id) = self.word_id.get(word) {
             return *id;
@@ -1002,7 +945,7 @@ mod tests {
         for case in parity["cases"].as_array().unwrap() {
             let name = s(&case["index"]);
             let finder = copies.entry(name.clone()).or_insert_with(|| {
-                let (items, tables) = read_copy(&read(&dir.join(&name)), name.contains("family"));
+                let (items, tables) = crate::notebook::sommaire_contract::read_copy(&read(&dir.join(&name)), name.contains("family"));
                 Finder::new(items, &tables)
             });
             let found = finder.search(
@@ -1083,7 +1026,7 @@ mod tests {
             {"id": "c", "kind": "line", "categories": ["health"], "fold": "traitement", "open": {}},
             {"id": "d", "kind": "line", "line": "[[archive:x]]", "fold": "traitement", "open": {}},
             {"id": "e", "kind": "list_item", "fold": "traitement", "open": {}}]});
-        let (items, tables) = read_copy(&copy, false);
+        let (items, tables) = crate::notebook::sommaire_contract::read_copy(&copy, false);
         let finder = Finder::new(items, &tables);
         let today = NaiveDate::from_ymd_opt(2026, 11, 22).unwrap();
         let ids: Vec<&str> = finder.search("traitement", today, None, None).order.iter().map(|at| finder.items[*at].id.as_str()).collect();

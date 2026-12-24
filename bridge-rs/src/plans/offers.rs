@@ -1015,16 +1015,6 @@ pub fn kinds_for(config: &Config, agent: &AgentConfig) -> Vec<&'static str> {
     available(&load(config), &agent.name, &kinds_of(&can(config, agent)), py::time_time())
 }
 
-/// `offer_act` for `agent` (None: not listed).
-pub fn tool_for(config: &Config, agent: &AgentConfig) -> Option<Value> {
-    let kinds = kinds_for(config, agent);
-    if kinds.is_empty() {
-        return None;
-    }
-    let line = learning_line(&load(config), &agent.name, &kinds, py::time_time());
-    Some(tool(&kinds, line.as_deref()))
-}
-
 // -- the learning (§3b.4, per kind) --------------------------------------------------------------------------------------
 
 /// `kinds` without those quiet for `agent`.

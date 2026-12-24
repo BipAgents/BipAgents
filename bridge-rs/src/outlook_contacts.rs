@@ -62,13 +62,8 @@ fn address_of(v: &Value) -> String {
         .join(", ")
 }
 
-/// A Graph contact in the phone copy's shape (contacts.rs): {id, name, nickname, phones, emails, addresses, birthday,
-/// organization, job, groups}.
-pub fn contact_of(config: &Config, account: AccountId, v: &Value) -> Option<Value> {
-    contact_with(v, outlook::short_id(config, account, &text(v, "id")))
-}
-
-/// Graph's contacts of a listing, their short numbers made by one lot (review C3).
+/// Graph's contacts of a listing in the phone copy's shape (contacts.rs): {id, name, nickname, phones, emails,
+/// addresses, birthday, organization, job, groups}; their short numbers made by one lot (review C3).
 pub fn contacts_of(config: &Config, account: AccountId, items: &[Value]) -> Vec<Value> {
     let shorts = outlook::short_ids(config, account, &items.iter().map(|v| text(v, "id")).collect::<Vec<_>>());
     items.iter().zip(shorts).filter_map(|(v, n)| contact_with(v, n)).collect()

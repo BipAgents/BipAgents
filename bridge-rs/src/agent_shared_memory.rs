@@ -15,7 +15,7 @@
 //!   imported facts in its `USER.md` (assistant_import.rs); its conversations take a new prompt at their next turn
 //!   ([`after_change`]: agents_admin::refresh_prompts);
 //! - **an outside model** (outside_model.rs): its shared memory and its Carnet are turned off by default, once per
-//!   provider ([`guard`]): when it is created (agent_tools::register runs the guard before giving its tools), when
+//!   provider ([`guard_full`]): when it is created (agent_tools::register runs the guard before giving its tools), when
 //!   its model changes (the model routes; the shared memory's look every 15 s for a change made elsewhere, by SSH or
 //!   Hermes' own command line) and at the bridge's start (the agents made before this version). What the bridge
 //!   turned off is noted (`outside.<agent>.off`); the person may turn it back on, knowingly (the apps ask), and any
@@ -598,7 +598,7 @@ pub fn person_set_notebook(config: &Config, agent: &str) {
     person_set(config, agent, NOTEBOOK);
 }
 
-/// What [`guard`] changed of the shared memory and the Carnet.
+/// What [`guard_full`] changed of the shared memory and the Carnet.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Changed {
     pub shared: bool,
@@ -639,16 +639,8 @@ impl Guard {
 
 /// The defaults of an outside model for `agent`, once per provider (module doc); a model that is no longer outside
 /// gets back what the bridge had turned off and the person never touched. What changed.
-pub fn guard(config: &Config, agent: &AgentConfig) -> Changed {
-    guard_full(config, agent).changed
-}
-
 pub fn guard_full(config: &Config, agent: &AgentConfig) -> Guard {
     guard_full_at(config, agent, py::time_time())
-}
-
-pub fn guard_at(config: &Config, agent: &AgentConfig, now: f64) -> Changed {
-    guard_full_at(config, agent, now).changed
 }
 
 /// The defaults for where `agent`'s model runs now (outside_model::place), and what changed.
@@ -1626,7 +1618,7 @@ pub async fn links_follow(config: &Config) {
     }
 }
 
-/// [`guard`], then what follows when it changed something ([`after_change`]); whether it did. After a model change
+/// [`guard_full`], then what follows when it changed something ([`after_change`]); whether it did. After a model change
 /// (the routes) and at each look of the shared memory (run_forever).
 pub async fn guard_and_follow(config: std::sync::Arc<Config>, agent: &AgentConfig) -> bool {
     let before = read(&config).outside.get(&agent.name).map(|g| g.provider.clone());
@@ -1900,9 +1892,9 @@ mod tests {
         // before the guard ran: already out
         assert!(!enabled(&config, "gpt") && enabled(&config, "budget"));
         assert!(crate::notebook::enabled(&config, "gpt"));
-        assert_eq!(guard_at(&config, &gpt, 1.0), Changed { shared: true, notebook: true });
+        assert_eq!(guard_full_at(&config, &gpt, 1.0).changed, Changed { shared: true, notebook: true });
         assert!(!enabled(&config, "gpt") && !crate::notebook::enabled(&config, "gpt"));
-        assert_eq!(guard_at(&config, &budget, 1.0), Changed::default(), "ours: untouched");
+        assert_eq!(guard_full_at(&config, &budget, 1.0).changed, Changed::default(), "ours: untouched");
         assert!(enabled(&config, "budget") && crate::notebook::enabled(&config, "budget"));
         // 1.2: « Isoler » shows it (rules.rs: the guard isolated it, out of the shared memory with it)
         assert_eq!(
@@ -1912,19 +1904,19 @@ mod tests {
         assert_eq!(view(&config, &budget), Some(json!({"on": false, "outside": null, "locked": false})));
         // once: the person takes it out of isolation knowingly (1.2); the next start leaves them on
         take_out(&config, &gpt, true, 2.0).unwrap();
-        assert_eq!(guard_at(&config, &gpt, 2.0), Changed::default());
+        assert_eq!(guard_full_at(&config, &gpt, 2.0).changed, Changed::default());
         assert!(enabled(&config, "gpt") && crate::notebook::enabled(&config, "gpt"));
         // another outside provider: the defaults again
         set_model(&config, "gpt", ANTHROPIC);
         assert!(!enabled(&config, "gpt"), "out until the guard sees the new provider");
-        assert_eq!(guard_at(&config, &gpt, 3.0), Changed { shared: true, notebook: true });
+        assert_eq!(guard_full_at(&config, &gpt, 3.0).changed, Changed { shared: true, notebook: true });
         assert_eq!(read(&config).outside["gpt"].label, "Anthropic");
         // back on the person's own model: what the bridge turned off comes back on
         set_model(&config, "gpt", SPARK);
-        assert_eq!(guard_at(&config, &gpt, 4.0), Changed { shared: true, notebook: true });
+        assert_eq!(guard_full_at(&config, &gpt, 4.0).changed, Changed { shared: true, notebook: true });
         assert!(enabled(&config, "gpt") && crate::notebook::enabled(&config, "gpt"));
         assert!(read(&config).outside.is_empty());
-        assert_eq!(guard_at(&config, &gpt, 5.0), Changed::default());
+        assert_eq!(guard_full_at(&config, &gpt, 5.0).changed, Changed::default());
     }
 
     #[test]
@@ -1932,19 +1924,19 @@ mod tests {
         let (_dir, config) = place();
         set_model(&config, "gpt", CODEX);
         let gpt = config.agent(Some("gpt")).unwrap().clone();
-        guard_at(&config, &gpt, 1.0);
+        guard_full_at(&config, &gpt, 1.0);
         // the person sets the Carnet themselves (off again, after trying it on): theirs from now on
         crate::notebook::set_enabled(&config, "gpt", true).unwrap();
         crate::notebook::set_enabled(&config, "gpt", false).unwrap();
         person_set_notebook(&config, "gpt");
         set(&config, "gpt", false).unwrap();
         set_model(&config, "gpt", EUROUTER);
-        assert_eq!(guard_at(&config, &gpt, 2.0), Changed::default());
+        assert_eq!(guard_full_at(&config, &gpt, 2.0).changed, Changed::default());
         assert!(!enabled(&config, "gpt") && !crate::notebook::enabled(&config, "gpt"), "the person's choice kept");
         // and an agent turned off by the person, never outside: no note, nothing comes back
         set(&config, "budget", false).unwrap();
         let budget = config.agent(Some("budget")).unwrap().clone();
-        assert_eq!(guard_at(&config, &budget, 3.0), Changed::default());
+        assert_eq!(guard_full_at(&config, &budget, 3.0).changed, Changed::default());
         assert!(turned_off(&config, "budget"));
     }
 
@@ -1959,7 +1951,7 @@ mod tests {
         assert_eq!(view(&config, &budget), None);
         assert!(!turned_off(&config, "budget"), "no setting: never « off »");
         // but the outside model's protection all the same (review C5): its Carnet off
-        assert_eq!(guard_at(&config, &budget, 1.0), Changed { shared: false, notebook: true });
+        assert_eq!(guard_full_at(&config, &budget, 1.0).changed, Changed { shared: false, notebook: true });
         assert!(!crate::notebook::enabled(&config, "budget") && protected(&config, &budget));
         // set up by hand: « Isoler » all the same (Alex 30/11, no more R0 exception)
         config.agents.get_mut("gpt").unwrap().host_home = Some(dir.path().to_string_lossy().into_owned());
@@ -2017,7 +2009,7 @@ mod tests {
         crate::guide::hand_over(&config, &gpt, "Bip", "Alex a deux enfants, Tiago et Maëlle.", "fr").unwrap();
         assert!(memory().contains("Tiago"), "the handover of before: {}", memory());
         set_model(&config, "gpt", CODEX);
-        assert_eq!(guard_at(&config, &gpt, 2.0), Changed { shared: true, notebook: true });
+        assert_eq!(guard_full_at(&config, &gpt, 2.0).changed, Changed { shared: true, notebook: true });
         crate::shared_memory::sync(&config, 2.0, None);
         assert!(!memory().contains("Tiago"), "still in its MEMORY.md, sent with every prompt: {}", memory());
     }
@@ -2031,10 +2023,10 @@ mod tests {
         let (_dir, config) = place();
         set_model(&config, "gpt", CODEX);
         let gpt = config.agent(Some("gpt")).unwrap().clone();
-        guard_at(&config, &gpt, 1.0);
+        guard_full_at(&config, &gpt, 1.0);
         for unknown in ["", "model:\n  provider: custom\n  default: gpt-6.1\n"] {
             set_model(&config, "gpt", unknown);
-            assert_eq!(guard_at(&config, &gpt, 2.0), Changed::default(), "turned back on for {unknown:?}");
+            assert_eq!(guard_full_at(&config, &gpt, 2.0).changed, Changed::default(), "turned back on for {unknown:?}");
             assert!(!enabled(&config, "gpt") && !crate::notebook::enabled(&config, "gpt"), "{unknown:?}");
         }
     }
@@ -2109,7 +2101,7 @@ mod tests {
         let gpt = config.agent(Some("gpt")).unwrap().clone();
         set_model(&config, "gpt", "");
         assert!(!enabled(&config, "gpt"), "out of the circle before the guard");
-        assert_eq!(guard_at(&config, &gpt, 1.0), Changed { shared: true, notebook: true });
+        assert_eq!(guard_full_at(&config, &gpt, 1.0).changed, Changed { shared: true, notebook: true });
         let record = read(&config).outside["gpt"].clone();
         assert_eq!(record.provider, crate::outside_model::UNKNOWN);
         assert!(kept_from_cards(&config, &gpt) && protected(&config, &gpt));
@@ -2118,11 +2110,11 @@ mod tests {
         assert!(shown["outside"]["label"].as_str().is_some_and(|l| !l.is_empty()));
         // the person takes it out of isolation knowingly (1.2): still doubt, it stays on
         take_out(&config, &gpt, true, 2.0).unwrap();
-        assert_eq!(guard_at(&config, &gpt, 2.0), Changed::default());
+        assert_eq!(guard_full_at(&config, &gpt, 2.0).changed, Changed::default());
         assert!(enabled(&config, "gpt") && crate::notebook::enabled(&config, "gpt"));
         // its model readable again, the person's own: outside note and private_tools cleared
         set_model(&config, "gpt", SPARK);
-        assert_eq!(guard_at(&config, &gpt, 3.0), Changed::default());
+        assert_eq!(guard_full_at(&config, &gpt, 3.0).changed, Changed::default());
         assert!(read(&config).outside.is_empty() && read(&config).private_tools.is_empty());
     }
 
@@ -2307,7 +2299,7 @@ mod tests {
         assert!(outlook::mail_for(&config, "budget"), "ours: untouched");
         let guarded = guard_full_at(&config, &gpt, 1.0);
         assert!(guarded.outlook && guarded.tools(), "its tools given again without Outlook");
-        assert!(!outlook::mail_for(&config, "gpt") && outlook::held(&config, "gpt") && !outlook::held(&config, "budget"));
+        assert!(!outlook::mail_for(&config, "gpt"));
         // its page says it is isolated (« Isoler », Alex 30/11: no « Rallumer Outlook ? » any more); the Outlook
         // screen leaves it out of the agents that use it
         assert_eq!(view(&config, &gpt).unwrap()["on"], json!(true));
@@ -2361,7 +2353,7 @@ mod tests {
         let gpt = config.agent(Some("gpt")).unwrap().clone();
         assert_eq!(crate::outside_model::place(&config, &gpt), crate::outside_model::Place::Unknown);
         assert!(read(&config).outside.is_empty(), "never seen by the guard");
-        assert!(!crate::outlook::mail_for(&config, "gpt") && crate::outlook::held(&config, "gpt"));
+        assert!(!crate::outlook::mail_for(&config, "gpt"));
     }
 
     /// Review of shared-memory-1.1 (24/11), blocker: « Rallumer Outlook ? » answered for gpt on OpenAI, then the person
@@ -2799,8 +2791,7 @@ mod tests {
         let conn_dir = PathBuf::from(config.data_dir()).join("connections");
         std::fs::create_dir_all(&conn_dir).unwrap();
         std::fs::write(conn_dir.join("connections.json.enc"), "not-decryptable-yet").unwrap();
-        // Unreadable connections: held() fails closed (true), migration defers.
-        assert!(crate::outlook::held(&config, "gpt"));
+        // Unreadable connections: the migration defers.
         assert!(migrate_isolation(&config).is_empty());
         assert!(!read(&config).private_tools_migrated);
 

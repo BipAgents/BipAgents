@@ -518,7 +518,7 @@ fn at_scale(lang: &str, today: NaiveDate, queries: &[String], target: usize) -> 
     let after_write = (t.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
     let finder = super::index::finder(&config, &langs);
     let copy_bytes: usize = finder.items.iter().map(|e| serde_json::to_vec(&super::index::sent(e)).unwrap().len() + 1).sum();
-    let s3 = json!({"items": finder.items.len(), "copy_bytes": copy_bytes, "finder_bytes_estimate": finder.footprint(),
+    let s3 = json!({"items": finder.items.len(), "copy_bytes": copy_bytes,
                     "copy_made_ms": cold, "copy_after_one_write_ms": after_write, "route_p50_ms": (percentile(&route_ms, 50.0) * 10.0).round() / 10.0,
                     "route_p95_ms": (percentile(&route_ms, 95.0) * 10.0).round() / 10.0,
                     "search_p50_ms": (percentile(&search_ms, 50.0) * 100.0).round() / 100.0,
@@ -583,7 +583,7 @@ fn at_scale_s3(lang: &str, today: NaiveDate, queries: &[String], items: usize) -
     json!({"text_lines": lines, "items": finder.items.len(), "index_json_bytes": serde_json::to_vec(&body).unwrap().len(),
            "rss_kb_before": rss_before, "rss_kb_after_copy_and_two_engines": rss_after,
            "rss_mb_added": rss_after.zip(rss_before).map(|(a, b)| ((a as f64 - b as f64) / 102.4).round() / 10.0),
-           "index_gzip_bytes": gz(&serde_json::to_vec(&body).unwrap()), "finder_bytes_estimate": finder.footprint(),
+           "index_gzip_bytes": gz(&serde_json::to_vec(&body).unwrap()),
            "copy_made_ms": r(made), "copy_after_one_write_ms": r(after_write), "route_p50_ms": r(percentile(&route_ms, 50.0)),
            "route_p95_ms": r(percentile(&route_ms, 95.0)), "search_p50_ms": r(percentile(&search_ms, 50.0)),
            "search_p95_ms": r(percentile(&search_ms, 95.0))})
@@ -702,7 +702,7 @@ fn bridge_categories(config: &Config, cat: &Catalogue, lang: &str, today: NaiveD
     for (id, path, _) in &cat.facts {
         let page = filed.get(path).cloned().unwrap_or_default();
         let text = cat.texts.get(id).cloned().unwrap_or_default();
-        out.insert(id.clone(), c::with_dates(&page, c::dated(&text, None, today)));
+        out.insert(id.clone(), c::with_dates(&page, c::when_of(&text, None, today).is_some_and(|w| w.dated(today))));
     }
     let tasks = super::tasks(config, Part::Main);
     for (id, title) in &cat.tasks {

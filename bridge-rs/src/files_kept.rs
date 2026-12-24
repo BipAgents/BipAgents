@@ -51,17 +51,6 @@ pub fn kept_days(config: &Config) -> i64 {
         .unwrap_or(config.limits.upload_retention_days)
 }
 
-pub fn set_kept_days(config: &Config, days: i64) -> std::io::Result<()> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let file = path(config);
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = file.with_extension("tmp");
-    py::write_with_mode(&temporary.to_string_lossy(), py::dumps(&json!({"kept_days": days})).as_bytes(), 0o600)?;
-    std::fs::rename(&temporary, &file)
-}
-
 /// A sent photo never filed is kept this long.
 pub const PHOTO_DAYS: f64 = 30.0;
 
@@ -205,7 +194,7 @@ mod tests {
         let mut config = Config::with_key("k");
         config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
         assert_eq!(kept_days(&config), 30);
-        set_kept_days(&config, 0).unwrap();
+        std::fs::write(path(&config), r#"{"kept_days": 0}"#).unwrap();
         assert_eq!(kept_days(&config), 0);
         std::fs::write(path(&config), r#"{"kept_days": 12}"#).unwrap(); // not a choice: the default
         assert_eq!(kept_days(&config), 30);

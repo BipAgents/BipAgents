@@ -260,14 +260,6 @@ impl Upstream {
         Upstream { reader: UpReader::Ws(stream), writer: UpWriter::Ws(sink), buffer: Vec::new(), child: None }
     }
 
-    /// What comes next (empty: the desktop closed).
-    pub async fn read(&mut self) -> Vec<u8> {
-        if !self.buffer.is_empty() {
-            return std::mem::take(&mut self.buffer);
-        }
-        read_raw(&mut self.reader).await.unwrap_or_default()
-    }
-
     pub async fn readexactly(&mut self, n: usize) -> Result<Vec<u8>, DesktopError> {
         while self.buffer.len() < n {
             let chunk = read_raw(&mut self.reader).await.unwrap_or_default();
@@ -728,12 +720,7 @@ fn has_vnc(agent: &AgentConfig) -> bool {
 /// `shown_browser` picks (a background task's own while it browses or waits for the hand); any other view (the top
 /// Bureau, a card's take-over) the agent's own, but a task's bot check waiting for the hand while the agent's own
 /// neither waits nor is held (`bureau_browser`, review of 11/12: the push sends the person to the Bureau). A task's
-/// browser never logs in nor pays (20/11).
-pub fn viewed_browser(config: &Config, agent: &str, follow: bool) -> String {
-    viewed_browser_for(config, agent, follow, false)
-}
-
-/// Like `viewed_browser`, with explicit `own: true` for card take-overs (« Je le taperai moi-même », payment,
+/// browser never logs in nor pays (20/11). `own: true`, for card take-overs (« Je le taperai moi-même », payment,
 /// main-turn hand-over): always returns the agent's own browser, never a background task's ephemeral browser (B1).
 pub fn viewed_browser_for(config: &Config, agent: &str, follow: bool, own: bool) -> String {
     if own {
@@ -1276,13 +1263,13 @@ mod tests {
         for name in ["daily", "daily--job1"] {
             std::fs::create_dir_all(crate::browsers::folder(&config, name)).unwrap();
         }
-        assert_eq!(viewed_browser(&config, "daily", false), "daily", "nothing waits: the agent's own");
+        assert_eq!(viewed_browser_for(&config, "daily", false, false), "daily", "nothing waits: the agent's own");
         std::fs::write(crate::browsers::folder(&config, "daily--job1").join(crate::browser_mcp::HAND_WAIT_FILE), "vinted.fr").unwrap();
-        assert_eq!(viewed_browser(&config, "daily", true), "daily--job1");
-        assert_eq!(viewed_browser(&config, "daily", false), "daily--job1", "the top Bureau shows the agent's own browser");
+        assert_eq!(viewed_browser_for(&config, "daily", true, false), "daily--job1");
+        assert_eq!(viewed_browser_for(&config, "daily", false, false), "daily--job1", "the top Bureau shows the agent's own browser");
         // the agent's own waits too: its own first
         std::fs::write(crate::browsers::folder(&config, "daily").join(crate::browser_mcp::HAND_WAIT_FILE), "x.fr").unwrap();
-        assert_eq!(viewed_browser(&config, "daily", false), "daily");
+        assert_eq!(viewed_browser_for(&config, "daily", false, false), "daily");
     }
 
     /// D4 + N4: if the person already holds a task browser opened via the top Bureau (`HOLD_TOKEN` + `BUREAU_HOLD`)
@@ -1300,21 +1287,21 @@ mod tests {
         // Hold taken from conversation (`follow=1`, no `hold.bureau`): top Bureau MUST still show agent's own browser
         std::fs::write(crate::browsers::folder(&config, "daily--job1").join(crate::browsers::HOLD_TOKEN), "tok123").unwrap();
         assert_eq!(
-            viewed_browser(&config, "daily", false),
+            viewed_browser_for(&config, "daily", false, false),
             "daily",
             "N4 regression: follow=1 hold on a task browser hijacked the top Bureau"
         );
-        assert_eq!(viewed_browser(&config, "daily", true), "daily--job1");
+        assert_eq!(viewed_browser_for(&config, "daily", true, false), "daily--job1");
         // Hold taken from top Bureau (`hold.bureau` marker): top Bureau keeps returning the held task after CAPTCHA clears
         crate::browsers::mark_bureau_hold(&config, "daily--job1");
         assert_eq!(
-            viewed_browser(&config, "daily", false),
+            viewed_browser_for(&config, "daily", false, false),
             "daily--job1",
             "bureau_browser dropped a top-Bureau held task browser after hand.wait cleared"
         );
         // Once handed back (`unmark_bureau_hold` / token removed): back to agent's own
         crate::browsers::unmark_bureau_hold(&config, "daily--job1");
-        assert_eq!(viewed_browser(&config, "daily", false), "daily");
+        assert_eq!(viewed_browser_for(&config, "daily", false, false), "daily");
 
         // c4 D1: a stale `hold.bureau` marker left on disk is cleared on any non-bureau take (`from_bureau = false`).
         crate::browsers::mark_bureau_hold(&config, "daily--job1");

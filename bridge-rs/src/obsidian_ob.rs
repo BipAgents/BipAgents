@@ -40,8 +40,6 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
-/// The version of Obsidian Headless the bridge installs (read before each change: its questions are matched here).
-pub const PACKAGE_VERSION: &str = "0.0.14";
 pub const IMAGE: &str = "localhost/bipagents-obsidian:0.0.14-2";
 /// What this machine's copy of the vault is called in Obsidian's version history.
 pub const DEVICE_NAME: &str = "BipAgents";
@@ -94,13 +92,9 @@ impl Runner {
         self.command.is_empty()
     }
 
-    /// The command line of `ob <args>`: `{vault}` in an argument is the vault's folder as `ob` sees it.
-    pub fn argv(&self, paths: &Paths, tty: bool, args: &[&str]) -> Vec<String> {
-        self.argv_named(paths, tty, args, "bip-obsidian")
-    }
-
-    /// `argv` with the container's name (`name`: so a run killed on the bridge's side is removed too: a killed
-    /// `podman run` leaves its container running).
+    /// The command line of `ob <args>`: `{vault}` in an argument is the vault's folder as `ob` sees it. `name`: the
+    /// container's name (so a run killed on the bridge's side is removed too: a killed `podman run` leaves its
+    /// container running).
     pub fn argv_named(&self, paths: &Paths, tty: bool, args: &[&str], name: &str) -> Vec<String> {
         let vault_seen = if self.contained() { "/vault".to_string() } else { paths.vault.to_string_lossy().into_owned() };
         let args = args.iter().map(|a| a.replace("{vault}", &vault_seen));
@@ -781,7 +775,7 @@ mod tests {
     fn the_container_gets_only_its_two_folders_and_the_password_is_never_on_the_line() {
         let paths = Paths { state: "/d/obsidian/state".into(), vault: "/d/obsidian/vault".into() };
         let runner = Runner { command: Vec::new(), podman: "podman".into() };
-        let argv = runner.argv(&paths, true, &["sync", "--path", "{vault}"]);
+        let argv = runner.argv_named(&paths, true, &["sync", "--path", "{vault}"], "bip-obsidian");
         assert_eq!(&argv[..6], ["podman", "run", "--rm", "-i", "--name=bip-obsidian", "-t"]);
         assert!(argv.contains(&"/d/obsidian/state:/state".to_string()));
         assert!(argv.contains(&"/d/obsidian/vault:/vault".to_string()));
@@ -789,7 +783,7 @@ mod tests {
         assert_eq!(argv[argv.len() - 4..], [IMAGE, "sync", "--path", "/vault"]);
         assert_eq!(argv.iter().filter(|a| a.starts_with("-v")).count(), 2);
         let direct = Runner { command: vec!["ob".into()], podman: "podman".into() };
-        assert_eq!(direct.argv(&paths, false, &["sync", "--path", "{vault}"]), ["ob", "sync", "--path", "/d/obsidian/vault"]);
+        assert_eq!(direct.argv_named(&paths, false, &["sync", "--path", "{vault}"], "bip-obsidian"), ["ob", "sync", "--path", "/d/obsidian/vault"]);
         let env = direct.env(&paths);
         assert!(env.contains(&("XDG_CONFIG_HOME".into(), "/d/obsidian/state/.config".into())));
     }
@@ -804,11 +798,11 @@ mod tests {
         assert!(CONTAINERFILE.contains("npm_config_build_from_source=true"), "no prebuilt binary downloaded");
         let lock: Value = serde_json::from_str(PACKAGE_LOCK).unwrap();
         let ob = &lock["packages"]["node_modules/obsidian-headless"];
-        assert_eq!(ob["version"], PACKAGE_VERSION);
+        assert_eq!(ob["version"], "0.0.14");
         assert_eq!(ob["integrity"], "sha512-S1d/hxLKvCUG2g5tRyXFkzPqMs3Ntw1tDyzoF2yfHGRuB4B+Mi3X2vgT8LbfQKrkEEi3LfJRdXtYzAVHcbpccw==");
         let packages = lock["packages"].as_object().unwrap();
         assert!(packages.iter().filter(|(k, _)| !k.is_empty()).all(|(_, p)| p["integrity"].as_str().is_some_and(|i| i.starts_with("sha512-"))));
-        assert!(IMAGE.contains(PACKAGE_VERSION));
+        assert!(IMAGE.contains("0.0.14"));
     }
 
     #[test]

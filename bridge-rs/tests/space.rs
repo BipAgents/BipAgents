@@ -370,14 +370,8 @@ fn snapshot(home: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
-async fn refused(h: &Home, s: &mut Space) {
+async fn refused(h: &Home) {
     let before = snapshot(&h.home);
-    let settings = s.settings.clone();
-    let exec: space::Exec = Arc::new(|_| panic!("late rollback must not stop or start services"));
-    let e = space::rollback(s, &space::FakeMounter, &exec).await.unwrap_err();
-    assert!(e.to_string().contains("rollback refused"));
-    assert_eq!(s.settings, settings);
-    assert_eq!(snapshot(&h.home), before);
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_bipbridge"))
         .env_clear()
         .env("HOME", &h.home)
@@ -401,16 +395,16 @@ async fn retained_originals_allow_finish_but_never_a_late_restore() {
     space::enable(&options(&h, true), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
     let mut s = Space::load(&h.space).unwrap().unwrap();
     assert!(s.settings.rollback.is_some());
-    refused(&h, &mut s).await;
+    refused(&h).await;
     let profile = h.home.join(".hermes/profiles/vie");
     std::fs::write(profile.join("SOUL.md"), "Tu es Bob.").unwrap();
     assert_eq!(read(&profile.join("SOUL.md")).len(), "Tu es Vie.".len());
-    refused(&h, &mut s).await;
+    refused(&h).await;
     std::fs::write(s.mount().join("data/new.bin"), [0, 255]).unwrap();
-    refused(&h, &mut s).await;
+    refused(&h).await;
     let memory = profile.join("memories/MEMORY.md");
     std::fs::remove_file(&memory).unwrap();
-    refused(&h, &mut s).await;
+    refused(&h).await;
     assert!(!memory.exists());
     assert!(s.rollback_dir().join("hermes/profiles/vie/memories/MEMORY.md").is_file());
     space::finish(&mut s).unwrap();
@@ -418,7 +412,7 @@ async fn retained_originals_allow_finish_but_never_a_late_restore() {
     assert!(!s.rollback_dir().exists() && s.cipher().exists() && h.space.join("share").is_file());
     assert_eq!(read(&profile.join("SOUL.md")), "Tu es Bob.");
     assert!(!memory.exists());
-    refused(&h, &mut s).await;
+    refused(&h).await;
     assert!(calls.lock().unwrap().is_empty());
 }
 
@@ -429,17 +423,17 @@ async fn late_rollback_preserves_wal_closed_and_legacy_spaces() {
     let service = Service::new();
     let (exec, _) = recorder();
     space::enable(&options(&h, true), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
-    let mut s = Space::load(&h.space).unwrap().unwrap();
+    let s = Space::load(&h.space).unwrap().unwrap();
     let db = s.mount().join("data/live.db");
     let writer = rusqlite::Connection::open(&db).unwrap();
     writer
         .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES ('new');")
         .unwrap();
     assert!(db.with_file_name("live.db-wal").metadata().unwrap().len() > 0);
-    refused(&h, &mut s).await;
+    refused(&h).await;
     drop(writer);
     space::lock(&s, &space::FakeMounter, &exec).await.unwrap();
-    refused(&h, &mut s).await;
+    refused(&h).await;
     space::unlock(&s, &*service, &space::FakeMounter).await.unwrap();
     s.clear_locked();
     let reader = rusqlite::Connection::open(&db).unwrap();
@@ -448,13 +442,13 @@ async fn late_rollback_preserves_wal_closed_and_legacy_spaces() {
     let settings = h.space.join("space.json");
     std::fs::write(&settings, serde_json::json!({"enabled":true, "rollback":s.rollback_dir()}).to_string()).unwrap();
     let mut legacy = Space::load(&h.space).unwrap().unwrap();
-    refused(&h, &mut legacy).await;
+    refused(&h).await;
     legacy.settings.rollback = Some(s.cipher().to_string_lossy().into_owned());
     let before = snapshot(&h.home);
     assert!(space::finish(&mut legacy).is_err());
     assert_eq!(snapshot(&h.home), before);
     std::fs::write(settings, "{").unwrap(); // stale handle and unreadable state on disk
-    refused(&h, &mut s).await;
+    refused(&h).await;
 }
 
 fn outside_upload(h: &Home) -> String {
@@ -504,12 +498,12 @@ async fn failed_stop_during_switch_recovery_leaves_the_open_space_intact() {
         "{why}"
     );
     assert!(!why.contains("encryption undone") && !why.contains("as before"));
-    let mut s = Space::load(&h.space).unwrap().unwrap();
+    let s = Space::load(&h.space).unwrap().unwrap();
     assert!(s.settings.enabled && s.is_open() && s.server_share().is_ok());
     assert!(h.home.join(".hermes").is_symlink() && s.cipher().exists());
     assert_eq!(read(&s.rollback_dir().join("data/bridge.db")), "SQLite format 3");
     assert_eq!(read(&s.mount().join("data/bridge.db")), "SQLite format 3");
-    refused(&h, &mut s).await;
+    refused(&h).await;
 }
 
 #[tokio::test]
@@ -542,7 +536,7 @@ async fn failed_automatic_undo_reports_both_errors_without_discarding_either_cop
         let why = format!("{e:#}");
         assert!(why.contains("wrong key") && why.contains("rollback failed"), "{why}");
         assert!(!why.contains("encryption undone") && !why.contains("as before"), "{why}");
-        let mut s = Space::load(&h.space).unwrap().unwrap();
+        let s = Space::load(&h.space).unwrap().unwrap();
         assert!(s.settings.enabled && s.settings.rollback.is_some() && !s.is_open());
         assert_eq!(read(&s.cipher().join("store/data/bridge.db")), "SQLite format 3");
         assert!(s.server_share().is_ok());
@@ -560,7 +554,7 @@ async fn failed_automatic_undo_reports_both_errors_without_discarding_either_cop
             "missing" => assert!(why.contains("missing")),
             _ => assert!(h.space.join("space.tmp").is_dir()),
         }
-        refused(&h, &mut s).await;
+        refused(&h).await;
     }
 }
 

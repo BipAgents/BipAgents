@@ -647,14 +647,6 @@ impl McpBridge {
         Ok((bounded(text), failed, image))
     }
 
-    /// Drops any idle stealth stdio child process for an agent (called when idle or resetting).
-    pub async fn drop_stealth(&self, agent_name: &str) {
-        let slot = { self.stealth_clients.lock().unwrap_or_else(|e| e.into_inner()).remove(agent_name) };
-        if let Some(s) = slot {
-            *s.lock().await = None;
-        }
-    }
-
     async fn list_external(&self, http: &reqwest::Client, url: &str, spec: &McpServerSpec) -> Result<Vec<ToolDef>, String> {
         let cache_key = format!("{}|{}", spec.name, url);
         if let Some((at, cached)) = self

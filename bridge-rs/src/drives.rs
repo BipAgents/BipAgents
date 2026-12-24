@@ -1091,11 +1091,7 @@ fn ready(config: &Config, id: &str) -> ApiResult<(Provider, Endpoints)> {
     Ok((provider, ep))
 }
 
-pub fn authorize_url(ep: &Endpoints, state: &str, verifier: &str, pick: Pick) -> String {
-    authorize_url_with(ep, state, verifier, pick, ep.provider.scope())
-}
-
-/// [`authorize_url`] with the scope given ([`Provider::scope_for`]).
+/// The sign-in page's address; `scope`: [`Provider::scope_for`].
 pub fn authorize_url_with(ep: &Endpoints, state: &str, verifier: &str, pick: Pick, scope: &str) -> String {
     let challenge = connections::pkce_challenge(verifier);
     let mut params: Vec<(&str, &str)> = vec![
@@ -2363,11 +2359,6 @@ async fn read(config: &Config, mine: &[(Provider, Folder)], file: &str, page: us
         ),
         false,
     )
-}
-
-/// A borrowed download (the drive reader itself transfers ownership).
-pub fn text_of_bytes(bytes: &[u8], name: &str, mime: &str) -> Result<String, String> {
-    text_of_download(bytes.to_vec(), name, mime)
 }
 
 fn text_of_download(bytes: Vec<u8>, name: &str, mime: &str) -> Result<String, String> {

@@ -1151,17 +1151,6 @@ pub fn try_feature(config: &Config, id: &str) -> anyhow::Result<Value> {
     Ok(try_body(f, None, costume))
 }
 
-pub fn set_enabled(config: &Config, on: bool) -> std::io::Result<()> {
-    change(config, |store| {
-        store.enabled = on;
-        if !on {
-            store.cards.clear();
-            store.queued.clear();
-            store.notes.clear();
-        }
-    })
-}
-
 /// `GET /v1/tips`.
 pub fn view(config: &Config) -> Value {
     let now = py::time_time();
@@ -1580,7 +1569,7 @@ mod tests {
         let project = v["features"].as_array().unwrap().iter().find(|f| f["id"] == "project").unwrap().clone();
         assert_eq!(project["state"], json!("adopted"), "a lasting setup");
         assert_eq!(v["stats"]["carnet"]["adopted"], json!(1));
-        set_enabled(&config, false).unwrap();
+        change(&config, |store| store.enabled = false).unwrap();
         assert!(say(&config, "vie", "mon mot de passe", &[], at(3, 10)).is_none());
         assert_eq!(view(&config)["costumes"]["locked"], json!([]), "off: every costume open");
         assert!(feature_for_tool("terminal").is_none());

@@ -1307,7 +1307,7 @@ async fn stop_proxy(run: &Run) {
 /// An agent this bridge had isolated whose sandbox it no longer isolates (`[sandbox] isolate = "off"`, podman gone,
 /// its desktop now in its sandbox): what isolation set taken out of its terminal settings (its volumes, the
 /// sandboxes' network and DNS, the proxy variables, `docker_network: false`), the person's own entries kept. Its
-/// uploads and shared folders are then mounted as before (`agents_admin::mount_uploads`, `shares::heal_mounts`).
+/// uploads and shared folders are then mounted as before (`agents_admin::mount_uploads`, `shares::heal_mounts_with`).
 pub async fn revert(config: &Config, agent: &AgentConfig, folder: &Path) -> anyhow::Result<()> {
     if load_state(config).get("agents").and_then(|a| a.get(&agent.name)).is_none() {
         return Ok(());

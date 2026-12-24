@@ -78,11 +78,6 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A message for the person (400 / 409), not a failure of the bridge.
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{0}")]
-pub struct ImportError(pub String);
-
 // -- where things are ------------------------------------------------------------------------------------------------
 
 pub fn state_dir(config: &Config) -> PathBuf {

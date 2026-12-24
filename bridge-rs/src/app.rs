@@ -1577,7 +1577,7 @@ async fn bridge_card(
         let skip = body.skip.clone().unwrap_or_default();
         return Ok(Some(crate::plans::approve(state, agent, id, &body.choice, &skip).await?));
     }
-    // the cards of a routine its agent made or wants changed (routines.rs `answer`): only a « Oui » starts it or applies
+    // the cards of a routine its agent made or wants changed (routines.rs `try_answer`): only a « Oui » starts it or applies
     // the change; only a « Non » deletes one that never started or drops the change; any other answer changes nothing
     if let Some(id) = run_id.strip_prefix(crate::routines::RUN_PREFIX) {
         if crate::routines::card_by(&state.config(), &agent.name, id).is_some() {

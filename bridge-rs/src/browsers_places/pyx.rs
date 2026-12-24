@@ -8,7 +8,7 @@ use hmac::{Hmac, Mac};
 use serde_json::Value;
 use sha2::Sha256;
 
-pub use crate::voice_speech::pystr::{head, is_space, strip};
+pub use crate::voice_speech::pystr::{head, strip};
 
 /// `text[-n:]` (code points).
 pub fn tail(text: &str, n: usize) -> String {

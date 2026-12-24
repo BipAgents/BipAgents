@@ -248,23 +248,6 @@ pub async fn watch(state: AppState) {
     }
 }
 
-/// Today's counts per agent, as the proxy wrote them (`{sent, received, connections}`, bytes).
-pub fn usage(config: &Config, agent: &str) -> Value {
-    let path = crate::sandbox_sites::reports_dir(config).join(USAGE_FILE);
-    let Ok(file) = crate::sandbox::open_plain(&path) else { return Value::Null };
-    let mut text = String::new();
-    {
-        use std::io::Read;
-        let _ = file.take(1024 * 1024).read_to_string(&mut text);
-    }
-    let Ok(all) = serde_json::from_str::<Value>(&text) else { return Value::Null };
-    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    if all.get("day").and_then(Value::as_str) != Some(today.as_str()) {
-        return Value::Null;
-    }
-    all.get("agents").and_then(|a| a.get(agent)).cloned().unwrap_or(Value::Null)
-}
-
 // --- the browser ---------------------------------------------------------------------------------------------------
 
 /// `10.233.80.0/24` → `10.233.82.0/24`: the browsers' network, after the connectors'.

@@ -399,8 +399,8 @@ fn the_core_keeps_a_store_for_any_holder() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("card-c1.store.json");
     let vote = op(json!({"op": "set", "key": "vote:1", "value": "o2"}));
-    apply_file(&file, &vote, Some("v1"), "Léa").unwrap();
-    apply_file(&file, &vote, Some("v1"), "Léa").unwrap();   // the same tap sent again
+    apply_locked(&file, &vote, Some("v1"), "Léa").unwrap();
+    apply_locked(&file, &vote, Some("v1"), "Léa").unwrap();   // the same tap sent again
     let store = read_file(&file);
     assert_eq!((store["rev"].clone(), store["keys"]["vote:1"]["value"].clone(), store["keys"]["vote:1"]["by"].clone()),
                (json!(1), json!("o2"), json!("Léa")));

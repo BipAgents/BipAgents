@@ -25,7 +25,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::{AgentConfig, Config};
-use crate::py;
 
 /// An agent's « Initiative ».
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,9 +65,6 @@ pub const PROPOSING_TOOLS: [&str; 2] = ["plan_propose", "offer_act"];
 
 /// The models whose smart offers passed the bench (§3b.8, the bench 10b): their agents' `smart_ok`. None yet.
 pub const SMART_BENCHED: [&str; 0] = [];
-
-/// What the 409 says (the apps show their own words: « Cet agent parle à d'autres personnes… »).
-pub const OTHERS_FACING: &str = "others_facing";
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -131,26 +127,6 @@ pub fn with_block(config: &Config, agent: &str, soul: &str) -> String {
     format!("{}\n\n{BLOCK_START}\n{rule}{preferences}\n{BLOCK_END}\n", body.trim_end())
 }
 
-/// The level changed: its personality follows (the block in or out) and its ongoing conversations take it from their
-/// next turn; its tools' list too, when it changed (`tools_before`: the list before), so its Hermes fetches it again.
-pub async fn after_change(config: std::sync::Arc<Config>, agent: &str, tools_before: Option<Vec<Value>>) {
-    let Some(agent) = config.agent(Some(agent)).cloned() else { return };
-    match crate::agents_admin::render_soul(&config, &agent) {
-        Ok(true) => crate::agents_admin::refresh_prompts_soon(
-            config.clone(),
-            agent.clone(),
-            crate::agents_admin::default_run(),
-        ),
-        Ok(false) => {}
-        Err(exc) => tracing::warn!(target: "bipbridge::agents", agent = %agent.name, error = %format!("{exc:#}"), "personality not rendered"),
-    }
-    if tools_before.as_ref() != Some(&crate::agent_tools::tools_for(&config, &agent)) {
-        if let Err(exc) = crate::agent_tools::register(&config, &agent, &crate::agents_admin::default_run()).await {
-            tracing::warn!(target: "bipbridge::agents", agent = %agent.name, error = %exc, "agent tools not registered");
-        }
-    }
-}
-
 fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("agent_proactive.json")
 }
@@ -193,31 +169,13 @@ pub fn proposes(config: &Config, agent: &str) -> bool {
     level(config, agent) != Level::Off
 }
 
-/// Keeps `agent`'s level: the one it had before.
-pub fn set_level(config: &Config, agent: &str, level: Level) -> std::io::Result<Level> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+/// A level kept as 1.1 did (tests: nothing keeps one any more).
+#[cfg(test)]
+pub(crate) fn set_level(config: &Config, agent: &str, level: Level) -> std::io::Result<()> {
     let mut levels = read(config);
-    let before = levels.get(agent).copied().unwrap_or(DEFAULT);
-    if before == level {
-        return Ok(before);
-    }
-    if level == DEFAULT {
-        levels.remove(agent);
-    } else {
-        levels.insert(agent.to_string(), level);
-    }
-    let file = path(config);
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let shown: serde_json::Map<String, Value> =
-        levels.iter().map(|(agent, level)| (agent.clone(), json!(level.as_str()))).collect();
-    let temporary = file.with_extension("tmp");
-    py::write_with_mode(&temporary.to_string_lossy(), py::dumps(&json!({"levels": shown})).as_bytes(), 0o600)?;
-    std::fs::rename(&temporary, &file)?;
-    // the only line of the log: no words of the person's
-    tracing::info!(target: "bipbridge::agents", "proactive {} → {} · agent {agent}", before.as_str(), level.as_str());
-    Ok(before)
+    levels.insert(agent.to_string(), level);
+    let shown: serde_json::Map<String, Value> = levels.iter().map(|(a, l)| (a.clone(), json!(l.as_str()))).collect();
+    std::fs::write(path(config), json!({"levels": shown}).to_string())
 }
 
 /// Whether `agent`'s model passed the smart offers' bench (`SMART_BENCHED`).
@@ -429,7 +387,7 @@ mod tests {
         // (1.1's contract says « basic » by default: 1.2 is « smart », fixed, and the apps no longer read it)
         for case in cases["put"].as_array().unwrap() {
             if case["status"] == json!(409) {
-                assert_eq!(case["answer"], json!({"detail": OTHERS_FACING}));
+                assert_eq!(case["answer"], json!({"detail": "others_facing"}));
             }
         }
         for case in cases["settings"].as_array().unwrap() {

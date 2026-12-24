@@ -692,14 +692,6 @@ pub fn listed_in_run(agent: &str, run_id: &str) -> Vec<Listed> {
         .unwrap_or_default()
 }
 
-/// The entries listed in a turn no run carries (a routine), between `from` and `to` (Unix seconds).
-pub fn listed_in_routine(agent: &str, from: f64, to: f64) -> Vec<Listed> {
-    let all = LISTED.lock().unwrap_or_else(|e| e.into_inner());
-    all.get(agent)
-        .map(|l| l.iter().filter(|l| l.run_id.is_none() && l.at >= from && l.at <= to).cloned().collect())
-        .unwrap_or_default()
-}
-
 /// The chips of the `listed` entries whose details `reply` uses (module doc), each once.
 pub fn used_marks(reply: &str, listed: &[Listed]) -> Vec<String> {
     if listed.is_empty() {
@@ -934,22 +926,22 @@ mod tests {
         assert!(used_marks("J'ai deux adresses pour toi : laquelle ?", &listed).is_empty());
         assert!(used_marks("8 allée des Essaisons", &listed).is_empty());
         // another run, or a routine: not this turn's
-        assert!(listed_in_run("lettres", "run_b").is_empty() && listed_in_routine("lettres", 0.0, 2_000.0).is_empty());
+        assert!(listed_in_run("lettres", "run_b").is_empty());
     }
 
     #[test]
     fn a_listing_of_one_entry_counts_any_of_its_details() {
-        note_listed_in("seule", &[home()], None, 5_000.0);
-        let listed = listed_in_routine("seule", 4_000.0, 6_000.0);
+        note_listed_in("seule", &[home()], Some("run_a"), 5_000.0);
+        let listed = listed_in_run("seule", "run_a");
         let home_mark = mark("item_000000000002", "Domicile");
         assert_eq!(used_marks("Le colis part pour Lyon.", &listed), vec![home_mark]);
         assert!(used_marks("Le colis part demain.", &listed).is_empty());
         // the country code alone is no use of the entry
         assert!(used_marks("FR", &listed).is_empty());
         // listed again with another entry in the same turn: still kept once, still alone once
-        note_listed_in("seule", &[home(), pro()], None, 5_001.0);
-        assert_eq!(listed_in_routine("seule", 4_000.0, 6_000.0).len(), 2);
-        assert_eq!(used_marks("à Lyon", &listed_in_routine("seule", 4_000.0, 6_000.0)).len(), 1);
+        note_listed_in("seule", &[home(), pro()], Some("run_a"), 5_001.0);
+        assert_eq!(listed_in_run("seule", "run_a").len(), 2);
+        assert_eq!(used_marks("à Lyon", &listed_in_run("seule", "run_a")).len(), 1);
     }
 
     #[test]

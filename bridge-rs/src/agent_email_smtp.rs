@@ -50,11 +50,6 @@ pub fn guard_port() -> u16 {
     25_000 + (uid % 5_000) as u16
 }
 
-/// Listens until the bridge stops (a port already taken is logged: the gateway's sends then fail, nothing else).
-pub async fn serve(guard: Guard, port: u16) {
-    serve_account(guard, port, None).await
-}
-
 pub(crate) async fn serve_account(guard: Guard, port: u16, store: Option<crate::store::Store>) {
     let listener = match TcpListener::bind(("127.0.0.1", port)).await {
         Ok(l) => l,

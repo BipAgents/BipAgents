@@ -275,15 +275,6 @@ pub fn is_followed(run_id: &str) -> bool {
     !run_id.is_empty() && book().runs.contains_key(run_id)
 }
 
-/// The chain the turn `run` of `agent` belongs to, when it already wrote to an agent or was started for one (a task
-/// started there carries it on).
-pub fn chain_of_turn(agent: &str, run: Option<&str>) -> Option<String> {
-    let book = book();
-    let id = key_of(&book, agent, run);
-    let started_for = run.is_some_and(|r| book.runs.contains_key(r));
-    book.chains.get(&id).filter(|c| c.hops > 0 || started_for).map(|c| c.id.clone())
-}
-
 /// What a task keeps of the chain it was started in (jobs.rs `chain`): enough to rejoin it, after a restart too.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Link {
@@ -395,10 +386,6 @@ pub fn rejoin(run_id: &str, link: &Link, now: f64) {
     }
     chain.last = now;
     book.runs.insert(run_id.to_string(), key);
-}
-
-pub fn chain(id: &str) -> Option<Chain> {
-    book().chains.get(id).cloned()
 }
 
 /// The person said go on: the chain counts from zero again.
@@ -600,7 +587,7 @@ mod tests {
             assert!(take_first(&config, &bip, agent), "{agent}");
             step_first(&bip, Some(&root), agent, now);
         }
-        assert_eq!(chain(&root).map(|c| c.hops), Some(0));
+        assert_eq!(book().chains.get(&root).cloned().map(|c| c.hops), Some(0));
         // a second « first » to one of them, then more: counted, up to the cap
         for hop in 1..=MAX_HOPS {
             assert!(!take_first(&config, &bip, &made[1]));
@@ -671,8 +658,6 @@ mod tests {
         }
         assert!(matches!(step(&a, None, &b, 20.0), Step::Capped(_)));
         assert!(matches!(step(&a, None, &b, 20.0 + UNTRACKED_IDLE), Step::Go { hop: 1, .. }));
-        assert_eq!(chain_of_turn(&a, None), Some(untracked(&a)));
-        assert_eq!(chain_of_turn(&b, None), None);
     }
 
     /// Review of bridge-work-1-2 (29/11): A starts B with `back`; B's report comes back in a new turn of A, which
@@ -701,21 +686,20 @@ mod tests {
         book().chains.remove(&root);
         let later = format!("report-{}", py::uuid4_hex());
         rejoin(&later, &again, 11.0);
-        let made = chain(&root).expect("made again");
+        let made = book().chains.get(&root).cloned().expect("made again");
         assert_eq!((made.uid.as_str(), made.hops), (link.uid.as_str(), again.hops));
         // an agent's untracked chain started again: a new mark, the old link rejoins apart under its own
         let (c, d) = fresh("ut");
         step(&c, None, &d, 100.0);
         let old = link_for_task(&c, None, 100.0);
         step(&c, None, &d, 100.0 + UNTRACKED_IDLE);
-        assert_ne!(chain(&untracked(&c)).unwrap().uid, old.uid);
+        assert_ne!(book().chains.get(&untracked(&c)).cloned().unwrap().uid, old.uid);
         let run = format!("report-{}", py::uuid4_hex());
         rejoin(&run, &old, 101.0 + UNTRACKED_IDLE);
-        assert_eq!(chain(&old.uid).map(|ch| ch.uid), Some(old.uid.clone()));
-        assert_eq!(chain_of_turn(&c, Some(&run)), Some(old.uid.clone()));
+        assert_eq!(book().chains.get(&old.uid).cloned().map(|ch| ch.uid), Some(old.uid.clone()));
         // a task nobody's turn started: a chain of its own
         let alone = link_alone(&c, 200.0);
-        assert!(alone.key == alone.uid && !alone.by_agents && chain(&alone.key).is_some());
+        assert!(alone.key == alone.uid && !alone.by_agents && book().chains.get(&alone.key).cloned().is_some());
     }
 
     #[test]

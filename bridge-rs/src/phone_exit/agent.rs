@@ -334,26 +334,6 @@ ad blocker, for example). Not an error of the site.",
     format!("Phone exit ({site}, {code}): {what}")
 }
 
-/// The line the agent reads when its page is a challenge/block page for servers, after asking (`ASK` answer).
-pub fn challenge_text(kind: &str, site: &str, answer: &str) -> String {
-    let start = format!("Phone exit: this page is a block for servers ({kind}) on {site}. Never solve it or a CAPTCHA.");
-    let rest = match answer.split_whitespace().next().unwrap_or("") {
-        "CARD" => "Your person just got a card asking whether you may open this site through their phone. Tell them \
-in one short sentence and wait for their answer.",
-        "WAITING" => "Your person already has a card about it: wait for their answer.",
-        "LIVE" => "This site already goes through your person's phone and still blocks: their address does not \
-help here. Ask your person to do this step themselves (« Prendre la main »).",
-        "NO" => match answer.split_whitespace().nth(1).unwrap_or("") {
-            "never" => "Your person chose never to use their phone for this site: tell them the site refuses servers; \
-they can do this step themselves (« Prendre la main »).",
-            "too_many" => "Your person has several cards waiting: wait for their answers.",
-            _ => "Tell your person the site refuses servers; they can do this step themselves (« Prendre la main »).",
-        },
-        _ => "Tell your person the site refuses servers; they can do this step themselves (« Prendre la main »).",
-    };
-    format!("{start} {rest}")
-}
-
 /// The kinds `challenge_kind` finds that are a whole page standing in for the site's (not a widget inside one).
 pub fn whole_page(kind: &str) -> bool {
     matches!(kind, "Cloudflare challenge" | "DataDome" | "PerimeterX" | "Akamai « Access Denied »" | "Imperva")
@@ -631,9 +611,6 @@ Reference #18.6b2d1402.1796113600.3c1f9a2";
         }
         assert!(refusal_text("wifi_only", "ameli.fr").contains("Wi-Fi only"));
         assert!(refusal_text("not_allowed", "x.fr").contains("ask_phone_exit"));
-        assert!(challenge_text("DataDome", "leboncoin.fr", "CARD").contains("just got a card"));
-        assert!(challenge_text("DataDome", "leboncoin.fr", "NO never").contains("never to use their phone"));
-        assert!(challenge_text("DataDome", "leboncoin.fr", "LIVE").contains("Prendre la main"));
     }
 
     /// 1.2 (Alex 30/11, « Questions Carnet ouvertes par Google » 2): the card « Passer par mon téléphone » offers « Oui »

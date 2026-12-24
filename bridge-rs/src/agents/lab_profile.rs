@@ -778,7 +778,7 @@ mod tests {
             let result = pin.read_verified(|db| {
                 let read = version(db)?;
                 match fault {
-                    "commit" => runtime.ensure_session("changed", "bip", None)?,
+                    "commit" => runtime.ensure_session_for("changed", "bip", None, false)?,
                     "snapshot" => db.execute_batch("BEGIN; SELECT version FROM schema_version")?,
                     "file" | "link" => {
                         fs::rename(&state, &saved)?;
@@ -825,17 +825,17 @@ mod tests {
         let pin = StateFile::pin(&root, false).unwrap();
         let ProfileAccess::Writer(writer) = pin.initial_writer().unwrap() else { panic!("expected writer") };
         crate::store::check_writer(&writer).unwrap();
-        runtime.ensure_session("first", "bip", None).unwrap();
+        runtime.ensure_session_for("first", "bip", None, false).unwrap();
         for change in ["PRAGMA user_version=99999", "UPDATE schema_version SET version=99999"] {
             writer.execute_batch(change).unwrap();
             assert!(matches!(pin.initial_writer().unwrap(), ProfileAccess::Future(99999)));
             assert!(StateDb::open(&root).unwrap().is_read_only());
-            assert!(runtime.clone().ensure_session("future", "bip", None).is_err());
+            assert!(runtime.clone().ensure_session_for("future", "bip", None, false).is_err());
             assert!(pin.writer(true).is_err());
             writer.execute_batch("PRAGMA user_version=0; UPDATE schema_version SET version=34").unwrap();
         }
         assert_eq!(writer.query_row("SELECT count(*) FROM sessions", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
-        runtime.ensure_session("second", "bip", None).unwrap();
+        runtime.ensure_session_for("second", "bip", None, false).unwrap();
     }
 
     #[test]
@@ -992,12 +992,12 @@ mod tests {
         let runtime = StateDb::open_for_agent(&dir, &cfg, &agent).unwrap();
         let saved = dir.join("saved");
         fs::rename(&state, &saved).unwrap();
-        assert!(runtime.clone().ensure_session("gone", "lilas", None).is_err());
+        assert!(runtime.clone().ensure_session_for("gone", "lilas", None, false).is_err());
         assert!(StateDb::open_for_agent(&dir, &cfg, &agent).is_err());
         assert!(StateDb::sync_recovered(&dir).is_err());
         assert!(!state.exists());
         fs::copy(&saved, &state).unwrap();
-        assert!(runtime.ensure_session("other", "lilas", None).is_err());
+        assert!(runtime.ensure_session_for("other", "lilas", None, false).is_err());
         fs::remove_file(&state).unwrap();
         std::os::unix::fs::symlink(&saved, &state).unwrap();
         assert!(StateDb::sync_recovered(&dir).is_err());
@@ -1008,7 +1008,7 @@ mod tests {
         fs::rename(&saved, &state).unwrap();
         let db = open_profile(&cfg, "lilas").unwrap();
         db.execute_batch("UPDATE schema_version SET version=99999").unwrap();
-        assert!(runtime.ensure_session("future", "lilas", None).is_err());
+        assert!(runtime.ensure_session_for("future", "lilas", None, false).is_err());
         assert!(StateDb::sync_recovered(&dir).is_err());
         let foreign = StateDb::open_for_agent(&dir, &cfg, &agent).unwrap();
         assert!(foreign.is_read_only());
@@ -1055,7 +1055,7 @@ mod tests {
             assert_eq!(dir, mark.parent().unwrap());
             assert!(StateDb::open_for_agent(&dir, &cfg, &agent).is_err());
             let runtime = StateDb::open_for_agent(&logical, &cfg, &agent).unwrap();
-            runtime.ensure_session("cross", "lilas", None).unwrap();
+            runtime.ensure_session_for("cross", "lilas", None, false).unwrap();
             let recovered = StateDb::sync_recovered(&dir).unwrap();
             assert_eq!(recovered.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
             assert_eq!(active(&recovered).unwrap(), 1);
@@ -1263,7 +1263,7 @@ mod tests {
         assert_eq!(physical, home.join("profiles/lilas"));
         StateDb::sync_recovered(&physical).unwrap();
         fs::remove_file(&marker).unwrap();
-        assert!(runtime.clone().ensure_session("closed", "lilas", None).is_err());
+        assert!(runtime.clone().ensure_session_for("closed", "lilas", None, false).is_err());
         assert!(StateDb::open_for_agent(&logical, &cfg, &agent).is_err());
         assert!(delivery_root(&cfg, &agent).is_err());
         assert!(ticket.publish(&SharedConfig::new(cfg.clone()), &rose, || panic!("closed")).is_err());
@@ -1271,7 +1271,7 @@ mod tests {
         assert!(finish_published(&cfg, &agent).is_err());
         fs::write(&marker, "open").unwrap();
         fs::write(space.join("locked.json"), "{}").unwrap();
-        assert!(runtime.ensure_session("locked", "lilas", None).is_err());
+        assert!(runtime.ensure_session_for("locked", "lilas", None, false).is_err());
         assert!(delivery_root(&cfg, &agent).is_err());
         assert!(finish_published(&cfg, &agent).is_err());
         fs::remove_file(space.join("locked.json")).unwrap();

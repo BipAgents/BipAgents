@@ -412,26 +412,6 @@ pub async fn place_for(state: &AppState, agent: &AgentConfig, card: &str, run_id
     place(state, agent, &[card.to_string()], run_id).await;
 }
 
-/// A card made with no turn for one conversation of `agent` (`session`): a day's pass's idea (offer_ideas.rs), shown
-/// where it is about.
-pub async fn place_in(state: &AppState, agent: &AgentConfig, card: &str, session: &str) {
-    let report = report_of(state, agent, session).await;
-    let config = state.config();
-    let summary = bridge_cards(state, &config, Some(&agent.name)).iter().find(|i| run_id_of(i) == card).map(summary_of);
-    let place = Place {
-        agent: agent.name.clone(),
-        session: Some(session.to_string()),
-        report: report.clone(),
-        summary: summary.unwrap_or_default(),
-        ..Place::default()
-    };
-    if let Err(err) = keep(&config, card, place) {
-        tracing::warn!(agent = %agent.name, error = %err, "card place not kept");
-    }
-    let threads = crate::threads::threads_of(state);
-    threads.touch(&agent.name, report.as_deref().or(Some(session)), "asked").await;
-}
-
 /// A card of the place itself (`MAIN_ONLY`): its agent's main conversation, never a turn's (the quick talk never waits
 /// for one either: threads/follow.rs).
 pub fn main_only(run_id: &str) -> bool {
@@ -893,19 +873,6 @@ pub fn phone_live(config: &Config, run_id: &str) {
 }
 
 /// A tool call waiting for card `run_id` returned its answer to the turn: the agent knows it.
-/// A waiting card whose content changed (a site joined a sites card already on screen): the conversations showing it
-/// read it again (`thread` hint), so a phone answers the card as it is (5/11, « cartes à revalider »). Never placed:
-/// the main conversation shows it.
-pub async fn changed(state: &AppState, agent: &str, run_id: &str) {
-    let place = load(&state.config()).get(run_id).cloned();
-    let threads = crate::threads::threads_of(state);
-    let (session, report) = place.map(|p| (p.session, p.report)).unwrap_or_default();
-    threads.touch(agent, report.as_deref(), "changed").await;
-    if session.is_some() && session != report {
-        threads.touch(agent, session.as_deref(), "changed").await;
-    }
-}
-
 pub fn taken(config: &Config, run_id: &str) {
     update(config, run_id, |p| p.taken = true);
 }
@@ -1025,13 +992,8 @@ pub fn allowed(choice: &str) -> bool {
     GO_ON.contains(&word)
 }
 
-/// What the resumed turn reads (a hidden note: not in the conversation's timeline).
-pub fn resume_note(decisions: &[(String, bool)]) -> String {
-    resume_note_for(decisions, None)
-}
-
-/// `resume_note` for a routine's run (`routine`: its name): the reply is that routine's report. A line already in
-/// quotes (`told_words`) is kept as it is.
+/// What the resumed turn reads (a hidden note: not in the conversation's timeline). For a routine's run (`routine`: its
+/// name): the reply is that routine's report. A line already in quotes (`told_words`) is kept as it is.
 pub fn resume_note_for(decisions: &[(String, bool)], routine: Option<&str>) -> String {
     let lines: Vec<String> = decisions
         .iter()
@@ -1824,7 +1786,7 @@ mod tests {
         let note = resume_note_for(&[(mail, true), ("s".into(), false)], Some("Tri de nuit"));
         assert!(note.contains("- « Vie veut déplacer 12 e-mails » — being done") && note.contains("- « s »: REFUSED"), "{note}");
         assert!(note.contains("report of your routine « Tri de nuit »"));
-        assert!(!resume_note(&[("s".into(), true)]).contains("routine"));
+        assert!(!resume_note_for(&[("s".into(), true)], None).contains("routine"));
     }
 
     #[test]
@@ -1843,7 +1805,7 @@ mod tests {
         // a word no card offers for going on is refused: « Refuser toujours », a new or misspelt word
         assert!(!allowed("deny_always") && !allowed("refused") && !allowed("alwyas") && !allowed(""));
         assert!(allowed(" Always ") && allowed("keep_last") && allowed("notify"));
-        let note = resume_note(&[("Vie veut envoyer des données à connect.garmin.com".into(), true), (String::new(), false)]);
+        let note = resume_note_for(&[("Vie veut envoyer des données à connect.garmin.com".into(), true), (String::new(), false)], None);
         assert!(note.starts_with("<!--bip:card\n") && note.ends_with("-->"));
         assert!(note.contains("your turn ended before you were told"));
         assert!(note.contains("- « Vie veut envoyer des données à connect.garmin.com »: ALLOWED"));

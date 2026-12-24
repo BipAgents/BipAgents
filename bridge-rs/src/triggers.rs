@@ -82,7 +82,6 @@ pub const HOOK_PATH: &str = "/hook";
 /// The approval card of a trigger an agent proposed (`/v1/approvals`, `/v1/approve`).
 pub const RUN_PREFIX: &str = "bip-trig-";
 pub const TOOL_NAME: &str = "routine_trigger";
-pub use crate::background_turn::SILENT;
 pub const MAX_PER_AGENT: usize = 20;
 pub const NAME_MAX: usize = 80;
 pub const PROMPT_MAX: usize = 4000;
@@ -554,10 +553,6 @@ fn new_token() -> String {
 }
 
 /// The trigger whose link carries `token` (compared in constant time with every link's).
-pub fn by_token(config: &Config, token: &str) -> Option<Trigger> {
-    find_token(snapshot(config).ok()?, token)
-}
-
 fn find_token(store: Store, token: &str) -> Option<Trigger> {
     let mut found = None;
     for t in store.triggers {
@@ -1222,10 +1217,6 @@ fn try_remove(config: &Config, id: &str, agent: Option<&str>) -> io::Result<bool
 }
 
 /// « Changer le lien »: a new token, the old one refused from now on.
-pub fn rotate(config: &Config, id: &str) -> Option<Trigger> {
-    try_rotate(config, id).ok().flatten()
-}
-
 fn try_rotate(config: &Config, id: &str) -> io::Result<Option<Trigger>> {
     try_change(config, |store| {
         let t = store.triggers.iter_mut().find(|t| t.id == id && t.kind == LINK)?;
@@ -1344,10 +1335,6 @@ pub fn mailbox_gone(config: &Config, account: &str) -> usize {
 }
 
 /// The person answered card `card_id`: on (« Oui »), or the proposal forgotten. None: no such card.
-pub fn answer(config: &Config, agent: &str, card_id: &str, allow: bool) -> Option<bool> {
-    try_answer(config, agent, card_id, allow).ok().flatten()
-}
-
 pub(crate) fn try_answer(config: &Config, agent: &str, card_id: &str, allow: bool) -> ApiResult<Option<bool>> {
     let found = try_change(config, |store| {
         let Some(i) = store.triggers.iter().position(|t| t.agent == agent && t.card.as_ref().is_some_and(|c| c.id == card_id))
@@ -2567,11 +2554,11 @@ mod tests {
                          kind: Some(LINK.into()), ..Fields::default() };
         let t = create(&config, "vie", &f, "person").unwrap();
         assert!(t.enabled && t.token.len() >= 40);
-        assert_eq!(by_token(&config, &t.token).unwrap().id, t.id);
-        let rotated = rotate(&config, &t.id).unwrap();
+        assert_eq!(find_token(snapshot(&config).unwrap(), &t.token).unwrap().id, t.id);
+        let rotated = try_rotate(&config, &t.id).unwrap().unwrap();
         assert_ne!(rotated.token, t.token);
-        assert!(by_token(&config, &t.token).is_none());
-        assert!(by_token(&config, "x").is_none());
+        assert!(find_token(snapshot(&config).unwrap(), &t.token).is_none());
+        assert!(find_token(snapshot(&config).unwrap(), "x").is_none());
         // the file is private
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(path(&config)).unwrap().permissions().mode() & 0o777;
@@ -2614,13 +2601,13 @@ mod tests {
         let items = pending_items(&config, Some("vie"));
         assert_eq!(items.len(), 1);
         let card = t.card.clone().unwrap();
-        assert_eq!(answer(&config, "other", &card.id, true), None);
-        assert_eq!(answer(&config, "vie", &card.id, true), Some(true));
+        assert_eq!(try_answer(&config, "other", &card.id, true).unwrap(), None);
+        assert_eq!(try_answer(&config, "vie", &card.id, true).unwrap(), Some(true));
         assert_eq!(state_of(&get(&config, &t.id).unwrap()), "active");
         assert!(pending_items(&config, None).is_empty());
         // a refusal forgets it
         let t2 = create(&config, "vie", &f, "agent").unwrap();
-        assert_eq!(answer(&config, "vie", &t2.card.unwrap().id, false), Some(false));
+        assert_eq!(try_answer(&config, "vie", &t2.card.unwrap().id, false).unwrap(), Some(false));
         assert!(get(&config, &t2.id).is_none());
     }
 
@@ -2690,7 +2677,7 @@ mod tests {
         assert!(text.contains(UNTRUSTED));
         assert!(text.contains("Classe-la dans mes dépenses"));
         assert!(text.contains("mail_read, id: acct|INBOX|7"));
-        assert!(text.contains(SILENT));
+        assert!(text.contains(crate::background_turn::SILENT));
     }
 
     #[test]

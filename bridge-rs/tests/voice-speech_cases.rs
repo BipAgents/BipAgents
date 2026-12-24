@@ -26,7 +26,7 @@ fn numbers_fr_spell_int() {
 #[test]
 fn numbers_fr_spell_ordinal() {
     for c in cases("numbers_fr", "test_spell_ordinal") {
-        assert_eq!(numbers_fr::spell_ordinal(c[0].as_u64().unwrap(), false), s(&c[1]), "{:?}", c[0]);
+        assert_eq!(numbers_fr::spell_ordinal_digits(&c[0].to_string(), false), s(&c[1]), "{:?}", c[0]);
     }
 }
 

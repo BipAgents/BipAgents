@@ -211,11 +211,6 @@ fn chrome_flags(profile: &Path, url: &str) -> Vec<String> {
     .collect()
 }
 
-/// The command for `runner`, the check's folder `dir` (the frame and the page in `dir/c`, the profile `dir`).
-pub fn command(runner: &Runner, dir: &Path, name: &str) -> Command {
-    browser_command(runner, dir, name, false)
-}
-
 fn browser_command(runner: &Runner, dir: &Path, name: &str, protected: bool) -> Command {
     let url = format!("file://{}/c/f.html", dir.display());
     match runner {
@@ -777,7 +772,7 @@ mod tests {
     fn the_container_has_no_network_and_no_file_policy() {
         let dir = Path::new("/tmp/bip-page-check-1-0");
         let c =
-            command(&Runner::Image { engine: "/usr/bin/podman".into(), image: "bipagents-browser".into() }, dir, "n");
+            browser_command(&Runner::Image { engine: "/usr/bin/podman".into(), image: "bipagents-browser".into() }, dir, "n", false);
         let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let joined = args.join(" ");
         assert!(joined.contains("--network none"), "{joined}");
@@ -793,7 +788,7 @@ mod tests {
     fn the_container_stops_by_itself_and_says_whose_it_is() {
         let dir = Path::new("/tmp/bip-page-check-7-x");
         for engine in ["/usr/bin/podman", "/usr/bin/docker"] {
-            let c = command(&Runner::Image { engine: engine.into(), image: "img".into() }, dir, "bip-page-check-7-x");
+            let c = browser_command(&Runner::Image { engine: engine.into(), image: "img".into() }, dir, "bip-page-check-7-x", false);
             let joined = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
             assert!(joined.starts_with("run --rm --init "), "{joined}");
             assert_eq!(joined.contains("--timeout 30"), engine.ends_with("podman"), "{joined}");
@@ -805,7 +800,7 @@ mod tests {
     /// The browser runs in a group of its own behind the guard, as given (the guard's shell becomes it).
     #[test]
     fn the_browser_runs_as_given_behind_its_guard() {
-        let browser = command(&Runner::Binary("/usr/bin/chromium".into()), Path::new("/tmp/x"), "n");
+        let browser = browser_command(&Runner::Binary("/usr/bin/chromium".into()), Path::new("/tmp/x"), "n", false);
         let c = guarded(&browser);
         assert_eq!(c.get_program(), "/bin/sh");
         let args: Vec<_> = c.get_args().collect();
@@ -825,7 +820,7 @@ mod tests {
     fn review_the_container_profile_holds_no_mount() {
         let dir = Path::new("/tmp/bip-page-check-7-x");
         for engine in ["/usr/bin/podman", "/usr/bin/docker"] {
-            let c = command(&Runner::Image { engine: engine.into(), image: "img".into() }, dir, "bip-page-check-7-x");
+            let c = browser_command(&Runner::Image { engine: engine.into(), image: "img".into() }, dir, "bip-page-check-7-x", false);
             let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
             let profile = args.iter().find_map(|a| a.strip_prefix("--user-data-dir=")).expect("a profile").to_string();
             for (flag, spec) in args.iter().zip(args.iter().skip(1)) {
@@ -1108,7 +1103,7 @@ textContent=\"<div class='row'>Sam doit 12 €</div>\";Bip.store.add(\"depenses\
     fn review_a_host_browser_keeps_its_sandbox() {
         let dir = Path::new("/tmp/x");
         for binary in ["/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"] {
-            let c = command(&Runner::Binary(binary.into()), dir, "n");
+            let c = browser_command(&Runner::Binary(binary.into()), dir, "n", false);
             let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
             assert!(!args.iter().any(|a| a == "--no-sandbox"), "{binary} runs the page unsandboxed: {args:?}");
         }

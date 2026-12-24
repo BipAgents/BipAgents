@@ -591,18 +591,19 @@ pub fn in_sentence(words: &str) -> String {
     }
 }
 
-/// Words that look like a cron expression (five fields of digits, `*`, `,`, `-`, `/`, day names): never on a screen.
-pub fn looks_like_cron(text: &str) -> bool {
-    let f: Vec<&str> = text.split_whitespace().collect();
-    f.len() == 5
-        && f.iter().all(|p| p.chars().all(|c| c.is_ascii_digit() || "*,-/?".contains(c) || c.is_ascii_alphabetic()))
-        && f.iter().take(2).all(|p| p.chars().all(|c| c.is_ascii_digit() || "*,-/".contains(c)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Words that look like a cron expression (five fields of digits, `*`, `,`, `-`, `/`, day names): never on a screen.
+    fn looks_like_cron(text: &str) -> bool {
+        let f: Vec<&str> = text.split_whitespace().collect();
+        f.len() == 5
+            && f.iter().all(|p| p.chars().all(|c| c.is_ascii_digit() || "*,-/?".contains(c) || c.is_ascii_alphabetic()))
+            && f.iter().take(2).all(|p| p.chars().all(|c| c.is_ascii_digit() || "*,-/".contains(c)))
+    }
+
 
     const PARIS: Tz = chrono_tz::Europe::Paris;
 
@@ -615,7 +616,7 @@ mod tests {
         // the screen « Préparer Santé et sport » (sante.json)
         assert_eq!(fr("0 12 * * 1-5"), "En semaine à 12 h");
         assert_eq!(fr("0 19 * * 0"), "Le dimanche à 19 h");
-        for item in crate::templates_catalogue::items() {
+        for item in crate::templates_catalogue::ITEMS.iter() {
             for s in item["schedules"].as_array().unwrap() {
                 for l in LANGS {
                     let words = schedule_words(l, s, false, PARIS);

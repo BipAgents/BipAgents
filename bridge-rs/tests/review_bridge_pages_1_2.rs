@@ -87,9 +87,10 @@ fn d1_two_lines_added_with_the_same_next_id_both_stay() {
 
 #[test]
 fn d2_the_seed_goes_after_the_policy_whatever_the_doctype_holds() {
-    let (kept, _) = pages::lock(
+    let (kept, _) = pages::lock_with(
         "<!doctype html <style id=\"bip-kit\">><html lang=\"fr\"><p id=n>x</p><script>localStorage.x</script></html>",
         "t",
+        None,
     );
     let out = pages::seeded(&kept, &json!({"rev": 1, "keys": {}}));
     let policy = out.find("Content-Security-Policy").unwrap();
@@ -389,7 +390,7 @@ fn d8b2_select_plaintext_and_foreign_content_attr_desync_cannot_hide_text_input(
         "<html lang=\"fr\"><template id=\"t\"><input type=\"range\" id=\"r\" value=\"50\"></template><div id=\"o\"></div><script>o.innerHTML = '<b>ok</b>';</script>",
     ] {
         assert_eq!(pages::draws_typed_link(allowed), None, "false positive on legitimate simulator: {allowed}");
-        let (locked, _) = pages::lock(allowed, "Sim");
+        let (locked, _) = pages::lock_with(allowed, "Sim", None);
         assert!(locked.contains(pages::CONTROLS_META), "controls-only page missing CONTROLS_META: {allowed}");
         assert!(
             locked.find("Content-Security-Policy").unwrap() < locked.find(pages::CONTROLS_META).unwrap()
@@ -398,7 +399,7 @@ fn d8b2_select_plaintext_and_foreign_content_attr_desync_cannot_hide_text_input(
         );
     }
     // Pages with genuine static free-text fields do NOT get CONTROLS_META
-    let (free_text, _) = pages::lock("<html lang=\"fr\"><input id=\"nom\"></html>", "Nom");
+    let (free_text, _) = pages::lock_with("<html lang=\"fr\"><input id=\"nom\"></html>", "Nom", None);
     assert!(!free_text.contains(pages::CONTROLS_META), "free-text page must not get CONTROLS_META");
 }
 

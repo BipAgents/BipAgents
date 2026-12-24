@@ -40,11 +40,6 @@ pub fn strip(s: &str) -> &str {
     s.trim_matches(is_py_space)
 }
 
-/// `s.lstrip()`.
-pub fn lstrip(s: &str) -> &str {
-    s.trim_start_matches(is_py_space)
-}
-
 /// `s.rstrip()`.
 pub fn rstrip(s: &str) -> &str {
     s.trim_end_matches(is_py_space)

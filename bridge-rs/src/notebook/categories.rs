@@ -724,12 +724,6 @@ pub struct Filed {
     pub stored: bool,
 }
 
-impl Filed {
-    pub fn view(&self) -> Value {
-        json!({"categories": self.categories, "categories_by": self.by})
-    }
-}
-
 /// A page's categories: those written on it, else the bridge's now.
 pub fn of_page(config: &Config, part: Part, path: &str, page: &Page) -> Filed {
     of_page_in(&Ctx::new(config), part, path, page)
@@ -809,17 +803,6 @@ pub enum When {
 }
 
 impl When {
-    /// Its next day from `today` (a yearly one's next occurrence).
-    pub fn next(self, today: NaiveDate) -> Option<NaiveDate> {
-        match self {
-            When::On(d) => Some(d),
-            When::Yearly(m, d) => match NaiveDate::from_ymd_opt(today.year(), m, d) {
-                Some(this) if this >= today => Some(this),
-                _ => (1..=8).find_map(|n| NaiveDate::from_ymd_opt(today.year() + n, m, d)),
-            },
-        }
-    }
-
     /// In « Dates » on `today`: a yearly date always (its next occurrence is within the year), a day within the window.
     pub fn dated(self, today: NaiveDate) -> bool {
         match self {
@@ -896,15 +879,6 @@ pub fn when_of(text: &str, noted: Option<NaiveDate>, today: NaiveDate) -> Option
         .filter_map(|y| NaiveDate::from_ymd_opt(y, month, day))
         .min_by_key(|d| (*d - around).num_days().abs())
         .map(When::On)
-}
-
-/// The next day of the date a text carries (tests, the fake bridge).
-pub fn date_of(text: &str, today: NaiveDate) -> Option<NaiveDate> {
-    when_of(text, None, today)?.next(today)
-}
-
-pub fn dated(text: &str, noted: Option<NaiveDate>, today: NaiveDate) -> bool {
-    when_of(text, noted, today).is_some_and(|w| w.dated(today))
 }
 
 /// `categories` with `dates` when the item is dated.
@@ -1997,17 +1971,17 @@ mod tests {
     fn dates_are_computed_from_the_texts() {
         let today = NaiveDate::from_ymd_opt(2026, 11, 22).unwrap();
         let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-        let on = |text: &str| dated(text, None, today);
+        let dated = |text: &str, noted| when_of(text, noted, today).is_some_and(|w| w.dated(today));
+        let on = |text: &str| dated(text, None);
         // yearly when the text says so: at its next occurrence, always in Dates
         assert_eq!(when_of("Anniversaire : 14 mars 1990", None, today), Some(When::Yearly(3, 14)));
-        assert_eq!(date_of("Anniversaire : 14 mars 1990", today), Some(day(2027, 3, 14)));
         assert_eq!(when_of("Cumpleaños: 23 de diciembre", None, today), Some(When::Yearly(12, 23)));
         assert_eq!(when_of("Verjaardag : 14 maart", None, today), Some(When::Yearly(3, 14)));
         assert_eq!(When::fields(Some(When::Yearly(3, 14))), (Value::Null, json!("03-14")));
         // a day without a year that says nothing yearly: the one nearest to when it was noted, not every year
         assert_eq!(when_of("Devis reçu le 3 octobre", Some(day(2026, 10, 5)), today), Some(When::On(day(2026, 10, 3))));
         assert!(on("Devis reçu le 3 octobre"));
-        assert!(!dated("Devis reçu le 3 octobre", Some(day(2025, 10, 5)), today));
+        assert!(!dated("Devis reçu le 3 octobre", Some(day(2025, 10, 5))));
         assert_eq!(when_of("Entretien annuel le 27 novembre", None, today), Some(When::On(day(2026, 11, 27))));
         assert_eq!(when_of("Jaargesprek op 3 januari", None, today), Some(When::On(day(2027, 1, 3))));
         // days with their year

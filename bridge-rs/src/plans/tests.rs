@@ -17,6 +17,13 @@ fn config_in(dir: &std::path::Path) -> Config {
     config
 }
 
+#[allow(clippy::too_many_arguments)]
+fn said(config: &Config, agent: &str, name: &str, schedule: crate::routines::Schedule, say: &str, urgent: bool, plan: &str,
+        origin: Option<&str>, repeat: Option<u32>, after: f64) -> std::io::Result<crate::routines::Routine> {
+    let routine = crate::routines::said(config, agent, name, schedule, say, urgent, Some(plan), origin, repeat, after);
+    crate::routines::insert(config, vec![routine.clone()]).map(|()| routine)
+}
+
 fn contract() -> Value {
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts/plans/cases.json");
     serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
@@ -105,7 +112,7 @@ fn moments_keep_their_zone_when_the_person_travels() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(dir.path());
     let now = py::time_time();
-    let r = crate::routines::create_said(&config, "vie", "x", crate::routines::Schedule::Once { at: now + 3600.0 },
+    let r = said(&config, "vie", "x", crate::routines::Schedule::Once { at: now + 3600.0 },
                                          "Hop.", false, "p1", None, Some(1), now).unwrap();
     crate::dates::change(&config, |p| p.routines = "America/New_York".into()).unwrap();
     assert_eq!(crate::routines::get(&config, &r.id).unwrap().next_run, Some(now + 3600.0));
@@ -371,16 +378,6 @@ fn a_moved_event_shifts_the_moments_and_a_cancelled_event_removes_the_plan() {
     assert_eq!(moved_line("fr", "Dentiste", start + 25.0 * 3600.0, PARIS), dentist["moved"].as_str().unwrap());
     assert_eq!(cancelled_line("fr", "Dentiste"), dentist["cancelled"].as_str().unwrap());
     assert_eq!(route_words("fr", "Cabinet du Dr Martin", 25, "walking"), dentist["route"].as_str().unwrap());
-    // the routines move with it, and nothing else
-    let dir = tempfile::tempdir().unwrap();
-    let config = config_in(dir.path());
-    let now = py::time_time();
-    let r = crate::routines::create_said(&config, "vie", "x", crate::routines::Schedule::Once { at: now + 600.0 },
-                                         "Hop.", true, "p1", None, Some(1), now).unwrap();
-    crate::routines::shift_once(&config, &r.id, 3600.0).unwrap();
-    let moved = crate::routines::get(&config, &r.id).unwrap();
-    assert_eq!(moved.next_run, Some(now + 4200.0));
-    assert!(matches!(moved.schedule, crate::routines::Schedule::Once { at } if at == now + 4200.0));
 }
 
 #[test]
@@ -464,7 +461,7 @@ fn a_calendar_taken_out_of_the_copy_cancels_nothing() {
 /// for what must be on time: never a habit's (every day), two moments of a plan at most (leaving, a check-in).
 #[test]
 fn urgent_is_described_and_kept_for_what_must_be_on_time() {
-    let schema = tool();
+    let schema = tool_with(&[]);
     let urgent = &schema["inputSchema"]["properties"]["moments"]["items"]["properties"]["urgent"];
     let words = urgent["description"].as_str().unwrap_or("");
     assert!(words.contains("leave") && words.contains("check-in") && words.contains("Do Not Disturb"), "{words}");
@@ -816,7 +813,7 @@ fn confirmation_withdrawal_spares_an_unrelated_reminder_and_a_stale_card_cannot_
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(dir.path());
     let (plan, now) = unconfirmed_answer(&config);
-    let other = crate::routines::create_said(&config, "vie", "other",
+    let other = said(&config, "vie", "other",
         crate::routines::Schedule::Once { at: now + 60.0 }, "Other.", false, "other", None, Some(1), now).unwrap();
     assert!(remove(&config, &plan));
     assert_eq!(crate::routines::existing(&config).unwrap().routines, vec![other]);
@@ -930,7 +927,7 @@ fn confirmation_legacy_set_moments_keep_their_ids_and_unproven_links_stay_inert(
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(dir.path());
     let (mut plan, now) = confirmation_fixture(&config);
-    let r = crate::routines::create_said(&config, "vie", "legacy",
+    let r = said(&config, "vie", "legacy",
         crate::routines::Schedule::Once { at: now + 60.0 }, "Legacy.", false, &plan.id, None, Some(1), now).unwrap();
     assert!(!moment_allowed(&config, &r));
     plan.routines.push(r.id.clone());

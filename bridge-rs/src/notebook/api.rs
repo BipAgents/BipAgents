@@ -780,14 +780,9 @@ async fn paper_photo(State(state): State<AppState>, UrlPath(id): UrlPath<String>
     Ok(response)
 }
 
-/// A page for the app: its frontmatter apart, its « En bref », its sections with each fact's attribution, its
-/// links resolved to pages (or not found), the pages that link to it.
-pub fn page_view(config: &Config, part: Part, path: &str) -> anyhow::Result<Value> {
-    page_view_in(config, part, path, &super::language(config))
-}
-
-/// [`page_view`] with the sections' names, the outline's and the person's own page's title in `shown` (the app's
-/// language); the page's text stays as it is written.
+/// A page for the app: its frontmatter apart, its « En bref », its sections with each fact's attribution, its links
+/// resolved to pages (or not found), the pages that link to it. The sections' names, the outline's and the person's own
+/// page's title in `shown` (the app's language); the page's text stays as it is written.
 pub fn page_view_in(config: &Config, part: Part, path: &str, shown: &str) -> anyhow::Result<Value> {
     super::checked(path)?;
     let Some(text) = super::read_page_text(config, part, path) else {

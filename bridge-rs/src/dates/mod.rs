@@ -50,7 +50,7 @@ use crate::config::{AgentConfig, Config};
 use crate::web::{self, check_max_len, ApiResult, FieldError, HttpError, Json, QueryMap, Validate};
 use crate::{py, Dict};
 
-pub use standard::{For, Item, Kind};
+pub use standard::{For, Item};
 
 static LOCK: Mutex<()> = Mutex::new(());
 

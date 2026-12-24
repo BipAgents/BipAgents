@@ -256,11 +256,6 @@ pub fn clean_host(raw: &str, wildcard: bool) -> Result<String, String> {
     Ok(host)
 }
 
-/// The registries every sandbox reaches (and sends to without counting).
-pub fn registries(config: &Config) -> Vec<String> {
-    config.sandbox.registries.clone()
-}
-
 // --- an agent's token ----------------------------------------------------------------------------------------------
 
 /// The proxy's file in step with the store (at each start, before the proxy).

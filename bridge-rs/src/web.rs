@@ -9,7 +9,6 @@
 //!
 //! Not a Python module: shared plumbing (core group).
 
-use std::collections::HashMap;
 
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
@@ -111,7 +110,7 @@ impl IntoResponse for HttpError {
 /// Any internal error (Python: an exception the route does not catch) → 500, logged.
 impl From<anyhow::Error> for HttpError {
     fn from(err: anyhow::Error) -> Self {
-        // a new agent past the place's limit (agents_admin::agents_max): a plain refusal the apps say in their words
+        // a new agent past the place's limit (agents_admin::agents_max_on): a plain refusal the apps say in their words
         if crate::agents_admin::too_many(&err) {
             return HttpError::json(409, serde_json::json!({"code": crate::agents_admin::TOO_MANY_AGENTS}));
         }
@@ -603,14 +602,6 @@ impl QueryMap {
     pub fn get(&self, key: &str) -> Option<&str> {
         self.pairs.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
-
-    pub fn get_all(&self, key: &str) -> Vec<&str> {
-        self.pairs.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect()
-    }
-
-    pub fn to_map(&self) -> HashMap<String, String> {
-        self.pairs.iter().cloned().collect()
-    }
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for QueryMap {
@@ -685,19 +676,6 @@ pub fn query_int(
     }
 }
 
-/// `name: bool = Query(default)`: pydantic's accepted spellings.
-pub fn query_bool(q: &QueryMap, name: &str, default: bool) -> ApiResult<bool> {
-    let Some(raw) = q.get(name) else { return Ok(default) };
-    lax::parse_bool_str(raw).ok_or_else(|| {
-        HttpError::validation(vec![FieldError::new(
-            "bool_parsing",
-            query_loc(name),
-            "Input should be a valid boolean, unable to interpret input",
-            json!(raw),
-        )])
-    })
-}
-
 // -- pydantic's lax mode ---------------------------------------------------------------------------
 
 /// `#[serde(deserialize_with = "web::lax::bool")]` and friends: what pydantic accepts in lax mode.
@@ -720,9 +698,6 @@ pub mod lax {
     const INT_FROM_FLOAT: &str =
         "pydantic:int_from_float:Input should be a valid integer, got a number with a fractional part";
     const INT_TYPE: &str = "pydantic:int_type:Input should be a valid integer";
-    const FLOAT_PARSING: &str =
-        "pydantic:float_parsing:Input should be a valid number, unable to parse string as a number";
-    const FLOAT_TYPE: &str = "pydantic:float_type:Input should be a valid number";
 
     fn to_bool(v: &Value) -> Result<bool, &'static str> {
         match v {
@@ -753,15 +728,6 @@ pub mod lax {
         }
     }
 
-    fn to_float(v: &Value) -> Result<f64, &'static str> {
-        match v {
-            Value::Number(n) => n.as_f64().ok_or(FLOAT_TYPE),
-            Value::String(s) => s.trim().parse::<f64>().map_err(|_| FLOAT_PARSING),
-            Value::Bool(b) => Ok(*b as i64 as f64),
-            _ => Err(FLOAT_TYPE),
-        }
-    }
-
     pub fn bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
         let v = Value::deserialize(d)?;
         to_bool(&v).map_err(D::Error::custom)
@@ -786,19 +752,6 @@ pub mod lax {
             return Ok(None);
         }
         to_int(&v).map(Some).map_err(D::Error::custom)
-    }
-
-    pub fn float<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
-        let v = Value::deserialize(d)?;
-        to_float(&v).map_err(D::Error::custom)
-    }
-
-    pub fn opt_float<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
-        let v = Value::deserialize(d)?;
-        if v.is_null() {
-            return Ok(None);
-        }
-        to_float(&v).map(Some).map_err(D::Error::custom)
     }
 }
 

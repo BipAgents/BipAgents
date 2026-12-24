@@ -30,7 +30,10 @@ fn run(name: &str, a: &[Value]) -> Value {
         "is_cron_session" => json!(cronwatch::is_cron_session(&dict(&a[0]))),
         "job_id" => json!(cronwatch::job_id(a[0].as_str().unwrap())),
         "final_reply" => json!(cronwatch::final_reply(&dicts(&a[0]))),
-        "subtask_report" => json!(cronwatch::subtask_report(&dicts(&a[0]))),
+        "subtask_report" => {
+            let reports = cronwatch::subtask_reports(&dicts(&a[0]));
+            json!((!reports.is_empty()).then(|| reports.join("\n\n")))
+        },
         "answers_another_agent" => json!(cronwatch::answers_another_agent(&dicts(&a[0]))),
         "message_text" => json!(cronwatch::message_text(&dict(&a[0]))),
         "report_line" => json!(cronwatch::report_line(a[0].as_str().unwrap())),

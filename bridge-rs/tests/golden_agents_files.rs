@@ -1,7 +1,7 @@
 //! The files the agents group writes (profile.yaml, config.yaml, the bridge's config) against the Python's own output
 //! (tests/golden/agents_files.json, frozen: made by the retired Python bridge), byte for byte.
 
-use bipbridge::agents_admin::{mark_as_bot, save_agent, set_model, set_thinking};
+use bipbridge::agents_admin::{save_agent, set_model, set_thinking};
 use bipbridge::config::{parse_config, AgentConfig, SharedConfig};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
@@ -44,12 +44,6 @@ fn written_files_match_the_python() {
         let input = text(&case["input"]);
         let expected = text(&case["output"]);
         let got: Option<String> = match case["fn"].as_str().unwrap() {
-            "mark_as_bot" => {
-                if let Some(t) = &input {
-                    std::fs::write(tmp.join("profile.yaml"), t).unwrap();
-                }
-                mark_as_bot(tmp).ok().map(|_| std::fs::read_to_string(tmp.join("profile.yaml")).unwrap())
-            }
             "set_thinking" => {
                 let home = tmp.join("home");
                 std::fs::create_dir_all(home.join("profiles/vie")).unwrap();

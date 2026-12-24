@@ -382,14 +382,6 @@ pub(crate) fn claim_schedule(config: &Config, agent: &str, id: &str, expected: f
     }).unwrap_or(false)
 }
 
-pub fn set_scheduled(config: &Config, agent: &str, id: &str, at: f64) {
-    let _ = change(config, |store| {
-        if let Some(c) = find(store, agent, id) {
-            c.last_scheduled = at;
-        }
-    });
-}
-
 pub fn save_icon(config: &Config, agent: &str, id: &str, data: &[u8]) {
     let path = icon_path(config, agent, id);
     if let Some(dir) = path.parent() {
@@ -2114,11 +2106,6 @@ pub fn app_router() -> Router<AppState> {
 pub fn forget(config: &Config, agent: &str) {
     let _ = change(config, |store| store.agents.remove(agent));
     let _ = std::fs::remove_dir_all(folder(config).join(agent));
-}
-
-/// The connectors' entries in the agent's settings (`GET /v1/agents/{id}/settings`): the mosaic's tiles.
-pub fn settings_listing(state: &AppState, config: &Config, agent: &AgentConfig) -> Vec<Value> {
-    of_agent(config, &agent.name).iter().map(|c| view(state, config, agent, c)).collect()
 }
 
 #[cfg(test)]

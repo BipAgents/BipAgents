@@ -70,8 +70,6 @@ use tokio::sync::{oneshot, Notify};
 use crate::Dict;
 
 pub const LISTS: [&str; 4] = ["tools/list", "resources/list", "resources/templates/list", "prompts/list"];
-/// A screenshot comes back as one JSON line.
-pub const LINE_LIMIT: usize = 64 * 1024 * 1024;
 /// How long a container may take to show its screen, by default: a cold start on a loaded server (several browsers
 /// at once, memory in swap) takes far longer than the few seconds of an idle one.
 pub const READY_SECONDS: u64 = 90;
@@ -803,7 +801,7 @@ pub fn script_goes_to_provider(script: &str) -> bool {
         || NAVIGATES.is_match(script) && crate::card_fill::provider_hosts().iter().any(|h| lower.contains(h))
 }
 
-/// What the page held before a call about cards (`guard_before`'s `cards`, `frames`, `cardtext`): card fields or a
+/// What the page held before a call about cards (`guard_before_in`'s `cards`, `frames`, `cardtext`): card fields or a
 /// payment provider's frame, and whether a card field holds text. None (the page couldn't say): both, to be safe.
 pub fn page_cards(before: Option<&Value>) -> (bool, bool) {
     let Some(before) = before else { return (true, true) };
@@ -946,7 +944,7 @@ pub fn hide_cards(response: &mut Dict) -> bool {
     changed
 }
 
-/// The page's look at fields for cards (`target_script`, `guard_before`, `guard_after`): the rules of card_details.rs
+/// The page's look at fields for cards (`target_script`, `guard_before_in`, `guard_after`): the rules of card_details.rs
 /// (`js_rules`), a field's words (its autocomplete token, name, id, placeholder, aria and title, labels, data-*), a
 /// payment provider's frame (by its address's host, card_fill.rs `provider_hosts`, or its name, title, id or class),
 /// and `cardOf(e, ctx)`: the part of a card a field is (« Titulaire », « Mois » or « Code de sécurité » only beside a
@@ -1967,7 +1965,7 @@ static LOOPS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bfor\s*\(|\bwhile\s*\(|\.(forEach|map|flatMap|some|every|reduce)\s*\(").expect("valid regex")
 });
 
-/// What the page held before a call (`guard_before`'s answer): password fields, terms boxes not ticked yet. None (the
+/// What the page held before a call (`guard_before_in`'s answer): password fields, terms boxes not ticked yet. None (the
 /// page couldn't say): both, to be safe.
 pub fn page_holds(before: Option<&Value>) -> (bool, bool) {
     let Some(before) = before else { return (true, true) };
@@ -1985,7 +1983,7 @@ static FORM_DATA: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bformdata\b|serializearray|\.serialize\s*\(").expect("valid regex")
 });
 
-/// The id or name of an input as `guard_before` keys it (`#cgu`, `INPUT|cgu|0`, `r2:#cgu`); None for one known by its
+/// The id or name of an input as `guard_before_in` keys it (`#cgu`, `INPUT|cgu|0`, `r2:#cgu`); None for one known by its
 /// rank only.
 fn name_of(key: &str) -> Option<String> {
     let key = ROOT_PREFIX.replace(key, "");
@@ -2051,16 +2049,12 @@ password (the vault types it), accept_terms for the terms (it ticks the box at o
 form's button. Nothing was run.";
 
 /// After a script or a page read: the script that tells whether its answer (`answer`, as the agent would read it) holds
-/// what a password field of the page holds (fifth review 13/11: put in the page's title, then read) (the vault typed it, or the person: a script reading the form's values would hand it to the
-/// model). The answer is checked in the page, as is and JSON-escaped up to three times (the script's own JSON, the
-/// server's, the answer's); the values never leave it. Since vault-no-readback (16/11): what any protected field holds
-/// (`SECRET_JS`: a password field, one the site shows in clear, a copy), and its usual codings (`secForms`: reversed,
-/// base64, hex, URL-encoded: a site's own copy in a hidden field).
-pub fn shows_password(answer: &str) -> String {
-    shows_password_with(answer, &json!({}))
-}
-
-/// `shows_password` with what the proxy remembers of the page's password fields (`Secrets::all`).
+/// what a password field of the page holds (fifth review 13/11: put in the page's title, then read) (the vault typed
+/// it, or the person: a script reading the form's values would hand it to the model). The answer is checked in the
+/// page, as is and JSON-escaped up to three times (the script's own JSON, the server's, the answer's); the values never
+/// leave it. Since vault-no-readback (16/11): what any protected field holds (`SECRET_JS`: a password field, one the
+/// site shows in clear, a copy), and its usual codings (`secForms`: reversed, base64, hex, URL-encoded: a site's own
+/// copy in a hidden field). `secrets`: what the proxy remembers of the page's password fields (`Secrets::all`).
 pub fn shows_password_with(answer: &str, secrets: &Value) -> String {
     let answer = serde_json::to_string(answer).unwrap_or_else(|_| "\"\"".into());
     let secrets = serde_json::to_string(secrets).unwrap_or_else(|_| "{}".into());
@@ -2072,7 +2066,7 @@ return told.some((v) => forms(v).some((f) => A.includes(f))); }})()"
     )
 }
 
-/// What the agent reads when its script's answer held a password (`shows_password`).
+/// What the agent reads when its script's answer held a password (`shows_password_with`).
 /// `take_screenshot` while the browser's DevTools can't be reached (audit 17/11, 1.7 follow-up): the frames of other
 /// sites (a payment provider's, a login's) can't have their protected fields masked, and an image shows them all.
 pub const SHOT_UNMASKED_REFUSED: &str = "No screenshot right now: the bridge can't reach your browser's DevTools to \
@@ -2180,7 +2174,7 @@ payment: finalPayment(el), enterPayment: enterPayment(el), booking: bookingAsk(e
 /// fields come 600 ms after the panel opens; the real server waits up to 10 s for its element).
 pub const LATE_FIELD_TRIES: u32 = 12;
 
-/// The tools whose effect on the page is checked (`guard_before`, `guard_after`).
+/// The tools whose effect on the page is checked (`guard_before_in`, `guard_after`).
 pub const GUARDED: [&str; 6] =
     ["click_element", "type_text", "paste_text", "press_key", "select_option", "execute_script"];
 
@@ -2429,18 +2423,10 @@ pub fn drop_stale_vault_typed(path: &Path, now: f64) -> bool {
 /// frame origin it was typed on and with that exact value only (`VT`, from `vault_typed`); never in a card's field.
 const VAULT_TYPED_JS: &str = "const vaultTyped = (e, v) => e.tagName === 'INPUT' && VT.some((x) => x.o === e.ownerDocument.location.origin && x.h === h(v)); ";
 
-/// The full script before a call (`GUARD_BEFORE`, `LABEL_JS`, `GUARD_JS`), no identifier of the vault's to leave alone.
-pub fn guard_before() -> String {
-    guard_before_with(&json!([]))
-}
-
-/// `guard_before`, leaving alone the identifiers `vault_login` typed (`vault_typed`).
-pub fn guard_before_with(typed: &Value) -> String {
-    guard_before_in(typed, &json!({}))
-}
-
-/// `guard_before_with`, first keeping the page's protected fields out of sight (`CONCEAL_JS`, vault-no-readback 16/11)
-/// with what the proxy remembers of them (`Secrets::all`); what it saw of them comes back too (`sk`, `sh`).
+/// The full script before a call (`GUARD_BEFORE`, `LABEL_JS`, `GUARD_JS`). Leaves alone the identifiers
+/// `vault_login` typed (`vault_typed`), first keeping the page's protected fields out of sight (`CONCEAL_JS`,
+/// vault-no-readback 16/11) with what the proxy remembers of them (`Secrets::all`); what it saw of them comes back too
+/// (`sk`, `sh`).
 pub fn guard_before_in(typed: &Value, secrets: &Value) -> String {
     let cards = card_js();
     let typed = serde_json::to_string(typed).unwrap_or_else(|_| "[]".into());
@@ -2461,7 +2447,7 @@ origin: location.origin, masks: secMasks, stripped: secStripped, sk: secSeen().s
     )
 }
 
-/// The page's fields for the card checks around a call (`guard_before`, `guard_after`): inputs, selects and text
+/// The page's fields for the card checks around a call (`guard_before_in`, `guard_after`): inputs, selects and text
 /// areas of the page, its open shadow roots and its own site's frames (`roots`), keyed as `GUARD_JS` keys inputs; a
 /// field's value (a select's: its option's rank, never secret); the scopes (forms, documents) holding a card's number
 /// field or a provider's frame (`ctxOf`).
@@ -2474,7 +2460,7 @@ const isOther = (e) => otherOf(e); \
 const setv = (e, v) => { const w = e.ownerDocument.defaultView; const proto = e.tagName === 'TEXTAREA' ? w.HTMLTextAreaElement.prototype : w.HTMLInputElement.prototype; \
 Object.getOwnPropertyDescriptor(proto, 'value').set.call(e, v); e.dispatchEvent(new Event('input', {bubbles: true})); e.dispatchEvent(new Event('change', {bubbles: true})); }; ";
 
-/// After it, with what `guard_before` answered: a password field holding text it didn't hold before (not a value the
+/// After it, with what `guard_before_in` answered: a password field holding text it didn't hold before (not a value the
 /// page already had: a field drawn again) is emptied; a terms box ticked is unticked. How many of each.
 pub fn guard_after(before: &Value) -> String {
     guard_after_action(before, false)
@@ -2579,7 +2565,7 @@ if (d && !roots.includes(d)) { const from = roots.length; walk(d); roots.slice(f
 own.forEach((e, i) => inputs.push({e: e, k: (ri ? 'r' + ri + ':' : '') + (e.id ? '#' + e.id : (e.name ? e.tagName + '|' + e.name + '|' \
 + own.filter((x) => x.name === e.name).indexOf(e) : 'input@' + i))})); }); } try { w = w.top.opener || w.opener; } catch (x) { w = null; } } ";
 
-/// Before a tool that reads or acts on the page (in `guard_before`, or alone: `conceal_script`): a protected field
+/// Before a tool that reads or acts on the page (in `guard_before_in`, or alone: `conceal_script`): a protected field
 /// holding text that the site shows in clear (its eye, or a « shown » twin it reveals) is a password field again, and its
 /// own attributes holding what it holds (a React page's « value ») are emptied, its live value kept. No event: the
 /// page's code is not told.
@@ -2590,7 +2576,7 @@ for (const a of [...e.attributes]) { if (['type', 'id', 'name', 'form'].includes
 if (a.value === v || secHolds(a.value)) { e.setAttribute(a.name, ''); secStripped++; } } \
 if (e.value !== v) secQuiet(e, v); }); ";
 
-/// `CONCEAL_JS` alone, before a page read that `guard_before` doesn't precede (take_screenshot, query_elements…): what
+/// `CONCEAL_JS` alone, before a page read that `guard_before_in` doesn't precede (take_screenshot, query_elements…): what
 /// it did, and what it saw for the proxy.
 pub fn conceal_script(secrets: &Value) -> String {
     let secrets = serde_json::to_string(secrets).unwrap_or_else(|_| "{}".into());
@@ -2628,7 +2614,7 @@ if (w === 1) { const now = e.getAttribute(a); if (now === '') { e.setAttribute(a
 else if (w === 2) { if (e.data === '') { e.data = v; n++; } else back++; } else if (e.value === '') { quiet(e, v); n++; } else back++; \
 } catch (x) {} } return JSON.stringify({n: n, back: back}); })()";
 
-/// Tools that read the page without `guard_before` before them: `CONCEAL_JS` runs first (`conceal_script`), and their
+/// Tools that read the page without `guard_before_in` before them: `CONCEAL_JS` runs first (`conceal_script`), and their
 /// answer is checked (`shows_password_with`). get_page_content's own reading (`readable_script`) shows no field's value
 /// nor attribute: only the real tool's (with frames) is concealed first.
 pub const PAGE_READERS: [&str; 4] = ["take_screenshot", "query_elements", "get_element_state", "wait_for_element"];
@@ -5745,46 +5731,6 @@ impl Proxy {
         Ok(true)
     }
 
-    /// Plan integration: call after the expected words appear, then resolve
-    /// the step again. Ordinary clicks do not pay for this settling period.
-    pub async fn wait_for_stable_page(&self, instance: &str) -> Result<(), &'static str> {
-        let mut slot = self.acquire_call_cdp(instance).await.ok_or(STALE_SCREEN)?;
-        let result = self.wait_for_stable_document(&mut slot).await;
-        self.release_call_cdp(slot);
-        result
-    }
-
-    async fn wait_for_stable_document(&self, slot: &mut CallCdp) -> Result<(), &'static str> {
-        let script = format!(r#"new Promise(resolve => {{
-            let quiet;
-            const observer = new MutationObserver(reset);
-            const finish = stable => {{
-                observer.disconnect();
-                clearTimeout(quiet);
-                clearTimeout(limit);
-                resolve(stable ? {screen} : null);
-            }};
-            function reset() {{ clearTimeout(quiet); quiet = setTimeout(() => finish(true), 180); }}
-            const limit = setTimeout(() => finish(false), 900);
-            observer.observe(document, {{subtree:true, childList:true, characterData:true, attributes:true}});
-            reset();
-        }})"#, screen = screen_script(json!({})));
-        let params = json!({"expression":script, "contextId":slot.guard_ctx, "returnByValue":true, "awaitPromise":true});
-        let wait = slot.cdp.call("Runtime.evaluate", params, Some(&slot.session));
-        let reply = tokio::time::timeout(Duration::from_millis(1100), wait).await
-            .map_err(|_| STALE_SCREEN)?.map_err(|_| STALE_SCREEN)?;
-        if self.host_held() || self.in_flight_cancelled() {
-            return Err(STOPPED_MID_CALL);
-        }
-        let state = &reply["result"]["value"];
-        match state["checkout"].as_bool() {
-            Some(false) if state["contactStep"] == true => Err(CHECKOUT_LOCKED),
-            Some(false) => Ok(()),
-            Some(true) => Err(CHECKOUT_LOCKED),
-            None => Err(STALE_SCREEN),
-        }
-    }
-
     /// Recheck the parent inside trusted click or submit capture. In A>B>A,
     /// two different CDP sessions can share the same paused V8 isolate.
     /// Holding that isolate would also prevent the child from resuming.
@@ -7160,7 +7106,7 @@ impl Proxy {
         Some(readable)
     }
 
-    /// Before a page read without `guard_before` (`PAGE_READERS`, get_page_content's real tool): the page's protected
+    /// Before a page read without `guard_before_in` (`PAGE_READERS`, get_page_content's real tool): the page's protected
     /// fields out of sight (`conceal_script`).
     async fn conceal(&self, instance: &str) {
         if let Some(Value::String(text)) = self.look(instance, &conceal_script(&self.secrets_now())).await {
@@ -9468,7 +9414,7 @@ impl Proxy {
             return Ok(refused(SELECTOR_VALUE_REFUSED));
         }
         // a tool acting on the page (a key that copies, a click): every frame's protected fields out of sight first
-        // (V7), the page's own frames by `guard_before` too; a script sets them aside instead (`read_only`)
+        // (V7), the page's own frames by `guard_before_in` too; a script sets them aside instead (`read_only`)
         if GUARDED.contains(&tool) && tool != "execute_script" && !instance.is_empty() {
             let t_ccl1 = std::time::Instant::now();
             self.conceal_frames(&instance).await;
@@ -9874,7 +9820,7 @@ impl Proxy {
         response
     }
 
-    /// What the page holds before a guarded call (`guard_before`); None when it can't say.
+    /// What the page holds before a guarded call (`guard_before_in`); None when it can't say.
     async fn page_before(&self, instance: &str) -> Option<Value> {
         self.page_before_in(instance).await.0
     }
@@ -9945,7 +9891,7 @@ impl Proxy {
         }
     }
 
-    /// The guard's own look at the page (`guard_before`, `target_script`, `guard_after`, `shows_password`): in a world
+    /// The guard's own look at the page (`guard_before_in`, `target_script`, `guard_after`, `shows_password_with`): in a world
     /// of its own (`Page.createIsolatedWorld` through Chrome's DevTools, as card_fill.rs does), in the tab the real
     /// server drives (its `get_active_tab`), so a script the agent ran before can't change what it sees (review of
     /// 14/11: `HTMLInputElement.prototype.name` made to say « iban », `String.prototype.match` made to find nothing).
@@ -11633,16 +11579,16 @@ out of your reach";
         std::fs::write(&path, rows.to_string()).unwrap();
         assert_eq!(vault_typed(&path, 1100.0), json!([{"o": "https://extranet.example.fr", "h": "abc"}]));
         // in the scripts around a call: before (VT), after (B.vt, set by the proxy, not the page)
-        let before = guard_before_with(&json!([{"o": "https://extranet.example.fr", "h": "abc"}]));
+        let before = guard_before_in(&json!([{"o": "https://extranet.example.fr", "h": "abc"}]), &json!({}));
         assert!(before.contains(r#"const VT = [{"o":"https://extranet.example.fr","h":"abc"}];"#));
         assert!(before.contains("holdsCard(v) && !isOther(e) && !vaultTyped(e, v)"));
-        assert!(guard_before().contains("const VT = [];"));
+        assert!(guard_before_in(&json!([]), &json!({})).contains("const VT = [];"));
         let after = guard_after(&json!({"vt": [{"o": "https://x.example", "h": "1"}]}));
         assert!(after.contains("const VT = Array.isArray(B.vt) ? B.vt : [];") && after.contains("|| vaultTyped(e, v)"));
         // a card's field is never left alone: the exemption only spares a value outside one (`!c`)
         assert!(after.contains("if (!c && (select || !holdsCard(v) || isOther(e) || vaultTyped(e, v))) return;"));
         // both still parse (a guard script that doesn't run can't say what the page holds)
-        for script in [before, after, guard_before()] {
+        for script in [before, after, guard_before_in(&json!([]), &json!({}))] {
             let allocator = oxc_allocator::Allocator::default();
             let parsed = oxc_parser::Parser::new(&allocator, &script, oxc_span::SourceType::script()).parse();
             assert!(!parsed.diagnostics.has_errors(), "a guard script that doesn't parse");
@@ -11930,7 +11876,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         // only `type=password` is a password field (an address field may say autocomplete="new-password")
         assert!(script.contains("attr('type') === 'password'") && !script.contains("new-password"));
         // the checks around a guarded call keep nothing but in the page, and say how many were undone
-        let (before, after) = (guard_before(), guard_after(&json!({"pw": {"#pw": "1a2b"}, "known": ["1a2b"], "boxes": ["#cgu"]})));
+        let (before, after) = (guard_before_in(&json!([]), &json!({})), guard_after(&json!({"pw": {"#pw": "1a2b"}, "known": ["1a2b"], "boxes": ["#cgu"]})));
         // nothing kept in the page (third review 13/11): no global written, no function of the page replaced
         assert!(!before.contains("window[") && !before.contains("defineProperty") && !before.contains("prototype.submit"));
         assert!(before.contains("isTerms(label(e))")
@@ -12187,7 +12133,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         let target = target_script("#cc", &json!([]));
         assert!(target.contains("cardOf(el)") && target.contains("payFrame(el)") && target.contains("document.evaluate"));
         assert!(target.contains("cawl-solutions.fr") && target.contains("js.stripe.com"));
-        assert!(guard_before().contains("cardtext: cardtext") && guard_after(&with_cards).contains("cards++"));
+        assert!(guard_before_in(&json!([]), &json!({})).contains("cardtext: cardtext") && guard_after(&with_cards).contains("cards++"));
         assert!(GUARDED.contains(&"select_option"));
         // review of 14/11: a way out of the page made by a script, however its address is written; timers where the
         // page has card fields (or a provider's frame); a card's number in an address
@@ -12672,26 +12618,6 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert_eq!(title, "");
         let refusal = result.unwrap_err();
         assert!(refusal.contains("Read the page again") && own_refusal_text(&refusal), "{refusal}");
-    }
-
-    #[tokio::test]
-    async fn plan_stability_wait_observes_late_checkout_and_is_bounded() {
-        if std::env::var_os("BIP_CHROME").is_none() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let proxy = contact_proxy(dir.path(), &[]);
-        let (_chrome, mut slot) = click_test_page(dir.path()).await;
-        let start = tokio::time::Instant::now();
-        assert_eq!(proxy.wait_for_stable_document(&mut slot).await, Ok(()));
-        assert!(start.elapsed() >= Duration::from_millis(170));
-        let late = "setTimeout(() => document.body.innerHTML = '<button>Pay now</button>', 90); true";
-        slot.cdp.evaluate(&slot.session, slot.guard_ctx, late).await.unwrap();
-        assert_eq!(proxy.wait_for_stable_document(&mut slot).await, Err(CHECKOUT_LOCKED));
-        let busy = "setInterval(() => document.body.textContent = performance.now(), 40); true";
-        slot.cdp.evaluate(&slot.session, slot.guard_ctx, busy).await.unwrap();
-        assert_eq!(proxy.wait_for_stable_document(&mut slot).await, Err(STALE_SCREEN));
-        let _ = slot.cdp.call("Browser.close", json!({}), None).await;
     }
 
     #[test]

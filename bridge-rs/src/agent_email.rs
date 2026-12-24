@@ -60,7 +60,6 @@ use crate::config::{AgentConfig, Config};
 use crate::web::{self, check_max_items, check_max_len, check_range, ApiResult, FieldError, HttpError, Json, Validate};
 
 pub const DEFAULT_DAILY_LIMIT: u32 = 20;
-pub const MAX_DAILY_LIMIT: u32 = 200;
 pub const MAX_ALLOWED: usize = 50;
 pub const MAX_HELD: usize = 20;
 /// Hermes polls the mailbox this often (seconds): a minute is plenty for mail.

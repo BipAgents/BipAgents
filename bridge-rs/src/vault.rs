@@ -50,7 +50,6 @@ pub const COPY_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs
 pub const IDENTIFIER_TYPES: [&str; 3] = ["email", "phone", "username"];
 pub const PAYMENT_FIELDS: [&str; 6] =
     ["card_number", "cardholder_name", "exp_month", "exp_year", "cvc", "billing_postal_code"];
-pub const ADDRESS_FIELDS: [&str; 6] = ["address_line1", "address_line2", "city", "state", "postal_code", "country"];
 
 /// Runs inside the agent's Hermes (its Python, its HERMES_HOME): the request, secrets included, comes on stdin,
 /// never on the command line. Prints JSON only. `add_many` (hermes_copies.rs, a place enrolled for sealed keys): a

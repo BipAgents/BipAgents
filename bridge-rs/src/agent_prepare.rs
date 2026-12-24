@@ -148,8 +148,10 @@ fn done(config: &Config, id: &str, after: &After) {
     });
 }
 
-/// [`then`] for what a card or a team leaves to do (`after`), kept in the agent's entry so that a bridge stopped
-/// before the agent is ready does it at its next start (review n1, 2/12: a team's missions and launches were lost).
+/// What to do with the new agent `id` once it is made (`after`, left by a card or a team): right after its preparation
+/// and before it is released when it is still being prepared, so the creation's answer never waits for it; at once
+/// otherwise. Kept in the agent's entry so that a bridge stopped before the agent is ready does it at its next start
+/// (review n1, 2/12: a team's missions and launches were lost).
 pub async fn then_kept(state: &crate::app::AppState, id: &str, after: After) {
     {
         let mut hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -217,7 +219,7 @@ async fn quiet() {
 }
 
 /// What a caller does with a new agent once it is made (its look, its first tools, what Bip handed over: guide.rs,
-/// guide_team.rs), run just before the agent is released (`then`).
+/// guide_team.rs), run just before the agent is released (`then_kept`).
 type Hook = futures::future::BoxFuture<'static, ()>;
 static HOOKS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Vec<Hook>>>> =
     std::sync::LazyLock::new(Default::default);
@@ -314,7 +316,7 @@ pub fn hold(config: &Config, entry: &Entry) {
     });
 }
 
-/// `id` ready: what its creator left to do once it is made (`then`) done first, then the turns it held go, and it is
+/// `id` ready: what its creator left to do once it is made (`then_kept`) done first, then the turns it held go, and it is
 /// no longer noted.
 async fn release(config: &Config, id: &str) {
     loop {
@@ -322,7 +324,7 @@ async fn release(config: &Config, id: &str) {
             let mut hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
             match hooks.remove(id) {
                 Some(found) if !found.is_empty() => found,
-                // none left: released under the same lock `then` looks at, so none is ever left behind
+                // none left: released under the same lock `then_kept` looks at, so none is ever left behind
                 _ => {
                     SESSIONS.release_preparing(id);
                     break;
@@ -335,22 +337,6 @@ async fn release(config: &Config, id: &str) {
     }
     change(config, |entries| entries.retain(|e| e.id != id));
     crate::cloud_setup::READINESS.release(id);
-}
-
-/// What to do with the new agent `id` once it is made (its look, its first tools, a handover: files of its profile):
-/// right after its preparation and before it is released when it is still being prepared, so the creation's answer
-/// never waits for it; at once otherwise.
-pub async fn then(id: &str, hook: impl std::future::Future<Output = ()> + Send + 'static) {
-    let hook: Hook = Box::pin(hook);
-    let hook = {
-        let mut hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
-        if SESSIONS.preparing(id) {
-            hooks.entry(id.to_string()).or_default().push(hook);
-            return;
-        }
-        hook
-    };
-    hook.await;
 }
 
 /// Waits until the new agent `id` is ready (a caller that writes in its profile at once: a model's settings, the
@@ -590,16 +576,11 @@ mod tests {
         // what its creator left to do once it is made runs before it is released
         let done = std::sync::Arc::new(AtomicBool::new(false));
         let seen = done.clone();
-        then("cuisine", async move { seen.store(true, Ordering::SeqCst) }).await;
+        HOOKS.lock().unwrap().entry("cuisine".into()).or_default().push(Box::pin(async move { seen.store(true, Ordering::SeqCst) }));
         assert!(!done.load(Ordering::SeqCst), "kept for later");
         release(&config, "cuisine").await;
         assert!(done.load(Ordering::SeqCst));
         assert!(!SESSIONS.preparing("cuisine") && read(&config).is_empty() && !dir.path().join(FILE).exists());
-        // ready: at once
-        let done = std::sync::Arc::new(AtomicBool::new(false));
-        let seen = done.clone();
-        then("cuisine", async move { seen.store(true, Ordering::SeqCst) }).await;
-        assert!(done.load(Ordering::SeqCst));
     }
 
     #[test]

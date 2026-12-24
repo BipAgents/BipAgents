@@ -147,11 +147,6 @@ fn edit(config: &Config, change: impl FnOnce(&mut Dict)) -> anyhow::Result<()> {
     save(config, &data)
 }
 
-/// This bridge's mailbox id, if it has one (no call to the relay).
-pub fn own_mailbox(config: &Config) -> Option<String> {
-    load(config).get("mailbox")?.get("id")?.as_str().filter(|id| valid_mailbox(id)).map(str::to_string)
-}
-
 /// `POST /v1/family/mailbox` with this body: (id, token, expires).
 async fn register(state: &AppState, body: Value) -> anyhow::Result<(String, String, f64)> {
     let base = base(&state.config()).ok_or_else(|| anyhow::anyhow!("no family relay set up"))?;

@@ -10,7 +10,7 @@ fn main() -> anyhow::Result<()> {
     for line in io::stdin().lock().lines() {
         let input: Value = serde_json::from_str(&line?)?;
         let reply = if let Some(host) = input["host"].as_str() {
-            json!({"probe":memory.probe_script(host, r#"JSON.stringify({})"#)})
+            json!({"probe":memory.probe_navigation(host, r#"JSON.stringify({})"#, None)})
         } else {
             let hint = memory.observe_trip(&input["page"], true, input.get("public_trip"));
             json!({"hint":hint})

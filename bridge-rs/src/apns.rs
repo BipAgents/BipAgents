@@ -11,9 +11,6 @@ use crate::logs::{redact6, J};
 use crate::push::pyx::{self, PyError};
 use crate::py::Clock;
 
-/// Apple's hosts, by environment (see `ApnsConfig::host`, which also applies `[apns] base_url` / `sandbox_url`).
-pub use crate::config::APNS_HOSTS as HOSTS;
-
 /// Apple rejects provider tokens older than 60 min.
 pub const TOKEN_TTL_SECONDS: f64 = 50.0 * 60.0;
 

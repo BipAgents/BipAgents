@@ -731,7 +731,7 @@ characters of this page. To read on, run execute_script with: "
     std::fs::remove_file(tmp.join("calls.jsonl")).unwrap();
     proxy.handle(tool(4, "click_element", json!({"instance_id": "319ceedb", "selector": "a"}))).await;
     // the look for a form whose captcha is not answered (antibot-guard review 1: never sent), what the target is
-    // (never the site's terms box), the page's fingerprints before (browser_mcp `guard_before`), the click, the
+    // (never the site's terms box), the page's fingerprints before (browser_mcp `guard_before_in`), the click, the
     // page's state, the check after it (`guard_after`), then the look for a bot check
     assert_eq!(calls(tmp).len(), 7);
     assert!(calls(tmp)[0]["arguments"]["script"].as_str().unwrap().contains("bipagents-bot-check"));
@@ -1368,7 +1368,7 @@ fn a_terms_box_that_also_names_cookies_is_the_terms() {
     assert!(!browser_mcp::terms_box("Accepter les cookies de mesure d'audience (consentement) cookie-consent"));
 }
 
-/// What `guard_before` answers on a sign-up page (a password field, the terms not ticked) and on a page with neither.
+/// What `guard_before_in` answers on a sign-up page (a password field, the terms not ticked) and on a page with neither.
 fn signup_page() -> Value {
     json!({"pw": {"#register-password": "", "#pass1": "", "#pass2": ""}, "known": [], "boxes": ["#cgu"]})
 }
@@ -1457,7 +1457,7 @@ fn review4_a_shop_filter_or_a_reset_e_mail_sent_by_a_script_goes_on() {
 #[test]
 fn a_scripts_answer_holding_a_password_is_checked_in_the_page() {
     // the value never leaves the page: the answer goes in, true or false comes back
-    let script = browser_mcp::shows_password("{\"result\": \"[\\\"camille\\\", \\\"Xy7-secret\\\"]\"}");
+    let script = browser_mcp::shows_password_with("{\"result\": \"[\\\"camille\\\", \\\"Xy7-secret\\\"]\"}", &json!({}));
     assert!(script.starts_with("/* bipagents guard: shown */"));
     assert!(script.contains("'password'") && script.contains("A.includes(f)"));
     assert!(!script.contains("return e.value") && !script.contains("JSON.stringify({"));

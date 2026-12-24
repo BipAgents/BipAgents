@@ -79,7 +79,7 @@ fn failed_read_after_metadata_preserves_queue_and_quota() {
     crate::profile_files::FAIL_FILE_SYNC.set(true);
     assert_eq!(enqueue_checked(&c, &t.id, event.clone(), Some(&t)).unwrap_err(), UNAVAILABLE);
     assert!(!HOOK_CALLS.lock().unwrap().contains_key(&t.id));
-    let rotated = rotate(&c, &t.id).unwrap();
+    let rotated = try_rotate(&c, &t.id).unwrap().unwrap();
     assert!(enqueue_checked(&c, &t.id, event.clone(), Some(&t)).is_err());
     assert!(!HOOK_CALLS.lock().unwrap().contains_key(&t.id));
     assert_eq!(enqueue_checked(&c, &t.id, event, Some(&rotated)), Ok(true));
@@ -99,7 +99,7 @@ fn older_rows_keep_defaults_and_refusals_keep_the_exact_file() {
     let bad = Fields { name: Some("partial".into()), prompt: Some(String::new()), ..Default::default() };
     assert!(update(&c, "g", &bad).is_err());
     assert!(!remove(&c, "missing"));
-    assert!(rotate(&c, "g").is_none());
+    assert!(try_rotate(&c, "g").unwrap().is_none());
     assert_eq!(fs::metadata(path(&c)).unwrap().ino(), inode);
     assert_eq!(fs::read_to_string(path(&c)).unwrap(), text);
     add(&c, "person").unwrap();
@@ -125,11 +125,11 @@ fn file_sync_failure_never_confirms_or_emits_a_card() {
     FAIL_FILE_SYNC.set(true);
     assert!(try_answer(&c, "vie", &card, true).is_err());
     FAIL_FILE_SYNC.set(true);
-    assert!(answer(&c, "vie", &card, false).is_none());
+    assert!(try_answer(&c, "vie", &card, false).is_err());
     FAIL_FILE_SYNC.set(true);
     assert!(!remove(&c, &t.id));
     FAIL_FILE_SYNC.set(true);
-    assert!(rotate(&c, &t.id).is_none());
+    assert!(try_rotate(&c, &t.id).is_err());
     FAIL_FILE_SYNC.set(true);
     assert_eq!(enqueue(&c, &t.id, Event::default()).unwrap_err(), UNAVAILABLE);
     FAIL_FILE_SYNC.set(true);
@@ -382,7 +382,7 @@ fn revoked_mailbox_never_reactivates_by_card_or_patch() {
     assert_eq!(try_answer(&c, "vie", "consent", true).unwrap_err().status.as_u16(), 409);
     assert!(update(&c, "g", &Fields { enabled: Some(true), ..Default::default() }).is_err());
     assert_eq!(fs::read(path(&c)).unwrap(), before);
-    assert_eq!(answer(&c, "vie", "consent", false), Some(false));
+    assert_eq!(try_answer(&c, "vie", "consent", false).unwrap(), Some(false));
 }
 
 #[test]
@@ -433,7 +433,7 @@ fn duplicate_must_confirm_the_visible_queue_before_cursor_advance() {
     assert_eq!(stored.events_total, 1);
     assert_eq!(stored.seen.len(), 1);
     assert!(!HOOK_CALLS.lock().unwrap().contains_key(&t.id));
-    let rotated = rotate(&c, &t.id).unwrap();
+    let rotated = try_rotate(&c, &t.id).unwrap().unwrap();
     FAIL_FOLDER_SYNC.set(true);
     assert!(enqueue_checked(&c, &t.id, event, Some(&t)).is_err());
     assert!(FAIL_FOLDER_SYNC.replace(false));
@@ -502,7 +502,7 @@ fn regression_rotating_the_link_keeps_an_accepted_batch() {
         assert_eq!(enqueue(&c, &made.id, event.clone()), Ok(true));
         let prior = get(&c, &made.id).unwrap();
         assert!(claim(&c, &prior, &prior.pending).unwrap());
-        let next = rotate(&c, &made.id).unwrap();
+        let next = try_rotate(&c, &made.id).unwrap().unwrap();
         let agent = c.agent(Some("vie")).unwrap();
         assert!(!still_allowed(&c, agent, &prior));
         assert!(enqueue_checked(&c, &made.id, event, Some(&prior)).is_err());

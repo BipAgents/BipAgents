@@ -850,12 +850,6 @@ pub struct Synced {
     pub completed: usize,
 }
 
-impl Synced {
-    pub fn total(&self) -> usize {
-        self.created + self.renamed + self.merged + self.demoted + self.completed
-    }
-}
-
 fn booking_records(config: &Config, t: &Kind) -> Vec<Dict> {
     let mut all = records::records(config, t);
     all.extend(records::archived_records(config, t));

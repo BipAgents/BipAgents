@@ -1694,7 +1694,7 @@ async fn agent_card(
     // put it on its home by itself (28/11). Its look or tools failing never removes it (look_and_tools notes it only).
     note_requested(&state.config(), &agent.name);
     // its look, the tiles that need nothing (as the form does) and what Bip hands over: files of its profile, done
-    // once it is made and before it is ready (agent_prepare.rs `then`: the card's answer never waits for them); the
+    // once it is made and before it is ready (agent_prepare.rs `then_kept`: the card's answer never waits for them); the
     // other tiles wait for the person (`suggested`)
     // its creator's first message to it is not counted between agents (agent_hops.rs, Alex 2/12)
     crate::agent_hops::grant_first(&state.config(), &agent.name, &from.name);

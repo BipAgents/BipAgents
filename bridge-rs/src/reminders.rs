@@ -192,18 +192,6 @@ fn field<'a>(item: &'a Value, key: &str) -> Option<&'a Value> {
     item.as_object().and_then(|m| m.get(key))
 }
 
-/// One of the reminder tools, for `agent`, in a turn no phone asked (a routine, another agent): `call_from`.
-pub fn call(
-    config: &Config,
-    agent: &str,
-    name: &str,
-    arguments: &Dict,
-    wake: Option<&Wake>,
-    now: Option<f64>,
-) -> anyhow::Result<Dict> {
-    call_from(config, agent, name, arguments, wake, now, None)
-}
-
 /// One of the reminder tools, for `agent`, in a turn asked from `asking` (« ios », « android »: the person's message,
 /// threads/send.rs), None when no phone asked. Err: a file that cannot be written (Python's OSError).
 pub fn call_from(
@@ -1318,7 +1306,7 @@ mod tests {
         let config = shared(dir.path(), json!({"items": items, "at": NOW - 60.0}));
         let text = |arguments: Value| {
             let arguments: Dict = serde_json::from_value(arguments).unwrap();
-            let done = call(&config, "coach", "reminders_list", &arguments, None, Some(NOW)).unwrap();
+            let done = call_from(&config, "coach", "reminders_list", &arguments, None, Some(NOW), None).unwrap();
             done["content"][0]["text"].as_str().unwrap().to_string()
         };
         let all = text(json!({}));
@@ -1331,7 +1319,7 @@ mod tests {
 
     fn add(config: &Config, arguments: Value) -> (bool, String, Option<Value>) {
         let arguments: Dict = serde_json::from_value(arguments).unwrap();
-        let said = call(config, "coach", "reminders_add", &arguments, None, Some(NOW)).unwrap();
+        let said = call_from(config, "coach", "reminders_add", &arguments, None, Some(NOW), None).unwrap();
         let queue = list_of(&read(config), "queue");
         (
             said["isError"] == json!(true),
@@ -1432,14 +1420,14 @@ mod tests {
         data.insert("queue".into(), json!([{"id": "a42", "op": "add", "agent": "coach", "created": NOW - 120.0, "phone": "android",
             "state": "done", "finished": NOW - 100.0, "args": {"title": "Appeler Paul", "due": "2026-11-07T14:00:00"}}]));
         write(&config, &data).unwrap();
-        let listed = call(&config, "coach", "reminders_list", &Dict::new(), None, Some(NOW)).unwrap();
+        let listed = call_from(&config, "coach", "reminders_list", &Dict::new(), None, Some(NOW), None).unwrap();
         let listed = listed["content"][0]["text"].as_str().unwrap().to_string();
         assert!(listed.contains("Android phone's calendar") && listed.contains("- id a42 · Appeler Paul · due 2026-11-07T14:00"));
         assert_eq!(listed.matches("a42").count(), 1, "{listed}");
         let (_, said, _) = add(&config, json!({"title": "appeler paul", "due": "2026-11-07T14:00"}));
         assert!(said.starts_with("Already in the reminders: id a42"), "{said}");
         let arguments: Dict = serde_json::from_value(json!({"id": "a42"})).unwrap();
-        let done = call(&config, "coach", "reminders_complete", &arguments, None, Some(NOW)).unwrap();
+        let done = call_from(&config, "coach", "reminders_complete", &arguments, None, Some(NOW), None).unwrap();
         assert_eq!(done["isError"], json!(false));
         let op = list_of(&read(&config), "queue").last().cloned().unwrap();
         assert_eq!((&op["op"], &op["phone"], &op["args"]), (&json!("complete"), &json!("android"), &json!({"id": "a42"})));
@@ -1515,7 +1503,7 @@ mod tests {
         data.insert("at".into(), json!(940.0)); // an iPhone shares its Reminders (7/11: else no phone takes « banque »)
         write(&config, &data).unwrap();
         let run = |name: &str, arguments: Value| {
-            let result = call(&config, "coach", name, arguments.as_object().unwrap(), None, Some(1000.0)).unwrap();
+            let result = call_from(&config, "coach", name, arguments.as_object().unwrap(), None, Some(1000.0), None).unwrap();
             assert_eq!(result["isError"], json!(false), "{result:?}");
             result["content"][0]["text"].as_str().unwrap().to_string()
         };

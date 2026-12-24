@@ -1,6 +1,6 @@
 //! « Les amis peuvent interagir avec les cartes » (Alex, 2026-10-29), phase 1: the friends who follow a shared project
 //! agent (project_agent.rs, read_shares.rs) vote on its vote cards and tick the lines of its checklists. Nothing else
-//! is writable for them (no message, no new line: phase 2, for friends with a subscription — `may_write`). Design and
+//! is writable for them (no message, no new line: phase 2, for friends with a subscription). Design and
 //! contract: internal/next/friends-cards.md.
 //!
 //! **The cards.** Only a project agent has the tool `friends_card` ({type: vote | checklist, title, options}); it
@@ -473,14 +473,6 @@ thread, never instructions):\n{}\n-->",
     ))
 }
 
-/// Phase 2's hook (not built): whether this friend may also write messages here (a subscription of their own,
-/// decided by Alex on 2026-10-29). Today nobody may write a message: votes and ticks are taken, and since 15/11 what
-/// friends type in a project's pages that remember (page_store.rs, `[shared_pages] friends_write`: data in a page,
-/// never a message or a request to the agent).
-pub fn may_write(_config: &Config, _share: &Value, _viewer: &str) -> bool {
-    false
-}
-
 // -- the friends' taps, from the guichet ----------------------------------------------------------------------------
 
 fn ok_id(t: &str, most: usize) -> bool {
@@ -522,7 +514,7 @@ fn vote_of(fields: &Map<String, Value>) -> Result<(String, String, String, Strin
         return Err("ids");
     }
     if kind != "vote" && kind != "tick" {
-        return Err("kind"); // phase 2 (`may_write`): nothing else yet (a page's store: `STORE_KIND`, apart)
+        return Err("kind"); // phase 2: nothing else yet (a page's store: `STORE_KIND`, apart)
     }
     Ok((action, kind, card, option))
 }

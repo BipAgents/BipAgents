@@ -282,11 +282,6 @@ impl Former {
         Former { linked: Some(linked), label: former_label(&crate::names::agent_language(config, agent)) }
     }
 
-    /// Nobody gone (tests).
-    pub fn none() -> Former {
-        Former { linked: None, label: former_label("fr") }
-    }
-
     /// The author as shown: a member whose household is unlinked becomes « Ancien membre »; the creator never.
     pub fn shown(&self, mut author: Author) -> Author {
         let gone = !author.is_creator() && self.linked.as_ref().is_some_and(|l| !l.contains(&author.household));
@@ -1036,13 +1031,13 @@ mod tests {
     fn each_person_item_says_who_wrote_it_mine_for_the_viewer() {
         let marie = Author { household: "marie".into(), name: "Marie".into() };
         let mut items = vec![person(&framed(&marie, "Coucou")), person("Avant le 12/11"), person(&framed(&Author::creator("Alex"), "Salut"))];
-        with_by(&mut items, "marie", "Alex", &Former::none());
+        with_by(&mut items, "marie", "Alex", &Former { linked: None, label: former_label("fr") });
         assert_eq!(items[0].body["by"], json!({"name": "Marie", "mine": true}));
         assert_eq!(items[0].body["text"], "Coucou");
         assert_eq!(items[1].body["by"], json!({"name": "Alex", "mine": false}));
         assert_eq!(items[2].body["by"], json!({"name": "Alex", "mine": false}));
         let mut items = vec![person(&framed(&marie, "Coucou")), person("Avant")];
-        with_by(&mut items, CREATOR, "Alex", &Former::none());
+        with_by(&mut items, CREATOR, "Alex", &Former { linked: None, label: former_label("fr") });
         assert_eq!(items[0].body["by"]["mine"], false);
         assert_eq!(items[1].body["by"]["mine"], true);
     }

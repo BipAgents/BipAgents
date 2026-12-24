@@ -809,7 +809,7 @@ pub struct Config {
     /// `[guide]` (guide_team.rs): not in the serialized form either.
     #[serde(skip)]
     pub guide: GuideConfig,
-    /// `[place] agents_max` (agents_admin::agents_max): the place's agents at most, never told to anyone (Alex,
+    /// `[place] agents_max` (agents_admin::agents_max_on): the place's agents at most, never told to anyone (Alex,
     /// 2026-10-30, « sans le dire »). None (not written): 20 on a place of the all-included offer, no limit elsewhere;
     /// Some(0): no limit. Not in the serialized form either.
     #[serde(skip)]

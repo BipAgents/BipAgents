@@ -728,10 +728,6 @@ pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
     load(config).cards.iter().filter(|c| agent.is_none_or(|a| a == c.agent)).map(|c| item_of(config, c)).collect()
 }
 
-pub fn pending_cards(config: &Config) -> Vec<Card> {
-    load(config).cards
-}
-
 /// The proposed N: the last 10, or half of fewer.
 fn proposed_keep(count: usize) -> usize {
     if count > 10 {
@@ -1178,11 +1174,6 @@ pub fn seat_disk_from(files: &[PathBuf], now: f64) -> SeatDisk {
         }
     }
     best.map(|(_, seat)| seat).unwrap_or_default()
-}
-
-/// The place's agents' heavy work paused by the seat agent.
-pub fn seat_paused() -> bool {
-    seat_disk(&crate::place_backup::home(), py::time_time()).pause
 }
 
 /// The seat agent's level told once to every agent (on the way up; nothing new on the way down to « low »).
@@ -1722,7 +1713,7 @@ mod tests {
         assert_eq!(done.sent.len(), 3);
         assert!(done.sent[0].starts_with("/bipagents/space-out/vie/"));
         assert!(items(&config, "vie", "audio").is_empty());
-        let next = pending_cards(&config);
+        let next = load(&config).cards;
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].stage, "sent");
         assert_eq!(choices(&next[0]), vec!["delete", "deny"]);
@@ -1732,7 +1723,7 @@ mod tests {
         let _ = change(&config, |s| s.full_at.clear());
         let card = full_card(&config, "vie", true).unwrap();
         answer(&config, "vie", &card.id, "send", "app").unwrap().unwrap();
-        let next = pending_cards(&config)[0].clone();
+        let next = load(&config).cards[0].clone();
         let done = answer(&config, "vie", &next.id, "delete", "app").unwrap().unwrap();
         assert_eq!((done.removed, done.freed), (3, 6_000_000));
         assert_eq!(measure(&config).agents[0].total(), 0);

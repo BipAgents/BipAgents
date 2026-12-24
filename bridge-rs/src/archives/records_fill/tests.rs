@@ -51,6 +51,13 @@ fn the_pre_filter_keeps_likely_records_and_leaves_adverts() {
 const TEXT: &str = "Commande du 2 mai 2024 chez Boutique Cycles : vélo électrique, 1 299,00 €. \
 Contrat habitation n° HAB-2024-778, Assureur Durand. Réservation ABC123 hôtel à Lisbonne.";
 
+/// One record of the answer checked against its document: Ok((type, fields)) or Err(why). A field that tells health is
+/// never in it ([`check_split`]).
+fn check(value: &Value, text: &str, doc_date: &str) -> Result<(&'static Kind, Dict), String> {
+    let (kind, shared, _) = check_split(value, text, doc_date)?;
+    shared.map(|fields| (kind, fields)).ok_or_else(|| format!("{} without its main fields", kind.id))
+}
+
 #[test]
 fn records_are_checked_against_their_document() {
     let ok = |v: Value| check(&v, TEXT, "2024-05-02");

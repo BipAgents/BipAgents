@@ -70,7 +70,7 @@ impl Turn {
         let files = std::fs::read_to_string(&settings).unwrap() + "\nplatform_toolsets:\n  api_server:\n    - file\n    - skills\n";
         std::fs::write(&settings, files).unwrap();
         let db = StateDb::open(&dir).unwrap();
-        let session = db.create_session("Page", "bip", None).unwrap();
+        let session = db.create_session_for("Page", "bip", None, false).unwrap();
         db.set_llm_title(&session, "Page").unwrap();
         let runtime = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
         let run = runtime.start_run(&agent, json!("Fais la page"), &session, None, options, None).unwrap();

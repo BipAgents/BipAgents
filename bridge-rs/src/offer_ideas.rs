@@ -1459,10 +1459,6 @@ pub(crate) fn scheduled(raw: &str, kind: Option<&str>) -> bool {
         || ["<!--bip:routine", "<!--bip:task-rules", "<!--bip:trigger", "<!--bip:tell\n"].iter().any(|m| raw.contains(m))
 }
 
-pub fn new_turns(messages: &[Dict]) -> Vec<String> {
-    person_turns(messages).map(|(_, text)| text).collect()
-}
-
 /// The data markers: what is between them is never instructions.
 pub const DATA_START: &str = "<<<DATA";
 pub const DATA_END: &str = "DATA>>>";

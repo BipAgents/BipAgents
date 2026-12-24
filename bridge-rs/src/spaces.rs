@@ -236,20 +236,15 @@ fn copy_tree(source: &Path, target: &Path, except: &[&str]) -> std::io::Result<(
     copy_stat(source, target, false)
 }
 
-/// The agent's folder, its database included (SQLite backup: consistent while the hub gateway writes).
-pub fn copy_profile(source: &Path, target: &Path) -> anyhow::Result<()> {
-    copy_profile_except(source, target, &[])
-}
-
 /// Hermes' live state of the gateway serving a profile (`runtime/`: its open chats' leases, active_sessions.json,
 /// held by that gateway's pid; its Bot Chat deliveries, pinned to that profile home): never copied. Lab of 24/11: an
 /// agent moved at its first secret took the hub's lease on the conversation it was moving from, and its space
 /// answered every message there « This chat is open in another Hermes window/terminal » while the hub's gateway lived.
 const PROFILE_RUNTIME: &str = "runtime";
 
-/// [`copy_profile`] without the profile's own `except` (its Hermes vault on a place whose copies are in memory,
-/// hermes_copies.rs: never copied, the bridge rebuilds it for the new home) nor its gateway's live state
-/// ([`PROFILE_RUNTIME`]).
+/// The agent's folder, its database included (SQLite backup: consistent while the hub gateway writes). Without the
+/// profile's own `except` (its Hermes vault on a place whose copies are in memory, hermes_copies.rs: never copied, the
+/// bridge rebuilds it for the new home) nor its gateway's live state ([`PROFILE_RUNTIME`]).
 pub fn copy_profile_except(source: &Path, target: &Path, except: &[&str]) -> anyhow::Result<()> {
     let except: Vec<&str> = except.iter().copied().chain([PROFILE_RUNTIME]).collect();
     copy_tree(source, target, &except)?;
@@ -625,27 +620,6 @@ impl Spaces {
             return Err(SpaceError(format!("{} has no space of its own", agent.name)).into());
         };
         self.service(config, &agent.name, space, true).await
-    }
-
-    /// `move`: the agent, from the hub into its own space. Returns its new configuration (the caller saves it). `live`:
-    /// the bridge's configuration, which a delete of the hub's copy that waits reads again (`forget_later`).
-    pub async fn move_agent(
-        &self,
-        live: &SharedConfig,
-        agent: &AgentConfig,
-        http: &reqwest::Client,
-    ) -> anyhow::Result<AgentConfig> {
-        let current = live.get();
-        let config = &*current;
-        let moved = self.move_agent_keeping_hub(config, agent, http).await?;
-        // Its space serves it now: the move stands. Until 2026-11-07 a failed delete here failed the whole move with
-        // the space left running and the bridge still pointing at the hub (whose copy Hermes had already marked
-        // deleted), and each try again then met « a space with this name already exists » (token lab).
-        if let Err(exc) = self.forget_in_hub(config, &agent.name).await {
-            tracing::warn!(agent = %agent.name, error = %exc, "the hub's copy of the moved agent not deleted yet: tried again later");
-            self.forget_later(live, &agent.name);
-        }
-        Ok(moved)
     }
 
     /// The hub's copy of a moved agent deleted later, a few times (`[spaces] forget_again`, then 4 times longer each
@@ -1176,7 +1150,7 @@ mod tests {
         std::fs::create_dir_all(from.join("skills/x/runtime")).unwrap();
         std::fs::write(from.join("skills/x/runtime/tool.py"), "print(1)").unwrap();
         std::fs::write(from.join("SOUL.md"), "Tu es Vie.").unwrap();
-        copy_profile(&from, &to).unwrap();
+        copy_profile_except(&from, &to, &[]).unwrap();
         assert!(!to.join("runtime").exists());
         assert_eq!(std::fs::read_to_string(to.join("SOUL.md")).unwrap(), "Tu es Vie.");
         assert!(to.join("skills/x/runtime/tool.py").exists());

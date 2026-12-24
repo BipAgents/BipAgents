@@ -267,19 +267,6 @@ impl Words {
         }
     }
 
-    pub fn kind_of(&self, folder: &str) -> Option<&'static str> {
-        [
-            ("person", self.people),
-            ("subject", self.subjects),
-            ("area", self.areas),
-            ("tasks", self.tasks),
-            ("trip", self.trips),
-        ]
-        .into_iter()
-        .find(|(_, f)| *f == folder)
-        .map(|(k, _)| k)
-    }
-
     /// `Tâches/Tâches.md`.
     pub fn tasks_path(&self) -> String {
         format!("{0}/{0}.md", self.tasks)
@@ -2364,12 +2351,8 @@ fn edit_locked(
 }
 
 /// A new page made by the person in the app (`POST /v1/notebook/page`): its Markdown written by the bridge. Err(path)
-/// inside: a page of that name, alias, e-mail or phone is there already (the app opens it).
-pub fn new_page(config: &Config, part: Part, kind: &str, title: &str, who: &Who) -> anyhow::Result<Result<String, String>> {
-    new_page_in(config, part, kind, title, None, who)
-}
-
-/// [`new_page`] in the space of the app's open tab (`space`: « Écrire une page » in Pro; S5).
+/// inside: a page of that name, alias, e-mail or phone is there already (the app opens it). In the space of the app's
+/// open tab (`space`: « Écrire une page » in Pro; S5).
 pub fn new_page_in(
     config: &Config,
     part: Part,
@@ -5175,7 +5158,7 @@ mod tests {
         crate::reminders::write(&config, &data).unwrap();
         let call = |name: &str, arguments: Value| {
             let arguments: Dict = serde_json::from_value(arguments).unwrap();
-            Value::Object(crate::reminders::call(&config, "lea", name, &arguments, None, None).unwrap())
+            Value::Object(crate::reminders::call_from(&config, "lea", name, &arguments, None, None, None).unwrap())
         };
         let listed = call("reminders_list", json!({}));
         let text = listed["content"][0]["text"].as_str().unwrap().to_string();

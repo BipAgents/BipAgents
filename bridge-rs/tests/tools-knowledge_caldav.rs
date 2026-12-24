@@ -81,7 +81,7 @@ async fn serve(State(dav): State<Shared>, method: Method, uri: Uri, headers: Hea
                 .map(|(href, ics)| {
                     format!(
                         "<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:getetag>\"1\"</d:getetag><cal:calendar-data>{}</cal:calendar-data></d:prop></d:propstat></d:response>",
-                        bipbridge::caldav::xml_escape(ics)
+                        ics.replace('&', "&amp;").replace('<', "&lt;")
                     )
                 })
                 .collect();

@@ -807,7 +807,7 @@ mod tests {
         use crate::agent_runtime::{compact_history_if_needed, state_db::StateDb};
         let home = tempfile::tempdir().unwrap();
         let db = StateDb::open(home.path()).unwrap();
-        let sid = db.create_session("Bot Chat", "bip", None).unwrap();
+        let sid = db.create_session_for("Bot Chat", "bip", None, false).unwrap();
         let extras = format!("Texte humain\n\n{MEMORY_NOTE_PREFIX}\nNow in your memory too:\n- MEMORY: secret-automatique\n{MEMORY_NOTE_END}");
         for i in 0..5 {
             let api = (i == 0).then_some(extras.as_str());

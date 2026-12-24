@@ -70,7 +70,7 @@
 //!
 //! The rescue turn (2026-10-28, Alex: a bare « I stopped » helps nobody): a person's conversation turn the brake
 //! stopped is followed by ONE short turn of the same agent in the same conversation (runs.rs `loop_rescue`), told
-//! out of sight (`rescue_input`, its row hidden by the apps: `[bipagents:loop_rescue]`) why it was stopped, not to
+//! out of sight (`rescue_input_said`, its row hidden by the apps: `[bipagents:loop_rescue]`) why it was stopped, not to
 //! call any tool and to explain the stop in one sentence. The native runtime enforces this before dispatch. The hub
 //! also has tight limits (`rescue_limits`: `rescue_tool_calls` calls, the stopped tool refused at the bridge's MCP and
 //! stopping the turn at its second call). A rescue is never rescued itself. At its first limit it is
@@ -1456,22 +1456,13 @@ pub(crate) fn background_prompt(text: &str) -> bool {
     text.contains("<!--bip:routine\n") || text.contains("<!--bip:task-rules\n") || text.contains("<!--bip:trigger\n")
 }
 
-/// The rescue turn's input (runs.rs `loop_rescue`): the mark, the person's line (in their language: what the apps
-/// show of this row), then the agent's instruction, in English, out of the person's sight.
-pub fn rescue_input(over: &Over, lang: &str) -> String {
-    rescue_input_with(over, lang, &[])
-}
-
-/// `rescue_input`, with the words the person added while the stopped turn went on (`added`): taken up right after it
-/// as their next message (msg_queue.rs `carry`), so the rescue turn neither answers them nor forgets them.
-pub fn rescue_input_with(over: &Over, lang: &str, added: &[String]) -> String {
-    rescue_input_said(over, lang, added, None)
-}
-
-/// `rescue_input_with`, with what the bridge answered when it last refused the stopped tool in that turn (`refusal`,
-/// `TurnCount::refusal_of`): the reason it knows of, said as it is (27/11, Alex's aibox: give_file refused a hidden
-/// file three times, and the rescue turn, told only that the tool « looks unavailable », made up « le pointeur est
-/// momentanément bloqué » and promised to apply it at its next session).
+/// The rescue turn's input (runs.rs `loop_rescue`): the mark, the person's line (in their language: what the apps show
+/// of this row), then the agent's instruction, in English, out of the person's sight. `added`: the words the person
+/// added while the stopped turn went on, taken up right after it as their next message (msg_queue.rs `carry`), so the
+/// rescue turn neither answers them nor forgets them. With what the bridge answered when it last refused the stopped
+/// tool in that turn (`refusal`, `TurnCount::refusal_of`): the reason it knows of, said as it is (27/11, Alex's aibox:
+/// give_file refused a hidden file three times, and the rescue turn, told only that the tool « looks unavailable »,
+/// made up « le pointeur est momentanément bloqué » and promised to apply it at its next session).
 pub fn rescue_input_said(over: &Over, lang: &str, added: &[String], refusal: Option<&str>) -> String {
     let mut base = rescue_input_alone(over, lang);
     if let Some(said) = refusal.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2446,7 +2437,7 @@ mod tests {
             notice_text(&Over::Discovery, "fr"),
             "Je me suis arrêté : je cherchais sans fin un outil pour le faire. Dis-moi si tu veux que je réessaie."
         );
-        assert!(rescue_input(&Over::Discovery, "fr").contains("Don't search your tools again"));
+        assert!(rescue_input_said(&Over::Discovery, "fr", &[], None).contains("Don't search your tools again"));
         // a normal turn: two searches, then the tool found is called
         let mut turn = TurnCount::default();
         for (tool, args) in [
@@ -2894,14 +2885,14 @@ réessaie autrement."
         let stopped = (0..10).find_map(|i| turn.note("read_file", Some(&format!("f{i}")), false, &limits).map(|o| (i, o)));
         assert_eq!(stopped, Some((5, Over::TooMany)));
         // its input: the mark, the person's line, then the agent's instruction (out of sight)
-        let input = rescue_input(&over, "fr");
+        let input = rescue_input_said(&over, "fr", &[], None);
         assert!(input.starts_with(
             "[bipagents:loop_rescue] Je me suis arrêté : je relançais la même recherche dans nos anciennes discussions.\n\
 <!--bip:then -->\n\n"
         ));
         assert!(input.contains("Don't call session_search again in this turn."));
         assert!(input.contains("answer the person in their language"));
-        assert!(rescue_input(&Over::TooMany, "en").contains("Don't start new work"));
+        assert!(rescue_input_said(&Over::TooMany, "en", &[], None).contains("Don't start new work"));
         // the bridge's own tool, in the rescue turn: refused, in plain words the model can act on
         let turns = Turns::default();
         let rescue = Turn { run_id: "run_r".into(), background: false, banned: Some("notebook_search".into()) };
@@ -3123,7 +3114,7 @@ une recherche approfondie en tâche de fond."
             assert!(!notice_text(&Over::Searches, lang).contains('_'), "{lang}");
         }
         assert_eq!(stopped_tool(&Over::Searches), Some("web_search".into()));
-        assert!(rescue_input(&Over::Searches, "fr").contains("Don't search the web again"));
+        assert!(rescue_input_said(&Over::Searches, "fr", &[], None).contains("Don't search the web again"));
     }
 
     /// 27/11 09:2x, Alex: a preference noted (« Noté dans Podcast ›»), then « Je regarde comment configurer ça. » and
@@ -3269,7 +3260,7 @@ retries exceeded with url: /mcp (Caused by NameResolutionError(\\\"<urllib3.conn
         assert_eq!(notice_text(&offline, "es"), "Ahora mismo no consigo conectarme a internet. ¿Quieres que lo intente más tarde?");
         assert_eq!(reason(&offline), "the network unreachable (web_search)");
         assert_eq!(stopped_tool(&offline), Some("web_search".into()));
-        assert!(rescue_input(&offline, "fr").contains("couldn't reach the internet"));
+        assert!(rescue_input_said(&offline, "fr", &[], None).contains("couldn't reach the internet"));
         // a task waits longer, a call shorter; the config may change them
         let d = Settings::default();
         assert!(d.task.offline_seconds > d.conversation.offline_seconds && d.live.offline_seconds < d.conversation.offline_seconds);
@@ -3299,7 +3290,7 @@ retries exceeded with url: /mcp (Caused by NameResolutionError(\\\"<urllib3.conn
             }
         }
         // the rescue turn: told not to call it again
-        assert!(rescue_input(&web, "fr").contains("Don't call web_search again"));
+        assert!(rescue_input_said(&web, "fr", &[], None).contains("Don't call web_search again"));
         assert_eq!(stopped_tool(&web), Some("web_search".into()));
         assert_eq!(stopped_tool(&Over::Failing(String::new())), None);
     }

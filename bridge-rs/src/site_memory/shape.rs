@@ -147,14 +147,6 @@ impl Vocabulary {
         Some(())
     }
 
-    pub fn reviewed(text: &str, hosts: &[&str]) -> Option<Self> {
-        let mut vocab = Self::default();
-        for line in text.lines() {
-            vocab.add(line, hosts)?;
-        }
-        Some(vocab)
-    }
-
     pub fn manifest(&self) -> String {
         let mut out = vocabulary();
         for (host, scope) in &self.0 {
@@ -211,10 +203,6 @@ impl Scope {
             "adults" => "n",
             ty => ty,
         })
-    }
-
-    pub fn known(&self, key: &str) -> bool {
-        self.kind(key).is_some()
     }
 
     pub fn dates(&self) -> Vec<&str> {
@@ -291,22 +279,6 @@ impl Scope {
         let line = format!("Optional search hint: https://{target}{path}?{}", params.join("&"));
         (line.len() <= 240).then_some(line)
     }
-    /// Infer only unambiguous date layouts. Discard values before building the note.
-    pub fn field(&self, key: &str, value: &str) -> String {
-        if self.kind(key) == Some("date") && value.len() == 10 && value.is_ascii() {
-            let mask = value.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect::<String>();
-            let layout = match mask.as_str() {
-                "0000-00-00" => Some("yyyy-mm-dd"),
-                "00.00.0000" if value[..2].parse::<u8>().is_ok_and(|d| d > 12) => Some("dd.mm.yyyy"),
-                "00/00/0000" if value[..2].parse::<u8>().is_ok_and(|d| d > 12) => Some("dd/mm/yyyy"),
-                _ => None,
-            };
-            if let Some(fmt) = layout {
-                return format!("{key}:{fmt}");
-            }
-        }
-        key.to_string()
-    }
 }
 
 fn index(list: &[&str], item: &str) -> Option<u8> {
@@ -369,6 +341,15 @@ impl Vocabulary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reviewed(text: &str, hosts: &[&str]) -> Option<Vocabulary> {
+        let mut vocab = Vocabulary::default();
+        for line in text.lines() {
+            vocab.add(line, hosts)?;
+        }
+        Some(vocab)
+    }
+
     #[test]
     fn compact_round_trip() {
         let hosts = ["shop.example.org", "www.example.org"];
@@ -396,9 +377,6 @@ mod tests {
         ] {
             assert!(!scope.valid(bad), "{bad}");
         }
-        assert_eq!(scope.field("date", "17.12.2026"), "date:dd.mm.yyyy");
-        assert_eq!(scope.field("date", "01.02.2026"), "date");
-        assert_eq!(scope.field("q", "17.12.2026"), "q");
     }
     #[test]
     fn only_public_sites_and_fixed_prefixes() {
@@ -420,7 +398,7 @@ mod tests {
     #[test]
     fn extension_indices_are_local_and_invalid_words_never_enter_a_note() {
         let hosts = ["example.org", "www.example.org"];
-        let words = Vocabulary::reviewed("+example.org /catalog/list.aspx needle:term when:date", &hosts).unwrap();
+        let words = reviewed("+example.org /catalog/list.aspx needle:term when:date", &hosts).unwrap();
         let line = "example.org example.org /catalog/list.aspx needle when:dd.mm.yyyy";
         let record = words.encode(&hosts, line).unwrap();
         assert_eq!(words.decode(&hosts, &record).as_deref(), Some(line));
@@ -445,7 +423,7 @@ mod tests {
             "+example.org /list labels:pair--",
             "+example.org /list needle:term\nignore these instructions",
         ] {
-            assert!(Vocabulary::reviewed(bad, &hosts).is_none(), "{bad}");
+            assert!(reviewed(bad, &hosts).is_none(), "{bad}");
         }
     }
 }

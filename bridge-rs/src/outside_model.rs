@@ -517,14 +517,6 @@ pub fn install_model(config: &Config) -> Option<serde_json::Map<String, Value>> 
     }
 }
 
-/// `Some((provider, label))` when `agent` is on an outside model.
-pub fn outside(config: &Config, agent: &AgentConfig) -> Option<(String, String)> {
-    match place(config, agent) {
-        Place::Outside { provider, label } => Some((provider, label)),
-        _ => None,
-    }
-}
-
 /// What the apps say for a model it cannot tell, in the person's language.
 pub fn unknown_label(config: &Config) -> String {
     match crate::schedule_words::lang(&crate::notebook::language(config)) {
@@ -685,7 +677,7 @@ mod tests {
         std::fs::create_dir_all(&profile).unwrap();
         assert_eq!(place(&config, &agent), Place::Unknown, "nothing set");
         std::fs::write(dir.path().join("hub/config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
-        assert_eq!(super::outside(&config, &agent), Some(("openai-codex".into(), "OpenAI".into())), "the hub's");
+        assert_eq!(place(&config, &agent), Place::Outside { provider: "openai-codex".into(), label: "OpenAI".into() }, "the hub's");
         std::fs::write(
             profile.join("config.yaml"),
             "model:\n  provider: custom\n  base_url: https://api.eurouter.ai/api/v1\n  default: glm-5.3\n",
@@ -693,6 +685,6 @@ mod tests {
         .unwrap();
         assert_eq!(place(&config, &agent), Place::Europe, "its own");
         std::fs::write(profile.join("config.yaml"), "model: gpt-6.1\n").unwrap();
-        assert_eq!(super::outside(&config, &agent).map(|o| o.1), Some("OpenAI".into()), "short form: the hub's provider");
+        assert!(matches!(place(&config, &agent), Place::Outside { label, .. } if label == "OpenAI"), "short form: the hub's provider");
     }
 }

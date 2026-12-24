@@ -9,8 +9,8 @@
 //! read that day) and how they are kept here:
 //! - a User-Agent naming the application, never a library's (`weather::user_agent`: « BipAgents/<version> <site> »);
 //! - at most one request a second (`TURN`, `GAP` apart) and one connection at a time (the same `TURN`);
-//! - the attribution « © OpenStreetMap contributors » with a link to openstreetmap.org/fixthemap (`ATTRIBUTION`,
-//!   `FIX_URL`: the apps show it under a routed map, the picture carries « © OpenStreetMap contributors »);
+//! - the attribution « © OpenStreetMap contributors » with a link to openstreetmap.org/fixthemap (`ATTRIBUTION`:
+//!   the apps show it under a routed map, the picture carries « © OpenStreetMap contributors »);
 //! - commercial use only when the service is not a substantial part of the offer (their example: directions sketches
 //!   on a website; here a line on a map card), no high-traffic website (each place's bridge asks for its own few
 //!   routes a day, and keeps them: `CACHE_DAYS`), no mass downloads;
@@ -42,8 +42,6 @@ use crate::tools_knowledge as tk;
 pub const FOSSGIS_URL: &str = "https://routing.openstreetmap.de";
 /// What the apps show under a map routed along the streets (FOSSGIS's terms: the data's attribution, the router's).
 pub const ATTRIBUTION: &str = "Route © OpenStreetMap contributors · OSRM";
-/// Where the apps' attribution leads (FOSSGIS's terms: a way for the person to report the map's mistakes).
-pub const FIX_URL: &str = "https://www.openstreetmap.org/fixthemap";
 /// The ways of travel the streets are routed for (the map's `MODES` words); « transit » is not: a straight line.
 pub const TRAVELS: [&str; 3] = ["walking", "bicycling", "driving"];
 /// Between two requests (FOSSGIS: one a second at most).

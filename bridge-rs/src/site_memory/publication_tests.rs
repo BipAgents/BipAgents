@@ -195,8 +195,8 @@ fn unknown_fields_never_create_a_partial_route_and_unapproved_sites_get_no_probe
     let dir = tempdir().unwrap();
     let initial = approve(dir.path());
     let mut m = Memory::new(dir.path().into());
-    assert!(m.probe_script("other.example.org", "guard()").is_none());
-    let probe = m.probe_script("example.org", "guard()").unwrap();
+    assert!(m.probe_navigation("other.example.org", "guard()", None).is_none());
+    let probe = m.probe_navigation("example.org", "guard()", None).unwrap();
     assert!(probe.contains(r#"location.hostname==="example.org"?"#));
     let mut page = results("example.org");
     page["keys"] = json!(["q", "Alice", "user_id", "email", "next", "17.12.2026", "tracking"]);
@@ -280,7 +280,7 @@ fn signed_seed_restores_the_verified_cross_host_template() {
     let dir = tempdir().unwrap();
     fresh_seed(dir.path());
     let mut m = Memory::new(dir.path().into());
-    let script = m.probe_script("www.flixbus.fr", "guard()").unwrap();
+    let script = m.probe_navigation("www.flixbus.fr", "guard()", None).unwrap();
     assert!(script.contains(r#"["/search","departureCity","arrivalCity","rideDate:dd.mm.yyyy"]"#));
     assert_eq!(script.matches("document.readyState").count(), 1);
     let home = landing("www.flixbus.fr");
@@ -483,7 +483,7 @@ fn the_generated_probe_never_reads_an_unrelated_document_after_redirect() {
     let dir = tempdir().unwrap();
     fresh_seed(dir.path());
     let mut memory = Memory::new(dir.path().into());
-    let script = memory.probe_script("www.flixbus.fr", r#"JSON.stringify({clear:true})"#).unwrap();
+    let script = memory.probe_navigation("www.flixbus.fr", r#"JSON.stringify({clear:true})"#, None).unwrap();
     let test = r#"
 const assert=require('node:assert/strict');
 const vm=require('node:vm');

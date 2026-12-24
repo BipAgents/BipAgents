@@ -197,14 +197,9 @@ pub fn minutes_of(watch: &Watch) -> u32 {
     parse_every(&watch.every).unwrap_or(60)
 }
 
-/// The connector card's line in `lang`: « Vérifie toutes les 15 min, ne réveille l'agent que si ça change », and
-/// its end (task_frame.rs: « , jusqu'au 30/11 », « , une seule fois, puis il s'arrête »; none: as before). Days in
-/// UTC: the cards use `card_text_in`.
-pub fn card_text(lang: &str, watch: &Watch) -> String {
-    card_text_in(lang, watch, chrono_tz::Tz::UTC)
-}
-
-/// `card_text`, its end's day on the routines' clock `zone`.
+/// The connector card's line in `lang`: « Vérifie toutes les 15 min, ne réveille l'agent que si ça change », and its
+/// end (task_frame.rs: « , jusqu'au 30/11 », « , une seule fois, puis il s'arrête »; none: as before).
+/// The end's day on the routines' clock `zone`.
 pub fn card_text_in(lang: &str, watch: &Watch, zone: chrono_tz::Tz) -> String {
     use crate::task_frame::{card_end, end_words, End, Task};
     let lang = crate::task_frame::lang_of(lang);
@@ -326,13 +321,8 @@ an accented name in its xn-- form."
     Ok(connectors::Purchase { site, what, cents, currency })
 }
 
-/// The card's `bip_connector_watch`, with its end (task_frame.rs: `until`, `once`, `ends` in `lang`), days in UTC: the
-/// cards and views use `watch_view_in`.
-pub fn watch_view(watch: &Watch, lang: &str) -> Value {
-    watch_view_in(watch, lang, chrono_tz::Tz::UTC)
-}
-
-/// `watch_view`, days on the routines' clock `zone`.
+/// The card's `bip_connector_watch`, with its end (task_frame.rs: `until`, `once`, `ends` in `lang`), days
+/// on the routines' clock `zone`.
 pub fn watch_view_in(watch: &Watch, lang: &str, zone: chrono_tz::Tz) -> Value {
     let minutes = minutes_of(watch);
     let ends = crate::task_frame::ends_view(lang, crate::task_frame::Task::Watcher, &end_of(Some(watch)), zone);
@@ -1402,8 +1392,8 @@ mod tests {
         assert_eq!(every_text("en", 360), "every 6 hours");
         assert_eq!(every_text("de", 60), "stündlich");
         let watch = Watch { every: "15m".into(), notify: ON_CHANGE.into(), purchase: None, ..Default::default() };
-        assert_eq!(card_text("fr", &watch), "Vérifie toutes les 15 min, ne réveille l'agent que si ça change");
-        assert_eq!(card_text("en", &watch), "Checks every 15 minutes, wakes the agent only when something changes");
+        assert_eq!(card_text_in("fr", &watch, chrono_tz::Tz::UTC), "Vérifie toutes les 15 min, ne réveille l'agent que si ça change");
+        assert_eq!(card_text_in("en", &watch, chrono_tz::Tz::UTC), "Checks every 15 minutes, wakes the agent only when something changes");
         let map = json!({"every": "2 h", "notify": "on_condition"}).as_object().cloned().unwrap();
         assert_eq!(parse_watch(&map), Ok(Watch { every: "2h".into(), notify: ON_CONDITION.into(), purchase: None, ..Watch::default() }));
         let bad = json!({"every": "1h", "notify": "always"}).as_object().cloned().unwrap();

@@ -62,7 +62,7 @@ fn agents(config: &Config, name: &str, schedule: &str, ask: &Ask) -> Routine {
     let r = routines::create_framed(config, "vie", name, schedule, "Fais-le.", None, Maker::Agent, ask).unwrap();
     assert_eq!(r.card.is_some(), !ask.asked, "a card only outside the person's own turn");
     match r.card.clone() {
-        Some(card) => routines::answer(config, "vie", &card.id, "once").unwrap(),
+        Some(card) => routines::try_answer(config, "vie", &card.id, "once").unwrap().unwrap(),
         None => r,
     }
 }
@@ -103,9 +103,6 @@ fn the_contract_s_texts_are_the_bridge_s() {
             assert_eq!(reason_words(lang, reason), s(words), "{lang} {reason}");
         }
         assert_eq!(fix_since_line(lang, "{since}", "{reason}"), s(&c["fix_since"]), "{lang}");
-        for kind in ["conversation", "boite", "silent"] {
-            assert_eq!(deliver_words(lang, kind), s(&c["deliver"][kind]), "{lang} {kind}");
-        }
         let start = routines::start_sentence_with(lang, "{agent}", "{name}", "{when}", Some("{end}"));
         assert_eq!(start, s(&c["start"]), "{lang}");
         assert_eq!(routines::repeat_sentence(lang, "{agent}", "{name}", "{when}", Some("{end}")), s(&c["repeat"]), "{lang}");
@@ -163,10 +160,10 @@ fn every_agent_made_routine_watcher_and_trigger_has_an_owner_an_end_and_a_place(
     assert_eq!(crate::watchers::card_text_in("fr", &watch, PARIS),
                format!("Vérifie toutes les heures, ne réveille l'agent que si ça change, jusqu'au {dm}"));
     let once = connectors::Watch { every: "1h".into(), notify: "on_change".into(), once: true, ..Default::default() };
-    assert_eq!(crate::watchers::card_text("fr", &once),
+    assert_eq!(crate::watchers::card_text_in("fr", &once, chrono_tz::Tz::UTC),
                "Vérifie toutes les heures, ne réveille l'agent que si ça change, une seule fois, puis il s'arrête");
     let plain = connectors::Watch { every: "1h".into(), notify: "on_change".into(), ..Default::default() };
-    assert_eq!(crate::watchers::card_text("fr", &plain), "Vérifie toutes les heures, ne réveille l'agent que si ça change");
+    assert_eq!(crate::watchers::card_text_in("fr", &plain, chrono_tz::Tz::UTC), "Vérifie toutes les heures, ne réveille l'agent que si ça change");
     // a trigger
     let f = crate::triggers::Fields { name: Some("Raccourci".into()), prompt: Some("Note".into()),
                                       kind: Some(crate::triggers::LINK.into()), ..Default::default() };
@@ -189,7 +186,7 @@ fn an_agents_once_is_on_at_once_and_made_to_repeat_at_once() {
     assert!(!crate::approval_level::offers_always("routine_change") && !crate::approval_level::offers_always(KIND));
     // its agent making it repeat (owner 10/12): applied at once, « vers » its time, its one-run count gone
     let args = json!({"action": "update", "name": "Dentiste", "schedule": "every day at 8:00"}).as_object().cloned().unwrap();
-    let called = routines::call_asked(&config, "vie", &args, None, true);
+    let called = routines::call_for_household(&config, "vie", &args, None, true, false, None, None);
     assert_eq!(called.touched, Some((r.id.clone(), false)));
     let r = routines::get(&config, &r.id).unwrap();
     assert!(matches!(r.schedule, Schedule::Cron { .. }) && r.change.is_none() && r.repeat.is_none() && r.approx);
@@ -207,7 +204,7 @@ fn a_change_from_once_to_a_repeat_says_its_rhythm_and_end_in_the_summary() {
         .as_object()
         .cloned()
         .unwrap();
-    routines::call_asked(&config, "vie", &args, None, true);
+    routines::call_for_household(&config, "vie", &args, None, true, false, None, None);
     let last = PARIS.from_local_datetime(&until.and_hms_opt(23, 59, 59).unwrap()).unwrap();
     let day = day_words("fr", epoch(last), PARIS);
     // applied at once (owner 10/12): its rhythm and its end as the routine's page says them
@@ -325,12 +322,12 @@ fn stop_pauses_never_deletes() {
     let now = py::time_time();
     legacy_fix(&config, &r.id, now, REPAIR, "abcd12345678");
     let fix = routines::get(&config, &r.id).unwrap().frame.fix.unwrap();
-    assert_eq!(settle(&config, "vie", &fix.id, false),
+    assert_eq!(try_settle(&config, "vie", &fix.id, false).unwrap(),
                Some(Settled { task: Task::Routine, id: r.id.clone(), variant: REPAIR.into(), yes: false }));
     let r = routines::get(&config, &r.id).unwrap();
     assert!(!r.enabled && r.frame.fix.is_none() && !r.frame.repairing);
     assert!(pending_items(&config, Some("vie")).is_empty());
-    assert_eq!(settle(&config, "vie", &fix.id, true), None);
+    assert_eq!(try_settle(&config, "vie", &fix.id, true).unwrap(), None);
 }
 
 #[test]
@@ -341,7 +338,7 @@ fn repair_is_one_turn_and_only_through_existing_cards() {
     let now = py::time_time();
     legacy_fix(&config, &r.id, now, REPAIR, "abcd12345678");
     let fix = routines::get(&config, &r.id).unwrap().frame.fix.unwrap();
-    let settled = settle(&config, "vie", &fix.id, true).unwrap();
+    let settled = try_settle(&config, "vie", &fix.id, true).unwrap().unwrap();
     assert_eq!((settled.task, settled.yes), (Task::Routine, true));
     let r = routines::get(&config, &r.id).unwrap();
     // still paused: nothing changes but through its card
@@ -351,7 +348,7 @@ fn repair_is_one_turn_and_only_through_existing_cards() {
     assert!(note.contains("routine_schedule") && note.contains("Change nothing any other way"), "{note}");
     // its agent's fix (owner 10/12): applied at once, back on, its count of failures started again
     let args = json!({"action": "update", "name": "Courriels", "schedule": "every 3h"}).as_object().cloned().unwrap();
-    let called = routines::call_asked(&config, "vie", &args, None, true);
+    let called = routines::call_for_household(&config, "vie", &args, None, true, false, None, None);
     assert!(called.touched.is_some());
     let r = routines::get(&config, &r.id).unwrap();
     assert!(r.enabled && !r.frame.repairing && r.frame.failures == 0 && r.next_run.is_some() && r.change.is_none());
@@ -371,11 +368,11 @@ fn bench_a_routine_being_repaired_is_not_run_by_its_agent_before_the_persons_yes
     let now = py::time_time();
     legacy_fix(&config, &r.id, now, REPAIR, "abcd12345678");
     let fix = routines::get(&config, &r.id).unwrap().frame.fix.unwrap();
-    settle(&config, "vie", &fix.id, true).unwrap();
+    try_settle(&config, "vie", &fix.id, true).unwrap().unwrap();
     assert!(routines::get(&config, &r.id).unwrap().frame.repairing);
     // its agent, in the repair turn, asks to run it now
     let args = json!({"action": "run", "name": "Météo du matin"}).as_object().cloned().unwrap();
-    let called = routines::call_asked(&config, "vie", &args, None, true);
+    let called = routines::call_for_household(&config, "vie", &args, None, true, false, None, None);
     assert!(called.run.is_none(), "the paused routine was run by its agent during its repair: {:?}", called.result);
     let r = routines::get(&config, &r.id).unwrap();
     assert!(!r.enabled && r.frame.repairing, "still paused until the person's « Oui »");
@@ -465,7 +462,7 @@ fn what_its_agent_sets_up_on_its_own_ends_after_90_days_and_asks_3_days_before()
     assert_eq!(item["bip_fix"]["buttons"], json!(["Garder", format!("L'arrêter le {date}")]));
     let id = item["request_id"].as_str().unwrap().to_string();
     // « Garder »: 90 days more
-    assert!(settle(&config, "vie", &id, true).is_some());
+    assert!(try_settle(&config, "vie", &id, true).unwrap().is_some());
     let kept = routines::get(&config, &r.id).unwrap();
     assert_eq!(kept.frame.until, Some(until + KEEP_DAYS_MORE * DAY));
     assert!(kept.frame.fix.is_none() && !kept.frame.keep_asked);
@@ -500,7 +497,7 @@ fn review_stop_never_deletes_even_at_its_default_end() {
     let then = until - 10.0 * DAY;
     legacy_fix(&config, &r.id, then, REPAIR, "abcd12345678");
     let fix = routines::get(&config, &r.id).unwrap().frame.fix.unwrap();
-    assert!(settle(&config, "vie", &fix.id, false).is_some(), "« Arrêter »");
+    assert!(try_settle(&config, "vie", &fix.id, false).unwrap().is_some(), "« Arrêter »");
     let before = due(&config, until - 2.0 * DAY);
     due(&config, until + 60.0);
     assert!(
@@ -647,7 +644,7 @@ fn c3d_a_pause_drops_a_waiting_retry() {
     routines::failed(&config, &r.id, routines::Ended::Failed, py::time_time(), true);
     assert!(routines::get(&config, &r.id).unwrap().frame.retry_at.is_some());
     let args = json!({"action": "pause", "name": "Matin"}).as_object().cloned().unwrap();
-    routines::call_asked(&config, "vie", &args, None, true);
+    routines::call_for_household(&config, "vie", &args, None, true, false, None, None);
     assert_eq!(routines::get(&config, &r.id).unwrap().frame.retry_at, None);
 }
 
@@ -660,12 +657,12 @@ fn c4_a_success_while_paused_keeps_its_card() {
     let r = routines::create(&config, "vie", "Courriels", "every 2h", "x", None, Maker::Person { muted: false }).unwrap();
     let now = py::time_time();
     legacy_fix(&config, &r.id, now, REPAIR, "abcd12345678");
-    assert!(routines::succeeded(&config, &r.id).is_none(), "its card withdrawn by a run that worked");
+    assert!(routines::try_succeeded(&config, &r.id).unwrap().is_none(), "its card withdrawn by a run that worked");
     let kept = routines::get(&config, &r.id).unwrap();
     assert!(!kept.enabled && kept.frame.fix.is_some() && kept.frame.failures == 0, "{kept:?}");
     let fix = kept.frame.fix.unwrap();
-    settle(&config, "vie", &fix.id, true).unwrap();
-    routines::succeeded(&config, &r.id);
+    try_settle(&config, "vie", &fix.id, true).unwrap().unwrap();
+    routines::try_succeeded(&config, &r.id).unwrap();
     assert!(routines::get(&config, &r.id).unwrap().frame.repairing, "« Réparer » undone by a run that worked");
 }
 
@@ -679,7 +676,7 @@ fn c5_a_failed_legacy_repair_asks_again_only_for_a_watcher() {
     let now = py::time_time();
     legacy_fix(&config, &r.id, now, REPAIR, "abcd12345678");
     let fix = routines::get(&config, &r.id).unwrap().frame.fix.unwrap();
-    settle(&config, "vie", &fix.id, true).unwrap();
+    try_settle(&config, "vie", &fix.id, true).unwrap().unwrap();
     let text = routines::repair_failed(&config, &r.id).unwrap();
     assert_eq!(text, "La routine « Courriels » n'a pas pu être réparée pour l'instant : elle reste en pause.");
     let again = routines::get(&config, &r.id).unwrap();
@@ -700,7 +697,7 @@ fn c5_a_failed_legacy_repair_asks_again_only_for_a_watcher() {
         });
     })
     .unwrap();
-    settle(&config, "vie", "w1", true).unwrap();
+    try_settle(&config, "vie", "w1", true).unwrap().unwrap();
     let said = crate::watchers::repair_failed(&config, "vie", "c_veille", now + 60.0).unwrap();
     assert_eq!(said, "Le veilleur « Prix du vélo » n'a pas pu être réparé pour l'instant.");
     assert!(connectors::get(&config, "vie", "c_veille").unwrap().frame.fix.is_some());
@@ -769,7 +766,7 @@ fn c12_a_flag_written_as_text_is_read_as_said() {
         .as_object()
         .cloned()
         .unwrap();
-    routines::call_asked(&config, "vie", &args, None, true);
+    routines::call_for_household(&config, "vie", &args, None, true, false, None, None);
     let made = routines::all(&config, Some("vie")).into_iter().find(|r| r.name == "Pile").unwrap();
     assert!(!made.approx);
 }
@@ -859,9 +856,9 @@ fn review2_a_count_its_agent_proposes_on_its_own_never_passes_90_days_either() {
         .cloned()
         .unwrap();
     // its own idea (a routine's turn, not the person's): `asked` false, a proposal on a card (owner 10/12)
-    let (_, card) = routines::call_asked(&config, "vie", &args, None, false).card.unwrap();
+    let (_, card) = routines::call_for_household(&config, "vie", &args, None, false, false, None, None).card.unwrap();
     let now = py::time_time();
-    let after = routines::answer(&config, "vie", &card, "once").unwrap();
+    let after = routines::try_answer(&config, "vie", &card, "once").unwrap().unwrap();
     assert!(
         after.frame.until.is_some_and(|u| u <= now + DEFAULT_END_DAYS * DAY + 5.0) && after.frame.default_end,
         "100 000 runs every 2 h (about 23 years), no end within 90 days, no « Garder ? »: {:?} repeat {:?}",
@@ -1108,7 +1105,7 @@ fn legacy_model_cards_are_still_answerable() {
     assert!(due(&config, now + 8.0 * DAY).iter().all(|d| !matches!(d, Due::Line { agent, .. } if agent == "vie")));
     // « Réessayer »: all on again, the count from zero, no turn
     let id = item["request_id"].as_str().unwrap().to_string();
-    let settled = settle(&config, "vie", &id, true).unwrap();
+    let settled = try_settle(&config, "vie", &id, true).unwrap().unwrap();
     assert_eq!((settled.variant.as_str(), settled.yes), (AI, true));
     for r in [&one, &two] {
         let r = routines::get(&config, &r.id).unwrap();
@@ -1118,7 +1115,7 @@ fn legacy_model_cards_are_still_answerable() {
     // A legacy Stop still applies to every routine on that card.
     legacy_fix(&config, &one.id, now, AI, &id);
     legacy_fix(&config, &two.id, now, AI, &id);
-    assert!(settle(&config, "vie", &id, false).is_some());
+    assert!(try_settle(&config, "vie", &id, false).unwrap().is_some());
     for r in [&one, &two] {
         let r = routines::get(&config, &r.id).unwrap();
         assert!(!r.enabled && r.frame.fix.is_none() && r.next_run.is_none());
@@ -1215,7 +1212,7 @@ fn a3_a_default_end_never_stops_it_without_its_person() {
     let until = other.frame.until.unwrap();
     due(&config, until - 2.0 * DAY);
     let id = pending_items(&config, Some("vie"))[0]["request_id"].as_str().unwrap().to_string();
-    assert!(settle(&config, "vie", &id, false).is_some());
+    assert!(try_settle(&config, "vie", &id, false).unwrap().is_some());
     assert!(routines::get(&config, &other.id).is_some());
     due(&config, until + 60.0);
     assert!(routines::get(&config, &other.id).is_none(), "« L'arrêter le … » kept it");
@@ -1272,7 +1269,7 @@ fn keep_says_how_long_it_has_really_run_after_a_garder() {
     let first = pending_items(&config, Some("vie"));
     assert_eq!(first[0]["bip_summary"], json!("La routine « Météo » tourne depuis 3 mois. La garder ? Sans réponse, elle continue."));
     let id = first[0]["request_id"].as_str().unwrap().to_string();
-    assert!(settle(&config, "vie", &id, true).is_some());
+    assert!(try_settle(&config, "vie", &id, true).unwrap().is_some());
     let next = routines::get(&config, &r.id).unwrap().frame.until.unwrap();
     due(&config, next - 2.0 * DAY);
     let items = pending_items(&config, Some("vie"));

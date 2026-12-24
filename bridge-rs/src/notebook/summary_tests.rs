@@ -608,7 +608,7 @@ fn a_short_first_name_never_wipes_the_searches() {
     // R1)
     let (_dir, config) = demo("fr");
     for title in ["La nounou", "Van Damme"] {
-        nb::new_page(&config, Part::Main, "person", title, &nb::Who::you(&config)).unwrap().unwrap();
+        nb::new_page_in(&config, Part::Main, "person", title, None, &nb::Who::you(&config)).unwrap().unwrap();
     }
     for q in ["la plage", "van gogh", "nounou mercredi", "le marché"] {
         sm::keep(&config, q, None, "all", None).unwrap();

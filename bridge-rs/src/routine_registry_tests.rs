@@ -84,7 +84,7 @@ fn encode_failure_has_no_diet_card_or_success_result() {
     DIET_CALLS.set(0);
     FAIL_ENCODE.set(true);
     let args = json!({"action":"delete","name":"clock"});
-    let called = call(&c, "a", args.as_object().unwrap(), None);
+    let called = call_for_household(&c, "a", args.as_object().unwrap(), None, true, false, None, None);
     assert_eq!(called.result.get("isError"), Some(&json!(true)));
     assert!(called.notice.is_none() && called.touched.is_none() && called.card.is_none() && called.run.is_none());
     assert_eq!(DIET_CALLS.get(), 0);
@@ -162,7 +162,7 @@ fn the_tool_never_announces_an_uncertain_creation_or_queues_a_card() {
     let (_dir, c) = fixture();
     let args = json!({"action":"create","name":"Agenda","schedule":"every 2h","prompt":"Check agenda."});
     crate::profile_files::FAIL_FOLDER_SYNC.set(true);
-    let called = call_asked(&c, "a", args.as_object().unwrap(), None, false);
+    let called = call_for_household(&c, "a", args.as_object().unwrap(), None, false, false, None, None);
     assert_eq!(called.result.get("isError"), Some(&json!(true)));
     assert!(serde_json::to_string(&called.result).unwrap().contains("uncertain"));
     assert!(called.card.is_none() && called.notice.is_none() && called.run.is_none() && called.touched.is_none());

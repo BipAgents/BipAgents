@@ -493,12 +493,8 @@ fn host_entry(spec: &str) -> Option<(String, String, String)> {
     Some((host, target, parts.next().unwrap_or("").to_string()))
 }
 
-/// What `adopt` would do for this agent, from its profile's mounts now.
-pub fn plan(config: &Config, agent: &AgentConfig) -> anyhow::Result<Plan> {
-    plan_with(config, agent, &Hints::default())
-}
-
-/// `plan`, with what the person or this machine said (`--link`, the sandbox's last run).
+/// What `adopt` would do for this agent, from its profile's mounts now. With what the person or this machine said
+/// (`--link`, the sandbox's last run).
 pub fn plan_with(config: &Config, agent: &AgentConfig, hints: &Hints) -> anyhow::Result<Plan> {
     let Some(folder) = shares::profile_dir(config, agent) else {
         anyhow::bail!("{} is not an agent this install manages", agent.name);
@@ -829,12 +825,8 @@ async fn set_volumes(
     Ok(())
 }
 
-/// The plan applied: volumes made and filled, the mounts rewritten, the gateway restarted. Returns what to print.
-pub async fn apply(config: &Config, agent: &AgentConfig, run: &Run) -> anyhow::Result<Vec<String>> {
-    apply_with(config, agent, run, &Hints::default()).await
-}
-
-/// `apply`, with the person's `--link`s.
+/// The plan applied: volumes made and filled, the mounts rewritten, the gateway restarted. Returns what to print. With
+/// the person's `--link`s.
 pub async fn apply_with(config: &Config, agent: &AgentConfig, run: &Run, hints: &Hints) -> anyhow::Result<Vec<String>> {
     let plan = plan_with(config, agent, hints)?;
     let mut lines = describe(&plan);

@@ -175,65 +175,66 @@ pub fn snapshot(config: &Config, shown: &str, now: f64) -> (Value, String) {
     (body, etag)
 }
 
-/// The question's words as the copy's rule reads them: folded, a label's phrase replaced by its key (the longest
-/// first), the stop words dropped.
-pub fn question_words(snapshot: &Value, question: &str) -> Vec<String> {
-    let mut folded = format!(" {} ", fold(question));
-    let mut phrases: Vec<(String, String)> = Vec::new();
-    if let Some(labels) = snapshot.get("labels").and_then(Value::as_object) {
-        for (key, said) in labels {
-            for s in said.as_array().into_iter().flatten().filter_map(Value::as_str) {
-                phrases.push((s.to_string(), key.clone()));
-            }
-        }
-    }
-    phrases.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
-    for (said, key) in phrases {
-        let padded = format!(" {said} ");
-        while folded.contains(&padded) {
-            folded = folded.replacen(&padded, &format!(" {key} "), 1);
-        }
-    }
-    let stop: Vec<&str> = snapshot.get("stop").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-    let mut out: Vec<String> = Vec::new();
-    for w in folded.split(' ').filter(|w| !w.is_empty() && !stop.contains(w)) {
-        if !out.iter().any(|x| x == w) {
-            out.push(w.to_string());
-        }
-    }
-    out
-}
-
-/// The copy's answer to `question` (the reference the apps follow): the facts whose words hold every word of the
-/// question, the latest first; a question with no label word answers nothing (it names a page).
-pub fn answer(snapshot: &Value, question: &str) -> Option<Value> {
-    let wanted = question_words(snapshot, question);
-    if wanted.is_empty() {
-        return None;
-    }
-    let mut found: Vec<&Value> = snapshot
-        .get("facts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|f| {
-            let words: Vec<&str> = f.get("words").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-            wanted.iter().all(|w| words.contains(&w.as_str()))
-        })
-        .collect();
-    // names alone find a page, not an answer: a word of the fact itself must be asked
-    found.retain(|f| {
-        let page: Vec<String> = fold(f.get("page").and_then(Value::as_str).unwrap_or("")).split(' ').map(str::to_string).collect();
-        wanted.iter().any(|w| !page.contains(w))
-    });
-    found.sort_by_key(|f| std::cmp::Reverse(f.get("date").and_then(Value::as_str).unwrap_or("").to_string()));
-    found.first().map(|f| (*f).clone())
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::notebook::Who;
+
+    /// The question's words as the copy's rule reads them: folded, a label's phrase replaced by its key (the longest
+    /// first), the stop words dropped.
+    fn question_words(snapshot: &Value, question: &str) -> Vec<String> {
+        let mut folded = format!(" {} ", fold(question));
+        let mut phrases: Vec<(String, String)> = Vec::new();
+        if let Some(labels) = snapshot.get("labels").and_then(Value::as_object) {
+            for (key, said) in labels {
+                for s in said.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    phrases.push((s.to_string(), key.clone()));
+                }
+            }
+        }
+        phrases.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+        for (said, key) in phrases {
+            let padded = format!(" {said} ");
+            while folded.contains(&padded) {
+                folded = folded.replacen(&padded, &format!(" {key} "), 1);
+            }
+        }
+        let stop: Vec<&str> = snapshot.get("stop").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        let mut out: Vec<String> = Vec::new();
+        for w in folded.split(' ').filter(|w| !w.is_empty() && !stop.contains(w)) {
+            if !out.iter().any(|x| x == w) {
+                out.push(w.to_string());
+            }
+        }
+        out
+    }
+
+    /// The copy's answer to `question` (the reference the apps follow): the facts whose words hold every word of the
+    /// question, the latest first; a question with no label word answers nothing (it names a page).
+    fn answer(snapshot: &Value, question: &str) -> Option<Value> {
+        let wanted = question_words(snapshot, question);
+        if wanted.is_empty() {
+            return None;
+        }
+        let mut found: Vec<&Value> = snapshot
+            .get("facts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|f| {
+                let words: Vec<&str> = f.get("words").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+                wanted.iter().all(|w| words.contains(&w.as_str()))
+            })
+            .collect();
+        // names alone find a page, not an answer: a word of the fact itself must be asked
+        found.retain(|f| {
+            let page: Vec<String> = fold(f.get("page").and_then(Value::as_str).unwrap_or("")).split(' ').map(str::to_string).collect();
+            wanted.iter().any(|w| !page.contains(w))
+        });
+        found.sort_by_key(|f| std::cmp::Reverse(f.get("date").and_then(Value::as_str).unwrap_or("").to_string()));
+        found.first().map(|f| (*f).clone())
+    }
+
 
     /// A Carnet of three pages, dated 2026-10-03, with an allergy written straight on a person's page (as an old
     /// write could have) and a contract's number.

@@ -71,11 +71,6 @@ pub fn split_ref(id: &str) -> Option<(u64, u64)> {
     Some((c.trim().parse().ok()?, e.trim().parse().ok()?))
 }
 
-/// Graph's calendar of `account` as kept here. None: no id.
-pub fn calendar_of(config: &Config, account: AccountId, v: &Value) -> Option<Calendar> {
-    calendar_with(v, outlook::short_id(config, account, &text(v, "id")))
-}
-
 fn calendar_with(v: &Value, n: u64) -> Option<Calendar> {
     let key = text(v, "id");
     if key.is_empty() {

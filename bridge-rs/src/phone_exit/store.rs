@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::py;
 
-use super::checks::{covers, is_static};
+use super::checks::covers;
 
 pub const RUN_PREFIX: &str = "bip-exit-";
 /// A card waits this long, then goes (a relay started the next day would be pointless).
@@ -278,11 +278,6 @@ pub fn routes_for(config: &Config, agent: &str) -> Vec<Value> {
     store.routes(agent).into_iter().map(|(site, minimal)| json!({"site": site, "minimal": minimal})).collect()
 }
 
-/// The proxy's decision for a host (mirrors egress/src/policy.rs `phone`): through the phone or direct.
-pub fn routed(routes: &[(String, bool)], host: &str) -> bool {
-    routes.iter().any(|(site, minimal)| covers(site, host) && !(*minimal && is_static(site, host)))
-}
-
 pub fn new_id() -> String {
     py::token_urlsafe(16).replace(['-', '_'], "x")
 }
@@ -521,11 +516,7 @@ mod tests {
         store.sites.insert("doctolib.fr".into(), Site { mode: "never".into(), minimal: None, at: 0.0 });
         let routes = store.routes("vie");
         assert_eq!(routes, vec![("ameli.fr".to_string(), true), ("leboncoin.fr".to_string(), true)]);
-        assert!(routed(&routes, "www.ameli.fr") && routed(&routes, "dd.leboncoin.fr"));
-        assert!(!routed(&routes, "img.leboncoin.fr"), "static files go direct with the minimal route");
-        assert!(!routed(&routes, "www.doctolib.fr") && !routed(&routes, "ameli.fr.evil.com"));
         store.sites.get_mut("leboncoin.fr").unwrap().minimal = Some(false);
-        assert!(routed(&store.routes("vie"), "img.leboncoin.fr"));
         // another agent: only the « Toujours » sites
         assert_eq!(store.routes("budget"), vec![("leboncoin.fr".to_string(), false)]);
     }

@@ -31,7 +31,7 @@ use crate::web::{self, ApiResult, HttpError};
 pub const LANGUAGES: [&str; 4] = ["fr", "en", "de", "es"];
 
 /// The catalogue, sorted by its `order`.
-static ITEMS: LazyLock<Vec<Value>> = LazyLock::new(|| {
+pub(crate) static ITEMS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     let mut items: Vec<Value> = crate::assets::CATALOGUE
         .files()
         .filter(|f| f.path().extension().is_some_and(|e| e == "json"))
@@ -40,10 +40,6 @@ static ITEMS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     items.sort_by_key(|i: &Value| i.get("order").and_then(Value::as_i64).unwrap_or(99));
     items
 });
-
-pub fn items() -> &'static [Value] {
-    &ITEMS
-}
 
 /// The catalogue's language for `lang` (« fr-FR » → fr, « nl » → en).
 pub fn language(lang: &str) -> &'static str {
@@ -238,9 +234,9 @@ mod tests {
 
     #[test]
     fn eight_agents_whole_in_four_languages() {
-        let ids: Vec<String> = items().iter().map(|i| s(i, "id")).collect();
+        let ids: Vec<String> = ITEMS.iter().map(|i| s(i, "id")).collect();
         assert_eq!(ids, ["quotidien", "sante", "budget", "voyages", "cuisine", "devoirs", "papiers", "maison"]);
-        for item in items() {
+        for item in ITEMS.iter() {
             let id = s(item, "id");
             assert!(crate::souls::CATEGORIES.contains(&item["look"]["category"].as_str().unwrap_or("")), "{id}");
             let schedules = item["schedules"].as_array().unwrap();
@@ -264,7 +260,7 @@ mod tests {
             }
             assert!(!item["tools"]["toolsets"].as_object().unwrap().contains_key("health"), "{id}: health stays off");
         }
-        assert_eq!(items().iter().filter(|i| i["family"] == true).map(|i| s(i, "id")).collect::<Vec<_>>(), ["maison"]);
+        assert_eq!(ITEMS.iter().filter(|i| i["family"] == true).map(|i| s(i, "id")).collect::<Vec<_>>(), ["maison"]);
     }
 
     #[test]

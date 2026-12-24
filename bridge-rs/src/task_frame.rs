@@ -413,24 +413,6 @@ pub fn card_end(lang: &str, task: Task, end: &End, zone: Tz) -> Option<String> {
     matches!(end, End::Date(_) | End::Count(_)).then(|| end_words(lang, task, end, zone))
 }
 
-/// « Te répond dans » (texts.<lang>.deliver).
-pub fn deliver_words(lang: &str, kind: &str) -> &'static str {
-    match (lang_of(lang), kind) {
-        ("fr", "conversation") => "cette conversation",
-        ("fr", "silent") => "en silence, sur sa page",
-        ("fr", _) => "sa conversation",
-        ("de", "conversation") => "diesem Chat",
-        ("de", "silent") => "still, auf seiner Seite",
-        ("de", _) => "seinem Chat",
-        ("es", "conversation") => "esta conversación",
-        ("es", "silent") => "en silencio, en su página",
-        ("es", _) => "su conversación",
-        (_, "conversation") => "this conversation",
-        (_, "silent") => "silently, on its page",
-        _ => "its conversation",
-    }
-}
-
 /// The card's top line (§7.5).
 pub fn fix_title(lang: &str, task: Task, who: &str, name: &str) -> String {
     match (lang_of(lang), task) {
@@ -987,12 +969,6 @@ pub struct Settled {
     pub yes: bool,
 }
 
-/// The person answered card `fix_id` of `agent` (`yes`: « Réparer » / « Garder »): its task changed as the answer says;
-/// None: no such card. « Réparer »'s turn is the caller's (`approve`).
-pub fn settle(config: &Config, agent: &str, fix_id: &str, yes: bool) -> Option<Settled> {
-    try_settle(config, agent, fix_id, yes).ok().flatten()
-}
-
 fn settle_routine(config: &Config, agent: &str, fix_id: &str, yes: bool) -> std::io::Result<Option<Settled>> {
     let (zone, now) = (routines::zone(config), py::time_time());
     routines::change(config, |b| {
@@ -1039,7 +1015,9 @@ fn settle_routine(config: &Config, agent: &str, fix_id: &str, yes: bool) -> std:
     })
 }
 
-fn try_settle(config: &Config, agent: &str, fix_id: &str, yes: bool) -> std::io::Result<Option<Settled>> {
+/// The person answered card `fix_id` of `agent` (`yes`: « Réparer » / « Garder »): its task changed as the answer says;
+/// None: no such card. « Réparer »'s turn is the caller's (`approve`).
+pub(crate) fn try_settle(config: &Config, agent: &str, fix_id: &str, yes: bool) -> std::io::Result<Option<Settled>> {
     // Watchers can exist before the first routine. Never create an empty registry for them.
     if routines::try_load(config)?.is_some() {
         if let Some(found) = settle_routine(config, agent, fix_id, yes)? {

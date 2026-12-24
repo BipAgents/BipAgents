@@ -21,11 +21,11 @@ fn a_configured_feed_cannot_replace_the_offline_publisher() {
     configure(&pin);
     assert!(catalog::install(d, &forged, &pin).is_err());
     fs::write(d.join("catalog.v1"), forged).unwrap();
-    assert!(Memory::new(d.into()).probe_script(host, "guard()").is_none());
+    assert!(Memory::new(d.into()).probe_navigation(host, "guard()", None).is_none());
     let publisher = "b49e0a8fd1e614c8b250629dc8c52e14dd4e76a51feabe99f9d60d50c2b7e583";
     configure(publisher);
     assert!(catalog::install(d, bytes, publisher).unwrap());
-    assert!(Memory::new(d.into()).probe_script(host, "guard()").is_some());
+    assert!(Memory::new(d.into()).probe_navigation(host, "guard()", None).is_some());
 }
 
 #[test]

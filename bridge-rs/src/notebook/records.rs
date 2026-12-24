@@ -185,19 +185,6 @@ pub const TYPES: [Kind; 5] = [
     },
 ];
 
-/// Every field id of every type (the tool's schema).
-pub fn all_fields() -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = Vec::new();
-    for t in &TYPES {
-        for f in t.fields {
-            if !out.contains(&f.id) {
-                out.push(f.id);
-            }
-        }
-    }
-    out
-}
-
 /// The dates among the fields: written as YYYY-MM-DD when they can be read.
 const DATES: [&str; 5] = ["date", "warranty_end", "renewal", "end", "expires"];
 

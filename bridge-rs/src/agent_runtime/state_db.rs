@@ -692,11 +692,6 @@ impl StateDb {
         Some(text.to_string())
     }
 
-    /// Short user-facing explanation when `state.db` switched to read-only mode due to a newer Hermes format.
-    pub fn read_only_notice(&self, french: bool) -> Option<String> {
-        self.read_only_notice_in(if french { "fr" } else { "en" })
-    }
-
     /// Adds to an older Hermes' tables every column of `SCHEMA_SQL` they lack, the way Hermes itself does. A column
     /// left out is an agent that never answers: a Hermes of October 2026 had no `transcript_revision`, and every
     /// message was refused (22/12).
@@ -925,15 +920,11 @@ impl StateDb {
         false
     }
 
-    /// Creates a new API session (`POST /api/sessions`). Never hijacks `"Bot Chat"` (patch 0021).
-    /// Enforces unique non-empty titles among non-archived sessions to match Hermes' contract (`create_numbered_session`).
-    pub fn create_session(&self, title: &str, profile_name: &str, model: Option<&str>) -> Result<String, String> {
-        self.create_session_for(title, profile_name, model, false)
-    }
-
-    /// Creates a new session. In cohabitation mode (`coexist_hermes = true`, B4), writes `source = 'gui'` (in upstream
-    /// Hermes's `LEGACY_LOCAL_SOURCES`) and `created_source = 'bipagents'` with `session_key`/`chat_id`/`user_id` NULL
-    /// so upstream Hermes (`hermes --resume`) adopts it as a writable conversation instead of `session_read_only`.
+    /// Creates a new API session (`POST /api/sessions`). Never hijacks `"Bot Chat"` (patch 0021). Enforces unique
+    /// non-empty titles among non-archived sessions to match Hermes' contract (`create_numbered_session`). In
+    /// cohabitation mode (`coexist_hermes = true`, B4), writes `source = 'gui'` (in upstream Hermes's
+    /// `LEGACY_LOCAL_SOURCES`) and `created_source = 'bipagents'` with `session_key`/`chat_id`/`user_id` NULL so
+    /// upstream Hermes (`hermes --resume`) adopts it as a writable conversation instead of `session_read_only`.
     pub fn create_session_for(
         &self,
         title: &str,
@@ -1003,10 +994,6 @@ impl StateDb {
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(id)
-    }
-
-    pub fn ensure_session(&self, session_id: &str, profile_name: &str, model: Option<&str>) -> rusqlite::Result<()> {
-        self.ensure_session_for(session_id, profile_name, model, false)
     }
 
     pub fn ensure_session_for(
@@ -1610,26 +1597,6 @@ impl StateDb {
         Ok(())
     }
 
-    pub fn add_usage(
-        &self,
-        session_id: &str,
-        input_tokens: i64,
-        output_tokens: i64,
-        cache_read_tokens: i64,
-        cache_write_tokens: i64,
-        reasoning_tokens: i64,
-    ) -> rusqlite::Result<()> {
-        self.add_usage_for_model(
-            session_id,
-            "",
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_write_tokens,
-            reasoning_tokens,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn add_usage_for_model(
         &self,
@@ -1878,11 +1845,6 @@ impl StateDb {
             None => false,
         }
     }
-
-    /// Returns whether a session already has a persisted title.
-    pub fn has_title(&self, session_id: &str) -> bool {
-        !self.needs_llm_title(session_id)
-    }
 }
 
 #[cfg(test)]
@@ -1894,7 +1856,7 @@ mod durability_tests {
     }
 
     fn block_writer(db: &mut StateDb) -> rusqlite::Result<()> {
-        db.ensure_session("warm", "vie", None)?;
+        db.ensure_session_for("warm", "vie", None, false)?;
         // Release the other writer only when SQLite actually waits. A deferred
         // transaction reads the old snapshot, then fails without calling the handler.
         let writer = db.profile_conn()?;
@@ -1982,7 +1944,7 @@ mod durability_tests {
     fn a_full_disk_only_costs_the_time_index() -> rusqlite::Result<()> {
         let home = tempfile::tempdir().unwrap();
         let db = StateDb::open(home.path())?;
-        db.ensure_session("live", "vie", None)?;
+        db.ensure_session_for("live", "vie", None, false)?;
         let conn = db.conn()?;
         conn.execute_batch(
             "DROP INDEX idx_messages_session;
@@ -2009,7 +1971,7 @@ mod durability_tests {
         let home = tempfile::tempdir().unwrap();
         let mut db = StateDb::open(home.path())?;
         block_writer(&mut db)?;
-        assert_eq!(db.create_session("Taken", "vie", None).unwrap_err(), "title already in use");
+        assert_eq!(db.create_session_for("Taken", "vie", None, false).unwrap_err(), "title already in use");
         Ok(())
     }
 
@@ -2017,7 +1979,7 @@ mod durability_tests {
     fn refused_deletion_keeps_the_session_messages() -> rusqlite::Result<()> {
         let home = tempfile::tempdir().unwrap();
         let db = StateDb::open(home.path())?;
-        db.ensure_session("live", "vie", None)?;
+        db.ensure_session_for("live", "vie", None, false)?;
         db.append_message("live", "user", Some("Keep"), None, None, None, None, None, None, None)?;
         db.conn()?.execute_batch("CREATE TRIGGER skip_delete BEFORE DELETE ON sessions
             BEGIN SELECT RAISE(IGNORE); END")?;
@@ -2030,7 +1992,7 @@ mod durability_tests {
     fn lease_waits_for_the_profile_writer() -> rusqlite::Result<()> {
         let home = tempfile::tempdir().unwrap();
         let mut db = StateDb::open(home.path())?;
-        db.ensure_session("live", "vie", None)?;
+        db.ensure_session_for("live", "vie", None, false)?;
         block_writer(&mut db)?;
         assert!(db.acquire_turn_lease("live", "one", 60.0)?);
         assert!(!db.acquire_turn_lease("live", "two", 60.0)?);
@@ -2041,8 +2003,8 @@ mod durability_tests {
     fn deletion_waits_for_the_profile_writer() -> rusqlite::Result<()> {
         let home = tempfile::tempdir().unwrap();
         let mut db = StateDb::open(home.path())?;
-        db.ensure_session("live", "vie", None)?;
-        db.ensure_session("child", "vie", None)?;
+        db.ensure_session_for("live", "vie", None, false)?;
+        db.ensure_session_for("child", "vie", None, false)?;
         db.conn()?.execute("UPDATE sessions SET parent_session_id='live' WHERE id='child'", [])?;
         block_writer(&mut db)?;
         assert!(db.delete_session("live")?);
@@ -2055,7 +2017,7 @@ mod durability_tests {
     fn compaction_waits_for_the_profile_writer() -> rusqlite::Result<()> {
         let home = tempfile::tempdir().unwrap();
         let mut db = StateDb::open(home.path())?;
-        db.ensure_session("live", "vie", None)?;
+        db.ensure_session_for("live", "vie", None, false)?;
         db.append_message("live", "user", Some("Old"), None, None, None, None, None, None, None)?;
         let keep = db.append_message("live", "user", Some("New"), None, None, None, None, None, None, None)?;
         block_writer(&mut db)?;
@@ -2068,7 +2030,7 @@ mod durability_tests {
     fn compaction_keeps_history_if_the_boundary_or_summary_is_missing() -> rusqlite::Result<()> {
         let home = tempfile::tempdir().unwrap();
         let db = StateDb::open(home.path())?;
-        db.ensure_session("live", "vie", None)?;
+        db.ensure_session_for("live", "vie", None, false)?;
         db.append_message("live", "user", Some("Old"), None, None, None, None, None, None, None)?;
         let keep = db.append_message("live", "user", Some("New"), None, None, None, None, None, None, None)?;
         assert!(db.compact_old_messages("live", keep + 100, "Summary").is_err());
@@ -2083,7 +2045,7 @@ mod durability_tests {
     fn live_input_waits_for_another_session_writing_the_profile() -> rusqlite::Result<()> {
         let home = tempfile::tempdir().unwrap();
         let mut db = StateDb::open(home.path())?;
-        db.ensure_session("live", "vie", None)?;
+        db.ensure_session_for("live", "vie", None, false)?;
         block_writer(&mut db)?;
         db.append_message("live", "user", Some("Send a list"), None, None, None, None, None, None, None)?;
         assert_eq!(db.get_session("warm")?.unwrap()["hidden"], true);
@@ -2100,8 +2062,8 @@ mod durability_tests {
             assert!(notes().is_err());
             return Ok(());
         }
-        db.ensure_session("same", "vie", None)?;
-        db.ensure_session("other", "vie", None)?;
+        db.ensure_session_for("same", "vie", None, false)?;
+        db.ensure_session_for("other", "vie", None, false)?;
         db.append_reply("other", "msg_a".into(), "context", None, None, None)?;
         let tick = || db.conn()?.query_row("SELECT tick FROM lab_clock", [], |r| r.get::<_, i64>(0));
         let before = tick()?;
@@ -2109,7 +2071,7 @@ mod durability_tests {
         let second = notes()?;
         assert!(!first.needs_llm_title("same"));
         assert!(first.list_sessions(10, 0, None, false, false)?.is_empty());
-        first.ensure_session("same", "vie", None)?;
+        first.ensure_session_for("same", "vie", None, false)?;
         first.append_message("same", "user", Some("private"), None, None, None, None, None, None, None)?;
         let tracker = first.clone();
         tracker.add_usage_for_model("same", "model", 12, 4, 0, 0, 0)?;
@@ -2170,7 +2132,7 @@ fn durability_checkpoint_waits_for_reader_and_rejects_unknown_schema() {
     let db = StateDb::open(root).unwrap();
     let reader = db.conn().unwrap();
     reader.execute_batch("BEGIN; SELECT count(*) FROM messages;").unwrap();
-    db.ensure_session("s", "bip", None).unwrap();
+    db.ensure_session_for("s", "bip", None, false).unwrap();
     let uid = StateDb::reply_uid("bip", "s", "r");
     db.append_reply("s", uid.clone(), "Train", None, None, None).unwrap();
     assert!(StateDb::sync_recovered(root).is_err());
@@ -2233,8 +2195,8 @@ mod hermes_fields_tests {
         let home = tempfile::tempdir().unwrap();
         let db = StateDb::open(home.path()).unwrap();
         // every value there: one that is null is left out
-        db.ensure_session("before", "vie", None).unwrap();
-        db.ensure_session("s", "vie", Some("model")).unwrap();
+        db.ensure_session_for("before", "vie", None, false).unwrap();
+        db.ensure_session_for("s", "vie", Some("model"), false).unwrap();
         db.conn()
             .unwrap()
             .execute_batch(
@@ -2263,7 +2225,7 @@ mod hermes_fields_tests {
     fn a_session_that_never_moved_was_last_active_when_it_started() {
         let home = tempfile::tempdir().unwrap();
         let db = StateDb::open(home.path()).unwrap();
-        db.ensure_session("s", "vie", None).unwrap();
+        db.ensure_session_for("s", "vie", None, false).unwrap();
         db.conn().unwrap().execute("UPDATE sessions SET started_at=4.0, last_activity_at=NULL WHERE id='s'", []).unwrap();
         assert_eq!(db.list_sessions(10, 0, None, false, false).unwrap()[0]["last_active"], 4.0);
     }
@@ -2272,7 +2234,7 @@ mod hermes_fields_tests {
     fn past_the_limit_the_last_rows_are_given_oldest_first() {
         let home = tempfile::tempdir().unwrap();
         let db = StateDb::open(home.path()).unwrap();
-        db.ensure_session("s", "vie", None).unwrap();
+        db.ensure_session_for("s", "vie", None, false).unwrap();
         for n in 1..=7 {
             row(&db, "s", "user", &format!("m{n}"), n as f64);
         }
@@ -2284,7 +2246,7 @@ mod hermes_fields_tests {
     fn what_was_said_since_holds_the_rows_a_summary_replaced() {
         let home = tempfile::tempdir().unwrap();
         let db = StateDb::open(home.path()).unwrap();
-        db.ensure_session("s", "vie", None).unwrap();
+        db.ensure_session_for("s", "vie", None, false).unwrap();
         for n in 1..=4 {
             row(&db, "s", if n == 3 { "tool" } else { "user" }, &format!("m{n}"), n as f64);
         }
@@ -2299,7 +2261,7 @@ mod hermes_fields_tests {
     fn a_row_hermes_kept_as_json_is_decoded() {
         let home = tempfile::tempdir().unwrap();
         let db = StateDb::open(home.path()).unwrap();
-        db.ensure_session("s", "vie", None).unwrap();
+        db.ensure_session_for("s", "vie", None, false).unwrap();
         row(&db, "s", "user", "\u{0}json:[{\"type\": \"text\", \"text\": \"La facture\"}]", 1.0);
         assert_eq!(db.session_messages_latest("s", 10).unwrap()[0]["content"][0]["text"], "La facture");
     }
@@ -2311,7 +2273,7 @@ mod hermes_fields_tests {
         let home = tempfile::tempdir().unwrap();
         let db = StateDb::open(home.path()).unwrap();
         for id in ["root", "next", "agent"] {
-            db.ensure_session(id, "vie", None).unwrap();
+            db.ensure_session_for(id, "vie", None, false).unwrap();
         }
         db.conn()
             .unwrap()
