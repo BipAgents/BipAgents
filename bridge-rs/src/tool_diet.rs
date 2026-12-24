@@ -172,7 +172,7 @@ pub const CREDENTIALS_DIRECT: [&str; 1] = ["!mcp__bipagents_connectors__ask_secr
 /// Flash, 20 sign-ups on a fake shop): `vault_create_login` was called in 10, the agent otherwise looking for the
 /// person's details in the Carnet until the brake stopped it, asking `ask_secret` or `browser_vault` to keep a password,
 /// typing one of its own, or asking the person to type it.
-pub const VAULT_DIRECT: [&str; 8] = [
+pub const VAULT_DIRECT: [&str; 7] = [
     "!mcp__bipagents_vault__vault_create_login",
     "!mcp__bipagents_vault__vault_confirm_login",
     "!mcp__bipagents_vault__vault_contact_details",
@@ -182,8 +182,6 @@ pub const VAULT_DIRECT: [&str; 8] = [
     "!mcp__bipagents_vault__vault_login",
     // the person's details to a new site: its card (owner 10/12, contact_sites.rs), named in the browser's refusal
     "!mcp__bipagents_vault__vault_give_contact_details",
-    // a booking: its card (booking_ok.rs), named in the browser's refusal
-    "!mcp__bipagents_vault__confirm_booking",
 ];
 
 /// Paying with the person's card (card_pay.rs), in view for an agent its person lets pay, with its browser (a card for
@@ -662,14 +660,14 @@ pub fn reroute(config: &Config, agent: &AgentConfig, name: &str, arguments: &cra
 }
 
 /// Whether `agent` holds an item of the vault Hermes fills from (a card is paid through the bridge instead; an item
-/// kept by the bridge only, handle `bridge`, is not in its Hermes vault: « Coordonnées » of an agent without its
-/// browser, vault.rs `give`).
+/// kept by the bridge only, handle `bridge`, « Coordonnées » of an agent without its browser, is not one; a login
+/// always is: the Rust engine reads it there, vault.rs `give`).
 pub fn holds_vault_item(config: &Config, agent: &AgentConfig) -> bool {
     let vault = crate::vault::Vault::new(&crate::py::join(&config.data_dir(), "vault"));
     vault.items().iter().any(|item| {
         item.kind != crate::cards::KIND
             && item.kind != crate::secrets::VAULT_KIND
-            && item.agents.get(&agent.name).is_some_and(|handle| handle != crate::vault::CARD_HANDLE)
+            && item.agents.get(&agent.name).is_some_and(|h| item.kind == "login" || h != crate::vault::CARD_HANDLE)
     })
 }
 
@@ -945,7 +943,6 @@ mod tests {
         assert_eq!(VAULT_DIRECT[4], entry(crate::terms_consent::TOOL));
         assert_eq!(VAULT_DIRECT[5], entry(crate::vault_logins::LOGIN));
         assert_eq!(VAULT_DIRECT[6], entry(crate::contact_sites::TOOL));
-        assert_eq!(VAULT_DIRECT[7], entry(crate::booking_ok::TOOL));
         let tools: Vec<String> =
             crate::vault_logins::tools().iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
         for name in VAULT_DIRECT {

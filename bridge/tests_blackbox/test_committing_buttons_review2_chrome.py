@@ -1,40 +1,53 @@
-"""Second review (24/12): a booking its person said yes to is pressed, whoever is asked on the page and whatever its footer
-says; what int-132 holds is still held; a booking beside a list of prices has the booking's card."""
+"""Second review (24/12): a booking with nothing to pay now is pressed (owner 24/12: no card), whoever is asked on the page and
+whatever its footer or its list of prices says; one to pay is a payment; what int-132 holds is still held."""
 import pytest
 from test_verified_click_chrome import pytestmark, shop  # noqa: F401
-from test_browser_review_131_chrome import FREE, approve, page
+from test_browser_review_131_chrome import FREE, page
+from test_form_check_chrome import own_details
 
 WHO = ("<form onsubmit=\"window.sent=(window.sent||0)+1;return false\"><input id=n name=nom placeholder=Nom>"
        "<input name=tel type=tel placeholder=Téléphone><button id=go>%s</button></form>")
 FOOT = "<footer><h3>Moyens de paiement</h3><img alt=Visa></footer>"
 
 
-def goes_after_its_yes(shop, markup, prices, how="click"):
+def goes(shop, markup, how="click"):
     page(shop, markup)
-    go = lambda: shop.tool("click_element", selector="#go") if how == "click" else shop.tool("press_key", selector="#n", key="Enter")
-    said = go()
-    assert shop.page("window.sent || 0") == 0 and "confirm_booking" in said, said
-    assert approve(shop)["p"] == prices
-    said = go()
+    said = shop.tool("click_element", selector="#go") if how == "click" else shop.tool("press_key", selector="#n", key="Enter")
     assert shop.page("window.sent || 0") == 1, said
-    said = go()
-    assert shop.page("window.sent") == 1 and "confirm_booking" in said, said
 
 
 @pytest.mark.parametrize("label", ["Confirmer la réservation", "Book now", "Confirm booking"])
 @pytest.mark.parametrize("how", ["click", "enter"])
-def test_a_booking_with_a_menu_price_goes_after_its_yes(shop, label, how):
-    goes_after_its_yes(shop, FREE + "<p>Menu du soir 35 €</p>" + WHO % label, ["35 €"], how)
+def test_a_booking_with_a_menu_price_goes(shop, label, how):
+    goes(shop, "<h1>Restaurant Essai</h1><p>Menu du soir 35 €</p>" + WHO % label, how)
 
 
 def test_a_footers_ways_to_pay_are_no_payment_step_for_a_booking(shop):
-    goes_after_its_yes(shop, FREE + WHO % "Confirmer la réservation" + FOOT, [])
+    goes(shop, FREE + WHO % "Confirmer la réservation" + FOOT)
 
 
 @pytest.mark.parametrize("label", ["Réserver", "Book a table", "Termin buchen", "Prendre rendez-vous", "Reservar cita"])
 @pytest.mark.parametrize("how", ["click", "enter"])
-def test_a_booking_beside_a_price_list_asks_its_card(shop, label, how):
-    goes_after_its_yes(shop, "<h1>Salon Essai</h1><p>Coupe 42 €, barbe 20 €</p>" + WHO % label + FOOT, ["42 €", "20 €"], how)
+def test_a_booking_beside_a_price_list_goes(shop, label, how):
+    goes(shop, "<h1>Salon Essai</h1><p>Coupe 42 €, barbe 20 €</p>" + WHO % label + FOOT, how)
+
+
+@pytest.mark.parametrize("label", ["Réserver", "Confirmer la réservation"])
+def test_a_booking_in_a_widgets_frame_goes(shop, label):
+    # the frame is clicked in its middle, where its button is
+    inner = ("<style>#go{position:absolute;left:350px;top:200px;width:200px;height:100px}</style><p>Menu 35 €</p>" + WHO % label).replace("window.sent=(window.sent||0)+1", "top.sent=(top.sent||0)+1")
+    page(shop, "<h1>Restaurant Essai</h1><iframe id=w width=900 height=500 srcdoc=\"" + inner.replace('"', "&quot;") + "\"></iframe>")
+    said = shop.tool("click_element", selector="#w")
+    assert shop.page("window.sent || 0") == 1, said
+
+
+def test_the_details_a_bookings_own_form_asks_are_typed_with_no_card(shop):
+    own_details(shop)
+    (shop.dir / "cart-sites.json").unlink(missing_ok=True)   # no « Réserver » clicked before
+    for label, typed in [("S'inscrire", ""), ("Réserver une table", "camille@example.org")]:
+        page(shop, "<button>Réserver</button>" + WHO % label)
+        said = shop.tool("type_text", selector="#n", text="camille@example.org")
+        assert shop.page("document.querySelector('#n').value") == typed, said
 
 
 @pytest.mark.parametrize("label,total", [("Réserver et payer", ""), ("Kostenpflichtig reservieren", ""), ("Commander", ""), ("Réserver", "<p>Total 42 €</p>"),
@@ -42,7 +55,7 @@ def test_a_booking_beside_a_price_list_asks_its_card(shop, label, how):
 def test_a_booking_to_pay_is_still_a_payment(shop, label, total):
     page(shop, "<h1>Salon Essai</h1><p>Coupe 42 €</p>" + total + WHO % label)
     said = shop.tool("click_element", selector="#go")
-    assert shop.page("window.sent || 0") == 0 and "pay_with_card" in said and "confirm_booking" not in said, said
+    assert shop.page("window.sent || 0") == 0 and "pay_with_card" in said, said
 
 
 @pytest.mark.parametrize("label", ["Voir mes rendez-vous", "Annuler le rendez-vous", "Continuer vers la réservation", "Demander une réservation"])
