@@ -1,5 +1,8 @@
 """Read the active page through the real MCP proxy, without following a single listing."""
 
+import json
+import time
+
 from test_signup_guard_chrome import Session, pytestmark  # noqa: F401
 
 
@@ -67,5 +70,31 @@ def test_listing_links_mark_changed_dates_guests_and_nearby_sections():
         assert rows[0].startswith("Exact -> ") and rows[3].startswith("Outside -> "), rows
         assert rows[1].startswith("[Different search: arrival, departure, adults. Exclude] Other")
         assert rows[2].startswith("[Different search: nearby dates. Exclude] ") and "Suggested" in rows[2]
+    finally:
+        browser.close()
+
+
+def test_elements_are_read_at_once_in_order_and_a_heavy_page_says_where_it_stopped():
+    """Panel of 24/12: query_elements held a heavy page up to 115 s, and 10 s when nothing matched."""
+    browser = Session()
+    try:
+        (browser.dir / "site" / "small.html").write_text(
+            '<ul><li class="a b" data-i="1">One <b>two</b></li><li hidden>Three</li><li>Four</li></ul>')
+        (browser.dir / "site" / "heavy.html").write_text(
+            "<ul>" + "".join(f"<li><a href='/{i}'>Row {i}</a><i>x</i></li>" for i in range(7000)) + "</ul>")
+        browser.tool("navigate", url=browser.base + "/small.html")
+        rows = json.loads(browser.tool("query_elements", selector="li"))
+        assert [r["text"] for r in rows] == ["One  two", "Four"], rows
+        assert rows[0]["attributes"] == {"class_": "a b", "data-i": "1"} and rows[0]["children_count"] == 2
+        assert len(json.loads(browser.tool("query_elements", selector="//li", visible_only=False, limit="2"))) == 2
+        assert "\nNot a CSS selector" in browser.tool("query_elements", selector="li:contains('One')")
+        browser.tool("navigate", url=browser.base + "/heavy.html")
+        started = time.monotonic()
+        row, = json.loads(browser.tool("query_elements", selector="a", text_filter="row 6999"))
+        assert row["attributes"] == {"href": "/6999"}
+        assert browser.tool("query_elements", selector=".none") == "[]"
+        rows, note = browser.tool("query_elements", selector="li").split("\n", 1)
+        assert json.loads(rows)[0]["text"] == "Row 0 x" and note.startswith("Stopped after ") and "of 7000 matches" in note
+        assert time.monotonic() - started < 10
     finally:
         browser.close()

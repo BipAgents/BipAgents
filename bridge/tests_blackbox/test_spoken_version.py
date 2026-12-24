@@ -116,7 +116,8 @@ def test_the_radio_rules_go_with_a_call_and_a_voice_message(bridge, fakes):
     assert "bip:voice" not in taken_notes(bridge, text="Et sinon ?")
 
 
-REMINDER = "<!--bip:listen A long or list reply always ends with its hidden spoken version, a short one never.-->"
+REMINDER = ("<!--bip:listen A long or list reply always ends with its spoken version, 2 or 3 sentences in a hidden bip:say "
+            "comment like this one; a short one never.-->")
 
 
 def test_every_message_ends_its_notes_with_the_reminder_a_call_has_none(bridge, fakes):

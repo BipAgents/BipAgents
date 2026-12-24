@@ -5015,7 +5015,7 @@ impl Proxy {
         match tool {
             // execute_script is already V8 read-only, including its guards. Starting the
             // Python server before this direct read used to cost an extra cold launch.
-            "navigate" | "get_page_links" | "execute_script" => true,
+            "navigate" | "get_page_links" | "query_elements" | "execute_script" => true,
             "get_page_content" => {
                 !crate::py::truthy(args.and_then(|a| a.get("include_frames")).unwrap_or(&Value::Null))
             }
@@ -7058,7 +7058,7 @@ impl Proxy {
     }
 
     /// The read and its password check share one isolated world. A destroyed context fails closed.
-    async fn page_links(&self, instance: &str) -> Option<Dict> {
+    async fn page_read(&self, instance: &str, script: &str) -> Option<Dict> {
         if self.host_held() {
             return Some(refused(PERSON_HOLDS));
         }
@@ -7071,8 +7071,13 @@ impl Proxy {
         }
         // Do not refresh the context between the read and its check, even on navigation.
         let ctx = slot.guard_ctx;
-        let links = slot.cdp.evaluate(&slot.session, ctx, include_str!("browser_links.js")).await.ok()?;
-        let text = links.as_str()?;
+        let mut read = slot.cdp.evaluate(&slot.session, ctx, script).await.ok()?;
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while read == "[]" && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(250)).await; // no element yet: a page still drawing itself
+            read = slot.cdp.evaluate(&slot.session, ctx, script).await.ok()?;
+        }
+        let text = read.as_str()?;
         let check = shows_password_with(text, &self.secrets_now());
         let shown = slot.cdp.evaluate(&slot.session, ctx, &check).await.ok()?;
         self.release_call_cdp(slot);
@@ -7080,8 +7085,13 @@ impl Proxy {
             return Some(refused(PERSON_HOLDS));
         }
         match shown {
-            Value::Bool(false) => json!({"jsonrpc":"2.0","result":{"content":[{"type":"text","text":text}]}})
-                .as_object().cloned(),
+            Value::Bool(false) => {
+                let mut result = json!({"content": [{"type": "text", "text": text}]});
+                if let Some(Ok(rows @ Value::Array(_))) = text.lines().next().map(serde_json::from_str) {
+                    result["structuredContent"] = json!({"result": rows}); // query_elements declares a schema
+                }
+                json!({"jsonrpc": "2.0", "result": result}).as_object().cloned()
+            }
             Value::Bool(true) => Some(refused(PASSWORD_SHOWN)),
             _ => None,
         }
@@ -7398,7 +7408,7 @@ impl Proxy {
             }
             _ => return self.tab_error(&message, "Use a tab name with 1–32 letters, digits, hyphens or underscores."),
         };
-        let read = matches!(tool, "get_page_content" | "get_page_links" | "take_screenshot" | "execute_script");
+        let read = matches!(tool, "get_page_content" | "get_page_links" | "query_elements" | "take_screenshot" | "execute_script");
         let direct = self.cdp_capable(tool, Some(params));
         if let Some(credit) = self.credit_used() {
             let text = crate::credit::browser_refused(&credit, crate::py::time_time(), crate::credit::home_zone());
@@ -9492,10 +9502,17 @@ impl Proxy {
                 return Ok(answer);
             }
         }
-        if tool == "get_page_links" {
+        // The real server's query_elements asks Chrome for the whole page again for each match, and waits 10 s for
+        // none: 115 s on Booking (panel of 24/12). One script instead, bounded (browser_query.js).
+        let query = tool == "query_elements" && self.devtools_port().is_some() && !self.host_held();
+        if query || tool == "get_page_links" {
             let id = self.effective_instance(Some(&args));
-            return Ok(Box::pin(self.page_links(&id)).await
-                .unwrap_or_else(|| refused("Could not read the links safely. Use the page text instead.")));
+            let script = match query {
+                true => format!("({})({})", include_str!("browser_query.js"), Value::Object(args)),
+                false => include_str!("browser_links.js").to_string(),
+            };
+            return Ok(Box::pin(self.page_read(&id, &script)).await
+                .unwrap_or_else(|| refused("Could not read this page safely in time. Use the page text instead.")));
         }
         if tool == "get_page_content"
             && !instance.is_empty()
@@ -12527,7 +12544,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         for token in [crate::browsers::HOLD_TOKEN, crate::browsers::CARD_HOLD] {
             let path = dir.path().join(token);
             std::fs::write(&path, "held").unwrap();
-            let reply = proxy.page_links("bip-cdp").await.expect("refuse before attaching to Chrome");
+            let reply = proxy.page_read("bip-cdp", "1").await.expect("refuse before attaching to Chrome");
             assert_eq!(reply["result"]["content"][0]["text"], PERSON_HOLDS);
             std::fs::remove_file(path).unwrap();
         }
