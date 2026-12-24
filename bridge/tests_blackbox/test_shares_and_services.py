@@ -328,13 +328,13 @@ def test_an_empty_or_damaged_link_is_shown_and_removed(bridges):
     b.start()
     link = b.state_dir / "home-link"
     url = "/v1/device-keys/account"
-    assert b.get(url, headers=AUTH).json() == {"linked": False}
+    assert b.get(url, headers=AUTH).json()["linked"] is False
     for left in ("", "{", "[]", '{"account": "x"}'):
         link.write_text(left)
         assert b.get(url, headers=AUTH).json() == {"linked": True, "account": None}, left
         gone = b.delete(url, headers=AUTH)
         assert gone.status_code == 200 and gone.json() == {"linked": False}, gone.text
-        assert not link.exists() and b.get(url, headers=AUTH).json() == {"linked": False}
+        assert not link.exists() and b.get(url, headers=AUTH).json()["linked"] is False
     link.symlink_to("nowhere")
     assert b.delete(url, headers=AUTH).status_code == 200 and not link.is_symlink()
     assert b.delete(url, headers=AUTH).status_code == 200

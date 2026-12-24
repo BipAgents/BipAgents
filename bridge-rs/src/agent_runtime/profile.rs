@@ -189,6 +189,11 @@ impl LoadedProfile {
         crate::beneath::Dir::open_or_make(&self.terminal.cwd)
     }
 
+    /// Whether its working folder still opens once this computer is linked (work_folder.rs refuses some).
+    pub(crate) fn workspace_once_linked(&self) -> bool {
+        self.coexist_hermes || super::work_folder::open(self).is_ok()
+    }
+
     pub(crate) fn outbox_alias(&self) -> bool {
         self.coexist_hermes && !self.terminal.docker_volumes.iter().any(|v| mounts_at(v, "/envoi"))
     }

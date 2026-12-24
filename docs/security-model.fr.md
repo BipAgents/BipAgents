@@ -711,12 +711,15 @@ toutes les minutes. Quand tu retires un appareil, même le premier téléphone, 
 à la prochaine vérification réussie. Une action en cours peut finir. Les actions passées restent faites.
 Si tu retires le premier téléphone quand l’ordinateur est sans Internet, il garde son accès local jusqu’à ce que le pont puisse vérifier le compte.
 
-Le lien renouvelle le QR. Les autres appareils qui utilisaient ce QR doivent se reconnecter. Dans Réglages,
-un téléphone avec une clé QR peut voir le compte masqué et couper le lien sur place, même sans ce compte.
-Sur l’ordinateur, utilise `bipagents home-link` pour voir le lien et `bipagents home-link off` pour le couper.
-Les clés ajoutées par le compte sont retirées. Les clés locales restent. Sans réseau, l’ordinateur peut
-encore apparaître dans le compte. Retire cette entrée dans Réglages. Elle ne donne plus accès au pont.
-Après une coupure sur place, le téléphone QR garde sa clé et tu ne peux plus la retirer que depuis l’ordinateur.
+Le lien renouvelle le QR. Qui s’est connecté avec l’ancien garde l’accès du premier téléphone tant que tu ne retires pas
+ce téléphone depuis un autre appareil. S’il se déconnecte lui-même, l’accès des autres reste. Ton téléphone lie l’ordinateur
+tout seul quand tu y acceptes un autre appareil dans ton compte (un appareil entré par le code de l’e-mail ne suffit pas),
+sauf si tu as dit Non, si un agent y travaille sans bac à sable ou si une demande attend ta réponse. Dans Réglages, un téléphone avec une clé QR peut voir le compte
+masqué et couper le lien sur place, même sans ce compte. Sur l’ordinateur, utilise `bipagents home-link` pour voir le
+lien et `bipagents home-link off` pour le couper. Les clés ajoutées par le compte sont retirées. Les clés locales
+restent. Sans réseau, l’ordinateur peut encore apparaître dans le compte. Retire cette entrée dans Réglages. Elle ne
+donne plus accès au pont.
+Après une coupure sur place, les téléphones connectés avec l’ancien QR gardent leur clé et tu ne peux plus la retirer que depuis l’ordinateur.
 
 - Si le Guichet refuse le jeton du pont (401), par exemple après une restauration de sa base, le lien est supprimé. Pour le refaire, scanne le QR actuel.
 - Si l’adresse du pont cesse d’être une simple adresse HTTPS sans chemin, les vérifications échouent et les clés du compte sont suspendues.

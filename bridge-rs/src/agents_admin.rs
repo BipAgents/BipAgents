@@ -2795,6 +2795,16 @@ fn rust_tiles(config: &Config, agent: &AgentConfig, prof: &crate::agent_runtime:
         .collect()
 }
 
+/// Whether the agent's commands run on this computer itself, outside any sandbox.
+pub(crate) async fn runs_on_host(config: &Config, agent: &AgentConfig) -> bool {
+    if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
+        return rust_toolsets_view(config, agent).await.1;
+    }
+    !config.cloud && !crate::handover::on_offer() && !config.hermes.isolated
+        && !agent.sandboxed && !agent.isolated
+        && crate::shares::terminal_backend(&profile_folder(config, agent)).is_none_or(|b| b == "local")
+}
+
 /// The settings page of an agent. `GatewayError` (Python's `httpx.HTTPError`) when its gateway does not answer.
 pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest::Client) -> anyhow::Result<Value> {
     // The language block is the bridge's: shown and changed as « language », never in the editable personality.
@@ -2807,10 +2817,7 @@ pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest:
         let (tools, local) = rust_toolsets_view(config, agent).await;
         (Some(tools), local)
     } else {
-        let local = !config.cloud && !crate::handover::on_offer() && !config.hermes.isolated
-            && !agent.sandboxed && !agent.isolated
-            && crate::shares::terminal_backend(&profile_folder(config, agent)).is_none_or(|b| b == "local");
-        (None, local)
+        (None, runs_on_host(config, agent).await)
     };
     if agent.host_home.as_deref().is_some_and(|h| !h.is_empty()) {
         // set up by hand: its tools are its administrator's

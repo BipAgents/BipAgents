@@ -176,7 +176,7 @@ fn issue(state: &AppState, grant: &Value) -> ApiResult<Response> {
     let name = grant["name"].as_str().ok_or_else(unavailable)?;
     // beat already pruned devices that left the account. This one is only rotating its key.
     let config = state.config();
-    let (id, key) = device_keys::of(&config).mint_for(name, None, Some(device), false)?;
+    let (id, key) = device_keys::of(&config).mint_for(name, None, Some(device), None)?;
     state.desktop_tickets.revoke(Some(std::slice::from_ref(&id)));
     crate::data_export::device_removed(&config, &id);
     crate::phone_exit::close_tunnels(Some(&id));
@@ -242,7 +242,7 @@ async fn link(
         let name = grant["name"].as_str().ok_or_else(unavailable)?;
         let device = grant["device"].as_str().ok_or_else(unavailable)?;
         let account = grant["account"].as_str().ok_or_else(unavailable)?;
-        let (id, key) = keys.mint_for(name, None, Some(device), true)?;
+        let (id, key) = keys.mint_for(name, None, Some(device), Some(&config.bridge_key))?;
         let record = json!({"token":token, "account":account, "local":id,
             "former":hex::encode(Sha256::digest(&config.bridge_key))});
         created = Some(id);
@@ -269,10 +269,26 @@ async fn link(
             return Err(e);
         }
     };
-    keys.retire_key(&config.bridge_key);
     // Confirm with the new bearer immediately, without delaying the phone's local key.
     REGISTERED.notify_one();
     Ok(web::ok(json!({"bridgeKey":key})))
+}
+
+/// Linking imposes the sandbox ([`requires_sandbox`]), refuses some working folders and renews the bridge key, which
+/// signs the cards that wait: the apps link without a question only when no agent changes and no card would be lost.
+async fn links_quietly(config: &crate::config::Config) -> bool {
+    if config.hermes.expert_unsandboxed || !crate::held_approvals::pending_items(config, None).is_empty() {
+        return false;
+    }
+    for agent in config.agents.values() {
+        if crate::agents_admin::runs_on_host(config, agent).await
+            || (crate::agent_runtime::is_enabled(Some(config), &agent.name)
+                && !crate::agent_runtime::profile::load_profile(config, agent).workspace_once_linked())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 // Local removal never waits for the Internet. This bearer can only remove its own registration.
@@ -288,7 +304,7 @@ async fn local(
     headers: axum::http::HeaderMap,
     method: axum::http::Method,
 ) -> ApiResult<Response> {
-    let _guard = SYNC.lock().await;
+    let guard = SYNC.lock().await;
     let config = state.config();
     let root = crate::auth::key_matches(&config.bridge_key, crate::auth::bearer_of(&headers).as_deref());
     if config.cloud
@@ -301,7 +317,11 @@ async fn local(
     let linked = requires_sandbox(Path::new(&config.data_dir()));
     let link = read_link(&state).unwrap_or_default();
     if method != axum::http::Method::DELETE {
-        return Ok(web::ok(if linked { json!({"linked":true,"account":link["account"]}) } else { json!({"linked":false}) }));
+        if linked {
+            return Ok(web::ok(json!({"linked":true,"account":link["account"]})));
+        }
+        drop(guard); // the sandbox may take a moment to answer: never ahead of the poll
+        return Ok(web::ok(json!({"linked":false,"quiet":root && links_quietly(&config).await})));
     }
     if linked {
         cut(&state)?;
@@ -364,7 +384,7 @@ mod tests {
         let keys = device_keys::of(&config);
         let app = crate::app::create_app(config, crate::app::AppOptions { start_background: false }).unwrap();
         let state = &app.state;
-        let (id, old) = keys.mint_for("Phone", None, Some("phone"), false).unwrap();
+        let (id, old) = keys.mint_for("Phone", None, Some("phone"), None).unwrap();
         state.store.register_device("token", "sandbox", &[], None, Some(&id)).unwrap();
         let grant = json!({"active":["phone"], "device":"phone", "name":"Phone"});
         prune(state, grant["active"].as_array().unwrap()).unwrap();
@@ -379,6 +399,60 @@ mod tests {
         prune(state, &[]).unwrap();
         assert!(state.store.get_device("token").await.unwrap().is_none());
         app.shutdown().await;
+    }
+
+    /// The sandbox a link imposes would change the agents of an install in expert mode, or one that runs on the computer.
+    #[tokio::test]
+    async fn a_computer_links_quietly_only_when_no_agent_runs_outside_a_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::notebook::tests_config(dir.path());
+        assert!(links_quietly(&config).await);
+        config.agents.insert("vie".into(), Default::default());
+        assert!(!links_quietly(&config).await, "on the computer itself");
+        config.agents["vie"].sandboxed = true;
+        assert!(links_quietly(&config).await);
+        config.hermes.expert_unsandboxed = true;
+        assert!(!links_quietly(&config).await, "expert mode");
+    }
+
+    /// The folder the person put in place of the agent's workspace: one a linked computer refuses is said before.
+    #[tokio::test]
+    async fn a_folder_the_link_refuses_is_not_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::notebook::tests_config(dir.path());
+        config.hermes.rust_agent = true;
+        let agent = crate::config::AgentConfig { name: "vie".into(), sandboxed: true, ..Default::default() };
+        config.agents.insert("vie".into(), agent.clone());
+        let folder = dir.path().join("hermes/profiles/vie");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let theirs = tempfile::tempdir().unwrap();
+        let link = dir.path().join("data/home-link");
+        for (target, same) in [(theirs.path(), true), (dir.path(), false)] {
+            let _ = std::fs::remove_file(folder.join("workspace"));
+            std::os::unix::fs::symlink(target, folder.join("workspace")).unwrap();
+            let works = || crate::agent_runtime::profile::load_profile(&config, &agent).workspace().is_ok();
+            let quiet = links_quietly(&config).await;
+            let before = works();
+            std::fs::write(&link, "{}").unwrap();
+            let after = works();
+            std::fs::remove_file(&link).unwrap();
+            assert_eq!((before, after, quiet), (true, same, same), "{target:?}");
+        }
+    }
+
+    /// The new bridge key voids the cards that wait for the person: never linked over one.
+    #[tokio::test]
+    async fn a_waiting_card_is_not_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::notebook::tests_config(dir.path());
+        config.agents.insert("vie".into(), crate::config::AgentConfig { name: "vie".into(), sandboxed: true, ..Default::default() });
+        assert!(links_quietly(&config).await);
+        let asked = json!({"command": "send the letter"}).as_object().unwrap().clone();
+        let (card, _) = crate::held_approvals::hold(&config, "vie", "run_1", None, &asked, None, py::time_time() + 3600.0);
+        assert!(!card.id.is_empty() && !links_quietly(&config).await);
+        config.bridge_key = "the key a link makes".into();
+        assert!(crate::held_approvals::pending_items(&config, None).is_empty(), "lost by the link");
     }
 
     #[test]
