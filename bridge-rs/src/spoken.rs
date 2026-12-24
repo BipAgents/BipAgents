@@ -31,9 +31,9 @@ const NAME: &str = "bip:say";
 /// a close with a hyphen missing too (« —> », « -- > »: Mistral 5, 23/12), never inside one (« Lyon –> Paris »).
 static CLOSING: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)-->|<\s*/\s*bip:say\s*>|(?:--?|[—–]) ?>[ \t]*\n"));
 /// What models add right after a mark (Mistral 5 Nano, 13 of 55, 23/12): its close again in another form, a closing tag.
-static AGAIN: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\s*(?:-->|</[^<>\n]{0,24}>|\\n))+"));
+static AGAIN: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\s*(?:-->|<(?:!--)?/[^<>\n]{0,24}>|\\n))+"));
 /// Nothing but signs so far (« ) », « > », a code fence): shown only if words follow.
-static SIGNS: LazyLock<Regex> = LazyLock::new(|| re(r"^[\s!-/:-@\[-`{-~—–]*(?:</[^<>\n]{0,24})?$"));
+static SIGNS: LazyLock<Regex> = LazyLock::new(|| re(r"^[\s!-/:-@\[-`{-~—–]*(?:<(?:!--)?/[^<>\n]{0,24})?$"));
 /// Where a `<bip:say>` mark ends: its own tag only (« <bip:say>A --> B</bip:say> »).
 static TAG_CLOSING: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)<\s*/\s*bip:say\s*>"));
 
@@ -48,9 +48,10 @@ other reply has none (a short answer, a number, thanks, small talk), nor a voice
 /// tells them a finished work, background_turn.rs `with_line_rule`). Alex 23/12: no summary on 50 long replies in a row,
 /// the rule in every prompt. Models copy the conversation's own long replies rather than a line read thousands of words
 /// before: after a few without, most have none, whatever the rule's words or its place in the prompt. Read last, it is
-/// followed (bench: passation-pro/briefs/resume-ecouter-132). Never the mark's name in a note: `radio_rule`'s bench.
-pub const REMINDER: &str =
-    "<!--bip:listen A long or list reply always ends with its hidden spoken version, a short one never.-->";
+/// followed (bench: passation-pro/briefs/resume-ecouter-132). It names the mark: an agent whose soul the bridge doesn't
+/// write read « hidden » alone and made up its own (« [AUDIO] … », « <!-- Version vocale : … »: 22 replies of 180, 24/12).
+pub const REMINDER: &str = "<!--bip:listen A long or list reply always ends with its spoken version, 2 or 3 sentences in \
+a hidden bip:say comment like this one; a short one never.-->";
 
 // Both engines' live deltas and saved replies pass through SayFilter before display.
 // Keep tool payloads out of the spoken version and attachment extraction too.
@@ -1119,8 +1120,8 @@ chiffres — cela me prend quelques minutes.";
     /// Review of 23/12, from real replies: a close written twice, a tag or a sign after it, one with a hyphen missing.
     #[test]
     fn nothing_of_the_mark_is_left_on_screen_and_an_arrow_never_ends_it() {
-        for end in ["-->", "--></bip:say>", "--></parameter>\n</invoke>", "-->)", "-->>", "-->\\", "-->\\n", "-->\n```", "-->.", "--", "-- >",
-                    "—>", "->", ">", "</bip:say>-->", "—>\n", "-->\n-->"] {
+        for end in ["-->", "--></bip:say>", "--><!--/bip:say-->", "--></parameter>\n</invoke>", "-->)", "-->>", "-->\\", "-->\\n", "-->\n```", "-->.",
+                    "--", "-- >", "—>", "->", ">", "</bip:say>-->", "—>\n", "-->\n-->"] {
             let reply = format!("Six trains.\n<!--bip:say Lyon –> Paris -> Lille, dès 29 euros.{end}");
             let said = Some("Lyon –> Paris -> Lille, dès 29 euros.".to_string());
             assert_eq!(split(&reply), ("Six trains.".to_string(), said.clone()), "{end:?}");
@@ -1149,9 +1150,9 @@ chiffres — cela me prend quelques minutes.";
         assert!(radio_rule("fr", true).contains("« environ 420 euros »"));
         assert!(radio_rule("de", true).contains("« etwa 420 Euro »"));
         assert!(SAY_RULE.contains("<!--bip:say") && SAY_RULE.len() < 420, "{}", SAY_RULE.len());
-        // the reminder names the rule's thing without the mark, one closed note that no reader takes for a spoken version
-        assert!(SAY_RULE.contains("hidden spoken version") && REMINDER.contains("hidden spoken version"));
-        assert!(!has_mark(REMINDER) && REMINDER.ends_with("-->") && REMINDER.matches("-->").count() == 1);
-        assert!(REMINDER.len() < 120 && crate::threads::timeline::NOTES.replace_all(REMINDER, "").is_empty());
+        // the reminder names the mark, in one closed note that no reader takes for a spoken version
+        assert!(REMINDER.contains(NAME) && split(REMINDER) == (REMINDER.to_string(), None));
+        assert!(REMINDER.ends_with("-->") && REMINDER.matches("-->").count() == 1);
+        assert!(REMINDER.len() < 160 && crate::threads::timeline::NOTES.replace_all(REMINDER, "").is_empty());
     }
 }
