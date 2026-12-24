@@ -349,7 +349,7 @@ def test_a_card_form_in_a_frame_of_an_unknown_site_is_never_typed_into(bridges, 
         result, asked = pay(bridge, ARGS)
         assert asked is None and not_done(result), result
         said = result["content"][0]["text"]
-        assert "hand_over_payment" in said and "« Panier prêt »" in said and "never type" in said, said
+        assert "hand_over_payment" in said and "« Cart ready »" in said and "never type" in said, said
         values = browser.values()
         assert values["provider.html"] == {"number": "", "exp": "", "cvc": "", "zip": ""}
         assert values["elements.html"] == {"holder": "", "ship": ""}

@@ -969,7 +969,7 @@ def test_taking_over_during_a_payment_never_lifts_its_hold(bridges, fakes, tmp_p
         # The bank asks in the page (3-D Secure): the page does not move on after the click.
         chrome.after_click, chrome.bank_asks = chrome.url, True
         asked = tool(bridge, "confirm_payment", {"button": "Payer 12,50 €"})["content"][0]["text"]
-        assert "bank asks" in asked and "Prendre la main" in asked
+        assert "bank asks" in asked and "Take over" in asked
         taken = control(bridge, True)
         assert taken.status_code == 200 and taken.json() == {"holder": "human", "you_hold": True}
         assert flag_kinds(bridge, tmp_path)[-1] == "card"

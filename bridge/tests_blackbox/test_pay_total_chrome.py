@@ -70,7 +70,7 @@ def test_another_total_on_the_page_is_cancelled_by_the_bridge_and_the_person_tol
         assert "its total is 27.97 EUR, but the person approved 24.50 EUR" in said, said
         assert "BipAgents cancelled the payment itself" in said and "nothing was paid" in said, said
         # read before the card was typed: nothing of it ever reached the page
-        assert "Panier prêt" in said and "don't call pay_with_card" in said, said
+        assert "Cart ready" in said and "don't call pay_with_card" in said, said
         assert "never say the bank" in said, said
         # the person's line, from the bridge, with both numbers (the agent's language here is English)
         line = "Payment cancelled: the page asked for €27.97, you had approved €24.50. Nothing was paid."
@@ -95,7 +95,7 @@ def test_no_total_on_the_page_returns_a_manual_cart_without_typing(bridges, fake
     try:
         result, asked = pay(bridge, ARGS)
         said = result["content"][0]["text"]
-        assert asked is None and not_done(result) and "nothing was typed" in said and "Panier prêt" in said, said
+        assert asked is None and not_done(result) and "nothing was typed" in said and "Cart ready" in said, said
         assert "If the total you read" not in said and "confirm_payment" not in said, said
         line = "Payment stopped: BipAgents could not check the page's total. Nothing was paid."
         assert [l["text"] for l in lines(bridge)] == [line], lines(bridge)
@@ -231,7 +231,7 @@ def test_the_agents_total_only_stops_a_verified_payment_when_higher(bridges, fak
         said = c.tool(bridge, "confirm_payment", {"button": "Payer", "total": "le total"})["content"][0]["text"]
         assert said.startswith("Not done: Nothing was pressed") and "cawl.html" in "".join(browser.pages()), said
         said = c.tool(bridge, "confirm_payment", {"button": "Payer", "total": "35,00 €"})["content"][0]["text"]
-        assert "BipAgents cancelled the payment itself" in said and "Panier prêt" in said, said
+        assert "BipAgents cancelled the payment itself" in said and "Cart ready" in said, said
         line = "Payment stopped: the total given by Vie (€35.00) is not the one you had approved (€27.97). Nothing was paid."
         assert [l["text"] for l in lines(bridge)] == [line], lines(bridge)
         browser.open(f"http://127.0.0.1:{shop.server_port}/cawl.html")

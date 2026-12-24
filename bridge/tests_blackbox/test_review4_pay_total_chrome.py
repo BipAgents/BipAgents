@@ -88,7 +88,7 @@ def test_d4_a_hand_over_leaves_nothing_typed_the_hold_released_and_the_cart_says
         result, asked = c.pay(bridge, APPROVED)
         said = result["content"][0]["text"]
         # Correction 4: the page is read before the person is asked: handed over before any approval (asked is None)
-        assert asked is None and not_done(result) and "Panier prêt" in said, said
+        assert asked is None and not_done(result) and "Cart ready" in said, said
         values = browser.values()
         assert all(v == "" for v in values["pay.html"].values()), values
         assert "4242" not in json.dumps(values)

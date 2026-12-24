@@ -105,7 +105,7 @@ def test_in_stock_nobody_answers_the_cart_waits(bridges, fakes):
     shop, browser, bridge, side, gate = journey(bridges, fakes, window=3)
     try:
         assert side.done.wait(30) and not_done(side.result)
-        assert "Panier prêt" in side.result["content"][0]["text"]
+        assert "Cart ready" in side.result["content"][0]["text"]
         values = browser.values()["selects.html"]
         assert values["numero"] == "" and values["crypto"] == ""   # nothing typed, the page as the agent left it
         assert wait_until(lambda: [c for c in approvals(bridge) if c["run_id"].startswith("bip-cart-")], timeout=10)

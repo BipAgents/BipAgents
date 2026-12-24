@@ -51,7 +51,7 @@ def test_rv7_another_merchants_page_at_the_provider_reached_by_the_agents_link_i
         assert asked is None and not_done(result), (
             f"the person was asked {asked!r} (the shop shown), and the card went to {filled!r} on {browser.pages()}")
         said = result["content"][0]["text"]
-        assert "script" in said and "hand_over_payment" in said and "« Panier prêt »" in said, said
+        assert "script" in said and "hand_over_payment" in said and "« Cart ready »" in said, said
         assert filled == {"number": "", "exp": "", "cvc": "", "holder": ""}
     finally:
         browser.stop()

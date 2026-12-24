@@ -14,7 +14,7 @@ from bbkit.mcp import not_done
 from bbkit.common import AUTH
 from test_connectors import cards, rpc, setup, text, tool, wait_card, TOOLS
 
-PANIER = "« Panier prêt »"
+PANIER = "« Cart ready »"
 
 
 def test_a_secure_field_card_never_asks_for_a_cards_details(bridges, fakes):
