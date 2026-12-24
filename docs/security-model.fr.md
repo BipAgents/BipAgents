@@ -363,18 +363,19 @@ comptent sont donc celles du code.
   tes propres tours peuvent la demander. Pendant un achat déjà en cours (le navigateur de l'agent a vraiment cliqué un
   bouton de panier ou d'achat sur ce site depuis moins de deux heures : « Ajouter au panier », « Acheter »,
   « Réserver »…, `then_click` compris ; et les pages atteintes depuis lui, comme son service de paiement sur un autre
-  site ; jamais les mots de l'adresse de la page) pas de deuxième carte : la carte de paiement dit en une ligne
-  courte ce qui est parti aux sites de cet achat, et un site ne compte comme donné qu'une fois une carte de paiement
+  site ; jamais les mots de l'adresse de la page), ou dans le formulaire d'une réservation qui envoie au site de la page, pas de deuxième carte : la
+  carte de paiement dit en une ligne courte ce qui est parti aux sites de cet achat, et un site ne compte comme donné qu'une fois une carte de paiement
   qui le nomme acceptée (une carte refusée laisse la ligne pour la suivante). Le « Oui » à une offre intelligente ne
   lance la routine montrée que si elle a exactement les mots de la carte. Ce qu'on perd : des coordonnées tapées touche
   par touche ou posées par un script de la page ne sont pas vues ; un achat commencé sans un tel bouton demande la
   carte en plus de celle du paiement ; des coordonnées données hors du navigateur (un terminal, une lecture web, l'outil
   d'un service extérieur) ne sont pas vues.
-- **Une réservation sans rien à payer tout de suite** (une table, une visite ; `booking_ok.rs`, `browser_payment.js`) :
-  une carte « Confirmer la réservation sur <site> ? » avec les prix vus sur la page, même quand la page la dit gratuite ;
-  « Oui » laisse passer ce bouton une fois, sur cette page tant qu'elle montre les mêmes prix, pendant dix minutes. Un
-  prix à payer, un champ de carte, une carte enregistrée ou une étape de paiement : c'est un paiement, refusé comme les
-  autres (`pay_with_card`). Les boutons qui paient ou commandent sont toujours refusés.
+- **Une réservation sans rien à payer tout de suite n'a pas de carte** (une table, une visite, un rendez-vous ; décision du
+  24/12/2026 ; `browser_payment.js`) : l'agent appuie lui-même et tape le nom, le téléphone et l'e-mail que son formulaire
+  demande. Que tu l'aies demandée, que le jour et l'heure soient fixés, et qu'un acompte ou des frais d'absence te soient
+  dits avant, c'est la règle de l'agent : si le texte d'une page le persuadait de réserver, le navigateur ne l'arrêterait
+  pas. Il retient seulement le premier appui, pour dire à l'agent ce que le formulaire a choisi et les prix de la page. Un prix à payer, un total, un champ de carte, une carte enregistrée ou une étape de paiement : c'est un paiement,
+  refusé comme les autres (`pay_with_card`). Les boutons qui paient ou commandent sont toujours refusés.
 - **Un frein aux boucles** (`loop_brake.rs`) : un tour qui répète trop souvent le même outil ou le même appel, ou qui
   fait trop d'appels, est arrêté par le bridge, quoi que dise le modèle.
 - **Adresses dangereuses refusées dans le navigateur** : `file:`, `chrome:`, `devtools:`, `view-source:` et pages

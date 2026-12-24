@@ -605,15 +605,11 @@ fill this form, stop and hand the payment over with hand_over_payment (« Panier
 on their phone or by taking over your browser in the app. Nothing was typed.";
 
 const MISSED_CONTROL: &str = "Not clicked: no visible control matched. Use the current controls below.";
-/// A booking the person said yes to on its card (booking_ok.rs `OK`), for the call under way: `{u, p}`, its page and
-/// the amounts it showed. Taken with the click it allows (`Proxy::spend_booking`).
-static BOOKING_OK: Mutex<Option<Value>> = Mutex::new(None);
 
-/// What tells a payment's button, and a booking's that may cost nothing (browser_payment.js).
+/// What tells a payment's button, and a booking's with nothing to pay now (browser_payment.js).
 fn payment_js() -> String {
-    let ok = BOOKING_OK.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or(Value::Null);
     let (total, to_pay) = (json!(crate::page_total::TOTAL_WORDS), json!(crate::page_total::TO_PAY_WORDS));
-    format!("const bookingOk = {ok}, totalWords = {total}, toPayWords = {to_pay};\n{}", include_str!("../assets/browser_payment.js"))
+    format!("const totalWords = {total}, toPayWords = {to_pay};\n{}", include_str!("../assets/browser_payment.js"))
 }
 
 const SCREEN_JS: &str = include_str!("../assets/browser_screen.js");
@@ -644,7 +640,7 @@ fn screen_refusal(previous: Option<&Value>, now: &Value, indexed: bool) -> Optio
 /// What has no amount can't be handed over with one (review of 23/12: a free order went round in circles).
 macro_rules! nothing_to_pay {
     () => {
-        "If there is nothing to pay now (a free order, a contract or a booking with no price), give no amount and call \
+        "If there is nothing to pay now (a free order, a contract), give no amount and call \
 no payment tool: ask your person to take over your browser in the app (« Prendre la main ») and press it themselves, \
 then stop until they answer."
     };
@@ -652,6 +648,10 @@ then stop until they answer."
 pub const NOTHING_TO_PAY: &str = nothing_to_pay!();
 const PAYMENT_REFUSED: &str = concat!("Not done: this control confirms a payment or an order. Stop here. Only pay_with_card \
 with the person's confirmation or hand_over_payment can finish checkout. ", nothing_to_pay!());
+
+/// A booking's button, once for what its page has chosen and its prices (`Proxy::told`): the agent reads them first (the lab
+/// of 24/12 booked tonight for one, name typed and button pressed at once; a hotel's price is nowhere called a total).
+const READ_FIRST_START: &str = "Not pressed yet: ";
 
 /// A script on a card's field, or holding a card's number (`script_card_refusal`).
 pub const SCRIPT_CARD_REFUSED: &str = "Not done: a script never writes or reads a payment card's field (its number, \
@@ -1400,8 +1400,7 @@ fn own_refusal_text(text: &str) -> bool {
         || text.starts_with(crate::send_check::TYPING_REFUSED_START)
         // the person's own contact details to a new site, their card first (contact_sites.rs)
         || text.starts_with(crate::contact_sites::REFUSED_START)
-        // a booking, its card first (booking_ok.rs)
-        || text.starts_with(crate::booking_ok::REFUSED_START)
+        || text.starts_with(READ_FIRST_START)
         // a site whose bot check was handed over (antibot-guard), a form whose captcha is the person's
         || text.starts_with(CHECK_REFUSED_START)
         || text.starts_with(CHECK_FORM_START)
@@ -2176,7 +2175,7 @@ if (!card && !takesKeys(el)) {{ const f = deepFocus(document); if (f && f !== el
 card = (f.tagName === 'IFRAME' || f.tagName === 'FRAME') ? (payFrame(f) ? 'frame' : '') : (f.attributes ? cardOf(f) : ''); }} }} \
 const btnWords = ((link || el).innerText || el.value || '').trim().slice(0, 120); \
 return JSON.stringify({{found: true, readOnly: !!el.readOnly, password: password, terms: terms.slice(0, 300), card: card, other: other, send: send, enter: enter, \
-payment: finalPayment(el), enterPayment: enterPayment(el), booking: bookingAsk(el), enterBooking: enterBooking(el), text: btnWords, url: location.href, ref: document.referrer, dest: (el.form ? sendTo(el.form, null) : '')}}); }})()"
+payment: finalPayment(el), enterPayment: enterPayment(el), booking: bookingForm(el), enterBooking: bookingSends(el) ?? bookingSends(defaultSubmitter(el)), text: btnWords, url: location.href, ref: document.referrer, dest: (el.form ? sendTo(el.form, null) : '')}}); }})()"
     )
 }
 
@@ -2248,6 +2247,8 @@ struct Place {
     url: String,
     referrer: String,
     dest: String,
+    /// The field is in a booking's own form (browser_payment.js `bookingForm`).
+    booking: bool,
 }
 
 /// The quick check of the send targets `values` (`sendHost`'s), `danger` the digests file: the refusal the agent
@@ -2333,7 +2334,7 @@ const clickInfo = el => {
     const ctl = sendControl(el);
     const terms = ctl?.type === 'checkbox' && !ctl.checked ? label(ctl) : '';
     const send = ctl?.form && (ctl.type === 'submit' || ctl.type === 'image') ? sendHost(ctl.form, ctl) : '';
-    return {terms, send, payment: finalPayment(el) || (ctl && finalPayment(ctl)), booking: bookingAsk(el) || bookingAsk(ctl)};
+    return {terms, send, payment: finalPayment(el) || (ctl && finalPayment(ctl)), booking: bookingSends(el) ?? bookingSends(ctl)};
 };
 ";
 
@@ -4256,6 +4257,8 @@ pub struct Proxy {
     /// call starts and whenever the real server is sent a tool other than a script or that question (`request`), so a
     /// look never goes to a tab a navigate, a click or a new tab may have changed.
     tab_seen: Mutex<Option<(String, String)>>,
+    /// What the agent was last told a booking's button would send (`check_click`), and in which session: a new task is told again.
+    told: Mutex<(Option<String>, String)>,
     /// Calls Hermes cancelled (`notifications/cancelled`: the person sent a new message, its tool timeout) while they
     /// waited their turn here: never started (Hermes' JSON-RPC id, as text). Only ids of `waiting`, each removed when
     /// its call takes its turn.
@@ -4346,6 +4349,7 @@ impl Proxy {
             pending_cart: Mutex::new(None),
             one_call: tokio::sync::Mutex::new(()),
             tab_seen: Mutex::new(None),
+            told: Mutex::default(),
             cancelled: Mutex::new(Default::default()),
             waiting: Mutex::new(Default::default()),
             in_flight: Mutex::new(None),
@@ -4474,7 +4478,7 @@ impl Proxy {
             words(parsed.query()),
             words(parsed.fragment())
         ))?;
-        self.contact_verdict(found, &Place { url: url.to_string(), referrer: String::new(), dest: String::new() })
+        self.contact_verdict(found, &Place { url: url.to_string(), referrer: String::new(), dest: String::new(), booking: false })
     }
 
     /// A click on a button whose words start a cart or a purchase (`contact_sites::cart_action`) on the page at `url`:
@@ -4506,7 +4510,8 @@ impl Proxy {
     /// form's when the typing is in one that sends elsewhere (`dest`, its `sendTo`: our verifier's « wrong site »),
     /// else the page's. Given before: go on. A purchase under way on that site, or, when they stay on the page's site,
     /// on the site the page was reached from (`referrer`: a shop's checkout hop to its payment or checkout service,
-    /// Google review #16): the same purchase, that site kept under way, the details noted for its payment card. Else
+    /// Google review #16): the same purchase, that site kept under way, the details noted for its payment card. A
+    /// booking's own form on the page's site (`booking`): the same, a booking the person asked for has no card (owner 24/12). Else
     /// (a form of the shop's page sending them to another site included) the refusal that asks their card. The page's
     /// address unreadable: refused, to try again (review #31: never let through blind).
     fn contact_verdict(&self, (folder, file, kinds): (PathBuf, Value, Vec<&'static str>), place: &Place) -> Option<Dict> {
@@ -4527,7 +4532,7 @@ impl Proxy {
         let cart = folder.join(crate::contact_sites::CART_FILE);
         let from = host_of(&place.referrer).map(|h| crate::contact_sites::site_of(&h));
         let under_way = |site: &str| crate::contact_sites::in_purchase(&cart, site, now);
-        if under_way(&dest) || (dest == page && from.as_deref().is_some_and(under_way)) {
+        if under_way(&dest) || (dest == page && (place.booking || from.as_deref().is_some_and(under_way))) {
             crate::contact_sites::note_cart(&cart, &dest, now); // the same purchase, on its next site too
             crate::contact_sites::note_given(&folder.join(crate::contact_sites::GIVEN_NOTE), &dest, &kinds, now);
             log(&format!("the person's contact details typed inside a purchase, to {dest}: told on its payment card"));
@@ -4547,7 +4552,7 @@ impl Proxy {
         // the host the field's form sends to (`dest`, a text area's too), else where Enter in it would send
         let dest = Some(field("dest")).filter(|d| !d.trim().is_empty()).unwrap_or_else(|| field("enter"));
         let dest = dest.split(SEP).next().unwrap_or("").trim().to_string();
-        self.contact_verdict(found, &Place { url: field("url"), referrer: field("ref"), dest })
+        self.contact_verdict(found, &Place { url: field("url"), referrer: field("ref"), dest, booking: target.is_some_and(|t| t["booking"] == true) })
     }
 
     /// What the guard remembers of the pages' password fields, for its scripts (`Secrets::all`).
@@ -5370,11 +5375,12 @@ impl Proxy {
                 }
                 if enter {
                     if info["enterPayment"] == true || info["card"].as_str().is_some_and(|s| !s.is_empty()) {
-                        return Err(self.payment_refusal(&info["enterBooking"]));
+                        return Err(PAYMENT_REFUSED.into());
                     }
                     if info["send"] == "" {
                         info["send"] = info["enter"].take();
                     }
+                    info["booking"] = info["enterBooking"].take();
                 }
                 self.check_click(&info)?;
                 if info["orderChange"] == true {
@@ -5404,7 +5410,6 @@ impl Proxy {
                 if cdp.evaluate(&frame, world, "globalThis.__bipKey?.ready()").await.ok() != Some(Value::Bool(true)) {
                     return Err(KEY_CHANGED.into());
                 }
-                self.spend_booking(&info[if enter { "enterBooking" } else { "booking" }], KEY_CHANGED)?;
                 let guarded = embedded && info["parentGuard"] == true;
                 let edit = info["frameEdit"] == true;
                 let parent_safe = format!("(() => {{ const now = {parent}; return now.checkout === false && \
@@ -5461,37 +5466,21 @@ impl Proxy {
         result
     }
 
-    /// Why a button that may pay is not pressed: a payment, or a booking its person hasn't said yes to (`booking`,
-    /// browser_payment.js `bookingAsk`): the person answers its card first (booking_ok.rs), noted here for that card.
-    fn payment_refusal(&self, booking: &Value) -> String {
-        let (Some(url), Some(folder)) = (booking["u"].as_str(), self.agent_folder()) else { return PAYMENT_REFUSED.into() };
-        match crate::booking_ok::note_asked(&folder, url, &booking["p"], crate::py::time_time()) {
-            Some(site) => {
-                log(&format!("a booking on {site}: its card first"));
-                crate::booking_ok::refusal(&site)
-            }
-            None => PAYMENT_REFUSED.into(),
-        }
-    }
-
-    /// Just before the press of a booking its person said yes to: that yes is spent, whatever comes of the press (a
-    /// booking is never sent twice on one yes).
-    fn spend_booking(&self, booking: &Value, changed: &str) -> Result<(), String> {
-        if booking["ok"] != true {
-            return Ok(());
-        }
-        let mut ok = BOOKING_OK.lock().unwrap_or_else(|e| e.into_inner());
-        let spent = self.agent_folder().is_some_and(|folder| crate::booking_ok::spend(&folder, crate::py::time_time()));
-        // another call took it meanwhile, or it can't be taken: no press on it
-        if ok.take().is_none() || !spent {
-            return Err(changed.into());
-        }
-        Ok(())
-    }
-
     fn check_click(&self, info: &Value) -> Result<(), String> {
         if info["payment"] == true {
-            return Err(self.payment_refusal(&info["booking"]));
+            return Err(PAYMENT_REFUSED.into());
+        }
+        if let Some(sends) = info["booking"].as_str() {
+            let now = (crate::runs::CALL_SESSION.try_with(Clone::clone).ok().flatten(), sends.to_string());
+            let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+            if *told != now {
+                *told = now;
+                return Err(format!("{READ_FIRST_START}this button books « {sends} » (what the page has). Did your person \
+themselves say this day, this hour and, for a table, how many people? A task's instructions are not their words: a default or \
+a guess there is no yes. One is missing, or the booking itself has a price (a room, a ticket, a deposit, a subscription; not \
+a meal or a haircut paid on the spot) which their own words don't name: don't press, end with that question to them. Else press \
+it again."));
+            }
         }
         let (Some(terms), Some(send)) = (info["terms"].as_str(), info["send"].as_str()) else {
             return Err(MOVED_OR_COVERED.into());
@@ -5901,7 +5890,6 @@ impl Proxy {
             if self.host_held() || self.in_flight_cancelled() {
                 return Err(STOPPED_MID_CALL.into());
             }
-            self.spend_booking(&control.info["booking"], CLICK_CHANGED)?;
             cdp.reset_loading();
             let press = json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1});
             let parent_safe = parent_check.as_ref().filter(|_| armed["parentGuard"] == true).map(|check| format!(
@@ -6036,7 +6024,7 @@ impl Proxy {
                 let card_field = target.get("card").and_then(Value::as_str).is_some_and(|c| !c.is_empty());
                 let other = target.get("other").and_then(Value::as_bool) == Some(true);
                 if t.contains(['\r', '\n']) && target["enterPayment"] == true {
-                    return Some(refused(&self.payment_refusal(&target["enterBooking"])));
+                    return Some(refused(PAYMENT_REFUSED));
                 }
                 if card_field || (card_num && !other) {
                     return Some(refused(CARD_REFUSED));
@@ -6302,7 +6290,7 @@ impl Proxy {
                     None => Value::Null,
                 };
                 if now["enterPayment"] == true {
-                    return Some(refused(&self.payment_refusal(&now["enterBooking"])));
+                    return Some(refused(PAYMENT_REFUSED));
                 }
                 if let Some(enter) = now.get("enter").and_then(Value::as_str).filter(|e| !e.trim().is_empty()) {
                     enter_hosts = vec![enter.to_string()];
@@ -8017,10 +8005,6 @@ impl Proxy {
     /// into that isn't there yet waited for a moment, as the real server waits for it); what slips past is undone
     /// after it (`undone`). The refusal, or None to go on.
     async fn guard(&self, tool: &str, args: &Dict, instance: &str, before: Option<&Value>) -> Option<Dict> {
-        {
-            let mut ok = BOOKING_OK.lock().unwrap_or_else(|e| e.into_inner());
-            *ok = self.agent_folder().and_then(|f| crate::booking_ok::given(&f, crate::py::time_time()));
-        }
         let selector = args.get("selector").and_then(Value::as_str).unwrap_or("");
         if let Some(reason) = self.guard_target(tool, args, instance, before, selector).await {
             return Some(reason);
@@ -8148,7 +8132,7 @@ impl Proxy {
         if ((ticking && text_match.is_empty() || spacing) && target["payment"] == true)
             || (entering && (target["enterPayment"] == true || card_field))
         {
-            return Some(refused(&self.payment_refusal(&target[if entering { "enterBooking" } else { "booking" }])));
+            return Some(refused(PAYMENT_REFUSED));
         }
         if (typing || choosing) && (card_field || card_number && !other) {
             return Some(refused(CARD_REFUSED));
@@ -9732,13 +9716,6 @@ impl Proxy {
                     // no instance of the real server's (lab 08/12: a navigate whose DevTools try met a DNS failure
                     // came back without its page's text, « Instance not found: bip-cdp »)
                     instance = real_id;
-                }
-            }
-            // the real server presses it with no later check here: a yes to a booking, if there is one, is spent
-            if matches!(tool, "click_element" | "press_key" | "type_text") {
-                let live = BOOKING_OK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-                if self.spend_booking(&json!({"ok": live}), CLICK_CHANGED).is_err() {
-                    return Ok(refused(CLICK_CHANGED));
                 }
             }
             self.request("tools/call", sent.as_ref()).await?
@@ -11651,7 +11628,7 @@ out of your reach";
     fn the_skill_gives_the_same_script() {
         let skill = crate::browsers::skill();
         assert!(skill.contains(&format!("`{AROUND_A_WORD}`")), "visible-browser/SKILL.md § 2 and AROUND_A_WORD");
-        assert!(skill.contains("version: 1.20.0"));
+        assert!(skill.contains("version: 1.21.0"));
         assert!(skill.contains("`actions` on navigate or click_element"));
         // optional (Hermes patch 0037), so its description names every case its rules are for (review 08/12: « Logins,
         // pay, captchas only » left out orders and sendings, sign-ups, blocked sites, Chrome's warnings, downloads)
@@ -12699,6 +12676,14 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert!(crate::contact_sites::in_purchase(&dir.path().join(crate::contact_sites::CART_FILE), "stripe.com", now));
         let noted = std::fs::read_to_string(dir.path().join(crate::contact_sites::GIVEN_NOTE)).unwrap();
         assert!(noted.contains("stripe.com"), "{noted}");
+        // a booking's own form: the person asked for it (owner 24/12)
+        let table = |booking: bool| json!({"url": "https://resto.example/table", "ref": "", "enter": "", "booking": booking});
+        assert!(proxy.contact_check_typed("camille@example.org", Some(&table(false))).is_some());
+        assert!(proxy.contact_check_typed("camille@example.org", Some(&table(true))).is_none());
+        // one that sends them to another site: their card
+        let mut away = table(true);
+        away["dest"] = json!("attacker.example");
+        assert!(proxy.contact_check_typed("camille@example.org", Some(&away)).is_some());
         // a form of the shop's page sending them to another site is no part of it (our verifier): their card
         let elsewhere = json!({"url": "https://shop.example/panier", "ref": "", "enter": "",
                                "dest": "attacker.example"});

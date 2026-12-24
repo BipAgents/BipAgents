@@ -540,7 +540,12 @@ const BROWSE_INSTRUCTIONS: &str =
     "This is a background task: your person gets your report as your own message in their conversation with you. The work \
 is in your browser, which they can watch live and take over: go straight to the page. If a page is already open, look at \
 it first: keep its address, its choices and its filled fields, and do nothing twice. For a purchase call pay_with_card \
-on the checkout page: the app alone asks for approval, in your conversation with them. Go to the end without them: when \
+on the checkout page: the app alone asks for approval, in your conversation with them. A table, a visit, an appointment \
+or a class with nothing to pay now, which they asked for: fill in their « Coordonnées » (vault_contact_details) and press \
+its button yourself, without asking again, once the day and the time are theirs. They gave no day or no time, it is \
+taken, or the page adds a condition they haven't agreed to (a deposit, a fee for not coming): never choose for them, \
+even told to here, nor press; end with that one question, the free times or the condition in it. For the rest, go to the \
+end without them: when \
 a detail is open (which city's shop, which size, which of two offers alike), take the most likely reading, say which in \
 one short sentence of your report, and give the result; give several offers side by side rather than asking which one. \
 Ask with clarify only when nothing at all can go on without their answer. As soon as you have what was asked, stop on that \
@@ -3562,7 +3567,7 @@ pub fn start_task_tool() -> Value {
     Never a result nor an approval in it"},
             "instructions": {"type": "string", "description": "everything needed to do the task without this \
     conversation: the goal, what the person said, where to look, what to make. With browser, one short sentence: it reads \
-    their last message itself, add only what that message doesn't say"}},
+    their last message itself, add only what they said before it, never a choice of your own (an hour, how many people)"}},
             "required": ["title", "instructions"]},
     })
 }

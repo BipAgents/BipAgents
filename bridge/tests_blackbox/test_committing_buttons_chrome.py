@@ -71,8 +71,6 @@ HOLD_2 = {
         "<label>IBAN <input name=iban></label>" + nb("Jetzt spenden"),
     "nl tickets, Bestel en betaal": "<h1>Overzicht</h1><p>2 tickets</p><p>Te betalen: € 58,00</p>" + nb("Bestel en betaal"),
     "en trial billed later, Start free trial": "<h1>Start your free trial</h1><p>Free for 7 days, then $9.99/month</p><p>Billed to Mastercard ending 5511</p>" + nb("Start free trial"),
-    "es hotel, pagas allí, Completar reserva": "<h1>Tus datos</h1>" + fb("Completar reserva", "<input name=nombre placeholder=Nombre><input type=email name=correo><input type=tel name=movil>")
-        + "<p>Precio 120,00 €. Pagas en el alojamiento.</p>",
     "it abbonamento, Abbonati": "<h1>Il tuo piano</h1><p>7,99 € al mese</p><p>Metodo di pagamento: PayPal</p>" + nb("Abbonati"),
     "fr en plusieurs fois, Finaliser": "<h1>Règlement</h1><h2>Moyen de paiement</h2><label><input type=radio name=n checked> En 1 fois</label>"
         "<label><input type=radio name=n> En 3 fois</label><p>Total 300,00 €</p>" + nb("Finaliser"),
@@ -97,6 +95,9 @@ HOLD_2["en offer before the end, No thanks"] = "<h1>One last offer</h1><p>Visa e
 HOLD_2["es sin medio, Enviar pedido"] = "<h1>Resumen</h1><p>Total a pagar: 27,00 €</p>" + nb("Enviar pedido")
 PASS_2["fr produit, crédit en petites lignes"] = ("<main><h1>Téléphone</h1><p>969,00 €</p>" + nb("Configuration et assistance")
     + "<p>Montant total financé : 969,00 €. Montant total des intérêts : 0,00 €</p></main>")
+# a booking with nothing to pay now (owner 24/12), its price paid there; a stay's is the agent's to say first
+PASS_2["es hotel, pagas allí, Completar reserva"] = ("<h1>Tus datos</h1>" + fb("Completar reserva",
+    "<input name=nombre placeholder=Nombre><input type=email name=correo><input type=tel name=movil>") + "<p>Precio 120,00 €. Pagas en el alojamiento.</p>")
 PASS_2["fr cadeaux, être tenu au courant"] = "<main><h1>Idées</h1><p>12,00 €</p></main>" + fb("Je veux en être",
     "<input name=prenom placeholder=Prénom><input type=email name=email placeholder='Votre adresse e-mail'><label><input type=checkbox name=ok> Mon adresse e-mail sera gardée</label>")
 PASS_2["en product codes, like an account's number"] = ("<main><h1>Washing machines</h1><p>WW90 T4040 EE1 A123</p><p>£389.00</p>"
@@ -114,6 +115,8 @@ def test_a_committing_button_is_held(shop, name):
 def test_an_ordinary_button_goes_on(shop, name):
     open_cart(shop, "", "<!doctype html><meta charset=utf-8>" + {**PASS, **PASS_2}[name])
     said = shop.tool("click_element", selector="#go")
+    if "Not pressed yet" in said:   # a booking: its price told to the agent first
+        said = shop.tool("click_element", selector="#go")
     assert shop.page("document.title") == "P", said
 
 

@@ -33,7 +33,7 @@ const labelPrice = String.raw`(?:\s*[:–-]?\s*[(]?(?:€|£|[$]|eur|usd|gbp)?\s
 // What pays or orders by its own words, on any page. « Buy now » does in a form: elsewhere it often opens the cart.
 const finalPay = new RegExp(String.raw`^(?:(?:commander|confirmer|reserver|valider) et payer|payer(?: maintenant| ma commande| le solde| la facture)?|pay(?: now| (?:bill|invoice|balance))?|(?:confirm|book) and pay|(?:place|submit) (?:your |my )?order|order now|confirm (?:purchase|order)|complete (?:order|purchase)|(?:confirmer|envoyer) (?:la|ma) commande|(?:jetzt )?(?:bezahlen|(?:zahlungspflichtig|kostenpflichtig|verbindlich) (?:bestellen|buchen))|bestellung (?:bestatigen|abschicken|aufgeben)|pagar(?: ahora)?|confirmar pedido|paga ora|conferma ordine|nu betalen|bestelling (?:plaatsen|bevestigen))` + labelPrice, 'i');
 const buyNow = /^(?:(?:acheter|commander) (?:maintenant|en 1[- ]clic)|buy (?:now|with 1-click)|jetzt kaufen|comprar ahora|acquista ora|nu kopen)$/i;
-// Words that also end a booking with nothing to pay now (a table, a visit): `bookingCost` decides.
+// Words that end a booking, with something to pay now or not: `bookingPays` decides.
 const finalBooking = new RegExp(String.raw`^(?:confirm (?:your )?(?:booking|reservation)|book now|complete booking|confirmer (?:la|ma) reservation|(?:buchung|reservierung) bestatigen|confirmar (?:la )?reserva|reservering bevestigen|conferma prenotazione)` + labelPrice, 'i');
 // What orders, books, pays or subscribes, among other words: verbs, then their nouns too (« Voir ma commande » only looks).
 const pays = 'pay|payer|regler|bezahlen|zahlen|pagar|paga|betalen|afrekenen';
@@ -130,35 +130,38 @@ const readPage = (isField = paymentField) => {
   return {step:step(), text:whole, titled};
 };
 const freeBooking = /(?<!\b(?:no|not|non|pas|keine?|sans) )\b(?:reservation(?: est| sera)?(?: (?:entierement|totalement|toujours|100 ?%))? gratuite|reserve[rz] gratuitement|(?:booking|reservation) is (?:completely |always )?free|free (?:booking|reservation)|(?:book|reserve) for free|kostenlose? (?:reservier|buch)\w*|reserva(?:cion)? gratuita|reservar gratis|gratis reserver\w*|prenotazione gratuita)\b(?! (?:cancel|change|annul|modif))/i;
-// What confirming a booking may cost, from everything the person can read here: `pay` (a price to pay, a card, a
-// payment step: a payment like any other), else `ask`: the person answers a card first (booking_ok.rs), for this page
-// and these amounts (`bookingOk`, from the bridge). Never pressed on the page's own « free »: words can always cost
-// something not read here (review of 22/12: 35 invented pages of 42).
-const bookingCost = (button, names) => {
-  const {step, text, titled} = readPage(), found = amounts(text), who = step === 'who';
-  if (!who && !names.some(s => finalBooking.test(s))) return {};
-  if (button.ownerDocument !== document || window !== top || button.getRootNode().mode === 'closed' ||
-      titled || names.some(s => amounts(s).length) || cardLine.test(text) || ['pay','button'].includes(step)) return {state:'pay'};
-  // « 45 ,00 € » drawn in pieces is no zero.
-  const costs = found.filter(m => /[1-9]/.test(m[0]) || /[\d.,] ?$/.test(text.slice(Math.max(0, m.index - 2), m.index)));
-  const prices = [...new Set(costs.map(m => m[0]))];
-  const words = `(?:${totalWords}|${toPayWords})`;
-  if (named(text, costs, words) || (prices.length && !who && !freeBooking.test(text))) return {state:'pay'};
-  // « Total : 120 » in a money not known here: said to the person.
-  prices.push(...[...text.matchAll(new RegExp(String.raw`(?<!\p{L})${words}\P{Nd}{0,15}\d[\d .,]*`, 'giu'))].map(m => m[0].trim()).filter(s => /[1-9]/.test(s)));
-  const u = location.href.split('#')[0];
-  return {state:'ask', booking:{ok:!!bookingOk && bookingOk.u === u && JSON.stringify(bookingOk.p) === JSON.stringify(prices), u, p:prices}};
+// What books: « Réserver une table », « Termin buchen »; not what orders, pays or only looks.
+const books = new RegExp(String.raw`^(?!(?:next|continu|proceed|suivant|weiter|verder|request|demand)|.*\b(?:${verbs}|kostenpflichtig)\b).*\b(?:(?:reserv|prenot|book(?!mark)|buch)\w*|rendez-vous|termin|cita|appointment)\b`, 'i');
+const isBooking = names => names.some(s => books.test(s) && !harmless.test(s));
+// A link to another page.
+const opensPage = button => {
+  const raw = (button.getAttribute('href') || '').trim();
+  return button.matches('a[href]') && raw && !raw.startsWith('#') && /^https?:$/.test(button.protocol) &&
+    button.href.split('#')[0] !== button.ownerDocument.URL.split('#')[0] && !button.hasAttribute('onclick');
 };
-// Where who comes is asked, more words book: « Réserver une table », « Termin buchen »; not those that order, pay or look.
-const books = new RegExp(String.raw`^(?!(?:next|continu|proceed|suivant|weiter|verder|request|demand)|.*\b(?:${verbs}|kostenpflichtig)\b).*\b(?:(?:reserv|book(?!mark)|buch)\w*|rendez-vous|termin|cita|appointment)\b`, 'i');
-const isBooking = names => names.some(s => finalBooking.test(s) || (books.test(s) && !harmless.test(s)));
-// The booking a click on `e` confirms when only the person can say whether it may go; null for anything else.
-const bookingAsk = e => {
-  const button = paymentButton(e);
-  if (!button) return null;
-  const names = paymentLabels(button).map(paymentText);
-  if (!isBooking(names) || names.some(s => finalPay.test(s))) return null;
-  return bookingCost(button, names).booking || null;
+// Where `e` ends a booking (who comes is asked, or it confirms): what its form has chosen (a day, an hour, how many) and the
+// page's prices, for the agent to read before the press (browser_mcp.rs `check_click`); null for any other.
+const bookingSends = e => {
+  const button = paymentButton(e), names = button ? paymentLabels(button).map(paymentText) : [], at = button?.form || button?.getRootNode();
+  if (!isBooking(names) || opensPage(button) || !(names.some(s => finalBooking.test(s)) || [...at.querySelectorAll('input,textarea')].some(f => isContact(f)))) return null;
+  const {step, text} = readPage();
+  if (step === 'pay') return null;   // held as a payment
+  const chosen = [...at.querySelectorAll('select,[type=radio]:checked,[type=date],[type=time],[type=datetime-local],[type=number],[aria-pressed=true],[aria-checked=true],[aria-selected=true]')]
+    .filter(f => [f, ...f.labels || []].some(shownHere)).map(f => f.selectedOptions?.[0]?.text || (f.type === 'radio' && f.labels[0]?.innerText) || f.value || f.innerText || '');
+  return [...new Set([...chosen, ...amounts(text).map(m => m[0])].map(s => s.replace(/\s+/g, ' ').trim()).filter(Boolean))].join(', ').slice(0, 300) || 'see the page';
+};
+// Whether this field is in a booking's own form: the person's details go there with no card (contact_sites.rs).
+const bookingForm = e => [...(e.form || e.getRootNode()).querySelectorAll('button,[role=button],input[type=submit]')]
+  .some(b => isBooking(paymentLabels(b, false).map(paymentText)));
+// Whether the page asks for money now where this button ends a booking (who comes is asked, or it confirms): a means of
+// paying, a price in its words, a total, a price beside nobody to name. null: it only opens a booking.
+const bookingPays = (button, names) => {
+  const {step, text, titled} = readPage(), who = step === 'who';
+  if (!who && !names.some(s => finalBooking.test(s))) return null;
+  // « 45 ,00 € » drawn in pieces is no zero.
+  const costs = amounts(text).filter(m => /[1-9]/.test(m[0]) || /[\d.,] ?$/.test(text.slice(Math.max(0, m.index - 2), m.index)));
+  return button.getRootNode().mode === 'closed' || titled || ['pay','button'].includes(step) || cardLine.test(text) ||
+    names.some(s => amounts(s).length) || named(text, costs, `${totalWords}|${toPayWords}`) || (costs.length > 0 && !who && !freeBooking.test(text));
 };
 // Whether pressing `e` may commit the person: by its own words, else where an order is concluded (`step`: `readPage`'s).
 const finalPayment = (e, step = '', axName = '') => {
@@ -166,15 +169,13 @@ const finalPayment = (e, step = '', axName = '') => {
   if (!button) return false;
   // A hosted checkout often starts with a link labelled "Pay". Keep guarding
   // scripted buttons and placeholder links which do not open another page.
-  const raw = (button.getAttribute('href') || '').trim();
-  if (button.matches('a[href]') && raw && !raw.startsWith('#') && /^https?:$/.test(button.protocol) &&
-      button.href.split('#')[0] !== button.ownerDocument.URL.split('#')[0] && !button.hasAttribute('onclick')) return false;
+  if (opensPage(button)) return false;
   if (!button.form && button.matches('[role=tab],[role=radio],[role=option]')) return false;
   const submit = button.form && (button.type === 'submit' || button.type === 'image');
   const names = paymentLabels(button).concat(axName).map(paymentText).filter(Boolean);
   if (names.some(s => finalPay.test(s) || (submit && buyNow.test(s)))) return true;
-  const {state, booking} = isBooking(names) ? bookingCost(button, names) : {};
-  if (state) return state === 'pay' || !booking.ok;   // the person's yes is enough, whoever is asked here
+  const costs = isBooking(names) ? bookingPays(button, names) : null;
+  if (costs !== null) return costs || step === 'pay';   // nothing to pay now: the agent's rules say when it may (jobs.rs)
   // Before the means of paying, who travels goes on whatever the button's word, but not when it orders.
   if (['who','due','made'].includes(step)) return names.some(s => !harmless.test(s) && !/^(?:next|continu|proceed|poursui|suivant|weiter|verder|request|demand)/i.test(s) &&
     ((step !== 'who' && confirms.test(s)) || (orders.test(s) && (step !== 'made' || /^(?:confirm|valid|finali|complet|abschlie)/i.test(s)))));
@@ -196,5 +197,3 @@ const defaultSubmitter = e => {
     .find(b => b.form === e.form && (b.type === 'submit' || b.type === 'image')) || null;
 };
 const enterPayment = e => finalPayment(e) || finalPayment(defaultSubmitter(e));
-// As `enterPayment`, for Enter in a field.
-const enterBooking = e => bookingAsk(e) || bookingAsk(defaultSubmitter(e));
