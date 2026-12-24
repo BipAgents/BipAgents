@@ -614,7 +614,8 @@ static BOOKING_OK: Mutex<Option<Value>> = Mutex::new(None);
 /// What tells a payment's button, and a booking's that may cost nothing (browser_payment.js).
 fn payment_js() -> String {
     let ok = BOOKING_OK.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or(Value::Null);
-    format!("const bookingOk = {ok};\n{}", include_str!("../assets/browser_payment.js"))
+    let (total, to_pay) = (json!(crate::page_total::TOTAL_WORDS), json!(crate::page_total::TO_PAY_WORDS));
+    format!("const bookingOk = {ok}, totalWords = {total}, toPayWords = {to_pay};\n{}", include_str!("../assets/browser_payment.js"))
 }
 
 const SCREEN_JS: &str = include_str!("../assets/browser_screen.js");
@@ -642,8 +643,17 @@ fn screen_refusal(previous: Option<&Value>, now: &Value, indexed: bool) -> Optio
     (previous["screen"] != now["screen"] || changed).then_some(STALE_SCREEN)
 }
 
-const PAYMENT_REFUSED: &str = "Not done: this control confirms a payment. Stop here. Only pay_with_card with the \
-person's confirmation or hand_over_payment can finish checkout.";
+/// What has no amount can't be handed over with one (review of 23/12: a free order went round in circles).
+macro_rules! nothing_to_pay {
+    () => {
+        "If there is nothing to pay now (a free order, a contract or a booking with no price), give no amount and call \
+no payment tool: ask your person to take over your browser in the app (« Prendre la main ») and press it themselves, \
+then stop until they answer."
+    };
+}
+pub const NOTHING_TO_PAY: &str = nothing_to_pay!();
+const PAYMENT_REFUSED: &str = concat!("Not done: this control confirms a payment or an order. Stop here. Only pay_with_card \
+with the person's confirmation or hand_over_payment can finish checkout. ", nothing_to_pay!());
 
 /// A script on a card's field, or holding a card's number (`script_card_refusal`).
 pub const SCRIPT_CARD_REFUSED: &str = "Not done: a script never writes or reads a payment card's field (its number, \
@@ -1560,7 +1570,7 @@ async fn ax_payment(
             .map_err(|_| STALE_SCREEN.to_string())?;
         let name = tree["nodes"][0]["name"]["value"].as_str().unwrap_or("");
         let (fields, payment) = (field_checks_js(), payment_js());
-        let check = format!("function(name) {{ {fields}{payment} return finalPayment(this, false, name); }}");
+        let check = format!("function(name) {{ {fields}{payment} return finalPayment(this, '', name); }}");
         let params = json!({"objectId":obj, "functionDeclaration":check, "arguments":[{"value":name}], "returnByValue":true});
         let reply = cdp.call("Runtime.callFunctionOn", params, Some(session)).await.map_err(|_| STALE_SCREEN.to_string())?;
         reply["result"]["value"].as_bool().ok_or_else(|| STALE_SCREEN.to_string())

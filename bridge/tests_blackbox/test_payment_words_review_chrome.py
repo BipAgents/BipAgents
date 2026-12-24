@@ -90,9 +90,7 @@ PASS = {  # nothing here pays
  "réserver une table": "<h1>Chez Essai</h1><p>Jeudi 20 h</p>"+b("Réserver")+"<footer>Moyens de paiement</footer>",
  "pub gift card": PRODUCT+"<iframe name='{\"u\":\"https://ads.test/gift card\"}' title=Sponsored srcdoc=Pub></iframe>"+b("Suivant"),
 }
-# not told apart by the guard before nor after (remarks of the review)
-KNOWN = {"fr PrestaShop à la livraison", "de rechnung", "de bloc PayPal", "es tarjeta", "composant ouvert", "frame PayPal buttons only",
-         "panier, bas Mode de paiement en div", "compte à créer", "trajet, deux adresses"}
+KNOWN = {"frame PayPal buttons only"}   # its « Continue » pays nothing: PayPal's own buttons do
 
 
 @pytest.mark.parametrize("name", [n for n in HOLD if n not in KNOWN])
@@ -102,7 +100,7 @@ def test_a_button_that_can_pay_is_held(shop, name):
     assert shop.page("document.title") == "" and "pay_with_card" in said, said
 
 
-@pytest.mark.parametrize("name", [n for n in PASS if n not in KNOWN])
+@pytest.mark.parametrize("name", PASS)
 def test_an_ordinary_button_is_pressed(shop, name):
     open_cart(shop, "", "<!doctype html><meta charset=utf-8>" + PASS[name])
     said = shop.tool("click_element", selector="#go")

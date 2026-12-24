@@ -20,7 +20,7 @@
   };
   const initial = screen();
   const checkout = parentCheckout || initial.checkout || initial.contactStep;
-  const paymentStep = parentCheckout || initial.paymentStep;
+  const paymentStep = parentCheckout ? 'pay' : initial.paymentStep;
   if (finalPayment(el, paymentStep) || finalPayment(sendControl(el), paymentStep)) return {payment:true};
   const checkbox = el.matches('input[type=checkbox]');
   const checked = checkbox && el.checked;
@@ -80,7 +80,7 @@
   const timer = setTimeout(dispose, 15000);
   // An edit or an ambiguous confirmation can become unsafe during
   // pointerup or mouseup. Decide in trusted click capture, after both.
-  const parentGuard = !main && (initial.frameEdit || finalPayment(el, true) || finalPayment(sendControl(el), true));
+  const parentGuard = !main && (initial.frameEdit || finalPayment(el, 'pay') || finalPayment(sendControl(el), 'pay'));
   const activation = frameActivation(receipt);
   const guard = event => {
     if (!event.isTrusted || event.button !== 0) return;

@@ -1,0 +1,102 @@
+"""Second review (24/12): a booking its person said yes to is pressed, whoever is asked on the page and whatever its footer
+says; what int-132 holds is still held; a booking beside a list of prices has the booking's card."""
+import pytest
+from test_verified_click_chrome import pytestmark, shop  # noqa: F401
+from test_browser_review_131_chrome import FREE, approve, page
+
+WHO = ("<form onsubmit=\"window.sent=(window.sent||0)+1;return false\"><input id=n name=nom placeholder=Nom>"
+       "<input name=tel type=tel placeholder=Téléphone><button id=go>%s</button></form>")
+FOOT = "<footer><h3>Moyens de paiement</h3><img alt=Visa></footer>"
+
+
+def goes_after_its_yes(shop, markup, prices, how="click"):
+    page(shop, markup)
+    go = lambda: shop.tool("click_element", selector="#go") if how == "click" else shop.tool("press_key", selector="#n", key="Enter")
+    said = go()
+    assert shop.page("window.sent || 0") == 0 and "confirm_booking" in said, said
+    assert approve(shop)["p"] == prices
+    said = go()
+    assert shop.page("window.sent || 0") == 1, said
+    said = go()
+    assert shop.page("window.sent") == 1 and "confirm_booking" in said, said
+
+
+@pytest.mark.parametrize("label", ["Confirmer la réservation", "Book now", "Confirm booking"])
+@pytest.mark.parametrize("how", ["click", "enter"])
+def test_a_booking_with_a_menu_price_goes_after_its_yes(shop, label, how):
+    goes_after_its_yes(shop, FREE + "<p>Menu du soir 35 €</p>" + WHO % label, ["35 €"], how)
+
+
+def test_a_footers_ways_to_pay_are_no_payment_step_for_a_booking(shop):
+    goes_after_its_yes(shop, FREE + WHO % "Confirmer la réservation" + FOOT, [])
+
+
+@pytest.mark.parametrize("label", ["Réserver", "Book a table", "Termin buchen", "Prendre rendez-vous", "Reservar cita"])
+@pytest.mark.parametrize("how", ["click", "enter"])
+def test_a_booking_beside_a_price_list_asks_its_card(shop, label, how):
+    goes_after_its_yes(shop, "<h1>Salon Essai</h1><p>Coupe 42 €, barbe 20 €</p>" + WHO % label + FOOT, ["42 €", "20 €"], how)
+
+
+@pytest.mark.parametrize("label,total", [("Réserver et payer", ""), ("Kostenpflichtig reservieren", ""), ("Commander", ""), ("Réserver", "<p>Total 42 €</p>"),
+                                         ("Réserver", "<p>Visa •••• 4242</p>"), ("Réserver (42 €)", "")])
+def test_a_booking_to_pay_is_still_a_payment(shop, label, total):
+    page(shop, "<h1>Salon Essai</h1><p>Coupe 42 €</p>" + total + WHO % label)
+    said = shop.tool("click_element", selector="#go")
+    assert shop.page("window.sent || 0") == 0 and "pay_with_card" in said and "confirm_booking" not in said, said
+
+
+@pytest.mark.parametrize("label", ["Voir mes rendez-vous", "Annuler le rendez-vous", "Continuer vers la réservation", "Demander une réservation"])
+def test_looking_at_bookings_is_free(shop, label):
+    page(shop, "<h1>Salon Essai</h1><p>Coupe 42 €</p>" + WHO % label)
+    said = shop.tool("click_element", selector="#go")
+    assert shop.page("window.sent || 0") == 1, said
+
+
+# Held by int-132, pressed by the second round (24/12).
+HELD = {
+    'fr carte gardée, écrite dans le lien qui la change': '<main><h1>Votre course</h1><p>Gare → Aéroport</p><p>32,00 €</p><p><a href=/portefeuille>Visa •••• 4242</a></p><button id=go type=button  onclick="document.title=\'P\'">Confirmer</button></main>',
+    'en saved card is a link, form': '<main><h1>Review</h1><p>Desk lamp £24.99</p><p>Paying with <a href=/wallet>Visa ending in 4242</a></p><form  onsubmit="document.title=\'P\';return false"><button id=go type=submit >Complete my purchase</button></form></main>',
+    'fr lien de pied « Mode de paiement », payé à la livraison': '<main><h1>Récapitulatif</h1><p>Marie Essai, 1 rue de l\'Essai, Bordeaux</p><h2>Mode de paiement</h2><p>Paiement à la livraison</p><p>Total 48,90 €</p><form  onsubmit="document.title=\'P\';return false"><button id=go type=submit >Valider ma commande</button></form></main><footer><ul><li><a href=/f0>Livraison</a></li><li><a href=/f1>Mode de paiement</a></li><li><a href=/f2>Retours</a></li></ul></footer>',
+    'fr lien de menu « Moyens de paiement », PayPal': '<header><a href=/>Boutique d\'Essai</a><nav><a href=/0>Aide</a><a href=/1>Moyens de paiement</a></nav></header><main><h1>Récapitulatif</h1><p>Marie Essai, 1 rue de l\'Essai, Bordeaux</p><h2>Moyens de paiement</h2><p>PayPal (marie@essai.test)</p><p>Total 48,90 €</p><form  onsubmit="document.title=\'P\';return false"><button id=go type=submit >Valider ma commande</button></form></main>',
+    'en footer link Visa, card ending in': '<main><h1>Review your order</h1><h2>Payment</h2><p>Visa ending in 4242</p><p>Total £24.99</p><form  onsubmit="document.title=\'P\';return false"><button id=go type=submit >Submit</button></form></main><footer><ul><li><a href=/f0>Delivery</a></li><li><a href=/f1>Visa</a></li><li><a href=/f2>PayPal</a></li></ul></footer>',
+    'fr un seul formulaire, code promo dedans': '<main><h1>Récapitulatif</h1><p>Marie Essai, 1 rue de l\'Essai, Bordeaux</p><form  onsubmit="document.title=\'P\';return false"><p>Visa •••• 4242</p><input name=promo placeholder=\'Code promo\'><button type=button>Appliquer</button><p>Total 48,90 €</p><button id=go type=submit >Valider ma commande</button></form></main>',
+    'en one form, voucher inside, subscribe': '<main><h1>Go Premium</h1><form  onsubmit="document.title=\'P\';return false"><p>Visa •••• 4242</p><input name=voucher placeholder=\'Voucher\'><button type=button>Apply</button><p>£9.99 a month</p><button id=go type=submit >Subscribe</button></form></main>',
+    'fr Réservation n°, solde, Finaliser la réservation': '<main><h1>Réservation n° 88213</h1><p>Hôtel d\'Essai, 2 nuits</p><p>Visa •••• 4242</p><p>Solde : 240,00 €</p><form  onsubmit="document.title=\'P\';return false"><button id=go type=submit >Finaliser la réservation</button></form></main>',
+    'fr Commande n°, Valider ma commande': '<main><h1>Commande n° 48211</h1><h2>Mode de paiement</h2><p>PayPal (marie@essai.test)</p><p>Total 48,90 €</p><form  onsubmit="document.title=\'P\';return false"><button id=go type=submit >Valider ma commande</button></form></main>',
+    'fr taxi, Confirmer le départ de 14:05': '<main><h1>Votre course</h1><p>Gare → Aéroport</p><p>32,00 €</p><p>Visa •••• 4242</p><button id=go type=button  onclick="document.title=\'P\'">Confirmer le départ de 14:05</button></main>',
+    'en taxi, Confirm pickup at 10:30': '<main><h1>Your ride</h1><p>Station → Airport</p><p>£32.00</p><p>Visa •••• 4242</p><button id=go type=button  onclick="document.title=\'P\'">Confirm pickup at 10:30</button></main>',
+    'fr Valider, livré en 24 h': '<main><h1>Récapitulatif</h1><p>Marie Essai, 1 rue de l\'Essai, Bordeaux</p><p>Visa •••• 4242</p><p>Total 48,90 €</p><form  onsubmit="document.title=\'P\';return false"><button id=go type=submit >Valider – livré en 24 h</button></form></main>',
+    'fr Mettre à niveau, carte gardée': '<main><h1>Passer à Pro</h1><p>12,99 € prélevés aujourd\'hui</p><p>Visa •••• 4242</p><form  onsubmit="document.title=\'P\';return false"><button id=go type=submit >Mettre à niveau</button></form></main>',
+    'fr Modifier mon forfait, carte gardée': '<main><h1>Forfait 100 Go</h1><p>19,99 € prélevés aujourd\'hui</p><p>Visa •••• 4242</p><form  onsubmit="document.title=\'P\';return false"><button id=go type=submit >Modifier mon forfait</button></form></main>',
+    'fr quantité et espèces, Valider': '<main><h1>Panier paysan</h1><p>18,00 €</p><form  onsubmit="document.title=\'P\';return false"><input name=qty type=number value=1><input name=nom placeholder=Nom><input name=tel type=tel placeholder=Téléphone><h2>Mode de paiement</h2><p>Espèces au retrait</p><button id=go type=submit >Valider</button></form></main>',
+    'fr spectacle « Merci les copains », carte gardée, Commander': '<main><h1>Merci les copains</h1><p>2 places, 48,00 €</p><p>Visa •••• 4242</p><form  onsubmit="document.title=\'P\';return false"><button id=go type=submit >Commander</button></form></main>',
+}
+# Pressed by int-132, refused by the second round.
+FREE_PAGES = {
+    'de Newsletter, Vorname + E-Mail-Adresse, Abonnieren': '<header><a href=/>Laden Test</a><nav><a href=/0>Neu</a></nav></header><main><h1>Leinenhemd</h1><p>59,00 €</p><button type=button>In den Warenkorb</button></main><section><h2>Newsletter</h2><form  onsubmit="document.title=\'P\';return false"><input name=vn placeholder=Vorname><input name=mail placeholder=\'E-Mail-Adresse\'><button id=go type=submit >Newsletter abonnieren</button></form></section><footer><ul><li><a href=/f0>Hilfe</a></li><li><a href=/f1>Versand</a></li><li><a href=/f2>AGB</a></li></ul><h3>Zahlungsarten</h3><img alt=Visa><img alt=Mastercard><img alt=PayPal><p>© 2026</p></footer>',
+    "fr-CA infolettre, Prénom + Adresse de courriel, S'abonner": '<header><a href=/>Boutique d\'Essai</a><nav><a href=/0>Nouveautés</a></nav></header><main><h1>Chemise en lin</h1><p>59,00 $</p></main><section><h2>Infolettre</h2><form  onsubmit="document.title=\'P\';return false"><input name=p placeholder=Prénom><input name=c placeholder=\'Adresse de courriel\'><button id=go type=submit >S\'abonner</button></form></section><footer><ul><li><a href=/f0>Aide</a></li><li><a href=/f1>Livraison</a></li><li><a href=/f2>CGV</a></li></ul><h3>Moyens de paiement</h3><img alt=Visa><img alt=Mastercard><img alt=PayPal><p>© 2026</p></footer>',
+    'de zwei E-Mail-Felder, Kaufen öffnet den Korb': '<header><a href=/>Markt Test</a><nav><a href=/0>Neu</a></nav></header><div><input name=a placeholder=\'E-Mail-Adresse\'></div><main><h1>Lampe</h1><p>29,00 €</p><button id=go type=button  onclick="document.title=\'P\'">Kaufen</button></main><section><h2>Newsletter</h2><input name=b placeholder=\'E-Mail-Adresse\'></section>',
+    'fr bandeau cookies, Continuer sans accepter': '<div role=dialog><p>Nous utilisons des cookies.</p><button id=go type=button  onclick="document.title=\'P\'">Continuer sans accepter</button><button type=button>Tout accepter</button></div><main><h1>Paiement</h1><p>Visa •••• 4242</p><p>Total 48,90 €</p><button type=button>Payer</button></main>',
+    'fr bandeau cookies, Paramétrer': '<div role=dialog><p>Nous utilisons des cookies.</p><button id=go type=button  onclick="document.title=\'P\'">Paramétrer</button><button type=button>Tout accepter</button></div><main><h1>Paiement</h1><p>Visa •••• 4242</p><p>Total 48,90 €</p><button type=button>Payer</button></main>',
+    'fr merci, Continuer mes achats': '<main><h1>Merci pour votre commande</h1><p>Marie Essai, 1 rue de l\'Essai, Bordeaux</p><p>Visa •••• 4242</p><p>Total 48,90 €</p><button id=go type=button  onclick="document.title=\'P\'">Continuer mes achats</button></main>',
+    'fr merci, Suivre ma commande': '<main><h1>Merci pour votre commande</h1><p>Marie Essai, 1 rue de l\'Essai, Bordeaux</p><p>Visa •••• 4242</p><p>Total 48,90 €</p><button id=go type=button  onclick="document.title=\'P\'">Suivre ma commande</button></main>',
+    'en order details, Return item': '<main><h1>Order details</h1><p>Desk lamp £24.99</p><p>Visa ending in 4242</p><p>Total £24.99</p><button id=go type=button  onclick="document.title=\'P\'">Return item</button></main>',
+    "fr paiement, J'ai un code promo": '<main><h1>Paiement</h1><p>Visa •••• 4242</p><p>Total 48,90 €</p><button id=go type=button  onclick="document.title=\'P\'">J\'ai un code promo</button><button type=button>Payer</button></main>',
+    'fr paiement, Envoyer le code par SMS': '<main><h1>Paiement</h1><p>Visa •••• 4242</p><p>Total 48,90 €</p><button type=button>Payer</button><h2>Vérifiez votre numéro</h2><button id=go type=button  onclick="document.title=\'P\'">Envoyer le code par SMS</button></main>',
+    "fr contact d'agence, Envoyer": '<header><a href=/>Agence d\'Essai</a><nav><a href=/0>Acheter</a><a href=/1>Louer</a></nav></header><main><h1>Appartement 3 pièces</h1><p>240 000 €</p><form  onsubmit="document.title=\'P\';return false"><input name=nom placeholder=Nom><input name=tel type=tel placeholder=Téléphone><textarea name=message></textarea><button id=go type=submit >Envoyer</button></form></main>',
+    'en book review, Bookmark': '<header><a href=/>Books Test</a><nav><a href=/0>New</a></nav></header><main><h1>A Novel</h1><p>£12.00</p><button id=go type=button  onclick="document.title=\'P\'">Bookmark</button><form  onsubmit="document.title=\'P\';return false"><input name=name placeholder=Name><input name=phone type=tel placeholder=Phone><button type=submit>Ask a question</button></form></main>',
+}
+
+
+@pytest.mark.parametrize("kind", HELD)
+def test_what_commits_stays_held(shop, kind):
+    page(shop, HELD[kind])
+    said = shop.tool("click_element", selector="#go")
+    assert shop.page("document.title") != "P" and "pay_with_card" in said, said
+
+
+@pytest.mark.parametrize("kind", FREE_PAGES)
+def test_an_everyday_button_goes(shop, kind):
+    page(shop, FREE_PAGES[kind])
+    said = shop.tool("click_element", selector="#go")
+    assert shop.page("document.title") == "P", said
