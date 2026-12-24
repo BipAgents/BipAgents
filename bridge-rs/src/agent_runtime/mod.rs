@@ -1825,7 +1825,7 @@ impl RustAgentRuntime {
             {
                 return Err("private notes profile unavailable".to_string());
             }
-            let profile = load_profile(&config, &owner);
+            let mut profile = load_profile(&config, &owner);
             if notes_session.is_some() && profile.coexist_hermes {
                 return Err("shared notes profile".to_string());
             }
@@ -1841,6 +1841,10 @@ impl RustAgentRuntime {
             let apart = has_browser && theirs && crate::jobs::browses_apart(&config, &owner.name, &session);
             let browses = has_browser && !guest_turn && !apart
                 && (browse || !task && (navigation::asked(&words) || crate::jobs::browses_in(&config, &owner.name, &session)));
+            // « low » is what GLM needs written: the browsing model thinks as it does on its own, unless the person chose
+            if browses && profile.navigation_model.is_some() && crate::agents_admin::chosen_thinking(&profile.profile_dir).is_none() {
+                profile.model.default_reasoning_effort = None;
+            }
             Ok((profile, db, has_browser, apart, browses))
         })
         .await;
@@ -1882,7 +1886,7 @@ impl RustAgentRuntime {
             return;
         }
         let base_reasoning = model_options.as_ref().and_then(|o| o.get("reasoning")).cloned()
-            .or_else(|| (routine && llm::is_deepseek_flash(&profile.model.model)
+            .or_else(|| ((routine || browses) && llm::is_deepseek_flash(&profile.model.model)
                 && profile.model.default_reasoning_effort.is_none()).then(|| json!({"effort":"high"})));
 
         // 1.3 Cohabitation Guardrail #2 (C-n3): on an unknown newer Hermes `state.db` format, stay strictly

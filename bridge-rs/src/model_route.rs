@@ -50,14 +50,15 @@ pub fn pins(base_url: &str) -> bool {
         .is_some_and(|host| host.split('.').any(|part| part == "eurouter"))
 }
 
-/// Models with an order of their own (cache audit 2026-11-03, #4): Entrim doesn't serve DeepSeek, so the place's
-/// order sent its calls to GreenPT and, with fallbacks, to Aki or Lyceum without a cache (two jumps in a day, a
-/// routine at Aki that read nothing back). DeepSeek is pinned to GreenPT, the provider that caches it (119 of 124
-/// calls of the bench, 99.2 % read back); another one only when GreenPT is down (`allow_fallbacks`).
-///
-/// Mistral 5 is served by Mistral alone today (22/12: 99 % read back from the second call); named, so a second host
-/// appearing at the router never splits its cache.
-pub const MODEL_ORDERS: [(&str, &[&str]); 2] = [("deepseek", &["greenpt"]), ("mistral-5", &["mistral"])];
+/// Models with an order of their own, by a part of their name, the first that matches.
+/// - DeepSeek 1214, the offer's browsing model (24/12: 8 of its 10 hosts tried): Inceptron (FI, $0.12 in / 0.003 cached /
+///   0.50 out per million), then Tensorix (FI, IE, $0.33 / 0.066 / 1.32). They train on nothing and keep no prompt;
+///   Entrim, Lyceum and Scaleway may keep some, GreenPT costs three times Inceptron. The router lists the model at
+///   Verda's price (€0.067 / 0.003 / 0.27): a task's limit counts about 1.5 times less than Inceptron bills.
+/// - The other DeepSeeks: GreenPT, which caches them (Verda and Inceptron don't serve the undated V4.1 Flash).
+/// - Mistral 5: Mistral alone today; named, so a second host at the router never splits its cache.
+pub const MODEL_ORDERS: [(&str, &[&str]); 3] = [("deepseek-v4.1-flash-1214", &["inceptron", "tensorix"]),
+    ("deepseek", &["greenpt"]), ("mistral-5", &["mistral"])];
 
 /// The providers to try for `model`: its own order ([`MODEL_ORDERS`], by a part of its name), else the place's
 /// (`[]`, pinning off, stays off).

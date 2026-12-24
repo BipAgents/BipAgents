@@ -98,15 +98,11 @@ def test_a_second_run_on_another_provider_never_sends_it_the_eurouter_key(monkey
 # test parses model_route.rs and catches a literal entry added or changed, and a changed DEFAULT_ORDER (checked in
 # this review by editing the file). These three changes of model_route.rs pass it silently: the hub's config and the
 # installer's model test would then route otherwise than the bridge does, with nothing red.
-_ORIGINAL = ('pub const MODEL_ORDERS: [(&str, &[&str]); 2] = [("deepseek", &["greenpt"]), '
-             '("mistral-5", &["mistral"])];')
 DRIFTS = {
     # rustfmt or a longer list: an order written once, as a named constant
     "an order through a named constant": (
-        _ORIGINAL,
-        'const KIMI: &[&str] = &["entrim"];\n'
-        'pub const MODEL_ORDERS: [(&str, &[&str]); 3] = [("deepseek", &["greenpt"]), ("mistral-5", &["mistral"]), '
-        '("kimi", KIMI)];'),
+        'pub const MODEL_ORDERS: [(&str, &[&str]); 3] = [',
+        'const KIMI: &[&str] = &["entrim"];\npub const MODEL_ORDERS: [(&str, &[&str]); 4] = [("kimi", KIMI), '),
     # the rule itself (routing.py order_for copies « a part of its name »)
     "the matching rule": (
         "MODEL_ORDERS.iter().find(|(part, _)| model.contains(part))",
