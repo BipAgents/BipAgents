@@ -208,10 +208,10 @@
   "apps_tools": {
    "title": "Connect mail, calendar, drives, contacts, Health; give a tool to an agent",
    "text": {
-    "fr": "Connect mail, calendar, drives, contacts, Health; give a tool to an agent\nWhere — iPhone and Android: the ⊞+ button (bottom left of the home screen)\nEvery tool and connection is in « Applis et outils » (the ⊞+ button; an agent's page has « Outils », which opens it too). Groups: « Mails et agenda » (« Mails », « Adresse e-mail », « Calendrier »), phone (reminders, « Contacts », « Santé », photos, notes), web (« Météo »…), « Carnet », « Routines », documents (files, « Archives », WhatsApp import, « Documents en ligne »: Google Drive, OneDrive, Dropbox; for Google, « Ajouter des fichiers » picks the files), home, services, create; then « Outils créés ». Each tool's page has « Agents »: « Tous tes agents » or « Limiter » to some, one switch per agent. An agent's own e-mail address: « Mails et agenda » › « Adresse e-mail ». Reminders on Android are by location only; Health uses Apple Health or Health Connect.",
-    "en": "Connect mail, calendar, drives, contacts, Health; give a tool to an agent\nWhere — iPhone and Android: the ⊞+ button (bottom left of the home screen)\nEvery tool and connection is in « Apps and tools » (the ⊞+ button; an agent's page has « Tools », which opens it too). Groups: « Mail and calendar » (« Mail », « E-mail address », « Calendar »), phone (reminders, « Contacts », « Health », photos, notes), web (« Weather »…), « Notebook », « Routines », documents (files, « Archives », WhatsApp import, « Online documents »: Google Drive, OneDrive, Dropbox; for Google, « Add files » picks the files), home, services, create; then « Tools made ». Each tool's page has « Agents »: « All your agents » or « Limit » to some, one switch per agent. An agent's own e-mail address: « Mail and calendar » › « E-mail address ». Reminders on Android are by location only; Health uses Apple Health or Health Connect.",
-    "de": "Connect mail, calendar, drives, contacts, Health; give a tool to an agent\nWhere — iPhone and Android: the ⊞+ button (bottom left of the home screen)\nEvery tool and connection is in « Apps und Werkzeuge » (the ⊞+ button; an agent's page has « Werkzeuge », which opens it too). Groups: « Mails und Kalender » (« Mails », « E-Mail-Adresse », « Kalender »), phone (reminders, « Kontakte », « Gesundheit », photos, notes), web (« Wetter »…), « Notizbuch », « Routinen », documents (files, « Archive » (iPhone) / « Archiv » (Android), WhatsApp import, « Online-Dokumente »: Google Drive, OneDrive, Dropbox; for Google, « Dateien hinzufügen » picks the files), home, services, create; then « Erstellte Werkzeuge ». Each tool's page has « Agenten »: « Alle deine Agenten » or « Beschränken » to some, one switch per agent. An agent's own e-mail address: « Mails und Kalender » › « E-Mail-Adresse ». Reminders on Android are by location only; Health uses Apple Health or Health Connect.",
-    "es": "Connect mail, calendar, drives, contacts, Health; give a tool to an agent\nWhere — iPhone and Android: the ⊞+ button (bottom left of the home screen)\nEvery tool and connection is in « Apps y herramientas » (the ⊞+ button; an agent's page has « Herramientas », which opens it too). Groups: « Correo y agenda » (iPhone) / « Correo y calendario » (Android) (« Correo », « Dirección de correo », « Calendario »), phone (reminders, « Contactos », « Salud », photos, notes), web (« Tiempo »…), « Cuaderno », « Rutinas », documents (files, « Archivos », WhatsApp import, « Documentos en línea »: Google Drive, OneDrive, Dropbox; for Google, « Añadir archivos » picks the files), home, services, create; then « Herramientas creadas ». Each tool's page has « Agentes »: « Todos tus agentes » or « Limitar » to some, one switch per agent. An agent's own e-mail address: « Correo y agenda » (iPhone) / « Correo y calendario » (Android) › « Dirección de correo ». Reminders on Android are by location only; Health uses Apple Health or Health Connect."
+    "fr": "Connect mail, calendar, drives, contacts, Health; give a tool to an agent\nWhere (home) — iPhone and Android: the ⊞+ button (bottom left of the home screen) › « Applis et outils »\nWhere (the agent's page) — iPhone and Android: open the agent's conversation › tap the agent's name at the top of its conversation (its page opens) › « Outils »\nEach tool has its page: connected there once, then « Agents »: « Tous tes agents » or « Limiter » to some, one switch per agent. What people call it, and its page: Gmail, iCloud, Yahoo, any mailbox: « Mails ». Outlook, Hotmail: « Outlook », where this place has it. Google Agenda: « Google Calendar », where this place has it, else « Calendrier », the phone's own calendars, with the Google ones the phone has. Google Drive, OneDrive, Dropbox: « Documents en ligne » (for Google, « Ajouter des fichiers » picks the files). « Contacts ». « Rappels » (on Android, by location only). « Santé »: Apple Health or Health Connect. WhatsApp: « WhatsApp (import) », a chat the person exports. « Notes (Apple) » (iPhone) / « Notes » (Android), « Obsidian », « Notion », « GitHub », « Home Assistant », « Finary », « Link » (payments, United States and Canada). « Navigateur », « Photos », « Images ». The agent's own e-mail address: « Adresse e-mail ». Always there, not listed: web search, « Météo », memory, « Carnet », « Routines », files, « Archives ». What the agents made: « Outils créés ».",
+    "en": "Connect mail, calendar, drives, contacts, Health; give a tool to an agent\nWhere (home) — iPhone and Android: the ⊞+ button (bottom left of the home screen) › « Apps and tools »\nWhere (the agent's page) — iPhone and Android: open the agent's conversation › tap the agent's name at the top of its conversation (its page opens) › « Tools »\nEach tool has its page: connected there once, then « Agents »: « All your agents » or « Limit » to some, one switch per agent. What people call it, and its page: Gmail, iCloud, Yahoo, any mailbox: « Mail ». Outlook, Hotmail: « Outlook », where this place has it. Google Agenda: « Google Calendar », where this place has it, else « Calendar », the phone's own calendars, with the Google ones the phone has. Google Drive, OneDrive, Dropbox: « Online documents » (for Google, « Add files » picks the files). « Contacts ». « Reminders » (on Android, by location only). « Health »: Apple Health or Health Connect. WhatsApp: « WhatsApp (import) », a chat the person exports. « Notes (Apple) » (iPhone) / « Notes » (Android), « Obsidian », « Notion », « GitHub », « Home Assistant », « Finary », « Link » (payments, United States and Canada). « Browser », « Photos », « Images ». The agent's own e-mail address: « E-mail address ». Always there, not listed: web search, « Weather », memory, « Notebook », « Routines », files, « Archives ». What the agents made: « Tools made ».",
+    "de": "Connect mail, calendar, drives, contacts, Health; give a tool to an agent\nWhere (home) — iPhone and Android: the ⊞+ button (bottom left of the home screen) › « Apps und Werkzeuge »\nWhere (the agent's page) — iPhone and Android: open the agent's conversation › tap the agent's name at the top of its conversation (its page opens) › « Werkzeuge »\nEach tool has its page: connected there once, then « Agenten »: « Alle deine Agenten » or « Beschränken » to some, one switch per agent. What people call it, and its page: Gmail, iCloud, Yahoo, any mailbox: « Mails ». Outlook, Hotmail: « Outlook », where this place has it. Google Agenda: « Google Calendar », where this place has it, else « Kalender », the phone's own calendars, with the Google ones the phone has. Google Drive, OneDrive, Dropbox: « Online-Dokumente » (for Google, « Dateien hinzufügen » picks the files). « Kontakte ». « Erinnerungen » (on Android, by location only). « Gesundheit »: Apple Health or Health Connect. WhatsApp: « WhatsApp (Import) », a chat the person exports. « Notizen (Apple) » (iPhone) / « Notizen » (Android), « Obsidian », « Notion », « GitHub », « Home Assistant », « Finary », « Link » (payments, United States and Canada). « Browser », « Fotos », « Bilder ». The agent's own e-mail address: « E-Mail-Adresse ». Always there, not listed: web search, « Wetter », memory, « Notizbuch », « Routinen », files, « Archive » (iPhone) / « Archiv » (Android). What the agents made: « Erstellte Werkzeuge ».",
+    "es": "Connect mail, calendar, drives, contacts, Health; give a tool to an agent\nWhere (home) — iPhone and Android: the ⊞+ button (bottom left of the home screen) › « Apps y herramientas »\nWhere (the agent's page) — iPhone and Android: open the agent's conversation › tap the agent's name at the top of its conversation (its page opens) › « Herramientas »\nEach tool has its page: connected there once, then « Agentes »: « Todos tus agentes » or « Limitar » to some, one switch per agent. What people call it, and its page: Gmail, iCloud, Yahoo, any mailbox: « Correo ». Outlook, Hotmail: « Outlook », where this place has it. Google Agenda: « Google Calendar », where this place has it, else « Calendario », the phone's own calendars, with the Google ones the phone has. Google Drive, OneDrive, Dropbox: « Documentos en línea » (for Google, « Añadir archivos » picks the files). « Contactos ». « Recordatorios » (on Android, by location only). « Salud »: Apple Health or Health Connect. WhatsApp: « WhatsApp (importar) », a chat the person exports. « Notas (Apple) » (iPhone) / « Notas » (Android), « Obsidian », « Notion », « GitHub », « Home Assistant », « Finary », « Link » (payments, United States and Canada). « Navegador », « Fotos », « Imágenes ». The agent's own e-mail address: « Dirección de correo ». Always there, not listed: web search, « Tiempo », memory, « Cuaderno », « Rutinas », files, « Archivos ». What the agents made: « Herramientas creadas »."
    }
   },
   "create_agent": {
@@ -469,6 +469,204 @@
     "en": "Calendar",
     "de": "Kalender",
     "es": "Calendario"
+   }
+  },
+  "tools.google_calendar": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Google Calendar",
+    "en": "Google Calendar",
+    "de": "Google Calendar",
+    "es": "Google Calendar"
+   }
+  },
+  "tools.outlook": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Outlook",
+    "en": "Outlook",
+    "de": "Outlook",
+    "es": "Outlook"
+   }
+  },
+  "tools.email_address": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Adresse e-mail",
+    "en": "E-mail address",
+    "de": "E-Mail-Adresse",
+    "es": "Dirección de correo"
+   }
+  },
+  "tools.contacts": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Contacts",
+    "en": "Contacts",
+    "de": "Kontakte",
+    "es": "Contactos"
+   }
+  },
+  "tools.reminders": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Rappels",
+    "en": "Reminders",
+    "de": "Erinnerungen",
+    "es": "Recordatorios"
+   }
+  },
+  "tools.health": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Santé",
+    "en": "Health",
+    "de": "Gesundheit",
+    "es": "Salud"
+   }
+  },
+  "tools.vision": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Photos",
+    "en": "Photos",
+    "de": "Fotos",
+    "es": "Fotos"
+   }
+  },
+  "tools.apple_notes": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Notes (Apple)",
+    "en": "Notes (Apple)",
+    "de": "Notizen (Apple)",
+    "es": "Notas (Apple)"
+   }
+  },
+  "tools.browser": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Navigateur",
+    "en": "Browser",
+    "de": "Browser",
+    "es": "Navegador"
+   }
+  },
+  "tools.drives": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Documents en ligne",
+    "en": "Online documents",
+    "de": "Online-Dokumente",
+    "es": "Documentos en línea"
+   }
+  },
+  "tools.whatsapp_import": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "WhatsApp (import)",
+    "en": "WhatsApp (import)",
+    "de": "WhatsApp (Import)",
+    "es": "WhatsApp (importar)"
+   }
+  },
+  "tools.home_assistant": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Home Assistant",
+    "en": "Home Assistant",
+    "de": "Home Assistant",
+    "es": "Home Assistant"
+   }
+  },
+  "tools.github": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "GitHub",
+    "en": "GitHub",
+    "de": "GitHub",
+    "es": "GitHub"
+   }
+  },
+  "tools.notion": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Notion",
+    "en": "Notion",
+    "de": "Notion",
+    "es": "Notion"
+   }
+  },
+  "tools.obsidian": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Obsidian",
+    "en": "Obsidian",
+    "de": "Obsidian",
+    "es": "Obsidian"
+   }
+  },
+  "tools.finary": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Finary",
+    "en": "Finary",
+    "de": "Finary",
+    "es": "Finary"
+   }
+  },
+  "tools.link": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Link",
+    "en": "Link",
+    "de": "Link",
+    "es": "Link"
+   }
+  },
+  "tools.image_gen": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Images",
+    "en": "Images",
+    "de": "Bilder",
+    "es": "Imágenes"
    }
   },
   "agent.edit": {
