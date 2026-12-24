@@ -171,6 +171,10 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   effacer. Si tu modifies un fichier, sa version n’est plus celle de l’agent. Même si le programme calcule le nom,
   il peut seulement lire ce fichier ou y ajouter des données à la fin. Les dossiers en lecture seule le restent.
 
+  Un dossier que tu montes en écriture sous `/workspace` fait partie de l’espace de travail de l’agent : ses outils et
+  ses programmes y écrivent, remplacent et renomment sans demander, quel que soit l’auteur du fichier. Une commande
+  de suppression que le bridge reconnaît demande toujours. Un programme qui calcule sa cible peut y supprimer sans carte.
+
   À la première utilisation du contrôle, le bridge reconnaît les brouillons déjà présents dans les volumes
   Podman de l’agent (`/envoi` et `/partage`). Il laisse de côté les fichiers reçus et les dossiers montés
   à la main. Après remise, l’agent peut réécrire son rapport dans `/envoi`. Pour le supprimer, il doit

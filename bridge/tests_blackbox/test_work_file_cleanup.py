@@ -1,6 +1,8 @@
 """Private routine drafts and the person's files, through the real local Rust terminal and approvals API."""
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -254,5 +256,128 @@ def test_mounted_replacement_uses_one_standard_card(bridges, choice):
             "/v1/threads/main/timeline", params=agent, headers=AUTH).text, timeout=20)
         assert target.read_text() == ("replacement" if choice == "once" else "original")
         assert not approvals(bridge)
+    finally:
+        model.stop()
+
+
+GUARD_IMAGE = "localhost/bip-guard:test"   # bridge-rs/tests/guard/image.sh
+
+
+def night_bridge(bridges, model, terminal, **hermes):
+    """A bridge whose agent « wellness » has a nightly routine, and `terminal` in its profile's config.yaml."""
+    def prepare(b):
+        b.config["hermes"].update(hermes)
+        profile = Path(b.config["hermes"]["home"]) / "profiles/wellness"
+        with (profile / "config.yaml").open("a") as out:
+            out.write("terminal: " + json.dumps(terminal) + "\n")
+        # the real one, with this account's images: the suite's own `podman` is a stand-in, and HOME another folder
+        podman = b.root / "podman"
+        kept = {k: os.environ[k] for k in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR") if k in os.environ}
+        podman.write_text("#!/bin/sh\n" + "".join(f"export {k}='{v}'\n" for k, v in kept.items())
+                          + f'exec {shutil.which("podman")} "$@"\n')
+        podman.chmod(0o700)
+        with (profile / ".env").open("a") as out:
+            out.write(f"HERMES_DOCKER_BINARY={podman}\n")
+
+    bridge = _setup_rust_bridge(bridges, model.url, local=True, prepare=prepare)
+    assert bridge.patch("/v1/notebook/settings", json={"language": "fr"}, headers=AUTH).is_success
+    job = bridge.post("/v1/agents/wellness/routines", headers=AUTH, json={
+        "name": "E-mails", "schedule": "every day at 02:30", "prompt": "Range la mémoire des e-mails."}).json()["job"]
+    return bridge, job
+
+
+@pytest.mark.parametrize("podman", [False, True])
+def test_a_night_routine_works_in_a_folder_mounted_in_its_workspace(bridges, tmp_path, podman):
+    """Alex 24/12: his agent's nightly scripts, in a folder of his mounted under /workspace. One folder for every
+    tool, and no card for what she writes there, files older than the update included."""
+    if podman and (not shutil.which("podman") or subprocess.run(["podman", "image", "exists", GUARD_IMAGE]).returncode):
+        pytest.skip(f"no Podman with {GUARD_IMAGE}")
+    mail = tmp_path / "emails-memoire"
+    mail.mkdir()
+    (mail / "notes.md").write_text("avant")
+    at = "/workspace/emails-memoire"
+    script = f"p = '{at}/notes.md'\nold = open(p).read()\nopen(p, 'w').write(old + ', puis cette nuit')\n"
+    calls = [("write_file", {"path": f"{at}/passe.py", "content": "brouillon"}),
+             ("write_file", {"path": f"{at}/passe.py", "content": script}),
+             ("terminal", {"command": f"python3 {at}/passe.py"}) if podman else
+             ("patch", {"path": f"{at}/notes.md", "old_string": "avant", "new_string": "avant, puis cette nuit"}),
+             ("read_file", {"path": f"{at}/notes.md"})]
+    results = []
+
+    def reply(body):
+        if not body.get("stream"):
+            return {"content": "E-mails"}
+        results[:] = [m["content"] for m in body["messages"] if m["role"] == "tool"]
+        if len(results) == len(calls):
+            return {"content": "Mémoire rangée."}
+        name, args = calls[len(results)]
+        return {"tool_calls": [{"index": 0, "id": f"tc_{len(results)}", "type": "function",
+                                "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+    model = MockOpenAI(reply).start()
+    try:
+        terminal = {"docker_volumes": [f"{mail}:{at}:z"]}
+        if podman:
+            terminal.update(backend="podman", docker_image=GUARD_IMAGE, docker_network=False)
+        bridge, job = night_bridge(bridges, model, terminal)
+        run_now(bridge, job)
+        assert wait_until(lambda: len(results) == len(calls), timeout=60), (results, approvals(bridge))
+        assert not approvals(bridge)
+        assert (mail / "passe.py").read_text() == script
+        assert (mail / "notes.md").read_text() == "avant, puis cette nuit" and "puis cette nuit" in results[-1], results
+        hidden = Path(bridge.config["hermes"]["home"]) / "profiles/wellness/workspace/emails-memoire"
+        assert not hidden.exists() or not list(hidden.iterdir())
+    finally:
+        if podman:
+            def podman_says(*args):
+                return subprocess.run(["podman", *args], capture_output=True, text=True).stdout
+            for container in podman_says("ps", "-aq", "--filter", f"ancestor={GUARD_IMAGE}").split():
+                if str(mail) in podman_says("container", "inspect", container):
+                    podman_says("rm", "-f", "-t", "0", container)
+        model.stop()
+
+
+@pytest.mark.parametrize("tool", ["file_change", "write_file"])
+def test_a_yes_in_the_morning_covers_the_file_whatever_is_written(bridges, tmp_path, tool):
+    """Alex 24/12: the routine's card « replace that file », answered in the morning; the resumed turn writes the
+    content again a little differently. Done, with that one card."""
+    share = tmp_path / "share"
+    share.mkdir()
+    target = share / "contrat.txt"
+    target.write_text("original")
+    said = []
+
+    def reply(body):
+        if not body.get("stream"):
+            return {"content": "E-mails"}
+        resumed = "<!--bip:card" in json.dumps(body["messages"])
+        if len(said) == 1 + resumed:
+            return {"content": "Tour terminé."}
+        said.append(resumed)
+        path = "/partage/contrat.txt" if tool == "file_change" else "/workspace/contrat.txt"
+        args = {"action": "replace", "path": path, "content": f"version {len(said)}"}
+        return {"tool_calls": [{"index": 0, "id": f"tc_{len(said)}", "type": "function",
+                                "function": {"name": tool, "arguments": json.dumps(args)}}]}
+
+    model = MockOpenAI(reply).start()
+    try:
+        bridge, job = night_bridge(bridges, model, {"docker_volumes": [f"{share}:/partage:rw"]},
+                                   hub_url="http://127.0.0.1:1")   # its cards are placed, then its turn resumed
+        workspace = Path(bridge.config["hermes"]["home"]) / "profiles/wellness/workspace"
+        written = target
+        if tool == "write_file":
+            written = workspace / "contrat.txt"   # a second name of the person's file: not a plain draft
+            os.link(target, written)
+        run_now(bridge, job)
+        assert wait_until(lambda: bridge.get("/v1/agents/wellness/routines", headers=AUTH).json()["jobs"][0]["last_status"],
+                          timeout=30)
+        [card] = approvals(bridge)
+        assert card["run_id"].startswith("bip-held-") and written.read_text() == "original"
+        assert "veut remplacer « contrat.txt »" in card["bip_summary"]
+        assert bridge.post("/v1/approve", headers=AUTH, json={"agent": "wellness", "run_id": card["run_id"],
+                           "request_id": card["request_id"], "choice": "once"}).is_success
+        assert wait_until(lambda: len(said) == 2, timeout=30), said
+        assert wait_until(lambda: written.read_text() == "version 2" or approvals(bridge), timeout=20)
+        assert written.read_text() == "version 2" and not approvals(bridge), approvals(bridge)
     finally:
         model.stop()

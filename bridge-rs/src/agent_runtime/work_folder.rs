@@ -60,17 +60,22 @@ fn check(profile: &LoadedProfile, dir: &Dir) -> io::Result<PathBuf> {
     Ok(at)
 }
 
-pub(super) fn open(profile: &LoadedProfile) -> io::Result<Dir> {
-    let cwd = &profile.terminal.cwd;
-    let follow = || Dir::open_following(cwd, |holder| {
+/// A folder of the person's by its path: their links are followed, never one an agent could have made.
+pub(super) fn follow(profile: &LoadedProfile, path: &Path) -> io::Result<Dir> {
+    Dir::open_following(path, |holder| {
         if agents_write_in(profile, holder) {
             return Err(io::Error::other(format!(
                 "the working folder {} goes through a link in {}, where an agent can write. Make it lead straight to the folder you want",
-                cwd.display(), holder.display()
+                path.display(), holder.display()
             )));
         }
         Ok(())
-    });
+    })
+}
+
+pub(super) fn open(profile: &LoadedProfile) -> io::Result<Dir> {
+    let cwd = &profile.terminal.cwd;
+    let follow = || follow(profile, cwd);
     let absent = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     let dir = match follow() {
         // first use: made for this account only

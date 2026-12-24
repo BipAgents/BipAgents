@@ -257,7 +257,8 @@ fn workspace_only(config: &Config, agent: &AgentConfig, path: &str) -> bool {
 }
 
 /// Without `everything`, only its own working folders (`/envoi`, `/workspace`, `/root`, its shared
-/// folder and the ones it may read, its received files): never its Hermes profile nor the folders mounted by hand.
+/// folder and the ones it may read, its received files): never its Hermes profile nor the folders mounted by hand
+/// elsewhere than in `/workspace`.
 fn places_of(config: &Config, agent: &AgentConfig, everything: bool, workspace_only: bool) -> Vec<(String, Vec<PathBuf>)> {
     let mut out: Vec<(String, Vec<PathBuf>)> = Vec::new();
     let isolated = (!workspace_only).then(|| crate::sandbox::volumes_of(config, &agent.name)).flatten();
@@ -294,8 +295,8 @@ fn places_of(config: &Config, agent: &AgentConfig, everything: bool, workspace_o
             .unwrap_or_default();
         out.push(("/workspace".into(), tasks.iter().map(|t| t.join("workspace")).collect()));
         out.push(("/root".into(), tasks.iter().map(|t| t.join("home")).collect()));
-        let mounts = if everything { hand_mounts(config, agent, &profile) } else { Vec::new() };
-        for (host, seen, named) in mounts {
+        for (host, seen, named) in hand_mounts(config, agent, &profile) {
+            if !everything && !Path::new(&seen).starts_with("/workspace") { continue; }
             out.push((seen, vec![host.clone()]));
             if !named {
                 out.push((host.to_string_lossy().trim_end_matches('/').to_string(), vec![host]));

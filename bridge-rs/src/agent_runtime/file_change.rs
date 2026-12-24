@@ -6,7 +6,6 @@ use crate::authored_files::Outputs;
 use crate::beneath::{Dir, Kind, Stat};
 use crate::Dict;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -14,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 pub(super) const GUIDE: &str = "Use file_change for a mounted file. Only deleting or replacing a protected file needs the person's OK.";
 
 pub(super) struct Volume<'a> {
-    source: &'a str,
+    pub source: &'a str,
     pub target: &'a Path,
     pub readonly: bool,
 }
@@ -39,6 +38,17 @@ impl<'a> Volume<'a> {
             return Err("conflicting read-only volume".into());
         }
         Ok(Self { source, target, readonly })
+    }
+
+    /// The most specific mount that holds `path`, its name in the sandbox: the one the agent's programs see there.
+    pub fn at(profile: &'a LoadedProfile, path: &Path) -> Option<Self> {
+        profile.terminal.docker_volumes.iter().filter_map(|s| Self::parse(s).ok())
+            .filter(|v| path.starts_with(v.target)).max_by_key(|v| v.target.components().count())
+    }
+
+    /// A folder the person mounted writable in the agent's workspace is part of it: written without a card nor a guard.
+    pub fn own(&self) -> bool {
+        !self.readonly && self.target.starts_with("/workspace")
     }
 
     pub fn folder(&self, agent: &str, outputs: &Outputs) -> Result<PathBuf, String> {
@@ -107,11 +117,7 @@ fn locate(profile: &LoadedProfile, raw: &str) -> Result<Target, String> {
     let mapped = host_to_mount(&mounts, path)?;
     #[cfg(target_os = "macos")]
     let path = mapped.as_deref().unwrap_or(path);
-    let vol = mounts
-        .iter()
-        .filter(|v| path.starts_with(v.target))
-        .max_by_key(|v| v.target.components().count())
-        .ok_or("unknown mounted path")?;
+    let vol = Volume::at(profile, path).ok_or("unknown mounted path")?;
     if vol.target.starts_with(super::skill_files::MOUNT)
         || vol.readonly
         || mounts.iter().any(|v| v.target.starts_with(path) || (v.readonly && path.starts_with(v.target)))
@@ -184,12 +190,11 @@ pub(super) async fn execute(
     let delivered = || outputs.delivered(Path::new(&target.label), &target.parent, &target.name).unwrap_or(true);
     let ask = match action {
         "delete" => !own || (target.revision.is_some_and(|st| st.kind == Kind::File) && delivered()),
-        "replace" => !own,
+        "replace" => !own && !Path::new(&target.label).starts_with("/workspace"),
         _ => false,
     };
     if let Some(st) = target.revision.filter(|_| ask) {
-        let digest = hex::encode(Sha256::digest(serde_json::to_vec(args).map_err(|e| e.to_string())?));
-        let request = json!({"tool":"file_change","action":action,"path":target.label,"digest":digest,
+        let request = json!({"tool":"file_change","action":action,"path":target.label,
             "replace":action == "replace","modified":st.mtime,"revision":[st.dev,st.ino,st.mtime_nsec,st.size,st.ctime,st.ctime_nsec]})
         .to_string();
         let Some(cb) = approve else { return Err(GUIDE.into()) };
@@ -200,8 +205,8 @@ pub(super) async fn execute(
     let action = action.to_owned();
     let mut source = source
         .map(|s| {
-            let rel = super::builtin_tools::workspace_relative(profile, s).ok_or("invalid source")?;
-            profile.workspace().and_then(|d| d.open_file(&rel)).map_err(|e| e.to_string())
+            let (dir, rel) = super::builtin_tools::placed(profile, s, false)?;
+            dir.open_file(&rel).map_err(|e| e.to_string())
         })
         .transpose()?;
     let content = content.unwrap_or("").to_owned();

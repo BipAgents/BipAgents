@@ -305,7 +305,10 @@ impl FileSpace<'_> {
 
     fn location(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
         if path.components().any(|c| c == Component::ParentDir) { return None; }
-        if let Some((src, dst)) = self.mount(path) {
+        // A relative name may be in a folder mounted in the workspace too.
+        let named = Path::new("/workspace").join(path);
+        let path = if path.starts_with("$TMPDIR") { path } else { &named };
+        if let Some((src, dst)) = self.mount(path).filter(|(_, dst)| path.starts_with(dst)) {
             let rel = path.strip_prefix(dst).ok()?.to_owned();
             let host = if Path::new(src).is_absolute() { PathBuf::from(src) }
                 else if self.own_outbox(path) { crate::sandbox::volumes_of(self.config, self.agent)?.1 }
@@ -327,7 +330,7 @@ impl FileSpace<'_> {
         if let Ok(rel) = path.strip_prefix("/envoi") {
             return Some((crate::sandbox::volumes_of(self.config, self.agent)?.1, rel.to_owned()));
         }
-        let rel = if path == Path::new("/workspace") || path == self.cwd || path == Path::new(".") {
+        let rel = if path == Path::new("/workspace") || path == self.cwd {
             PathBuf::new()
         } else { relative(self.cwd, path.to_str()?)? };
         Some((self.cwd.to_owned(), rel))
@@ -612,15 +615,16 @@ fn operands(source: &str, check_appends: bool) -> Vec<Operand> {
     result
 }
 
-/// Only an existing target can lose data. Bind a held answer to the
-/// specific revision and arguments without putting the file body in the card.
+/// Only an existing target can lose data. A held answer is for that file at that
+/// revision, whatever content comes: a model never writes it twice the same.
 pub(super) fn replacement(config: &Config, profile: &LoadedProfile, tool: &str, args: &crate::Dict) -> Option<String> {
-    use sha2::{Digest, Sha256};
     let (path, st) = match tool {
         "skill_manage" => super::skill_files::protected_change(config, profile, args)?,
         "write_file" | "patch" => {
             let path = args.get("path")?.as_str()?;
             let rel = super::builtin_tools::workspace_relative(profile, path)?;
+            // A folder mounted there is the agent's own, or read-only: the tool itself refuses.
+            if super::file_change::Volume::at(profile, &Path::new("/workspace").join(&rel)).is_some() { return None; }
             let root = profile.workspace().ok()?;
             let (parent, leaf) = root.parent_of(&rel).ok()?;
             let st = parent.stat(&leaf).ok()?;
@@ -631,8 +635,7 @@ pub(super) fn replacement(config: &Config, profile: &LoadedProfile, tool: &str, 
         }
         _ => return None,
     };
-    let digest = hex::encode(Sha256::digest(serde_json::to_vec(args).ok()?));
     let replace = tool != "skill_manage" || args.get("action")?.as_str()? != "delete";
-    Some(serde_json::json!({"tool":tool, "replace":replace, "path":path, "digest":digest, "modified":st.mtime,
+    Some(serde_json::json!({"tool":tool, "replace":replace, "path":path, "modified":st.mtime,
         "revision":[st.dev,st.ino,st.mtime_nsec,st.size]}).to_string())
 }
