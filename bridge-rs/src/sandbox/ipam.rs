@@ -317,20 +317,31 @@ async fn members(config: &Config, run: &Run, podman: &str, network: &str) -> Res
         _ => return Err("unknown network".into()),
     };
     let (Some(subnet), Some(relay)) = (subnet, relay) else { return Err("invalid subnet".into()) };
-    let ids = run(
-        args(&[podman, "ps", "--all", "--no-trunc", "--filter", &format!("network={network}"), "--format", "{{.ID}}"]),
+    let filter = format!("network={network}");
+    let listed = run(
+        args(&[podman, "ps", "--all", "--no-trunc", "--filter", &filter, "--format", "{{.ID}}|{{.Names}}"]),
         BTreeMap::new(),
     )
     .await
     .map_err(|_| "network inventory failed")?;
     let mut members = Vec::new();
-    for id in ids.split_whitespace() {
+    for line in listed.lines() {
+        let (id, name) = line.split_once('|').unwrap_or((line, ""));
+        if name == PROXY {
+            continue; // the relay, listed by a start refused: its callers remove it and start it again
+        }
         let format = format!(
             "{{{{index .Config.Labels \"{label}\"}}}}|{{{{index .Config.Labels \"hermes-agent\"}}}}|{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}"
         );
-        let out = run(args(&[podman, "container", "inspect", "--format", &format, id]), BTreeMap::new())
-            .await
-            .map_err(|_| "network member unavailable")?;
+        let out = match run(args(&[podman, "container", "inspect", "--format", &format, id]), BTreeMap::new()).await {
+            Ok(out) => out,
+            // half removed (« container not known », « layer not known »): its record alone keeps the network in use
+            Err(e) if e.to_string().contains("not known") => {
+                let _ = run(args(&[podman, "rm", "-f", "--ignore", id]), BTreeMap::new()).await;
+                continue;
+            }
+            Err(_) => return Err("network member unavailable".into()),
+        };
         let fields: Vec<&str> = out.trim().split('|').collect();
         let [owner, hermes, ip] = fields[..] else { return Err("unknown network member".into()) };
         // an agent deleted since may leave its stopped sandbox: still one of ours, by Hermes' own label
@@ -453,14 +464,20 @@ mod tests {
                     saved.lock().unwrap().push(args[1..].join(" "));
                     Box::pin(async move {
                         Ok(match args[1].as_str() {
-                            "ps" => members.iter().map(|(id, _)| format!("{id}\n")).collect(),
-                            "container" => members.iter().find(|(id, _)| *id == args[5]).unwrap().1.to_string(),
+                            "ps" => members
+                                .iter()
+                                .map(|(id, _)| args[7].replace("{{.ID}}", id).replace("{{.Names}}", id) + "\n")
+                                .collect(),
+                            "container" => match members.iter().find(|(id, _)| *id == args[5]).unwrap().1 {
+                                gone if gone.ends_with("not known") => anyhow::bail!("{gone}"),
+                                seen => seen.to_string(),
+                            },
                             _ => String::new(),
                         })
                     })
                 });
                 let result = rebuild_internal(&config, &run, "podman", NETWORK).await;
-                let calls = calls.lock().unwrap().iter().filter(|c| c.starts_with("network")).cloned().collect::<Vec<_>>();
+                let calls = calls.lock().unwrap().iter().filter(|c| c.starts_with("network") || c.starts_with("rm")).cloned().collect::<Vec<_>>();
                 (result, calls)
             }
         };
@@ -483,6 +500,18 @@ mod tests {
                 format!("network connect {net} stopped"),
             ]
         );
+        // half removed: its record removed first, podman refuses to remove the network otherwise (4.9.3 and 5.8.7);
+        // the relay itself, listed by a start refused: left out
+        for (other, said, removed) in [
+            ("half", "layer not known", vec!["rm -f --ignore half"]),
+            ("half", "container not known", vec!["rm -f --ignore half"]),
+            (PROXY, "||10.233.80.2", vec![]),
+        ] {
+            let members: &'static [_] = Box::leak(Box::new([("a", "vie|1|10.233.80.3"), (other, said)]));
+            let (result, calls) = rebuilt(members).await;
+            assert_eq!((result, calls.len()), (Ok(()), 4 + removed.len()), "{other} {said}");
+            assert_eq!(calls.iter().filter(|c| c.ends_with(other)).collect::<Vec<_>>(), removed);
+        }
         // someone else's container, running or not, or an address that isn't ours: nothing is touched
         for stranger in ["||10.233.80.2", "||", "vie|1|192.168.1.4", "vie"] {
             let members: &'static [_] = Box::leak(Box::new([("a", "vie|1|10.233.80.3"), ("b", stranger)]));
