@@ -282,9 +282,11 @@ mod tests {
         };
         let glm = with(json!({"id":"glm-5.3-flash","vision":true,
             "input_eur_per_mtok":0.1,"cached_eur_per_mtok":0.02,"output_eur_per_mtok":0.35}));
-        let nano = with(json!({"id":"mistral-5-nano","vision":true,
+        let mut nano = with(json!({"id":"mistral-5-nano","vision":true,
             "input_eur_per_mtok":0.105,"cached_eur_per_mtok":0.0125,"output_eur_per_mtok":0.3,
             "navigation_model":{"id":"mistral-5-flash","input_eur_per_mtok":0.21,"cached_eur_per_mtok":0.025,"output_eur_per_mtok":0.6}}));
+        nano["health_models"] = json!(["mistral-5-nano", "mistral-5-flash"]);
+        let health = || crate::health::eu_refusal_on(true, &shared.get(), &agent).is_none();
         let replies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let queue = replies.clone();
         let mock = Router::new().route("/v1/models", get(move |request: Request| async move {
@@ -313,8 +315,16 @@ mod tests {
         assert_eq!(step(Some(bare.clone())).await, on_glm, "a guichet of before");
         assert_eq!(step(Some(with(Value::Null))).await, on_glm, "never told one");
         assert_eq!(step(Some(glm.clone())).await, on_glm);
+        assert!(!health(), "a guichet of before");
+        assert_eq!(step(Some(nano.clone())).await, on_nano);
+        assert!(health(), "both models opened");
+        let mut closed = nano.clone();
+        closed.as_object_mut().unwrap().remove("health_models");
+        assert_eq!(step(Some(closed)).await, on_nano);
+        assert!(!health(), "the line removed: at the next reading");
         assert_eq!(step(Some(nano.clone())).await, on_nano);
         assert_eq!(step(None).await, on_nano, "not a catalogue");
+        assert!(health(), "its last word");
         assert_eq!(step(Some(with(Value::Null))).await, on_nano, "no price now");
         let mut half = nano.clone();
         half["offer_model"]["navigation_model"] = json!({"id":"mistral-5-flash"});
@@ -325,6 +335,7 @@ mod tests {
         assert_eq!(load_profile(&shared.get(), &agent).model.model, "glm-5.3-flash");
         shared.update(crate::offer_model::restore);
         assert_eq!(step(None).await, on_nano, "the one it had");
+        assert!(health(), "started again without the guichet: its last word");
         let mut elsewhere = (*shared.get()).clone();
         elsewhere.jobs.catalogue = None;
         elsewhere.jobs.region = "us".into();

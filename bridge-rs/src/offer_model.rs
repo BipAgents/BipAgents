@@ -239,14 +239,19 @@ mod tests {
     fn health_goes_to_neither_model_unless_both_run_in_the_union() {
         let dir = tempfile::tempdir().unwrap();
         let (mut config, bip) = place(&dir, GLM, block("mistral-5-nano", true));
-        let refused = |config: &Config| crate::health::eu_refusal_on(true, config, &bip);
-        config.model_eu_hosted = vec!["glm-5.3-flash".into()];
-        assert!(refused(&config).unwrap().contains("(mistral-5-nano)"), "the model it follows, not its profile's");
-        config.model_eu_hosted = vec!["mistral-5-nano".into()];
-        assert!(refused(&config).unwrap().contains("(mistral-5-flash)"));
-        config.model_eu_hosted.push("mistral-5-flash".into());
-        assert_eq!(refused(&config), None);
-        assert_eq!(crate::health::eu_refusal_on(false, &config, &bip), None);
+        let mut refused = |open: Value| {
+            config.jobs.catalogue.as_mut().unwrap().1["health_models"] = open;
+            assert_eq!(crate::health::eu_refusal_on(false, &config, &bip), None, "at home");
+            crate::health::eu_refusal_on(true, &config, &bip).unwrap_or_default()
+        };
+        for none in [Value::Null, json!([]), json!("mistral-5-nano"), json!(["glm-5.3-flash"])] {
+            assert!(refused(none).contains("(mistral-5-nano)"), "the model it follows, not its profile's");
+        }
+        assert!(refused(json!(["mistral-5-nano"])).contains("(mistral-5-flash)"));
+        assert_eq!(refused(json!(["Mistral-5-Nano", "mistral-5-flash"])), "");
+        assert!(refused(json!([])).contains("(mistral-5-nano)"), "closed again");
+        config.jobs.catalogue = None;
+        assert!(crate::health::eu_refusal_on(true, &config, &bip).is_some(), "the guichet never read");
     }
 
     #[test]
