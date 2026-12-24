@@ -68,9 +68,9 @@ pub fn label(screen: &str, lang: &str) -> Option<&'static str> {
 /// What `app_help`'s answer adds when a card opens the screen: the reply is the answer, never the way nor the card (Alex
 /// 24/12: « pas besoin d'expliquer où c'est »; the way in words is left out, app_help.rs `call`).
 pub const NOTE: &str = "The person already has that screen in front of them, one tap away: directions would only repeat \
-it. Reply with the answer and what it gives them, in one sentence, two at most, like « Yes, connect your mailbox and I'll \
-read and search your mail. » or « Pick the voice you like, you can try several. » No « go to », no « open », no name of a \
-page or menu, nothing about a card or a tap.";
+it. Reply in their language with the answer and what it gives them, in one sentence, two at most, like « Yes, connect your \
+mailbox and I'll read and search your mail. » or « Pick the voice you like, you can try several. » The name of the app or \
+tool at most; no « go to », no « open », no menu, nothing about a card or a tap.";
 
 /// The call of the bridge's tool `tool` a tool item makes (its own name, or wrapped in `tool_call`): its status and
 /// arguments.
