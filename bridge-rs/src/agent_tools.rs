@@ -3206,6 +3206,7 @@ mod tests {
         let mut config = Config::with_key("k".repeat(40));
         config.hermes.home = dir.path().join("hermes").to_string_lossy().into_owned();
         config.outbox.db_path = dir.path().join("data/outbox.db").to_string_lossy().into_owned();
+        let french = regex::Regex::new(r"« [^»]*(?:[êèçàùœ]|\b(?:je|mon|mes|ton|ta|les|une|des|du|pour|dans|sur|qui|sont|tous|lundi|la première|cuisine)\b)[^»]* »").unwrap();
         for lang in ["en", "de", "es", "fr"] {
             let agent = AgentConfig { name: format!("coach-{lang}"), display_name: "Coach".into(), ..Default::default() };
             let mut soul = crate::souls::with_language("You are Coach.\n", Some(lang));
@@ -3247,7 +3248,6 @@ mod tests {
             let mut all = [tools, crate::guide::every_tool(&config)].concat();
             crate::names::localize_tools(&mut all, lang);
             let quotes = serde_json::to_string(&all).unwrap();
-            let french = regex::Regex::new(r"« [^»]*(?:[êèçàùœ]|\b(?:je|mon|mes|ton|ta|les|une|des|du|pour|dans|sur|qui|sont|tous|lundi|la première|cuisine)\b)[^»]* »").unwrap();
             let left: Vec<&str> = french.find_iter(&quotes).map(|m| m.as_str()).filter(|q| !q.contains("Domaines/")).collect();
             assert!(lang == "fr" || left.is_empty(), "{lang}: {left:?}");
             for (what, text) in texts {
