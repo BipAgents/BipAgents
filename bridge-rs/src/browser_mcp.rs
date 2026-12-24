@@ -8235,7 +8235,7 @@ impl Proxy {
     /// Attach `Current controls (page data):` (and login blocker metadata if present) to an answer using the open `CallCdp`.
     fn state_script(report: bool) -> String {
         let screen = screen_script(json!({"capture":true}));
-        format!("(() => {{ const state = {ACTION_STATE}({report}, {FRAMES_JS}); return {{...state, ...{screen}}}; }})()")
+        format!("(() => {{ const state = {ACTION_STATE}({report}, {FRAMES_JS}); return {{...state, ...{screen}, page: location.href}}; }})()")
     }
 
     // A decision (including a new instruction), or expiry, retires this
@@ -8267,6 +8267,12 @@ impl Proxy {
             *previous = Some(json!({"screen":state["screen"], "controls":state["controls"]}));
         }
         drop(previous);
+        if state["login"] == true {
+            set_blocker(answer, "login");
+            if let Some(meta) = answer.get_mut("result").and_then(|r| r.get_mut("_meta")) {
+                meta["page"] = state["page"].clone();
+            }
+        }
         if self.checkout_locked(state) {
             add_line(answer, "Checkout: keep the offer, extras and quantity unchanged. Report the exact total including cents. Do not add fees again.");
         }
@@ -8304,9 +8310,6 @@ impl Proxy {
             let script = Self::state_script(report_controls);
             if let Ok(state) = Self::eval_guard(&mut slot, &script).await {
                 self.remember_screen(&state, report_controls, answer);
-                if state["login"] == true {
-                    set_blocker(answer, "login");
-                }
                 let state = state["text"].as_str().unwrap_or_default();
                 if !state.is_empty()
                     && matches!(
@@ -9244,9 +9247,6 @@ impl Proxy {
                 let script = Self::state_script(report_controls);
                 if let Ok(state) = Self::eval_guard(&mut slot, &script).await {
                     self.remember_screen(&state, report_controls, &mut answer);
-                    if state["login"] == true {
-                        set_blocker(&mut answer, "login");
-                    }
                     let state = state["text"].as_str().unwrap_or_default();
                     if !state.is_empty()
                         && matches!(

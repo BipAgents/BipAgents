@@ -3454,7 +3454,13 @@ impl RustAgentRuntime {
                     && !llm::is_codex_responses_endpoint(&profile.model);
                 let tab = args_map.get("tab").and_then(Value::as_str).unwrap_or_default().to_owned();
                 let url = args_map.get("url").and_then(Value::as_str).map(str::to_owned);
-                let (text, failed, image) = self.mcp.call_stealth(profile, tool_name, Value::Object(args_map), session_id, vision)
+                let config = self.config.get();
+                let keeps_login = |page: &str| {
+                    const LOGIN: &str = "mcp__bipagents_vault__vault_login";
+                    toolset.by_name.contains_key(LOGIN) && closed.refusal_for(LOGIN).is_none()
+                        && config.agents.get(&profile.agent_name).is_some_and(|a| browser_vault::keeps_login(&config, a, page))
+                };
+                let (text, failed, image) = self.mcp.call_stealth(profile, tool_name, Value::Object(args_map), session_id, vision, keeps_login)
                     .await.unwrap_or_else(|error| (error, true, None));
                 if let Some(search) = &mut handle.state.lock().unwrap_or_else(|e| e.into_inner()).search {
                     search.observe(tool_name, &tab, url.as_deref(), &text, failed);

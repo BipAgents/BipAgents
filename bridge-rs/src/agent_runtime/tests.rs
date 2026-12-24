@@ -8685,6 +8685,59 @@ async fn browser_vault_never_fills_the_persons_details_nor_a_login() {
     assert!(said.contains("vault_login") && said.contains("vault_contact_details"), "{said}");
 }
 
+/// 23/12: the person's own server runs another model than the one written, and the apps still showed the old name.
+#[tokio::test]
+async fn the_name_shown_at_home_is_the_one_the_persons_server_announces() {
+    use axum::{extract::State, routing::get, Json, Router};
+    use std::sync::{Arc, Mutex};
+    let serves = Arc::new(Mutex::new(vec!["qwen-new"]));
+    let list = |State(ids): State<Arc<Mutex<Vec<&'static str>>>>| async move {
+        Json(json!({"data": ids.lock().unwrap().iter().map(|id| json!({"id": id})).collect::<Vec<_>>()}))
+    };
+    let app = Router::new().route("/v1/models", get(list)).with_state(serves.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &url, "glm-old");
+    std::fs::copy(tmp.path().join("hermes/profiles/bip/config.yaml"), tmp.path().join("hermes/config.yaml")).unwrap();
+    let http = reqwest::Client::builder().pool_max_idle_per_host(0).build().unwrap();
+    let names = || async {
+        let seen = crate::model_choice::view(&cfg, &agent, &http).await.unwrap();
+        (seen["model"].as_str().unwrap().to_string(), seen["default_model"].as_str().unwrap().to_string())
+    };
+    let both = |name: &str| (name.to_string(), name.to_string());
+    assert_eq!(names().await, both("qwen-new"));
+    *serves.lock().unwrap() = vec!["qwen-new", "qwen-other"]; // two: nobody says which one answers
+    assert_eq!(names().await, both("glm-old"));
+    *serves.lock().unwrap() = vec!["qwen-new"];
+    let custom = crate::model_choice::preset("custom").unwrap();
+    crate::model_choice::use_model(&cfg, &agent, custom, &url, "typed", None, false).unwrap();
+    assert_eq!(names().await, both("qwen-new"));
+    server.abort();
+    let _ = server.await;
+    assert_eq!(names().await, ("typed".into(), "glm-old".into())); // no answer: the names written
+}
+
+/// 22/12: « blocked: sign-in required » on a shop whose login the vault kept. Only its own agent, on its own site, hears of it.
+#[tokio::test]
+async fn a_kept_login_is_told_to_its_own_agent_on_its_own_site_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, mut agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "other");
+    let vault = crate::vault::Vault::new(&std::path::PathBuf::from(cfg.data_dir()).join("vault").to_string_lossy());
+    let login = json!({"id": "h1", "kind": "login", "label": "Shop", "origin": "https://boutique-essai.fr",
+        "identifier": "a@example.org", "secret": {"password": "Fake-pw-1"}});
+    assert_eq!(vault.import_hermes_items(&cfg, "bip", &[login]).unwrap(), (1, 0));
+    (cfg.hermes.isolated, agent.isolated, agent.sandboxed) = (true, true, true);
+    let kept = |cfg: &Config, agent: &AgentConfig, page: &str| super::browser_vault::keeps_login(cfg, agent, page);
+    assert!(kept(&cfg, &agent, "https://www.boutique-essai.fr/login"));
+    assert!(!kept(&cfg, &agent, "https://boutique-essai.fr.evil.test/login"));
+    let other = AgentConfig { name: "autre".into(), ..agent.clone() };
+    assert!(!kept(&cfg, &other, "https://www.boutique-essai.fr/login"));
+    cfg.hermes.isolated = false; // an install where agents hold no credentials
+    assert!(!kept(&cfg, &agent, "https://www.boutique-essai.fr/login"));
+}
+
 /// `enter_code` types the code of a saved key on that login's own site; nowhere for an item that names no site.
 #[tokio::test]
 async fn browser_vault_types_a_saved_keys_code_on_its_own_site_only() {
@@ -8905,8 +8958,8 @@ echo '{"id":3,"result":{"content":[{"type":"text","text":"ready"}]}}'"#).unwrap(
     }
 
     /// Relecture 22/12: a local tool that uses the model's key made every change of model fail, the way back halfway.
-    #[test]
-    fn linked_person_changes_a_model_key_that_a_local_tool_uses() {
+    #[tokio::test]
+    async fn linked_person_changes_a_model_key_that_a_local_tool_uses() {
         for var in ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", crate::model_choice::OWN_KEY_ENV] {
             let tmp = tempfile::tempdir().unwrap();
             let (cfg, p) = personal(&tmp);
@@ -8926,7 +8979,7 @@ echo '{"id":3,"result":{"content":[{"type":"text","text":"ready"}]}}'"#).unwrap(
             assert_eq!((after.model.model.as_str(), after.model.api_key.as_str()), ("hub-model", "hub"), "{var}");
             assert_eq!(after.env["OTHER"], "kept");
             assert!(after.mcp_servers.iter().any(|s| s.name == "search" && s.command.as_deref() == Some("search-tool")));
-            assert_eq!(crate::model_choice::view(&cfg, &agent).unwrap()["choice"], "default");
+            assert_eq!(crate::model_choice::view(&cfg, &agent, &Default::default()).await.unwrap()["choice"], "default");
         }
     }
 

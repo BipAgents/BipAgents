@@ -289,7 +289,7 @@ pub fn back_to_default(config: &Config, agent: &AgentConfig) -> anyhow::Result<(
 
 /// The agent's model as the apps show it (`GET /v1/agents/{id}/model-choice`, and `model_choice` in its settings:
 /// the field tells the apps this bridge offers the choice). None on the offer. Never a key: « …abcd ».
-pub fn view(config: &Config, agent: &AgentConfig) -> Option<Value> {
+pub async fn view(config: &Config, agent: &AgentConfig, http: &reqwest::Client) -> Option<Value> {
     if !offered() || agent.host_home.as_deref().is_some_and(|h| !h.is_empty()) {
         return None;
     }
@@ -297,15 +297,31 @@ pub fn view(config: &Config, agent: &AgentConfig) -> Option<Value> {
         return Some(json!({"choice": "hermes"})); // « Modèle réglé sur ton Hermes »: no name, no setting
     }
     let chosen = chosen(config, agent);
+    let hub = AgentConfig { name: "default".into(), ..Default::default() }; // the install's own profile
+    let own = async { if chosen.is_some() { announced(config, agent, http).await } else { None } };
+    let (default, own) = tokio::join!(announced(config, &hub, http), own);
+    let default = default.or_else(|| default_model(config));
     Some(json!({
         "choice": if chosen.is_some() { "own" } else { "default" },
         "provider": chosen.as_ref().map(|c| c.provider.clone()),
-        "model": chosen.as_ref().map(|c| c.model.clone()).or_else(|| default_model(config)),
+        "model": own.or_else(|| chosen.as_ref().map(|c| c.model.clone())).or_else(|| default.clone()),
         "base_url": chosen.as_ref().and_then(|c| c.base_url.clone()),
         "key_hint": chosen.as_ref().and_then(|c| c.key_hint.clone()),
-        "default_model": default_model(config),
+        "default_model": default,
         "providers": PRESETS.iter().map(|p| p.id).collect::<Vec<_>>(),
     }))
+}
+
+/// The one model the person's own server says it serves: such a server often answers whatever name it is asked, and
+/// the name written here may be an old one. None (the written name stays): a cloud service, no answer, several models.
+async fn announced(config: &Config, agent: &AgentConfig, http: &reqwest::Client) -> Option<String> {
+    let model = crate::agent_runtime::profile::load_profile(config, agent).model;
+    if model.base_url.is_empty() || crate::outside_model::known_cloud_address(&model.base_url) {
+        return None;
+    }
+    let key = Some(model.api_key.as_str()).filter(|k| !k.is_empty());
+    let mut ids = listed(http, "custom", &model.base_url, key, Duration::from_secs(2)).await.ok()?;
+    ids.pop().filter(|_| ids.is_empty())
 }
 
 // -- a turn that failed --------------------------------------------------------------------------------------------
@@ -485,7 +501,7 @@ async fn get_choice(State(state): State<AppState>, UrlPath(agent_id): UrlPath<St
     }
     let config = state.config();
     let agent = editable(&config, &agent_id).map_err(|_| HttpError::new(404, "not an agent this install manages"))?;
-    Ok(web::ok(view(&config, &agent).unwrap_or(Value::Null)))
+    Ok(web::ok(view(&config, &agent, &state.http).await.unwrap_or(Value::Null)))
 }
 
 async fn put_choice(
@@ -517,7 +533,7 @@ async fn put_choice(
         // an outside model's defaults, or what they had turned off back on (agent_shared_memory.rs)
         crate::agent_shared_memory::guard_after_model_change(config.clone(), &agent).await;
         crate::agent_shared_memory::fresh_sessions(&state).await;
-        return Ok(web::ok(view(&config, &agent).unwrap_or(Value::Null)));
+        return Ok(web::ok(view(&config, &agent, &state.http).await.unwrap_or(Value::Null)));
     }
     let preset = preset(&body.provider).ok_or_else(|| HttpError::new(422, "not a provider offered here"))?;
     let model = body.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
@@ -564,10 +580,33 @@ async fn put_choice(
     // what the model now is (a return from outside gives back what the protection turned off)
     crate::agent_shared_memory::guard_after_model_change(config.clone(), &agent).await;
     crate::agent_shared_memory::fresh_sessions(&state).await;
-    Ok(web::ok(view(&config, &agent).unwrap_or(Value::Null)))
+    Ok(web::ok(view(&config, &agent, &state.http).await.unwrap_or(Value::Null)))
 }
 
 /// The models a provider lists with this key: ids only.
+async fn listed(http: &reqwest::Client, provider: &str, base: &str, key: Option<&str>, wait: Duration) -> Result<Vec<String>, Value> {
+    let mut request = http.get(format!("{}/models", base.trim_end_matches('/'))).timeout(wait);
+    if provider == "anthropic" {
+        request = request.header("x-api-key", key.unwrap_or("")).header("anthropic-version", "2023-06-01");
+    } else if let Some(key) = key {
+        request = request.bearer_auth(key);
+    }
+    let resp = request.send().await.map_err(|_| json!({"error": "unreachable"}))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        return Err(json!({"error": status_problem(status), "status": status.as_u16()}));
+    }
+    let data: Value = resp.json().await.map_err(|_| json!({"error": "unreachable"}))?;
+    let mut ids: Vec<String> = data
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).map(str::to_string).collect())
+        .unwrap_or_default();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
 async fn post_models(
     State(state): State<AppState>,
     UrlPath(agent_id): UrlPath<String>,
@@ -577,25 +616,8 @@ async fn post_models(
     let preset = preset(&body.provider).ok_or_else(|| HttpError::new(422, "not a provider offered here"))?;
     let base = address(preset, body.base_url.as_deref())?;
     let key = key_to_try(&state.config(), &agent, preset, &base, body.key.as_deref());
-    let mut request = state.http.get(format!("{}/models", base.trim_end_matches('/'))).timeout(Duration::from_secs(20));
-    if preset.id == "anthropic" {
-        request = request.header("x-api-key", key.as_deref().unwrap_or("")).header("anthropic-version", "2023-06-01");
-    } else if let Some(key) = key.as_deref() {
-        request = request.bearer_auth(key);
-    }
-    let resp = request.send().await.map_err(|_| HttpError::json(400, json!({"error": "unreachable"})))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        return Err(HttpError::json(400, json!({"error": status_problem(status), "status": status.as_u16()})));
-    }
-    let data: Value = resp.json().await.map_err(|_| HttpError::json(400, json!({"error": "unreachable"})))?;
-    let mut ids: Vec<String> = data
-        .get("data")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).map(str::to_string).collect())
-        .unwrap_or_default();
-    ids.sort();
-    ids.dedup();
+    let ids = listed(&state.http, preset.id, &base, key.as_deref(), Duration::from_secs(20)).await;
+    let ids = ids.map_err(|why| HttpError::json(400, why))?;
     Ok(web::ok(json!({"models": ids})))
 }
 
