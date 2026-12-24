@@ -148,7 +148,7 @@ const bookingSends = e => {
   if (step === 'pay') return null;   // held as a payment
   const chosen = [...at.querySelectorAll('select,[type=radio]:checked,[type=date],[type=time],[type=datetime-local],[type=number],[aria-pressed=true],[aria-checked=true],[aria-selected=true]')]
     .filter(f => [f, ...f.labels || []].some(shownHere)).map(f => f.selectedOptions?.[0]?.text || (f.type === 'radio' && f.labels[0]?.innerText) || f.value || f.innerText || '');
-  return [...new Set([...chosen, ...amounts(text).map(m => m[0])].map(s => s.replace(/\s+/g, ' ').trim()).filter(Boolean))].join(', ').slice(0, 300);
+  return [...new Set([...chosen, ...amounts(text).map(m => m[0])].map(s => s.replace(/\s+/g, ' ').trim()).filter(Boolean))].join(', ').slice(0, 300) || 'see the page';
 };
 // Whether this field is in a booking's own form: the person's details go there with no card (contact_sites.rs).
 const bookingForm = e => [...(e.form || e.getRootNode()).querySelectorAll('button,[role=button],input[type=submit]')]

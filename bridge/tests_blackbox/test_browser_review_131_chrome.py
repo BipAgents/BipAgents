@@ -107,7 +107,7 @@ def book(shop, words, label="Confirmer la réservation", script=""):
 
 
 def twice(shop, press):
-    """A booking's press: again once the agent was told what its form has chosen and the page's prices, if it has any."""
+    """A booking's press: again once the agent was told what its form has chosen and the page's prices."""
     said = press()
     if "Not pressed yet" in said:
         assert shop.page("window.sent || 0") == 0, said
@@ -138,10 +138,8 @@ def test_a_booking_with_nothing_to_pay_now_is_pressed(shop, kind, label):
 def test_enter_in_a_booking_form_sends_it_once(shop, how):
     page(shop, FREE + """<form id=f onsubmit="window.sent=(window.sent||0)+1;return false"><label>Prénom <input id=n></label>
         <button>Confirmer la réservation</button></form>""")
-    if how == "key":
-        said = shop.tool("press_key", selector="#n", key="Enter")
-    else:
-        said = shop.tool("type_text", selector="#n", text="Sam" + ("\n" if how == "newline" else ""), press_enter=how == "press_enter")
+    said = twice(shop, lambda: shop.tool("press_key", selector="#n", key="Enter") if how == "key" else
+                 shop.tool("type_text", selector="#n", text="Sam" + ("\n" if how == "newline" else ""), press_enter=how == "press_enter"))
     assert shop.page("window.sent || 0") == 1, said
 
 

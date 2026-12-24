@@ -4257,8 +4257,8 @@ pub struct Proxy {
     /// call starts and whenever the real server is sent a tool other than a script or that question (`request`), so a
     /// look never goes to a tab a navigate, a click or a new tab may have changed.
     tab_seen: Mutex<Option<(String, String)>>,
-    /// What the agent was last told a booking's button would send (`check_click`).
-    told: Mutex<String>,
+    /// What the agent was last told a booking's button would send (`check_click`), and in which session: a new task is told again.
+    told: Mutex<(Option<String>, String)>,
     /// Calls Hermes cancelled (`notifications/cancelled`: the person sent a new message, its tool timeout) while they
     /// waited their turn here: never started (Hermes' JSON-RPC id, as text). Only ids of `waiting`, each removed when
     /// its call takes its turn.
@@ -4349,7 +4349,7 @@ impl Proxy {
             pending_cart: Mutex::new(None),
             one_call: tokio::sync::Mutex::new(()),
             tab_seen: Mutex::new(None),
-            told: Mutex::new(String::new()),
+            told: Mutex::default(),
             cancelled: Mutex::new(Default::default()),
             waiting: Mutex::new(Default::default()),
             in_flight: Mutex::new(None),
@@ -5471,13 +5471,15 @@ impl Proxy {
             return Err(PAYMENT_REFUSED.into());
         }
         if let Some(sends) = info["booking"].as_str() {
+            let now = (crate::runs::CALL_SESSION.try_with(Clone::clone).ok().flatten(), sends.to_string());
             let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
-            if *told != sends {
-                *told = sends.to_string();
-                return Err(format!("{READ_FIRST_START}this button books. The page has « {sends} ». Check there that the day, the \
-hour and the number of people are your person's. A price for the booking itself (a room, a ticket, a deposit, a subscription), \
-due now or later, that they haven't agreed to: don't press, tell them and ask. A meal, a haircut, a visit paid on the spot: \
-no need. If all is right, press it again."));
+            if *told != now {
+                *told = now;
+                return Err(format!("{READ_FIRST_START}this button books « {sends} » (what the page has). Did your person \
+themselves say this day, this hour and, for a table, how many people? A task's instructions are not their words: a default or \
+a guess there is no yes. One is missing, or the booking itself has a price (a room, a ticket, a deposit, a subscription; not \
+a meal or a haircut paid on the spot) which their own words don't name: don't press, end with that question to them. Else press \
+it again."));
             }
         }
         let (Some(terms), Some(send)) = (info["terms"].as_str(), info["send"].as_str()) else {
