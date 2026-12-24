@@ -11,6 +11,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "installer"))
 
+import old_installer  # noqa: E402
 from bipinstall import hermes, models, souls, ui  # noqa: E402
 from bipinstall.detect import Machine  # noqa: E402
 from bipinstall.plan import make_plan  # noqa: E402
@@ -556,19 +557,6 @@ def test_an_existing_hermes_with_its_api_on_keeps_its_port_and_key(tmp_path, mon
     _existing_hermes(tmp_path, api=True, sandboxed=True)
     found = existing.detect_existing(run=lambda args: "")
     assert found.api_enabled and found.api_port == 8642 and found.protected
-    changes = existing.plan_changes(found, ["default", "cuisine"], 9202)
-    assert [(p, k) for p, k, _, _ in changes] == [("cuisine", "API_SERVER_KEY")]
-    assert existing.key_of(found, changes, "default") == "main-key"
-
-
-def test_an_existing_hermes_is_told_what_the_bridge_writes_in_its_profiles():
-    """Alex 12/11, « mains propres »: the bridge writes only its tools' entry in the shown profiles (not the main
-    one's), said before « Ready to go? »."""
-    from bipinstall.existing import bridge_writes
-    assert bridge_writes(["default"]) is None
-    said = bridge_writes(["default", "dev", "jardin_potager"])
-    assert said.startswith("Dev, Jardin Potager: ") and "Hermes" not in said.split(":")[0]
-    assert "mcp_servers.bipagents" in said and "personality" in said and "scheduled jobs stay as they are" in said
 
 
 def test_uninstall_puts_an_existing_hermes_back(tmp_path, monkeypatch):
@@ -584,7 +572,7 @@ def test_uninstall_puts_an_existing_hermes_back(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "run", lambda args, **k: runner.log.append(" ".join(args)) or "")
     changes = [("default", "API_SERVER_ENABLED", "true", None), ("default", "API_SERVER_PORT", "9202", "8642"),
                ("cuisine", "API_SERVER_KEY", "new-key", "old-key")]
-    existing.apply_changes(runner, changes, config / existing.RECORD, "service", ["/repo/hermes/patches/0004.patch"])
+    old_installer.apply_changes(runner, changes, config / existing.RECORD, "service", ["/repo/hermes/patches/0004.patch"])
     runner = hermes.Runner(dry=True)
     uninstall(runner, everything=True, home=tmp_path, system="linux", tailscale=None)
     log = "\n".join(runner.log)
@@ -627,8 +615,8 @@ def test_uninstall_gives_an_existing_hermes_back_byte_for_byte(tmp_path, monkeyp
     (config / "bridge.toml").write_text('bridge_key = "x"\nport = 9203\n')
     runner = hermes.Runner()
     monkeypatch.setattr(runner, "run", lambda args, **k: runner.log.append(" ".join(args)) or "")
-    changes = existing.plan_changes(existing.detect_existing(run=lambda args: ""), ["default", "cuisine"], 9202)
-    existing.apply_changes(runner, changes, config / existing.RECORD, "service", [], profiles=["default", "cuisine"])
+    changes = old_installer.plan_changes(existing.detect_existing(run=lambda args: ""), ["default", "cuisine"], 9202)
+    old_installer.apply_changes(runner, changes, config / existing.RECORD, "service", [], profiles=["default", "cuisine"])
     # what the installer (the .env keys above) and the bridge, this one or an older one, then wrote
     data = yaml.safe_load((cuisine / "config.yaml").read_text())
     data["mcp_servers"]["bipagents"] = {"url": "http://127.0.0.1:9203/v1/agent-tools/mcp", "timeout": 1800}

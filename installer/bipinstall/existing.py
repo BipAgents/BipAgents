@@ -2,8 +2,8 @@
 conversations stay as they are.
 
 What is read: the version, the profiles, the local API (on or off, its port and key), each profile's terminal (a
-sandbox or this machine), the model (shown only), how the gateway runs. What is changed, and written down in
-`~/.config/bipagents/existing-hermes.json` so `bipinstall uninstall` puts it back:
+sandbox or this machine), the model (shown only), how the gateway runs. What an installer before 1.3 changed, and wrote
+down in `~/.config/bipagents/existing-hermes.json` so `bipinstall uninstall` puts it back:
 
 - the local API of the gateway, when it is off: on, on 127.0.0.1, on this install's port, with a new key;
 - each profile shown in the app gets its own key when it has none (the multiplex gateway serves it at /p/<profile>/);
@@ -24,7 +24,7 @@ from typing import Dict, List, Optional, Tuple
 
 import yaml
 
-from .hermes import HUB_PROFILE, UNFINISHED, Runner, hermes_bin, hermes_checkout, hermes_home, new_key, write_env
+from .hermes import HUB_PROFILE, UNFINISHED, Runner, hermes_bin, hermes_checkout, hermes_home, write_env
 
 SANDBOX_BACKENDS = ("docker", "singularity", "modal", "daytona", "ssh", "vercel")
 RECORD = "existing-hermes.json"
@@ -142,22 +142,6 @@ def detect_existing(home: Optional[Path] = None, run=_run) -> Optional["Existing
                     model=str(model.get("default") or model.get("model") or "") if isinstance(model, dict) else str(model))
 
 
-def plan_changes(existing: Existing, shown: List[str], port: int) -> List[Tuple[str, str, str, Optional[str]]]:
-    """(profile, key, new value, value before or None) for each setting to write, nothing else."""
-    changes: List[Tuple[str, str, str, Optional[str]]] = []
-    env = read_env(existing.home / ".env")
-    if not existing.api_enabled:
-        for key, value in (("API_SERVER_ENABLED", "true"), ("API_SERVER_HOST", "127.0.0.1"),
-                           ("API_SERVER_PORT", str(port))):
-            changes.append((HUB_PROFILE, key, value, env.get(key)))
-    if not existing.main.api_key:
-        changes.append((HUB_PROFILE, "API_SERVER_KEY", new_key(), None))
-    for profile in existing.profiles:
-        if profile.name in shown and profile.name != HUB_PROFILE and not profile.api_key:
-            changes.append((profile.name, "API_SERVER_KEY", new_key(), None))
-    return changes
-
-
 # The files of a profile BipAgents may change (the installer: the .env's API lines; the bridge: its tools' entry in
 # config.yaml), kept as they were before (SNAPSHOT/<profile>/) so uninstalling puts them back byte for byte.
 KEPT_FILES = ("config.yaml", ".env", "SOUL.md")
@@ -176,31 +160,11 @@ def profile_folder(home: Path, profile: str) -> Path:
     return home if profile == HUB_PROFILE else home / "profiles" / profile
 
 
-def snapshot(home: Path, profiles: List[str], into: Path) -> dict:
-    """Each profile's files as they are now (KEPT_FILES copied, 0600) and the Hermes config backups already there:
-    what uninstalling compares with."""
-    kept: dict = {}
-    for profile in profiles:
-        folder = profile_folder(home, profile)
-        target = into / profile
-        target.mkdir(parents=True, exist_ok=True, mode=0o700)
-        files = []
-        for name in KEPT_FILES:
-            if (folder / name).is_file():
-                (target / name).write_bytes((folder / name).read_bytes())
-                (target / name).chmod(0o600)
-                files.append(name)
-        backups = folder / "backups" / "config"
-        kept[profile] = {"files": files, "backups": sorted(p.name for p in backups.iterdir()) if backups.is_dir() else [],
-                         "had": [rel for rel in OUR_FILES if (folder / rel).exists()]}
-    return kept
-
-
-# The app's question card: Hermes' `clarify` tool, which its API toolset leaves out. Added to each shown profile's API
-# toolset as one line (hermes.py CLARIFY_ON on a fresh install; test of 1/12, G1): Hermes' own `tools enable` writes
-# every toolset and a quarter of its defaults into the file, and its `tools disable` drops comments on the way back.
+# The app's question card: Hermes' `clarify` tool, which its API toolset leaves out. Added before 1.3 to each shown
+# profile's API toolset as one line (hermes.py CLARIFY_ON on a fresh install; test of 1/12, G1): Hermes' own `tools
+# enable` writes every toolset and a quarter of its defaults into the file, and its `tools disable` drops comments on
+# the way back.
 API_TOOLSET = "api_server"
-API_DEFAULT = "hermes-api-server"
 CLARIFY = "clarify"
 NOT_OURS = object()   # a profile whose API toolset BipAgents didn't touch
 
@@ -261,52 +225,9 @@ def _same(a, b) -> bool:
     return (a or {}) == (b or {})
 
 
-def clarify_plan(profiles: List[str]) -> Dict[str, dict]:
-    """The shown profiles whose API toolset lacks `clarify`, with what it was (to put back when uninstalled)."""
-    plan: Dict[str, dict] = {}
-    for profile in profiles:
-        data = read_yaml(profile_folder(hermes_home(), profile) / "config.yaml")
-        toolsets = data.get("platform_toolsets")
-        api = toolsets.get(API_TOOLSET) if isinstance(toolsets, dict) else None
-        if isinstance(api, list) and CLARIFY in api:
-            continue
-        if api is not None and not isinstance(api, list):
-            continue   # a shape of their own: left as it is
-        plan[profile] = {"had": isinstance(toolsets, dict), API_TOOLSET: api}
-    return plan
-
-
-def add_clarify(runner: Runner, profile: str, was: dict) -> None:
-    """`clarify` in the profile's API toolset, one line of its config.yaml; Hermes' own command when the file is
-    written in a way this doesn't edit line by line."""
-    path = profile_folder(hermes_home(), profile) / "config.yaml"
-    runner.log.append(f"add {CLARIFY} to the app's tools in {path}")
-    if runner.dry:
-        return
-    text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    items = list(was[API_TOOLSET] or [API_DEFAULT]) + [CLARIFY]
-    data = yaml.safe_load(text) if text else {}
-    expected = dict(data or {})
-    expected["platform_toolsets"] = {**(expected.get("platform_toolsets") or {}), API_TOOLSET: items}
-    new = _child_lines(text, "platform_toolsets", API_TOOLSET, "[" + ", ".join(items) + "]")
-    try:
-        fits = new is not None and _same(yaml.safe_load(new), expected)
-    except yaml.YAMLError:
-        fits = False
-    if not fits:
-        runner.run([hermes_bin()] + ([] if profile == HUB_PROFILE else ["-p", profile])
-                   + ["tools", "enable", CLARIFY, "--platform", API_TOOLSET])
-        return
-    import os
-    tmp = path.with_name(f".{path.name}.bipagents-tmp")
-    tmp.write_text(new, encoding="utf-8")
-    os.chmod(tmp, path.stat().st_mode & 0o7777)
-    os.replace(tmp, path)
-
-
 def _without_ours(data, clarify=NOT_OURS) -> dict:
     """A profile's config without what BipAgents added: its tools' entries, and `clarify` in the API toolset when it
-    added it (`clarify`: what that toolset was, clarify_plan)."""
+    added it (`clarify`: what that toolset was)."""
     data = dict(data) if isinstance(data, dict) else {}
     servers = data.get("mcp_servers")
     if isinstance(servers, dict):
@@ -647,35 +568,6 @@ def settle_fixes(runner: Runner, record: Path) -> Optional[str]:
             + ". Put them back: bipagents hermes-update --fixes-only")
 
 
-def apply_changes(runner: Runner, changes: List[Tuple[str, str, str, Optional[str]]], record: Path,
-                  gateway: str, patched: Optional[List[str]] = None, declined: Optional[List[str]] = None,
-                  profiles: Optional[List[str]] = None, clarify: Optional[Dict[str, dict]] = None) -> None:
-    """Writes them through Hermes' own `config set`, after noting what to put back: the settings, the patches
-    applied to its code, how the gateway ran, the fixes the person refused (not offered again by updates), each
-    shown profile's files as they were (`profiles`, with the main one: snapshot), and the API toolsets given
-    `clarify` (clarify_plan: what they were)."""
-    runner.log.append(f"write {record}")
-    if not runner.dry:
-        record.parent.mkdir(parents=True, exist_ok=True)
-        shown = list(dict.fromkeys([HUB_PROFILE] + list(profiles or [])))
-        kept = snapshot(hermes_home(), shown, record.parent / SNAPSHOT)
-        record.write_text(json.dumps({"preexisting": True, "gateway": gateway, "patched": patched or [],
-                                      "declined": sorted(declined or []), "snapshot": kept,
-                                      "clarify": clarify or {}, "restore": [
-            {"profile": p, "key": k, "before": before} for p, k, _, before in changes]}, indent=2) + "\n",
-                          encoding="utf-8")
-        record.chmod(0o600)   # the values before may include a key
-        keep_fixes(record.parent, patched or [])
-    for profile, was in (clarify or {}).items():
-        add_clarify(runner, profile, was)
-    for profile, key, value, _ in changes:
-        if key == "API_SERVER_KEY":   # a key: in the profile's .env, never on a command line (audit 11/11, BV-6)
-            write_env(runner, profile, key, value)
-            continue
-        args = [hermes_bin()] + ([] if profile == HUB_PROFILE else ["-p", profile]) + ["config", "set", key, value]
-        runner.run(args)
-
-
 def restore(runner: Runner, record: Path, notes: Optional[List[str]] = None) -> Optional[dict]:
     """`bipinstall uninstall` on a Hermes that was there before: only our settings are undone, and our fixes taken
     off its code when it is still what they made of it (put_back_code; else `notes` says why not). Returns what was
@@ -698,29 +590,6 @@ def restore(runner: Runner, record: Path, notes: Optional[List[str]] = None) -> 
     if data.get("preexisting") and not data.get("coexist"):
         clean_profiles(runner, hermes_home(), data, record.parent / SNAPSHOT)
     return data if data.get("preexisting") else None
-
-
-def key_of(existing: Existing, changes, profile: str) -> Optional[str]:
-    """The key the app uses for a profile: the one it had, or the one just given."""
-    for name, key, value, _ in changes:
-        if name == profile and key == "API_SERVER_KEY":
-            return value
-    found = next((p for p in existing.profiles if p.name == profile), None)
-    return found.api_key if found else None
-
-
-def same_version(existing: Existing, wanted: str) -> bool:
-    return bool(existing.commit and wanted and (existing.commit.startswith(wanted) or wanted.startswith(existing.commit)))
-
-
-def bridge_writes(shown: List[str]) -> Optional[str]:
-    """What the bridge itself writes, once it runs, in the shown profiles other than the main one: only its tools'
-    entry (profile_files.rs hands_off, Alex 12/11 « mains propres »), said before « Ready to go? »."""
-    others = [profile_label(p) for p in shown if p != HUB_PROFILE]
-    if not others:
-        return None
-    return (f"{', '.join(others)}: one entry in their config.yaml, the app's tools (mcp_servers.bipagents). Their "
-            "personality,\n    thinking level, tools and scheduled jobs stay as they are.")
 
 
 def profile_label(name: str) -> str:

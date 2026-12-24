@@ -94,21 +94,3 @@ def write(path: Path, order: List[str]) -> bool:
     tmp.chmod(path.stat().st_mode & 0o777)
     tmp.replace(path)
     return True
-
-
-def order_from(bridge_config: Optional[Path]) -> List[str]:
-    """The bridge's `[model] provider_order` when it sets one, else the default."""
-    if bridge_config is None or not bridge_config.is_file():
-        return list(DEFAULT_ORDER)
-    try:
-        import tomllib
-    except ModuleNotFoundError:   # Python < 3.11
-        import tomli as tomllib   # type: ignore[no-redef]
-    try:
-        data = tomllib.loads(bridge_config.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return list(DEFAULT_ORDER)
-    order = (data.get("model") or {}).get("provider_order")
-    if not isinstance(order, list):
-        return list(DEFAULT_ORDER)
-    return [str(p).strip().lower() for p in order if str(p).strip()]

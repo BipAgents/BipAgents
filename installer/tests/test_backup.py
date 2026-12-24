@@ -118,11 +118,11 @@ def test_a_database_its_program_keeps_locked_goes_as_it_is_without_waiting(tmp_p
     holder = locked_by_its_program(db)
     stage, seen = tmp_path / "stage", {}
     started = time.monotonic()
-    assert backup.sqlite_copy(db, stage, seen) is None
+    assert backup._staged(db, stage, seen)[0] is None
     assert time.monotonic() - started < 5
     assert seen == {} and not list(stage.rglob("*.part"))
     holder.close()   # the browser closed: its database is copied
-    copied = backup.sqlite_copy(db, stage, seen)
+    copied = backup._staged(db, stage, seen)[0]
     assert copied and sqlite3.connect(copied).execute("SELECT v FROM t").fetchone() == ("session=1",)
 
 

@@ -373,16 +373,6 @@ NOUS_OFF = (
 )
 DISK_TOOLS = ("terminal", "file", "code_execution", "browser")   # the local browser opens file:// pages
 
-DESKTOP_BINARIES = ("Xvnc", "xfwm4", "xfce4-panel", "xfdesktop", "xfsettingsd", "dbus-run-session", "xauth", "xdpyinfo")
-
-
-def desktop_ready() -> bool:
-    """Hermes' Bot Desktop (a visible browser the agents drive, watched live from the app) runs on Linux, with TigerVNC
-    and Xfce installed (`hermes computer-use screen install`, which needs sudo once)."""
-    import platform
-    import shutil
-    return platform.system() == "Linux" and all(shutil.which(b) for b in DESKTOP_BINARIES)
-
 
 def setup_desktop(runner: Runner, browser: str) -> None:
     """The agents' browser in a desktop of their own: visible, started on first use and stopped when idle (sooner on
