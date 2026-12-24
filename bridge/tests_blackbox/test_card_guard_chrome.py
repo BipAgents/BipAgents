@@ -524,7 +524,8 @@ def test_inline_reactions_require_real_sign_in_before_reporting_a_block(shopping
     shopping_page(browser, login.replace('</main>', '<button>Continuer sans compte</button></main>'))
     assert not browser.call("get_page_content").get("_meta", {}).get("browser_blocker")
     shopping_page(browser, login)
-    assert browser.call("get_page_content").get("_meta", {}).get("browser_blocker") == "login"
+    meta = browser.call("get_page_content").get("_meta", {})
+    assert meta.get("browser_blocker") == "login" and meta.get("page") == browser.page("location.href")
 
 
 def shopping_results(browser, html):

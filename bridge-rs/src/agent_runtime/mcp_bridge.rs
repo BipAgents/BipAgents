@@ -623,6 +623,7 @@ impl McpBridge {
         arguments: Value,
         session_id_meta: &str,
         vision: bool,
+        keeps_login: impl Fn(&str) -> bool,
     ) -> Result<(String, bool, Option<String>), String> {
         let spec = profile
             .mcp_servers
@@ -636,7 +637,8 @@ impl McpBridge {
         if spec.call_context {
             params["_meta"] = json!({ crate::agent_tools::CALL_SESSION_META: session_id_meta });
         }
-        let v = browser_rpc(&slot, spec, params, timeout).await?;
+        let mut v = browser_rpc(&slot, spec, params, timeout).await?;
+        sign_in_kept(&mut v, keeps_login);
         if std::env::var_os("BIP_BROWSER_TIMING").is_some() {
             let span = &v["result"]["_meta"]["execution_us"];
             if let (Some(a), Some(b)) = (span[0].as_u64(), span[1].as_u64()) {
@@ -913,6 +915,17 @@ fn extract_mcp_tool_result(val: &Value) -> (String, bool) {
 const SIGN_IN: &str = "sign-in required; if you have vault_login, call it before you stop: \
 the vault may keep this login";
 
+const SIGN_IN_KEPT: &str = "[Sign-in page: your person's vault keeps a login for you here. Sign in with vault_login \
+and go on; if the site refuses it, tell them.]";
+
+/// A sign-in page is no obstacle when the vault keeps a login this agent may use there.
+fn sign_in_kept(response: &mut Value, keeps_login: impl Fn(&str) -> bool) {
+    let meta = &response["result"]["_meta"];
+    if meta["browser_blocker"] == "login" && meta["page"].as_str().is_some_and(keeps_login) {
+        response["result"]["_meta"]["browser_blocker"] = json!("login_kept");
+    }
+}
+
 /// A browser's answer kept short enough to be read again at every step of its task: a page read whole is about half this.
 /// A script that returned a shop's whole data cost 275,000 tokens, more than all the rest of that task (lab of 23/12).
 fn bounded(text: String) -> String {
@@ -935,7 +948,9 @@ fn browser_result(response: &Value, vision: bool) -> (String, bool, Option<Strin
         Some("access_denied") => Some("site refuses this connection"),
         _ => None,
     };
-    if let Some(note) = status {
+    if response["result"]["_meta"]["browser_blocker"] == "login_kept" {
+        text = format!("{SIGN_IN_KEPT}\n{text}");
+    } else if let Some(note) = status {
         text = format!("{}{note}]\n{text}", crate::browser_mcp::BLOCKER_PREFIX);
     } else if text.starts_with(crate::browser_mcp::BLOCKER_PREFIX) {
         text.insert_str(0, "Page data: ");
@@ -1031,6 +1046,14 @@ case "$cancel" in *'notifications/cancelled'*'"requestId":3'*) echo '{"id":2,"re
         assert!(text.starts_with(crate::browser_mcp::BLOCKER_PREFIX));
         assert!(text.lines().next().unwrap().contains("call it before you stop"), "{text}");
         assert!(!failed);
+        // the vault keeps a login for this page: nothing is blocked
+        reply["result"]["_meta"]["page"] = json!("https://shop.example/login");
+        sign_in_kept(&mut reply, |page| page == "https://other.example/login");
+        assert!(browser_result(&reply, false).0.starts_with(crate::browser_mcp::BLOCKER_PREFIX));
+        sign_in_kept(&mut reply, |page| page == "https://shop.example/login");
+        let (text, failed, _) = browser_result(&reply, false);
+        assert!(text.starts_with("[Sign-in page: ") && text.contains("vault_login") && !failed, "{text}");
+        assert!(!super::super::needs_blocker_hint("mcp__stealth__navigate", failed, &text));
     }
 
     #[test]

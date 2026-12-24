@@ -8685,6 +8685,25 @@ async fn browser_vault_never_fills_the_persons_details_nor_a_login() {
     assert!(said.contains("vault_login") && said.contains("vault_contact_details"), "{said}");
 }
 
+/// 22/12: « blocked: sign-in required » on a shop whose login the vault kept. Only its own agent, on its own site, hears of it.
+#[tokio::test]
+async fn a_kept_login_is_told_to_its_own_agent_on_its_own_site_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, mut agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "other");
+    let vault = crate::vault::Vault::new(&std::path::PathBuf::from(cfg.data_dir()).join("vault").to_string_lossy());
+    let login = json!({"id": "h1", "kind": "login", "label": "Shop", "origin": "https://boutique-essai.fr",
+        "identifier": "a@example.org", "secret": {"password": "Fake-pw-1"}});
+    assert_eq!(vault.import_hermes_items(&cfg, "bip", &[login]).unwrap(), (1, 0));
+    (cfg.hermes.isolated, agent.isolated, agent.sandboxed) = (true, true, true);
+    let kept = |cfg: &Config, agent: &AgentConfig, page: &str| super::browser_vault::keeps_login(cfg, agent, page);
+    assert!(kept(&cfg, &agent, "https://www.boutique-essai.fr/login"));
+    assert!(!kept(&cfg, &agent, "https://boutique-essai.fr.evil.test/login"));
+    let other = AgentConfig { name: "autre".into(), ..agent.clone() };
+    assert!(!kept(&cfg, &other, "https://www.boutique-essai.fr/login"));
+    cfg.hermes.isolated = false; // an install where agents hold no credentials
+    assert!(!kept(&cfg, &agent, "https://www.boutique-essai.fr/login"));
+}
+
 /// `enter_code` types the code of a saved key on that login's own site; nowhere for an item that names no site.
 #[tokio::test]
 async fn browser_vault_types_a_saved_keys_code_on_its_own_site_only() {
