@@ -246,7 +246,7 @@ impl DeviceKeys {
     /// bridge key), noted as its maker. Err (Python's `ValueError`): too many devices; [MakerGone]: the key that asks
     /// was removed meanwhile (what it would make would outlive it).
     pub fn mint(&self, name: &str, by: Option<&str>) -> anyhow::Result<(String, String)> {
-        self.mint_for(name, by, None, false)
+        self.mint_for(name, by, None, None)
     }
 
     pub(crate) fn is_local_qr(&self, id: &str) -> bool {
@@ -278,12 +278,14 @@ impl DeviceKeys {
             .collect()
     }
 
+    /// `qr`: the computer's key so far, which becomes this device's: every phone paired with that QR code keeps coming in
+    /// until this device goes. The computer gets a new one (home_link::link).
     pub(crate) fn mint_for(
         &self,
         name: &str,
         by: Option<&str>,
         account: Option<&str>,
-        local_qr: bool,
+        qr: Option<&str>,
     ) -> anyhow::Result<(String, String)> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut rows = self.read();
@@ -293,18 +295,20 @@ impl DeviceKeys {
             }
         }
         // Refresh an account device in place. Keeping its id also lets a later removal
-        // revoke tokens registered before the refresh. Never transfer local QR privileges.
-        let previous = account.filter(|_| !local_qr).and_then(|account| {
-            let index =
-                rows.iter().position(|row| row.get("account_device").and_then(Value::as_str) == Some(account))?;
+        // revoke tokens registered before the refresh. Never the QR code's row: other phones may use its key.
+        let previous = account.filter(|_| qr.is_none()).and_then(|account| {
+            let index = rows.iter().position(|row| {
+                row.get("account_device").and_then(Value::as_str) == Some(account) && !row.contains_key("local_qr")
+            })?;
             Some(rows.remove(index))
         });
+        let key = qr.map(str::to_owned).unwrap_or_else(|| crate::py::token_urlsafe(32));
+        rows.retain(|row| row.get("hash") != Some(&json!(hash(&key)))); // a link cut short by a power cut
         if rows.len() >= MAX_DEVICES {
             anyhow::bail!("too many devices: remove one first");
         }
         let device =
             previous.as_ref().map(|row| crate::py::py_str(&row["id"])).unwrap_or_else(|| crate::py::token_hex(6));
-        let key = crate::py::token_urlsafe(32);
         let words: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
         let mut row = Dict::new();
         row.insert("id".into(), json!(device));
@@ -318,7 +322,7 @@ impl DeviceKeys {
         if let Some(device) = account {
             row.insert("account_device".into(), json!(device));
         }
-        if local_qr {
+        if qr.is_some() {
             row.insert("local_qr".into(), json!(true));
         }
         rows.push(row);
@@ -470,7 +474,10 @@ async fn minted(keys: DeviceKeys, name: String, by: Option<String>) -> ApiResult
 
 /// That device's key goes, and every key it made with it (`DeviceKeys::remove`). Its tunnels and archive downloads
 /// stop only once the file is written: a 500 otherwise, every key still valid, the app tries again.
-async fn removed(State(state): State<AppState>, Path(device): Path<String>) -> ApiResult<Response> {
+async fn removed(State(state): State<AppState>, caller: Caller, Path(device): Path<String>) -> ApiResult<Response> {
+    if caller.device.as_ref() == Some(&device) && of(&state.config()).is_local_qr(&device) {
+        return Ok(web::ok(json!({"ok": true}))); // a phone that leaves: others may use this QR code's key
+    }
     let gone = of(&state.config()).remove_with(&device, Some(&state)).map_err(|exc| {
         tracing::error!(exc = %exc, device = %device, "device keys not written");
         HttpError::new(500, "the device can't be removed right now (this computer's disk?)")
@@ -503,7 +510,7 @@ mod tests {
     fn account_keys_need_a_recent_beat_and_cannot_create_independent_keys() {
         let dir = tempfile::tempdir().unwrap();
         let keys = DeviceKeys::new(dir.path().join("device-keys.json"));
-        let (id, key) = keys.mint_for("Tablet", None, Some("dev-2"), false).unwrap();
+        let (id, key) = keys.mint_for("Tablet", None, Some("dev-2"), None).unwrap();
         let (_, other) = keys.mint("Tablet", None).unwrap();
         assert_eq!(keys.account_keys(), vec![("dev-2".into(), id.clone())]);
         assert!(keys.match_key(Some(&key)).is_none());
@@ -521,8 +528,8 @@ mod tests {
     fn only_the_scanning_phone_keeps_local_access_offline() {
         let dir = tempfile::tempdir().unwrap();
         let keys = DeviceKeys::new(dir.path().join("device-keys.json"));
-        let (id, qr) = keys.mint_for("Phone", None, Some("first"), true).unwrap();
-        let (other, key) = keys.mint_for("Phone", None, Some("second"), false).unwrap();
+        let (id, qr) = keys.mint_for("Phone", None, Some("first"), Some("the QR key")).unwrap();
+        let (other, key) = keys.mint_for("Phone", None, Some("second"), None).unwrap();
         std::fs::write(dir.path().join("home-link"), "test").unwrap();
         assert_eq!(keys.match_key(Some(&qr)), Some(id.clone()));
         assert!(keys.is_local_qr(&id) && !keys.is_local_qr(&other));
@@ -531,6 +538,24 @@ mod tests {
         keys.detach_qr().unwrap();
         assert_eq!(keys.account_keys(), vec![("second".into(), other)]);
         assert_eq!(keys.match_key(Some(&qr)), Some(id));
+    }
+
+    /// Alex 24/12: linking takes nobody's access away. The QR code's key becomes the first phone's: kept when that phone
+    /// pairs again by the account, one row whatever was cut short, gone with that phone and only then.
+    #[test]
+    fn the_qr_key_becomes_the_first_phones_until_it_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = DeviceKeys::new(dir.path().join("device-keys.json"));
+        keys.mint_for("Phone", None, Some("other"), Some("qr")).unwrap();
+        let (id, key) = keys.mint_for("Phone", None, Some("first"), Some("qr")).unwrap();
+        assert_eq!((key.as_str(), keys.account_keys()), ("qr", vec![("first".into(), id.clone())]));
+        let (second, _) = keys.mint_for("Phone", None, Some("first"), None).unwrap();
+        assert_eq!(keys.match_key(Some("qr")), Some(id.clone()));
+        assert!(!keys.was_retired(Some("qr")) && keys.is_local_qr(&id) && !keys.is_local_qr(&second));
+        for (_, gone) in keys.account_keys() {
+            keys.remove(&gone).unwrap();
+        }
+        assert!(keys.match_key(Some("qr")).is_none() && keys.was_retired(Some("qr")));
     }
 
     #[test]
