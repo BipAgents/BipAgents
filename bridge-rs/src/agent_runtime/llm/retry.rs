@@ -212,7 +212,11 @@ fn http_failure(provider: &str, status: u16, body: &str, delay: Option<Duration>
     Failure {
         message: format!("{provider} HTTP {status}: {snippet}"),
         mandatory_reasoning: crate::model_route::mandatory_reasoning(status, body),
-        refused_effort: matches!(status, 400 | 422) && body.contains("reasoning_effort"),
+        // xAI says « reasoningEffort », Ollama « does not support thinking », a llama.cpp template fails with a 500.
+        refused_effort: matches!(status, 400 | 422 | 500) && {
+            let said = body.to_ascii_lowercase();
+            ["reasoning_effort", "reasoningeffort", "thinking"].iter().any(|word| said.contains(word))
+        },
         delay: (transient(status) && refusal.is_none()).then_some(delay.unwrap_or_default()),
         ..Failure::default()
     }

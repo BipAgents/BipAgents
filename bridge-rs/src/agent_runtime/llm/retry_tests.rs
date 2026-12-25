@@ -584,7 +584,7 @@ async fn mandatory_reasoning_never_retries_low_or_a_second_refusal() {
     }
 }
 
-/// 1.3 sent home servers a `reasoning` object: they skipped it, and no level ever had any effect (Alex, 25/12).
+/// 1.3 sent home servers a `reasoning` object, which most of them skip (Alex, 25/12).
 #[tokio::test]
 async fn a_home_server_gets_the_level_in_the_field_it_reads_and_answers_without_it_when_it_refuses() {
     let options = |level: Value| CallOptions { reasoning: Some(level), ..Default::default() };
@@ -605,11 +605,14 @@ async fn a_home_server_gets_the_level_in_the_field_it_reads_and_answers_without_
         assert!(routed.get("reasoning_effort").is_none());
     }
     const REFUSED: &str = "HTTP/1.1 400 Invalid\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"reasoning_effort: Input should be 'low', 'medium' or 'high'\"}}";
-    for (second, count) in [(OK, 2), (REFUSED, 2)] {
-        let mut peer = Peer::new(vec![REFUSED, second]).await;
+    const XAI: &str = "HTTP/1.1 400 Invalid\r\nConnection: close\r\n\r\n{\"error\":\"This model does not support parameter reasoningEffort.\"}";
+    const OLLAMA: &str = "HTTP/1.1 400 Invalid\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"gemma3 does not support thinking\"}}";
+    const TEMPLATE: &str = "HTTP/1.1 500 Error\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"Unexpected reasoning_effort in the template\"}}";
+    for (first, second) in [(REFUSED, OK), (REFUSED, REFUSED), (XAI, OK), (OLLAMA, OK), (TEMPLATE, OK)] {
+        let mut peer = Peer::new(vec![first, second]).await;
         peer.endpoint.default_reasoning_effort = Some("none".into());
         let reply = peer.run(None, &mut String::new(), &mut vec![]).await;
-        assert_eq!((reply.is_ok(), peer.count()), (second == OK, count));
+        assert_eq!((reply.is_ok(), peer.count()), (second == OK, 2), "{first}");
         let bodies = peer.bodies.lock().unwrap();
         assert_eq!(bodies[0]["reasoning_effort"], "none");
         assert!(bodies[1].get("reasoning_effort").is_none());
