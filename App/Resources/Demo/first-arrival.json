@@ -1,0 +1,86 @@
+{
+ "fr": {
+  "intro": [
+   {"say": "Bonjour, moi c’est Bip !", "length": 1.44, "levels": "0000294943646570000000"},
+   {"say": "Je cherche sur le web, et je réserve pour toi.", "length": 2.8, "levels": "000029355115998942000173777671031033000000"},
+   {"say": "Je te rappelle tout ce qui compte.", "length": 2.0, "levels": "000018475187105240203200000000"},
+   {"say": "Et je te crée un agent par sujet : ton budget, ta santé, ta maison.", "length": 4.32, "levels": "00002994911777986535226584000008778499300015455086100079958200000"},
+   {"say": "Alors dis-moi, qu’est-ce qui t’occupe en ce moment ?", "length": 2.88, "levels": "00000895259998200000084034605054199940000000"}
+  ],
+  "home": [
+   {"say": "Ici, ce sont tes agents. Touche-les pour leur écrire.", "length": 3.36, "levels": "000076643014435678561000000034116721575510320000000"},
+   {"say": "Le plus, c’est pour en créer un autre.", "length": 2.16, "levels": "000059047332404440377776400000000"},
+   {"say": "En bas, ton Carnet : ce que tes agents savent de toi.", "length": 3.44, "levels": "0000198893000044084893000000246375866545627304200000"},
+   {"say": "Et ici, tu connectes tes mails et ton agenda.", "length": 2.88, "levels": "00002994333000030988014387975426968763000000"}
+  ],
+  "cards": [
+   "Chercher et réserver",
+   "Te rappeler",
+   "Créer tes agents"
+  ],
+  "from": "Je viens de ChatGPT ou Claude"
+ },
+ "en": {
+  "intro": [
+   {"say": "Hi, I’m Bip!", "length": 1.6, "levels": "000000498777996995000000"},
+   {"say": "I search the web, and I book things for you.", "length": 2.8, "levels": "000008639316898720000066718304641265421000"},
+   {"say": "I remind you of everything that matters.", "length": 2.32, "levels": "00000399999979347491675277521110000"},
+   {"say": "And I create an agent for each topic: your budget, your health, your home.", "length": 4.72, "levels": "00000379219967469367042652067221000000000461984950062189620037389865200"},
+   {"say": "So tell me, what’s keeping you busy right now?", "length": 2.88, "levels": "00000169189987500008115589939667773665400000"}
+  ],
+  "home": [
+   {"say": "These are your agents. Tap one to write to it.", "length": 3.04, "levels": "0000029779999924201100000034037876787113110000"},
+   {"say": "The plus is for creating another one.", "length": 2.4, "levels": "000004306961166144069968997743100000"},
+   {"say": "Down here, your Notebook: what your agents know about you.", "length": 3.68, "levels": "00000088875997658996043000000001937669285199936303310000"},
+   {"say": "And here, you connect your email and your calendar.", "length": 3.28, "levels": "00000182599652000825970573997655315671366632100000"}
+  ],
+  "cards": [
+   "Search and book",
+   "Remind you",
+   "Create your agents"
+  ],
+  "from": "I’m coming from ChatGPT or Claude"
+ },
+ "de": {
+  "intro": [
+   {"say": "Hallo, ich bin Bip!", "length": 2.72, "levels": "00000000889993000000173008541063000000000"},
+   {"say": "Ich suche im Web und buche für dich.", "length": 3.04, "levels": "0000001113842633174000000001102303124220000000"},
+   {"say": "Ich erinnere dich an alles, was wichtig ist.", "length": 2.88, "levels": "00000011442797643341476315214101000000000000"},
+   {"say": "Und ich erstelle dir für jedes Thema einen Agenten: dein Budget, deine Gesundheit, dein Zuhause.", "length": 7.04, "levels": "0000001220632597566053263520254542342423531022000000000000002112406986403333312530132000043211314311000000"},
+   {"say": "Also sag mal, was beschäftigt dich gerade?", "length": 2.88, "levels": "00000003121660487442022340110100222100000000"}
+  ],
+  "home": [
+   {"say": "Das sind deine Agenten. Tippe einen an, um ihm zu schreiben.", "length": 4.32, "levels": "00000343656767523851010000000001909456751675414454121146300000000"},
+   {"say": "Mit dem Plus erstellst du einen weiteren.", "length": 2.72, "levels": "00000005063059223106520433427501000000000"},
+   {"say": "Hier unten ist dein Notizbuch: was deine Agenten über dich wissen.", "length": 4.96, "levels": "000000059476015430866501402032000000000000021067675517640244544119221000000"},
+   {"say": "Und hier verbindest du deine E-Mails und deinen Kalender.", "length": 3.92, "levels": "00000013104892351754204464402445567612112143320455321000000"}
+  ],
+  "cards": [
+   "Suchen und buchen",
+   "Dich erinnern",
+   "Deine Agenten erstellen"
+  ],
+  "from": "Ich komme von ChatGPT oder Claude"
+ },
+ "es": {
+  "intro": [
+   {"say": "¡Hola, soy Bip!", "length": 2.16, "levels": "000000017720000000016612200000000"},
+   {"say": "Busco en la web y reservo por ti.", "length": 2.64, "levels": "0000039301976428851013121363210100000000"},
+   {"say": "Te recuerdo todo lo que importa.", "length": 2.4, "levels": "000005340098582008575302101100000000"},
+   {"say": "Y te preparo un agente para cada tema: tu presupuesto, tu salud, tu casa.", "length": 5.36, "levels": "000001062352999840584233210542021000000000002032200631000000212154000101211000000"},
+   {"say": "Cuéntame, ¿qué tienes entre manos ahora?", "length": 3.12, "levels": "00000001994567510000003306762321234321211000000"}
+  ],
+  "home": [
+   {"say": "Estos son tus agentes. Toca uno para escribirle.", "length": 4.56, "levels": "000003405329522211210000000000000000000000070467981522002111000000000"},
+   {"say": "Con el más, creas otro.", "length": 2.32, "levels": "00000754441010000000178631110000000"},
+   {"say": "Aquí abajo, tu Cuaderno: lo que tus agentes saben de ti.", "length": 4.8, "levels": "000011079572100000000110323300000000000000000314011304640111534230000000"},
+   {"say": "Y aquí conectas tu correo y tu calendario.", "length": 3.52, "levels": "00000025105216660140120212785100000002113222210000000"}
+  ],
+  "cards": [
+   "Buscar y reservar",
+   "Recordarte las cosas",
+   "Crear tus agentes"
+  ],
+  "from": "Vengo de ChatGPT o Claude"
+ }
+}
