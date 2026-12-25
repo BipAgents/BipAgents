@@ -12658,7 +12658,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         let state = slot.cdp.evaluate(&slot.session, slot.guard_ctx, &Proxy::state_script(true)).await.unwrap();
         let _ = slot.cdp.call("Browser.close", json!({}), None).await;
         let text = state["text"].as_str().unwrap();
-        assert!(text.contains("direct folded: click for its details") && text.matches("folded").count() == 1, "{text}");
+        assert!(text.contains("direct folded") && text.matches("folded").count() == 1, "{text}");
     }
 
     /// 25/12, Booking: the bar that follows the scroll repeats the hotel's name, a survey asks its « Question 1 sur 2 ».
@@ -12676,7 +12676,10 @@ themselves). Do not use the browser until they hand it back: tell them you are w
             document.querySelector('button').onclick = () => document.title += 'x'; true"#;
         slot.cdp.evaluate(&session, slot.guard_ctx, page).await.unwrap();
         for (change, pressed) in [("true", true), ("document.querySelector('p').innerHTML = '<li aria-current=step>2 Paiement</li>'; onscroll = null; true", false),
-            ("document.querySelector('p').innerHTML = '<h1>Hôtel du Port</h1>'; true", false)] {
+            ("document.querySelector('p').innerHTML = '<h1>Hôtel du Port</h1>'; true", false),
+            ("document.querySelector('p').innerHTML = '<span aria-current=step aria-label=\"Question 4 sur 8\">4 sur 8</span>'; true", false),
+            ("document.querySelector('p').innerHTML = '<div role=dialog><h1>Hôtel du Lac</h1>190 €</div>'; true", false),
+            ("document.querySelector('p').innerHTML = '<li aria-current=step aria-label=Paiement><svg width=9 height=9></svg></li>'; true", false)] {
             slot.cdp.evaluate(&session, slot.guard_ctx, "scrollTo(0, 0); document.title = ''").await.unwrap();
             let seen = slot.cdp.evaluate(&session, slot.guard_ctx, &screen_script(json!({"capture":true}))).await.unwrap();
             proxy.remember_screen(&seen, true, &mut Dict::new());

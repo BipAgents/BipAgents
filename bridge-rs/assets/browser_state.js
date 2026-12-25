@@ -109,7 +109,7 @@
       e.readOnly ? ' read-only: click to choose' :
       e.checked || e.getAttribute('aria-selected')==='true' ? ' selected' :
       field && !e.matches('[type=checkbox],[type=radio],[type=password]') && !!e.value ? ' filled' :
-      !field && !secondary && e.getAttribute('aria-expanded')==='false' ? ' folded: click for its details' : '';
+      !field && !secondary && e.getAttribute('aria-expanded')==='false' ? ' folded' : '';
     const key = (ref || name) + '|' + name + '|' + status + '|' + context.slice(0,40);
     curKeys.add(key);
     const isNew = sameUrl && !prev.keys.has(key);

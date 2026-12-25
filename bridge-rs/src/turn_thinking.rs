@@ -158,7 +158,24 @@ pub fn options(think: bool, floor: bool) -> Value {
 /// thinking turn without an answer. What only a site knows is no simple message (25/12: without thinking the model saw
 /// that the day was missing and chose one, 15 times in 18; thinking, it asked 6 times in 6).
 pub fn decide(agent: &str, words: &str, phone: Option<bool>) -> bool {
-    !paused(agent) && phone.unwrap_or_else(|| needs_thinking(words) || browser_request(words))
+    !paused(agent) && phone.unwrap_or_else(|| needs_thinking(words) || !crate::handover::on_offer() && asks_a_site(words))
+}
+
+/// A room, a trip, a seat, a table or a slot asked for, in French or English: only for [`decide`], at home, where a word
+/// too many costs a few seconds of thinking. ([`browser_request`] also warms browsers and picks models and tasks.)
+fn asks_a_site(words: &str) -> bool {
+    static OTHER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\ben train d(?:e\b|['’])|\btable (?:des|of)\b|\bto train\b").unwrap());
+    static OWN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:agenda|calendrier|calendar)\b").unwrap());
+    static WANTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+        r"(?i)\b(?:trouver?|cherche[rz]?|regarde[rz]?|réserve[rz]?|il (?:me|nous) faut|reste|y a|voudrais|voudrait|prix|dispos?|disponibles?|",
+        r"find|book|look for|is there|are there|available|i(?: woul|['’])d like|i need)\b"
+    )).unwrap());
+    static OFFER: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+        r"(?i)\b(?:(?:bus|train|vol|flight|ticket|billet|hôtel|hotel|room|chambre|logement|trajet|airbnb|gîte|créneau|slot|table|seat)s?|",
+        r"créneaux|rdv|rendez-vous|appointment|places|place (?:au|à|chez|pour))\b"
+    )).unwrap());
+    let said = OTHER.replace_all(words, " ");
+    !OWN.is_match(&said) && WANTS.is_match(&said) && OFFER.is_match(&said)
 }
 
 /// Explicit navigation, or a request to find/book an offer before any URL is known.
@@ -166,11 +183,10 @@ pub fn decide(agent: &str, words: &str, phone: Option<bool>) -> bool {
 pub(crate) fn browser_request(words: &str) -> bool {
     static INTENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
         r"(?i)\b(?:ouvre|ouvrir|va sur|navigue|visite|consulte|trouve|cherche|recherche|réserve|reserve|réserver|achète|acheter|propose|choisis|choisir|utilise le navigateur|",
-        r"trouver|chercher|il (?:me|nous) faut|reste|y a|voudrais|voudrait|prix|dispos?|disponibles?|is there|are there|available|i would like|i'd like|i need|",
         r"open|visit|browse|go to|find|search|book|buy|suggest|choose|use the browser|suche|öffne|buche|busca|abre|reserva|cerca|apri|prenota|zoek|boek)\b"
     )).unwrap());
     static OFFER: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-        r"(?i)\b(?:(?:bus|train|vol|flight|ticket|billet|hôtel|hotel|room|chambre|logement|zimmer|flug|vuelo|habitacion|camera|kamer|trajet|airbnb|gîte|créneau|slot|table|seat)s?|créneaux|rdv|rendez-vous|appointment|places|place (?:au|à|chez|pour))\b"
+        r"(?i)\b(?:bus|train|vol|flight|ticket|billet|hôtel|hotel|room|chambre|logement|zimmer|flug|vuelo|habitacion|camera|kamer|trajet)\b"
     ).unwrap());
     // The runtime stamps the request before building its tool catalogue.
     // Drop that first line only, then ignore instructions appended to tasks.
@@ -237,14 +253,15 @@ mod tests {
         for text in ["trouve moi un airbnb à Biarritz pour 4 avec parking", "il reste des chambres à Honfleur ce week-end ?",
             "tu peux me trouver une chambre d’hôtes près de Sarlat ?", "je voudrais une table pour 6 chez Paul Bocuse",
             "reste t il des places pour Le Roi Lion", "Y a de la place au Bouillon Chartier demain midi ?", "prix du bus Rennes Paris",
-            "Regarde s’il y a un créneau chez un dentiste à Rennes", "il me faut un rdv chez un ostéo à Dijon", "Are there seats left on the train to Bath?"] {
-            assert!(browser_request(text) && decide("simple", text, None), "{text}");
+            "Regarde s’il y a un créneau chez un dentiste à Rennes", "il me faut un rdv chez un ostéo à Dijon", "Are there seats left on the train to Bath?", "I’d like a table for two tonight"] {
+            assert!(decide("simple", text, None), "{text}");
             assert!(!decide("simple", text, Some(false)), "the phone's word first");
         }
-        for text in ["Il reste du lait ?", "Y a quoi demain dans mon agenda ?", "Il me faut du pain", "Mon rendez-vous s'est bien passé", "Fais-moi un tableau des tailles", "Je voudrais dormir",
+        for text in ["Il reste du lait ?", "Y a un rdv demain dans mon agenda ?", "Je suis en train de cuisiner, il me faut une recette", "I need to train my dog", "Il me faut du pain", "Mon rendez-vous s'est bien passé", "Fais-moi un tableau des tailles", "Je voudrais dormir",
             "Raconte-moi ton plus beau voyage en train", "Mets la table !"] {
             assert!(!decide("simple", text, None), "{text}");
         }
+        assert!(!browser_request("Il reste 3 places dans mon équipe") && !browser_request("Read the notes and put them in a table"));
         assert!(!browser_request("<!--bip:now 10:00-->\nMerci\n<!--bip:task-rules open the browser -->"));
         assert!(!browser_request("Merci <!--bip:task-rules use the browser -->"));
         assert_eq!(options(decide("simple", "Bonjour", None), auto.floor)["reasoning"]["effort"], "low");
