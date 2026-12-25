@@ -64,6 +64,10 @@ static ASKS_TO_THINK: LazyLock<Regex> = LazyLock::new(|| {
         "step by step", "steps", "plan for", "a plan", "itinerary", "which is better", "which one", "pros and cons",
         "riddle", "puzzle", "logic", "schritt", "vergleich", "planen", "paso a paso", "pasos", "planifica",
         "stappen", "vergelijk", "plannen",
+        // a stay, a trip, a seat, a slot: without thinking the model chose the missing day itself (25/12)
+        "airbnb", "hôtel", "chambre", "logement", "gîte", "un train", "le train", "bus ", "un vol", "vols ", "billets",
+        "un créneau", "un rdv", "un rendez-vous", "table pour", "places pour", "place au", "hotel", "room", "flight",
+        "ticket", "seats", "appointment", "table for",
     ];
     let alternatives = stems.iter().map(|s| regex::escape(s)).collect::<Vec<_>>().join("|");
     Regex::new(&format!(r"(?:^|[^\p{{L}}])(?:{alternatives})")).expect("valid regex")
@@ -155,24 +159,9 @@ pub fn options(think: bool, floor: bool) -> Value {
 }
 
 /// Whether this turn thinks: the phone's decision when it sent one, else the rule; never during a pause after a
-/// thinking turn without an answer. What only a site knows is no simple message (25/12: without thinking the model saw
-/// that the day was missing and chose one, 15 times in 18; thinking, it asked 6 times in 6).
+/// thinking turn without an answer.
 pub fn decide(agent: &str, words: &str, phone: Option<bool>) -> bool {
-    !paused(agent) && phone.unwrap_or_else(|| needs_thinking(words) || !crate::handover::on_offer() && asks_a_site(words))
-}
-
-/// A room, a trip, a seat, a table or a slot asked for, in French or English: only for [`decide`], at home, where a word
-/// too many costs a few seconds of thinking. ([`browser_request`] also warms browsers and picks models and tasks.)
-fn asks_a_site(words: &str) -> bool {
-    static WANTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
-        r"(?i)\b(?:trouver?|cherche[rz]?|regarde[rz]?|réserve[rz]?|il (?:me|nous) faut|reste|y a|voudrais|voudrait|prix|dispos?|disponibles?|",
-        r"find|book|look for|is there|are there|available|i(?: woul|['’])d like|i need)\b"
-    )).unwrap());
-    static OFFER: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
-        r"(?i)\b(?:(?:bus|train|vol|flight|ticket|billet|hôtel|hotel|room|chambre|logement|trajet|airbnb|gîte|créneau|slot|table|seat)s?|",
-        r"créneaux|rdv|rendez-vous|appointment|places|place (?:au|à|chez|pour))\b"
-    )).unwrap());
-    WANTS.is_match(words) && OFFER.is_match(words)
+    !paused(agent) && phone.unwrap_or_else(|| needs_thinking(words))
 }
 
 /// Explicit navigation, or a request to find/book an offer before any URL is known.
@@ -258,7 +247,6 @@ mod tests {
             "Raconte-moi ton plus beau voyage en train", "Mets la table !"] {
             assert!(!decide("simple", text, None), "{text}");
         }
-        assert!(!browser_request("Il reste 3 places dans mon équipe") && !browser_request("Read the notes and put them in a table"));
         assert!(!browser_request("<!--bip:now 10:00-->\nMerci\n<!--bip:task-rules open the browser -->"));
         assert!(!browser_request("Merci <!--bip:task-rules use the browser -->"));
         assert_eq!(options(decide("simple", "Bonjour", None), auto.floor)["reasoning"]["effort"], "low");

@@ -820,12 +820,9 @@ pub fn page_cards(before: Option<&Value>) -> (bool, bool) {
     (cards, before.get("cardtext").and_then(Value::as_bool) == Some(true))
 }
 
-/// A script that would write or read a card's details (card-guards, 14/11), as it runs (`script_expression`): one
-/// holding a card's number; one sending the tab to a payment service (`script_goes_to_provider`); one naming a card's field
-/// (`CARD_TARGET`) that writes a value, or touches one on a page with card fields; one reading all of a form's values
-/// while a card field holds text; one writing values and sending on a page with card fields. Decided from the page
-/// (`before`). What it does is read from its syntax (script_shape.rs, third review of 14/11: raw text took words in
-/// strings for code and missed callbacks under other names). The refusal's text, or None.
+/// A script (as it runs: `script_expression`) that holds a card's number, sends the tab to a payment service, names a
+/// card's field (`CARD_TARGET`) and writes a value, or touches card fields the page shows (`before`). Read from its
+/// syntax (script_shape.rs, 14/11: raw text took words in strings for code). The refusal's text, or None.
 pub fn script_card_refusal(script: &str, before: Option<&Value>) -> Option<&'static str> {
     if crate::card_details::holds_card_number(script) {
         return Some(SCRIPT_CARD_REFUSED);
@@ -1676,17 +1673,15 @@ pub fn ran_from(evaluated: &Value, loader: String) -> Ran {
     Ran::Read(json!({"success": true, "result": result.get("value").cloned().unwrap_or(Value::Null), "error": null}), loader)
 }
 
-/// What runs for an agent's script, as the real server runs it (dom_handler.execute_script): the script itself, or
-/// `(function () { script })(args…)` when it has arguments or a `return` of its own (25/12: 36 « Illegal return
-/// statement » in 54 runs). Put in place of the script before any check (`call_tool_on`): they read what runs.
+/// What runs for an agent's script, as the real server runs it: the script itself, or `(function () { script })(args…)`
+/// with arguments or a `return` of its own. In place of the script before any check (`call_tool_on`).
 pub fn script_expression(script: &str, args: Option<&Value>) -> String {
     let given = args.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     if given.is_empty() && !crate::script_shape::shape(script).returns {
         return script.to_string();
     }
     let given: Vec<String> = given.iter().map(Value::to_string).collect();
-    // (a line of its own: the script may end with a comment)
-    format!("(function() {{ {script}\n}})({})", given.join(","))
+    format!("(function() {{ {script}\n}})({})", given.join(",")) // (the script may end with a comment)
 }
 
 /// A script's answer as the real server gives it (`success`, `result`, `error`, in text and structured).
