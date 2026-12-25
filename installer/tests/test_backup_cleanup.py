@@ -39,7 +39,7 @@ def test_backup_never_runs_cleanup_inline_and_cleanup_uses_one_quiet_history(tmp
     original = (home / backup.STATE).read_bytes()
     assert backup.cleanup(home, T)["pruned"] == T
     assert commands[3:] == [["unlock"], ["list", "snapshots", "--quiet"],
-                            ["snapshots", "--quiet", "--compact", OLD, LAST], ["forget", "--quiet", OLD],
+                            ["snapshots", "--quiet", "--compact", LAST, OLD], ["forget", "--quiet", OLD],
                             ["prune", "--quiet", "--max-unused", "0"]]
     assert (home / backup.STATE).read_bytes() == original
     assert limits["forget"] == 600 and limits["prune"] == 2400 and limits["unlock"] == 120
@@ -521,7 +521,7 @@ def test_the_rule_is_restic_s_own_and_foreign_snapshots_are_never_touched(tmp_pa
     assert len(rule("--path", str(home / "clock"))) > 10 and not rule("--path", str(home / "one"))
     everything = {name: when for times in made.values() for name, when in times.items()}
     gone, last = rule(), max(everything, key=everything.get)
-    backup.write_private(home / backup.STATE, {"last_ok": time.time(), "snapshot": last, "files": 40_000})   # packs of 20
+    backup.write_private(home / backup.STATE, {"last_ok": time.time(), "snapshot": last, "files": 100_000})   # packs of 8
     assert "pruned" in backup.cleanup(home)
     assert set(restic("list", "snapshots").split()) == foreign | set(everything) - gone
     restic("check", "--read-data")
@@ -568,6 +568,7 @@ def late_place(tmp_path, monkeypatch, count, **state):
     lambda args, said: (0, "\n".join(said.splitlines()[:-3])) if args[0] == "snapshots" else None,   # one unreadable
     lambda args, said: (0, said.replace("2026-", "26-", 1)) if args[0] == "snapshots" else None,
     lambda args, said: (0, said + said) if args[0] == "snapshots" else None,
+    lambda args, said: (0, said.replace("place       bipagents", "bipagents   place")) if args[0] == "snapshots" else None,
 ])
 def test_nothing_is_removed_unless_every_snapshot_is_listed_and_dated(tmp_path, monkeypatch, broken):
     home, history, calls, restic = late_place(tmp_path, monkeypatch, 120)
@@ -581,6 +582,16 @@ def test_nothing_is_removed_unless_every_snapshot_is_listed_and_dated(tmp_path, 
     state = backup.cleanup(home, T)
     assert not {"forget", "prune"} & {args[0] for args in calls} and len(history) == 120
     assert state["thin_error"].startswith(("list: ", "snapshots: ")) and state["thin_failed_at"] == T
+
+
+def test_the_last_backup_never_leaves_even_dated_before_others_by_a_clock_gone_back(tmp_path, monkeypatch):
+    home, history, calls, restic = late_place(tmp_path, monkeypatch, 120)
+    last = sorted(history, key=history.get)[60]
+    assert last in backup._outdated(history, T)
+    backup.write_private(home / backup.STATE, {"last_ok": T, "snapshot": last})
+    monkeypatch.setattr(backup, "restic", restic)
+    assert backup.cleanup(home, T)["pruned"] == T
+    assert last in history and len(history) < 60
 
 
 def test_a_late_place_catches_up_by_packs_over_passes(tmp_path, monkeypatch):
@@ -600,26 +611,29 @@ def test_a_late_place_catches_up_by_packs_over_passes(tmp_path, monkeypatch):
         assert state["thin_failing_since"] == T and "thin_failed_at" not in state
         assert backup.thin_due(state, now + 1)   # at the timer's next look, not in six hours
         now += 420
-    assert left == sorted(left, reverse=True) and 1 <= len(left) <= 4 and state == {"pruned": now, "retention": backup.RETENTION}
+    assert left == sorted(left, reverse=True) and 1 <= len(left) <= 9 and state == {"pruned": now, "retention": backup.RETENTION}
     assert last in history and len(history) == 2300 - len(backup._outdated({f"{n:064x}"[::-1]: T - 300 * n for n in range(2300)}, T))
     assert max(len(args) for args in calls) == 3 + backup.THIN_PACK and [args[0] for args in calls].count("prune") == 1
 
 
 def test_a_pack_removed_stays_removed_and_a_prune_that_fails_again_waits(tmp_path, monkeypatch):
-    home, history, calls, restic = late_place(tmp_path, monkeypatch, 200, files=40_000)   # packs of 20
+    home, history, calls, restic = late_place(tmp_path, monkeypatch, 200, files=100_000)   # packs of 8
     refused = ["forget", "prune", "prune"]
 
     def failing(args, env, timeout, **kwargs):
-        if refused and args[0] == refused[0] and (args[0] == "prune" or len(history) < 180):
+        if refused and args[0] == refused[0] and (args[0] == "prune" or len(history) < 150):
             refused.pop(0)
             return subprocess.CompletedProcess(args, 1, "", "refused")
         return restic(args, env, timeout, **kwargs)
 
     monkeypatch.setattr(backup, "restic", failing)
     state = backup.cleanup(home, T)
-    assert len(history) == 160 and state["thin_error"] == "forget: exit 1: refused" and backup.thin_due(state, T + 1)
+    assert len(history) == 144 and state["thin_error"] == "forget: exit 1: refused" and backup.thin_due(state, T + 1)
     state = backup.cleanup(home, T + 420)
     assert len(history) < 60 and state["thin_error"] == "prune: exit 1: refused" and backup.thin_due(state, T + 421)
+    history.update({f"ff{n:02x}" + "0" * 60: T - 7260 - 300 * n for n in range(30)})
+    before = len(history)
     state = backup.cleanup(home, T + 840)
+    assert 8 < before - len(history) < 50   # packs went, too few for a quick resume
     assert not refused and not backup.thin_due(state, T + 841) and state["thin_failing_since"] == T
-    assert all(len(args) <= 3 + 20 for args in calls)
+    assert all(len(args) <= 3 + 8 for args in calls)

@@ -171,11 +171,12 @@ BACKUP_SLICE = "bipagents_backup.slice"
 BACKUP_HIGH_MB = 320
 # A snapshot carries the path of every file, and restic's own rule (`forget --keep-*`) loads them all at once. Measured
 # 25/12 with 16k paths and GOMEMLIMIT=192MiB: 394 MiB for 100 snapshots, 908 for 300 (a busy day), 4 GiB for 1 500;
-# over THIN_HIGH_MB it only crawled, and each failure left more to load. `thin` hands restic THIN_PACK of them at most,
-# fewer when they hold over THIN_PATHS paths: 264 MiB, however late the place. The backup can preempt this slice.
+# over THIN_HIGH_MB it only crawled, and each failure left more to load. `thin` hands restic THIN_PACK of them at most:
+# 178 MiB with 16k paths, 301 with 50k, however late the place (older snapshots may hold many more files than the last
+# one, so never more), and fewer when the last one's files make over THIN_PATHS. The backup can preempt this slice.
 THIN_SLICE = "bipagents_thin.slice"
 THIN_HIGH_MB = 512
-THIN_PACK, THIN_PATHS = 50, 800_000
+THIN_PACK, THIN_PATHS = 16, 800_000
 BACKUP_PYTHON_MB = 64
 BACKUP_SLICE_UNIT = ("[Unit]\nDescription=BipAgents: this place's backups, beside its agents' memory share\n\n"
                      f"[Slice]\nMemoryHigh={BACKUP_HIGH_MB}M\n")
@@ -1130,9 +1131,10 @@ def thin(state: Dict, env: Dict[str, str], now: float, path: Path, deadline: flo
     """The history thinned, in two steps: the snapshots outside the retention window forgotten, THIN_PACK at a time,
     then what no snapshot needs any more pruned (heavy: the repository's index in memory, bounded by `memory_env`;
     only when the place has THIN_ROOM_MB of room left).
-    Nothing is forgotten when the list lacks the last backup's snapshot (`backed`) or one asked for wasn't dated.
+    Nothing is forgotten when the last backup's snapshot (`backed`) isn't listed and recognised, or one asked for
+    wasn't dated.
     A step that fails never stops the backups: why is kept (`thin_error`, `thin_failing_since`), it is tried again
-    THIN_RETRY later (at the timer's next look when a whole pack went: a late place catches up), and a lock it left is
+    THIN_RETRY later (at the timer's next look when 50 went, whatever the pack: a late place catches up), and a lock it left is
     lifted by the next backup's `restic unlock` (02/12: a prune killed at the place's memory ceiling had silently
     stopped them)."""
     env = {**env, "TZ": "UTC"}   # the hour that comes twice in October stays two hours in what restic prints
@@ -1142,7 +1144,7 @@ def thin(state: Dict, env: Dict[str, str], now: float, path: Path, deadline: flo
 
     def failed(reason: str) -> None:
         state["thin_error"] = reason
-        if removed < size:
+        if removed < 50:
             state["thin_failed_at"] = now
         state.setdefault("thin_failing_since", now)
 
@@ -1174,14 +1176,16 @@ def thin(state: Dict, env: Dict[str, str], now: float, path: Path, deadline: flo
     try:
         # A previous cleanup may have been killed while the place was idle, without a backup since.
         step("unlock")
-        ids = step("list", "snapshots", "--quiet").split()
-        if backed.get("snapshot") not in ids or not all(re.fullmatch("[0-9a-f]{64}", name) for name in ids):
+        ids = sorted(step("list", "snapshots", "--quiet").split(), key=lambda name: name != backed.get("snapshot"))
+        if ids[:1] != [backed.get("snapshot")] or not all(re.fullmatch("[0-9a-f]{64}", name) for name in ids):
             raise BackupError("list: the last backup is not in it, nothing removed")
         times: Dict[str, float] = {}
         # Half the time at most to date them: a very late place removes what it can among those dated so far.
         while ids and deadline - time.monotonic() > THIN_BUDGET / 2:
             pack, ids = ids[:size], ids[size:]
             times.update(_times(pack, step("snapshots", "--quiet", "--compact", *pack)))
+        if backed["snapshot"] not in times:   # dated first: restic writes the host or the tag another way
+            raise BackupError("snapshots: the last backup was not recognised, nothing removed")
         gone = [name for name in _outdated(times, now) if name != backed["snapshot"]]
         for at in range(0, len(gone), size):
             step("forget", "--quiet", *gone[at:at + size])
