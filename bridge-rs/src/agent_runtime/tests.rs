@@ -6981,10 +6981,21 @@ async fn a_guessed_link_never_leaves_the_engine_and_a_read_one_does() {
             kind => assert_ne!(kind, "run.failed", "{:?}", ev.data),
         }
     }
-    srv.abort();
     assert_eq!(shown, "Deux adresses : Le Moulin et https://lea.example.org/tarte !");
     assert_eq!(output, json!(shown));
     assert_eq!(db.load_active_messages(&sid).unwrap().last().unwrap().content, Some(shown));
+    // a picture of theirs may hold the address
+    let input = json!([{"role": "user", "content": [{"type": "text", "text": "Le lien de l'affiche ?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]);
+    let id = rt.start_run(&agent, input, &sid, None, None, None).unwrap();
+    let mut events = rt.run_events(&id).unwrap();
+    while let Some(Ok(ev)) = events.next().await {
+        assert_ne!(ev.r#type, "run.failed", "{:?}", ev.data);
+        if ev.r#type == "run.completed" {
+            assert!(ev.data["output"].as_str().unwrap().contains("le-moulin.fr.html"), "{:?}", ev.data);
+            break;
+        }
+    }
+    srv.abort();
 }
 
 #[test]

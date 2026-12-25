@@ -2276,6 +2276,7 @@ impl RustAgentRuntime {
             messages
         };
         let mut removed = memory_context::Removed::default();
+        let pictured = api_user_content.as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"));
         let mut messages = project_context(&built, api_user_content, &mut removed);
         let prefix_len = messages.len();
         if reading && !local_choice && toolset.direct_schemas.is_empty() {
@@ -2487,7 +2488,7 @@ impl RustAgentRuntime {
                     StreamInterrupt::None
                 }),
             };
-            let mut links = links::Links::default();
+            let mut links = links::Links { pictured, ..Default::default() };
             let source_hint = handle.state.lock().unwrap_or_else(|e| e.into_inner())
                 .search.as_mut().and_then(sources::Search::next_hint);
             let response = if let Some(url) = open.take() {
@@ -2648,7 +2649,7 @@ impl RustAgentRuntime {
                 }
             }
             if !reading {
-                resp.content = links::Links::default().check(&resp.content, true, &messages);
+                resp.content = links::Links { pictured, ..Default::default() }.check(&resp.content, true, &messages);
             }
             if resp.tool_calls.is_empty() {
                 // D-n5: on user Stop during final streaming, save whatever text was already displayed to `state.db`
