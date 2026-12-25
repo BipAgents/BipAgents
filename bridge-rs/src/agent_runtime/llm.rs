@@ -350,7 +350,8 @@ fn flash_thinking(endpoint: &ModelEndpoint, opts: &CallOptions, body: &mut Map<S
         || requested.is_some_and(|r| r["enabled"] == false);
     if openrouter(endpoint) {
         body.insert("reasoning".into(), if disabled { json!({"enabled": false}) } else { json!({"effort": effort}) });
-    } else if disabled && !crate::model_route::pins(&endpoint.base_url) {
+    } else if disabled && !crate::model_route::pins(&endpoint.base_url)
+        && crate::outside_model::known_cloud_address(&endpoint.base_url) {
         body.insert("thinking".into(), json!({"type": "disabled"}));
     } else {
         // DeepSeek maps medium and xhigh to high. Send only native effort names.
@@ -637,10 +638,11 @@ pub fn build_payload(
     }
 
     // Reasoning / thinking controls (patches 0010 & 0011):
-    // GLM returns empty when reasoning is disabled -> enforce `low` floor, its default too (-74% cost, 3x faster).
+    // A provider's GLM returns empty when reasoning is disabled -> enforce `low` floor, its default too (-74% cost, 3x
+    // faster). Not at home: the name may hide another model, that thinks 13 s at `low` (Alex's DeepSeek, 25/12).
     // The flat field, as Hermes' custom provider sends it: a home server skips a `reasoning` object without a word, so
     // no level ever reached it (TensorFold, 25/12).
-    let glm = is_glm_model(&endpoint.model);
+    let glm = is_glm_model(&endpoint.model) && crate::outside_model::known_cloud_address(&endpoint.base_url);
     let on_eurouter = crate::model_route::pins(&endpoint.base_url);
     if flash {
         flash_thinking(endpoint, opts, &mut body);
