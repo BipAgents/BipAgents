@@ -36,11 +36,13 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
@@ -52,13 +54,12 @@ STATE = Path(".local") / "state" / "bipagents" / "backup.json"
 STAGE = Path(".local") / "state" / "bipagents" / "backup-stage"
 HOST = "place"                      # the same on every server the place lives on: restic finds its last backup
 # « Oublie ça » says « Disparaît aussi des sauvegardes sous 30 jours » (bridge-rs notebook/forget.rs; Alex 10/11,
-# option B: every copy counted). Restic measures --keep-within from the newest snapshot, not from today.
+# option B: every copy counted). The rule (`_outdated`) counts from the newest snapshot, not from today.
 # Allow 20 days, one daily safety backup, one daily cleanup, a failed attempt and its 6 h retry, then the
 # guichet's trash (5 days + hourly sweep) and the bucket's old versions (allow 2 days). See the budget test.
-# Group by host alone: --files-from-raw lists every file. Otherwise each changed path set starts a separate
+# One history whatever the files: --files-from-raw lists every one. Otherwise each changed path set starts a separate
 # history whose newest snapshot never expires. Repack even partly used packs to remove every forgotten blob.
-KEEP_DAYS = 20
-KEEP = ["--keep-within", "2h", "--keep-within-hourly", "48h", "--keep-within-daily", f"{KEEP_DAYS}d"]
+KEEP_ALL, KEEP_HOURLY, KEEP_DAYS = 2 * 3600, 48 * 3600, 20
 PRUNE = ["--max-unused", "0"]
 RETENTION = 5
 PRUNE_EVERY = 23 * 3600
@@ -66,7 +67,7 @@ THIN_RETRY = 6 * 3600
 THIN_PREEMPTIONS = 2
 THIN_MINUTES = 45
 THIN_STOP_SECONDS = 10
-THIN_TIMEOUTS = {"unlock": 120, "forget": 10 * 60, "prune": 40 * 60}
+THIN_TIMEOUTS = {"unlock": 120, "list": 120, "snapshots": 10 * 60, "forget": 10 * 60, "prune": 40 * 60}   # a command
 THIN_BUDGET = THIN_MINUTES * 60 - 60  # leave time for diagnostics and shutdown before systemd stops the unit
 THIN_SPREAD = 15 * 60
 THIN_UNIT = "bipagents-backup-thin"
@@ -168,9 +169,14 @@ RESTIC_GOGC = "25"
 # prune holds ~174 MB whatever its GOMEMLIMIT, a backup 145-210 MB, this module 30-60 MB: BACKUP_HIGH_MB fits them).
 BACKUP_SLICE = "bipagents_backup.slice"
 BACKUP_HIGH_MB = 320
-# 155 snapshots of 16k paths: quiet forget still peaks at 379 MiB. The backup can preempt this slice.
+# A snapshot carries the path of every file, and restic's own rule (`forget --keep-*`) loads them all at once. Measured
+# 25/12 with 16k paths and GOMEMLIMIT=192MiB: 394 MiB for 100 snapshots, 908 for 300 (a busy day), 4 GiB for 1 500;
+# over THIN_HIGH_MB it only crawled, and each failure left more to load. `thin` hands restic THIN_PACK of them at most:
+# 178 MiB with 16k paths, 301 with 50k, however late the place (older snapshots may hold many more files than the last
+# one, so never more), and fewer when the last one's files make over THIN_PATHS. The backup can preempt this slice.
 THIN_SLICE = "bipagents_thin.slice"
 THIN_HIGH_MB = 512
+THIN_PACK, THIN_PATHS = 16, 800_000
 BACKUP_PYTHON_MB = 64
 BACKUP_SLICE_UNIT = ("[Unit]\nDescription=BipAgents: this place's backups, beside its agents' memory share\n\n"
                      f"[Slice]\nMemoryHigh={BACKUP_HIGH_MB}M\n")
@@ -480,7 +486,6 @@ def quick(inv):
 
 def _graphroot(base: Path) -> Path:
     """Where this account's podman keeps its volumes (its storage.conf's graphroot, else podman's default)."""
-    import re
     try:
         text = (base / ".config" / "containers" / "storage.conf").read_text(encoding="utf-8")
         found = re.search(r'^\s*graphroot\s*=\s*"([^"]+)"', text, re.M)
@@ -1063,7 +1068,7 @@ def cleanup(base: Optional[Path] = None, now: Optional[float] = None) -> Dict:
                 return state
             state["thin_started_at"] = now
             write_private(path, state)
-            thin(state, environment(data, base), now, path, deadline, (acquired, *slot))
+            thin(state, environment(data, base), now, path, deadline, (acquired, *slot), backed)
         state.pop("thin_started_at", None)
         state.pop("thin_preemptions", None)
         write_private(path, state)
@@ -1089,60 +1094,116 @@ def thin_due(state: Dict, now: float) -> bool:
     return now - float(state.get("pruned") or 0) >= PRUNE_EVERY or state.get("retention") != RETENTION
 
 
-def thin(state: Dict, env: Dict[str, str], now: float, path: Path, deadline: float, locks: Tuple[int, ...]) -> None:
-    """The history thinned, in two steps: the snapshots outside the retention window forgotten,
+def _times(ids: List[str], table: str) -> Dict[str, float]:
+    """When each of these snapshots was made, from `restic snapshots --compact` in UTC (the JSON carries every path);
+    those of another host or without our tag left out. restic only warns about one it can't read: all or an error."""
+    rows = re.findall(r"^([0-9a-f]{8})  (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)  (.*)$", table, re.M)
+    full = {name[:8]: name for name in ids}
+    if len(full) != len(ids) or sorted(row[0] for row in rows) != sorted(full):
+        raise BackupError("snapshots: some could not be read, nothing removed")
+    return {full[short]: datetime.strptime(at + "Z", "%Y-%m-%d %H:%M:%S%z").timestamp()
+            for short, at, rest in rows if re.match(rf"{HOST}  +bipagents(  |$)", rest)}
+
+
+def _outdated(times: Dict[str, float], now: float) -> List[str]:
+    """What the rule lets go, oldest first, as restic's --keep-within 2h --keep-within-hourly 48h --keep-within-daily
+    20d: from the newest snapshot, all of KEEP_ALL, the last of each local hour, then of each local day; and the
+    oldest inside KEEP_DAYS. Times are to the second: those of the same second stay or go together. One dated in the
+    future stays, and never counts as the newest. Applied to some of the snapshots only, it lets nothing go that it
+    would keep among them all: the later one that replaces each is there."""
+    newest = max((at for at in times.values() if at <= now), default=None)
+    if newest is None:
+        return []
+    days, oldest = (datetime.fromtimestamp(newest) - timedelta(days=KEEP_DAYS)).timestamp(), min(times.values())
+    kept, seen = set(), set()
+    for at in sorted(set(times.values()), reverse=True):
+        local = datetime.fromtimestamp(at).timetuple()
+        new = {mark for since, mark in ((newest - KEEP_ALL, at), (newest - KEEP_HOURLY, local[:4]), (days, local[:3]))
+               if at >= since} - seen
+        if new or at == oldest >= days:
+            seen |= new
+            kept.add(at)
+    return sorted((name for name, at in times.items() if at not in kept), key=times.__getitem__)
+
+
+def thin(state: Dict, env: Dict[str, str], now: float, path: Path, deadline: float, locks: Tuple[int, ...],
+         backed: Dict) -> None:
+    """The history thinned, in two steps: the snapshots outside the retention window forgotten, THIN_PACK at a time,
     then what no snapshot needs any more pruned (heavy: the repository's index in memory, bounded by `memory_env`;
     only when the place has THIN_ROOM_MB of room left).
+    Nothing is forgotten when the last backup's snapshot (`backed`) isn't listed and recognised, or one asked for
+    wasn't dated.
     A step that fails never stops the backups: why is kept (`thin_error`, `thin_failing_since`), it is tried again
-    THIN_RETRY later, and a lock it left is lifted by the next backup's `restic unlock` (02/12: a prune killed at the
-    place's memory ceiling had silently stopped them)."""
-    def failed(action: str, code: int, reason: str) -> None:
-        state["thin_error"] = f"{action}: exit {code}: {reason}"
-        state["thin_failed_at"] = now
+    THIN_RETRY later (at the timer's next look when 50 went, whatever the pack: a late place catches up), and a lock it left is
+    lifted by the next backup's `restic unlock` (02/12: a prune killed at the place's memory ceiling had silently
+    stopped them)."""
+    env = {**env, "TZ": "UTC"}   # the hour that comes twice in October stays two hours in what restic prints
+    files = backed.get("files")
+    size = max(1, min(THIN_PACK, THIN_PATHS // files)) if isinstance(files, int) and files > 0 else THIN_PACK
+    removed = 0
+
+    def failed(reason: str) -> None:
+        state["thin_error"] = reason
+        if removed < 50:
+            state["thin_failed_at"] = now
         state.setdefault("thin_failing_since", now)
 
-    def step(args: List[str]) -> subprocess.CompletedProcess:
+    def step(*args: str) -> str:
         timeout = min(THIN_TIMEOUTS[args[0]], max(0, deadline - time.monotonic()))
-        message = f"timed out after {int(timeout)} s"
+        message = f"{args[0]}: exit 124: timed out after {int(timeout)} s"
 
         def expired(pid: int) -> None:
             # Persist before waiting for a task that may be stuck in uninterruptible I/O.
             state["thin_diagnostics"] = {"step": args[0], "at": time.time(), **thin_diagnostics(pid)}
-            failed(args[0], 124, message)
+            failed(message)
             state.pop("thin_started_at", None)
             state.pop("thin_preemptions", None)
             print(state["thin_error"], json.dumps(state["thin_diagnostics"]), file=sys.stderr, flush=True)
             write_private(path, state)
 
         if timeout <= 0:
-            return subprocess.CompletedProcess(args, 124, "", "cleanup time budget exhausted")
+            raise BackupError(f"{args[0]}: exit 124: cleanup time budget exhausted")
         try:
             # A task in uninterruptible I/O may outlive Python when systemd stops the unit.
             # Keep both the repository and server cleanup locks, never the server backup lock.
-            return restic(args, env, timeout=timeout, on_timeout=expired, pass_fds=locks)
+            done = restic(list(args), env, timeout=timeout, on_timeout=expired, pass_fds=locks)
         except subprocess.TimeoutExpired:
-            return subprocess.CompletedProcess(args, 124, "", message)
+            raise BackupError(message) from None
+        if done.returncode:
+            raise BackupError(f"{args[0]}: exit {done.returncode}: {_short(done.stderr)}")
+        return done.stdout
 
-    # A previous cleanup may have been killed while the place was idle, without a backup since.
-    unlocked = step(["unlock"])
-    forgot = unlocked
-    if not unlocked.returncode:
-        forgot = step(["forget", "--quiet", "--host", HOST, "--group-by", "host", *KEEP])
-    room = room_mb() if forgot.returncode == 0 else None
-    if room is not None and room < THIN_ROOM_MB:
-        # its memory and swap nearly full: the prune would hold it stuck at its MemoryHigh, its programs waiting (the
-        # state `unstick` stops a program in); the snapshots are forgotten already, the prune waits
-        done = subprocess.CompletedProcess(["prune"], 1, "", f"postponed: the place has {room} MB of room left, the "
-                                                             f"prune needs {THIN_ROOM_MB}")
-    else:
-        done = step(["prune", "--quiet", *PRUNE]) if forgot.returncode == 0 else forgot
-    if done.returncode == 0:
-        state.update(pruned=now, retention=RETENTION)
-        for key in ("thin_error", "thin_failed_at", "thin_failing_since", "thin_diagnostics"):
-            state.pop(key, None)
-        return
-    action = "unlock" if unlocked.returncode else "forget" if forgot.returncode else "prune"
-    failed(action, done.returncode, _short(done.stderr))
+    try:
+        # A previous cleanup may have been killed while the place was idle, without a backup since.
+        step("unlock")
+        ids = sorted(step("list", "snapshots", "--quiet").split(), key=lambda name: name != backed.get("snapshot"))
+        if ids[:1] != [backed.get("snapshot")] or not all(re.fullmatch("[0-9a-f]{64}", name) for name in ids):
+            raise BackupError("list: the last backup is not in it, nothing removed")
+        times: Dict[str, float] = {}
+        # Half the time at most to date them: a very late place removes what it can among those dated so far.
+        while ids and deadline - time.monotonic() > THIN_BUDGET / 2:
+            pack, ids = ids[:size], ids[size:]
+            times.update(_times(pack, step("snapshots", "--quiet", "--compact", *pack)))
+        if backed["snapshot"] not in times:   # dated first: restic writes the host or the tag another way
+            raise BackupError("snapshots: the last backup was not recognised, nothing removed")
+        gone = [name for name in _outdated(times, now) if name != backed["snapshot"]]
+        for at in range(0, len(gone), size):
+            step("forget", "--quiet", *gone[at:at + size])
+            removed += len(gone[at:at + size])
+        if ids:
+            raise BackupError(f"snapshots: exit 124: {len(ids)} left for the next pass")
+        room = room_mb()
+        if room is not None and room < THIN_ROOM_MB:
+            # its memory and swap nearly full: the prune would hold it stuck at its MemoryHigh, its programs waiting
+            # (the state `unstick` stops a program in); the snapshots are forgotten already, the prune waits
+            raise BackupError(f"prune: exit 1: postponed: the place has {room} MB of room left, the prune needs "
+                              f"{THIN_ROOM_MB}")
+        step("prune", "--quiet", *PRUNE)
+    except BackupError as exc:
+        return failed(str(exc))
+    state.update(pruned=now, retention=RETENTION)
+    for key in ("thin_error", "thin_failed_at", "thin_failing_since", "thin_diagnostics"):
+        state.pop(key, None)
 
 
 def _summary(output: str) -> Dict:
@@ -1230,13 +1291,12 @@ def progress(base: Path, step: int, done: bool = False, error: Optional[str] = N
 def _plain_snapshot(env: Dict[str, str]) -> str:
     """Check the manifest in memory before writing any file to a plain target.
     Pin that same snapshot for restore, even if a newer one arrives."""
-    import re
-    result = restic(["snapshots", "--host", HOST, "--latest", "1", "--group-by", "host", "--json"], env)
+    # `latest`, not `--latest 1`: that one loads every snapshot at once (THIN_SLICE) and gives one per list of files.
+    result = restic(["snapshots", "--host", HOST, "--json", "latest"], env)
     try:
         if result.returncode:
             raise ValueError
-        group, = json.loads(result.stdout)
-        snapshot, = group["snapshots"]
+        snapshot, = json.loads(result.stdout)
         identity = snapshot["id"]
         path, = [p for p in snapshot["paths"] if p.endswith("/" + str(STAGE / "manifest.json"))]
         if not re.fullmatch("[0-9a-f]{64}", identity):
@@ -1268,7 +1328,6 @@ def fetch(base: Path, key: str, *, pinned: Optional[str] = None) -> Path:
                           else "the backups can't be reached: " + _short(opened.stderr))
     restic(["unlock"], env, timeout=120)   # locks the dead server left behind
     if pinned is not None:
-        import re
         if mount is None or not re.fullmatch("[0-9a-f]{64}", pinned):
             raise BackupError("A protected move needs its exact snapshot and an open encrypted space.")
     snapshot = (pinned or "latest") if mount is not None else _plain_snapshot(env)
@@ -1388,7 +1447,6 @@ def _card_switch(text: str, value: Optional[str], stuck: List[str]) -> str:
 
 def _toml_value(text: str, section: str, key: str) -> Optional[str]:
     """A setting's raw value (as written) in a section ("": before the first one)."""
-    import re
     inside = section == ""
     for line in text.splitlines():
         stripped = line.strip()
@@ -1808,7 +1866,6 @@ def settle(info: Dict, base: Path, repo: Path, address: Optional[str], fresh: Di
     local ports: first to marks, then to this place's, each port once), this place's own values (`fresh_state`) put
     back, the person's backup key kept with this seat's token."""
     from . import bridgeconf, moving, space
-    import re
     import tomllib
     config = base / ".config" / "bipagents" / "bridge.toml"
     new_ports = fresh["ports"]

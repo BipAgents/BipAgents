@@ -12,6 +12,18 @@ import pytest
 from bipinstall import backup, cloud
 
 T = 1_790_000_000.0
+OLD, LAST = "a" * 64, "5" * 64
+HISTORY = {OLD: T - 30 * 86400, LAST: T}   # one snapshot the rule lets go, and the last backup's
+
+
+def printed(args, history=HISTORY):
+    """What `restic list snapshots` and `restic snapshots --compact <ids>` (0.18, TZ=UTC) say of this history."""
+    if args[0] == "list":
+        return "".join(name + "\n" for name in history)
+    rows = [(name[:8], time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(history[name]))) for name in args if name in history]
+    return "" if args[0] != "snapshots" else "".join(
+        ["ID        Time                 Host        Tags       Size\n", "-" * 57 + "\n",
+         *(f"{name}  {at}  place       bipagents  10 B\n" for name, at in rows), "-" * 57 + "\n", f"{len(rows)} snapshots\n"])
 
 
 def a_place(tmp_path):
@@ -145,10 +157,10 @@ class LockedRepository:
         if self.locked:
             return subprocess.CompletedProcess(args, 11, "", self.REFUSED)
         if args[0] == "backup":
-            out = json.dumps({"message_type": "summary", "snapshot_id": "s2", "total_files_processed": 3,
+            out = json.dumps({"message_type": "summary", "snapshot_id": LAST, "total_files_processed": 3,
                               "total_bytes_processed": 10, "data_added": 1})
             return subprocess.CompletedProcess(args, 0, out, "")
-        return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 0, printed(args), "")
 
 
 def test_a_lock_left_by_a_killed_restic_never_stops_the_place_s_backups(tmp_path, monkeypatch):
@@ -163,7 +175,7 @@ def test_a_lock_left_by_a_killed_restic_never_stops_the_place_s_backups(tmp_path
     monkeypatch.setattr(backup, "restic", restic)
     monkeypatch.setattr(backup, "room_mb", lambda: None)
     done = backup.run(home, now=T)
-    assert done["last_ok"] == T and done["snapshot"] == "s2" and "last_error" not in done
+    assert done["last_ok"] == T and done["snapshot"] == LAST and "last_error" not in done
     assert restic.calls[0] == "unlock" and restic.calls.count("unlock") == 1
 
 
@@ -285,10 +297,10 @@ def test_a_backup_that_worked_is_recorded_before_the_thinning_and_a_killed_thinn
         if args[0] == "forget" and os.environ.get("KILL_THE_THINNING") == "1":
             os.kill(os.getpid(), signal.SIGKILL)   # the look's process gone, as with the unit stopped
         if args[0] == "backup":
-            out = json.dumps({"message_type": "summary", "snapshot_id": "s%d" % len(calls),
+            out = json.dumps({"message_type": "summary", "snapshot_id": LAST,
                               "total_files_processed": 3, "total_bytes_processed": 10, "data_added": 1})
             return subprocess.CompletedProcess(args, 0, out, "")
-        return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 0, printed(args), "")
     monkeypatch.setattr(backup, "restic", restic)
     child = os.fork()
     if child == 0:   # the look, killed during its thinning

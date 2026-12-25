@@ -409,8 +409,8 @@ async fn end_to_end_run_streams_french_colons_usage_todos_and_inprocess_mcp_elic
                         .body(Body::from(title_resp.to_string()))
                         .unwrap();
                 }
-                // Verify GLM reasoning floor is never disabled (patch 0011)
-                assert_eq!(body["reasoning_effort"], "low", "GLM must use low reasoning floor");
+                // GLM's floor is a provider's: at home, no level written = the server's own default
+                assert!(body.get("reasoning_effort").is_none());
 
                 let n = cc.fetch_add(1, Ordering::SeqCst);
                 let sse = if n == 0 {
@@ -6211,6 +6211,7 @@ fn deepseek_routes_replay_after_compaction_without_leaking_into_the_summary() {
         assert!(!plain.to_string().contains("reasoning_content"));
     }
     ep.model = "glm-5.3-flash".into();
+    ep.base_url = "https://api.eurouter.ai/api/v1".into();
     let glm = build_payload(&ep, &msgs, &tools, &CallOptions::default());
     assert!(!glm.to_string().contains("reasoning_content"));
     assert_eq!(glm["reasoning_effort"], "low");
@@ -6284,7 +6285,7 @@ async fn deepseek_parallel_reads_cross_one_barrier_and_replay_in_call_order() {
     std::fs::write(dir.join("workspace/note.txt"), "file evidence").unwrap();
     let options = crate::agents_admin::flash_background_options(&cfg, &agent).unwrap();
     assert_eq!(options["reasoning"]["effort"], "high");
-    assert_eq!(crate::agents_admin::quick_turn_options(&cfg, &agent)["reasoning"]["effort"], "low");
+    assert_eq!(crate::agents_admin::quick_turn_options(&cfg, &agent)["reasoning"]["enabled"], false); // at home
     let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
     rt.attach_mcp_router(Router::new().route("/v1/agent-tools/mcp", post(move |axum::Json(msg): axum::Json<Value>| {
         let gate = gate.clone();
@@ -8723,12 +8724,15 @@ async fn the_name_shown_at_home_is_the_one_the_persons_server_announces() {
     let http = reqwest::Client::builder().pool_max_idle_per_host(0).build().unwrap();
     let names = || async {
         let seen = crate::model_choice::view(&cfg, &agent, &http).await.unwrap();
+        assert_eq!(seen["default_base_url"], url); // « Personnalisé » starts on it
         (seen["model"].as_str().unwrap().to_string(), seen["default_model"].as_str().unwrap().to_string())
     };
     let both = |name: &str| (name.to_string(), name.to_string());
     assert_eq!(names().await, both("qwen-new"));
-    *serves.lock().unwrap() = vec!["qwen-new", "qwen-other"]; // two: nobody says which one answers
-    assert_eq!(names().await, both("glm-old"));
+    for (ids, shown) in [(vec!["qwen-new", "alias"], "qwen-new"), (vec!["qwen-new", "glm-old:latest"], "glm-old")] {
+        *serves.lock().unwrap() = ids;
+        assert_eq!(names().await, both(shown)); // the first listed, unless the written one is there
+    }
     *serves.lock().unwrap() = vec!["qwen-new"];
     let custom = crate::model_choice::preset("custom").unwrap();
     crate::model_choice::use_model(&cfg, &agent, custom, &url, "typed", None, false).unwrap();

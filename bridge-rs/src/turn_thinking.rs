@@ -224,7 +224,7 @@ mod tests {
 
     #[test]
     fn navigation_uses_high_and_flash_chat_stays_low() {
-        let data = crate::agents_admin::pyyaml::load("model:\n  provider: custom\n  default: deepseek-v4.1-flash-1214\n  base_url: https://example.test/v1\n").unwrap();
+        let data = crate::agents_admin::pyyaml::load("model:\n  provider: custom\n  default: deepseek-v4.1-flash-1214\n  base_url: https://api.eurouter.ai/api/v1\n").unwrap();
         let auto = crate::agents_admin::auto_thinking_of(&data, None).unwrap();
         assert!(auto.floor && !auto.glm);
         assert!(browser_request("Trouve-moi un bus Grenoble–Lyon demain"));
@@ -353,6 +353,9 @@ mod tests {
         assert_eq!(auto_thinking_of(&load(eu), None), Some(AutoThinking { floor: true, glm: true }));
         // Local GLM keeps its own automatic policy.
         assert_eq!(auto_thinking_of(&load(spark), None), Some(AutoThinking { floor: false, glm: true }));
+        // nor does DeepSeek think on a simple message there (Alex, 25/12)
+        let deepseek = spark.replace("GLM-5.3-Flash-EXL3", "DeepSeek-V4.1-Flash-1214");
+        assert_eq!(auto_thinking_of(&load(&deepseek), None), Some(AutoThinking { floor: false, glm: false }));
         // Hermes' template « medium » and GLM's floor are not the person's
         let medium = format!("{spark}agent:\n  reasoning_effort: medium\n");
         assert_eq!(auto_thinking_of(&load(&medium), None), Some(AutoThinking { floor: false, glm: true }));
