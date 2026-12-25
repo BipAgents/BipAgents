@@ -664,7 +664,7 @@ pub fn build_payload(
         let asked = if glm && (off || asked.is_none()) { Some("low") } else { asked };
         if let Some(effort) = asked {
             if openrouter(endpoint) {
-                body.insert("reasoning".into(), json!({"effort": effort}));
+                body.insert("reasoning".into(), if off && !glm { json!({"enabled": false}) } else { json!({"effort": effort}) });
             } else {
                 body.insert("reasoning_effort".into(), json!(effort));
             }

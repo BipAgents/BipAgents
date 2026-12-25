@@ -601,7 +601,7 @@ async fn a_home_server_gets_the_level_in_the_field_it_reads_and_answers_without_
         assert!(body.get("reasoning").is_none());
         let endpoint = ModelEndpoint { base_url: "https://openrouter.ai/api/v1".into(), ..peer.endpoint.clone() };
         let routed = build_payload(&endpoint, &[], &[], &options(level));
-        assert_eq!(routed["reasoning"]["effort"], sent, "{model}");
+        assert_eq!(routed["reasoning"], if sent == "none" { json!({"enabled":false}) } else { json!({"effort":sent}) }, "{model}");
         assert!(routed.get("reasoning_effort").is_none());
     }
     const REFUSED: &str = "HTTP/1.1 400 Invalid\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"reasoning_effort: Input should be 'low', 'medium' or 'high'\"}}";
