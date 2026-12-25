@@ -7,8 +7,11 @@
   const headingNodes = [...document.querySelectorAll('h1,h2,h3,legend,[role=heading],[aria-current=step]')].filter(visible);
   const headings = headingNodes.map(e => clean(e.innerText));
   const primary = 'h1,[role=heading][aria-level="1"]';
-  const title = headings.filter((_, i) => headingNodes[i].matches(primary + ',[aria-current=step]'))
-    .map(h => h.slice(0,120)).join('|');
+  // One heading said twice (Booking's bar that follows the scroll repeats the hotel's name) is the same page still, and
+  // a survey's « 1 sur 2 » no step of it: 25/12, a room's button refused 13 times.
+  const question = /^(?:question|frage|pregunta|domanda|vraag)\b/;
+  const title = [...new Set(headings.filter((h, i) => h && headingNodes[i].matches(primary + ',[aria-current=step]') &&
+    !question.test(clean(headingNodes[i].getAttribute('aria-label')))).map(h => h.slice(0,120)))].join('|');
   const contactFields = [...document.querySelectorAll('input,textarea')];
   const contact = contactFields.some(e => isContact(e));
   const details = /(?:coordonnees|vos informations|contact details|your details|guest details|passenger details|kontaktdaten|datos de contacto|dati personali|contactgegevens)/;

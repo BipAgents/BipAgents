@@ -12635,6 +12635,33 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert!(refusal.contains("Read the page again") && own_refusal_text(&refusal), "{refusal}");
     }
 
+    /// 25/12, Booking: the bar that follows the scroll repeats the hotel's name, a survey asks its « Question 1 sur 2 ».
+    #[tokio::test]
+    async fn a_heading_said_twice_or_a_survey_is_the_same_page_another_step_is_not() {
+        if std::env::var_os("BIP_CHROME").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = contact_proxy(dir.path(), &[]);
+        let (_chrome, mut slot) = click_test_page(dir.path()).await;
+        let session = slot.session.clone();
+        let page = r#"document.body.innerHTML = '<h1>Hôtel du Lac</h1><div style="height:3000px"></div><button>Je réserve</button><p></p>';
+            onscroll = () => document.querySelector('p').innerHTML = '<h1>Hôtel du Lac</h1><h1></h1><span aria-current=step aria-label="Question 1 sur 2">1 sur 2</span>';
+            document.querySelector('button').onclick = () => document.title += 'x'; true"#;
+        slot.cdp.evaluate(&session, slot.guard_ctx, page).await.unwrap();
+        for (change, pressed) in [("true", true), ("document.querySelector('p').innerHTML = '<li aria-current=step>2 Paiement</li>'; onscroll = null; true", false),
+            ("document.querySelector('p').innerHTML = '<h1>Hôtel du Port</h1>'; true", false)] {
+            slot.cdp.evaluate(&session, slot.guard_ctx, "scrollTo(0, 0); document.title = ''").await.unwrap();
+            let seen = slot.cdp.evaluate(&session, slot.guard_ctx, &screen_script(json!({"capture":true}))).await.unwrap();
+            proxy.remember_screen(&seen, true, &mut Dict::new());
+            slot.cdp.evaluate(&session, slot.guard_ctx, change).await.unwrap();
+            let result = proxy.cdp_find_and_click(&mut slot.cdp, &session, Some(slot.guard_ctx), Some("button"), None).await;
+            let title = slot.cdp.evaluate(&session, slot.guard_ctx, "document.title").await.unwrap();
+            assert_eq!((result, title), (if pressed { Ok(true) } else { Err(STALE_SCREEN.into()) }, json!(if pressed { "x" } else { "" })), "{change}");
+        }
+        let _ = slot.cdp.call("Browser.close", json!({}), None).await;
+    }
+
     #[test]
     fn checkout_is_local_and_released_by_a_new_instruction_or_timeout() {
         let dir = tempfile::tempdir().unwrap();
