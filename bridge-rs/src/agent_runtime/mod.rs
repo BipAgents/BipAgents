@@ -2118,13 +2118,17 @@ impl RustAgentRuntime {
             other => Some(other.to_string()),
         };
 
+        // Its row: the words, and Hermes' mark for each photo (the timeline counts them; the photos are in the API's content)
+        let photos = api_user_content.as_array().map_or(0, |p| p.iter().filter(|p| p["type"] == "image_url").count());
+        let row_text = display_user_text.clone() + &"\n[screenshot]".repeat(photos);
+
         // Every turn, including outside the lab, needs a saved input before any model or tool.
         // In Live, hang-up could otherwise see an empty call even after an after_call receipt.
         let uid = input_uid.unwrap_or_else(|| format!("msg_{}", uuid::Uuid::new_v4().simple()));
         let user_row_id = match db.insert_message(
             &session_id,
             "user",
-            Some(&display_user_text),
+            Some(&row_text),
             api_content_str.as_deref(),
             None,
             None,

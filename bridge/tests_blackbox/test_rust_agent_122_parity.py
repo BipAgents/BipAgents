@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import base64
 import http.server
 import json
 import shutil
@@ -898,5 +899,43 @@ def test_agent_delivers_a_short_podcast_after_one_retry(bridges, fakes, second):
         assert media.is_success and media.content and media.headers["content-type"].startswith("audio/")
         timeline = bridge.get("/v1/threads/main/timeline", params={"agent": "wellness"}, headers=AUTH)
         assert path in timeline.text
+    finally:
+        model.stop()
+
+
+@pytest.mark.parametrize("place", ["home", "offer"])
+def test_a_photo_stays_in_the_conversation_once_the_engine_stored_its_message(bridges, place):
+    """25/12 (Alex, iPhone at home): the photo sent left the conversation a second later, for good. The engine's row had
+    the words alone; a photo sent alone lost its message on the offer, and read « Pas envoyé » at home."""
+    def offer(b):
+        b.config["cloud"] = True
+        b.env_extra["BIPAGENTS_LAB_REFONTE"] = "1"
+
+    model = MockOpenAI(lambda body: {"content": "Jolie."}).start()
+    try:
+        bridge = _setup_rust_bridge(bridges, model.url, local=place == "home", prepare=offer if place == "offer" else None)
+        photos = [b"\xff\xd8\xff\xe0" + bytes([n]) * 900 for n in range(2)]
+        sends = [("Que vois-tu ?", photos[:1]), ("", photos[1:]), ("Et ces deux ?", photos), ("", photos)]
+        for n, (words, files) in enumerate(sends, 1):
+            sent = bridge.post("/v1/threads/main/messages", headers=AUTH, json={
+                "agent": "wellness", "client_id": f"photo-{place}-{n}", "text": words, "kinds": ["image"],
+                "attachments": [{"kind": "image", "name": "a.jpg", "mime": "image/jpeg", "data": base64.b64encode(f).decode()}
+                                for f in files]})
+            assert sent.status_code == 200, sent.text
+
+            def said(role):
+                page = bridge.get("/v1/threads/main/timeline", params={"agent": "wellness"}, headers=AUTH).json()
+                return [i for i in page["items"] if i.get("role") == role]
+            assert wait_until(lambda: len(said("agent")) == n, timeout=15), said("agent")
+            assert wait_until(lambda: len(said("person")) == n and said("person")[-1]["id"].startswith("m_"), timeout=10), said("person")
+            mine = said("person")[-1]
+            assert (mine["text"], mine["client_id"]) == (words, f"photo-{place}-{n}")
+            got = []
+            for a in mine["attachments"]:
+                there = bridge.get(a["url"], params={"agent": "wellness"}, headers=AUTH)
+                got.append(bridge.get(there.headers["location"], headers=AUTH).content)
+            assert got == files
+            last = [m for m in model.calls[-1]["messages"] if m["role"] == "user"][-1]["content"]
+            assert "[screenshot]" not in json.dumps(last), "the model gets the photo, not its mark"
     finally:
         model.stop()

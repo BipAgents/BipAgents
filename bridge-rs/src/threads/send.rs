@@ -630,22 +630,12 @@ impl Files {
 }
 
 /// A stored row's photos (Hermes' image parts, without a name, size or file) given the files the bridge kept for them
-/// when they were sent, in order; a photo the row has more of stays as it was.
+/// when they were sent, in order; a photo the row has more of stays as it was. A row that tells fewer (the Rust engine
+/// stored the words alone until 25/12, the photo left the conversation as its row came) has them all the same.
 fn with_kept_photos(item: &mut Item, kept: &[Value]) {
-    let Some(Value::Array(atts)) = item.body.get_mut("attachments") else {
-        // a row read without its photos (none counted): they are the message's
-        let files: Vec<Value> = kept
-            .iter()
-            .enumerate()
-            .map(|(n, a)| {
-                let mut a = a.clone();
-                a["id"] = json!(format!("{}.a{n}", item.id));
-                a
-            })
-            .collect();
-        item.body.insert("attachments".into(), Value::Array(files));
-        return;
-    };
+    let Value::Array(atts) = item.body.entry("attachments").or_insert_with(|| json!([])) else { return };
+    let told = atts.iter().filter(|a| a["kind"] == "image").count();
+    atts.resize(atts.len() + kept.len().saturating_sub(told), json!({"kind": "image"}));
     let mut kept = kept.iter();
     for (n, a) in atts.iter_mut().enumerate() {
         if a["kind"] != "image" || a["path"].is_string() {
@@ -1634,6 +1624,13 @@ mod tests {
         with_kept_photos(&mut bare, &kept);
         assert_eq!(bare.body["attachments"][0]["id"], "m_2.a0");
         assert_eq!(bare.body["attachments"][0]["size"], 2048);
+        // the Rust engine's row until 25/12: its words and its document's line, no photo told
+        bare.body["attachments"] = json!([]);
+        with_kept_photos(&mut bare, &kept);
+        assert_eq!(bare.body["attachments"][0]["path"], "/u/2026-11/a-IMG_1.jpg");
+        bare.body["attachments"] = json!([{"id": "m_2.a0", "kind": "document", "name": "devis.pdf", "path": "/u/devis.pdf"}]);
+        with_kept_photos(&mut bare, &kept);
+        assert_eq!((&bare.body["attachments"][0]["name"], &bare.body["attachments"][1]["id"]), (&json!("devis.pdf"), &json!("m_2.a1")));
     }
 
     #[test]
