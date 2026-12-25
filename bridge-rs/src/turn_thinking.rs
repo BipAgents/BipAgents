@@ -64,6 +64,10 @@ static ASKS_TO_THINK: LazyLock<Regex> = LazyLock::new(|| {
         "step by step", "steps", "plan for", "a plan", "itinerary", "which is better", "which one", "pros and cons",
         "riddle", "puzzle", "logic", "schritt", "vergleich", "planen", "paso a paso", "pasos", "planifica",
         "stappen", "vergelijk", "plannen",
+        // a stay, a trip, a seat, a slot: without thinking the model chose the missing day itself (25/12)
+        "airbnb", "hôtel", "chambre", "logement", "gîte", "un train", "le train", "bus ", "un vol", "vols ", "billets",
+        "un créneau", "un rdv", "un rendez-vous", "table pour", "places pour", "place au", "hotel", "room", "flight",
+        "ticket", "seats", "appointment", "table for",
     ];
     let alternatives = stems.iter().map(|s| regex::escape(s)).collect::<Vec<_>>().join("|");
     Regex::new(&format!(r"(?:^|[^\p{{L}}])(?:{alternatives})")).expect("valid regex")
@@ -231,6 +235,18 @@ mod tests {
         assert!(browser_request("Open the browser"));
         assert!(browser_request("<!--bip:now 10:00, Europe/Paris (UTC+01:00)-->\nOpen the browser"));
         assert!(browser_request("Choisis une chambre pour un adulte"));
+        // a room, a trip, a seat, a table, a slot: no simple message, however short
+        for text in ["trouve moi un airbnb à Biarritz pour 4 avec parking", "il reste des chambres à Honfleur ce week-end ?",
+            "tu peux me trouver une chambre d’hôtes près de Sarlat ?", "je voudrais une table pour 6 chez Paul Bocuse",
+            "reste t il des places pour Le Roi Lion", "Y a de la place au Bouillon Chartier demain midi ?", "prix du bus Rennes Paris",
+            "Regarde s’il y a un créneau chez un dentiste à Rennes", "il me faut un rdv chez un ostéo à Dijon", "Are there seats left on the train to Bath?", "I’d like a table for two tonight"] {
+            assert!(decide("simple", text, None), "{text}");
+            assert!(!decide("simple", text, Some(false)), "the phone's word first");
+        }
+        for text in ["Il reste du lait ?", "Y a quoi demain dans mon agenda ?", "Il me faut du pain", "Mon rendez-vous s'est bien passé", "Fais-moi un tableau des tailles", "Je voudrais dormir",
+            "Raconte-moi ton plus beau voyage en train", "Mets la table !"] {
+            assert!(!decide("simple", text, None), "{text}");
+        }
         assert!(!browser_request("<!--bip:now 10:00-->\nMerci\n<!--bip:task-rules open the browser -->"));
         assert!(!browser_request("Merci <!--bip:task-rules use the browser -->"));
         assert_eq!(options(decide("simple", "Bonjour", None), auto.floor)["reasoning"]["effort"], "low");

@@ -28,6 +28,8 @@ use oxc_syntax::scope::ScopeFlags;
 pub struct Shape {
     /// It parsed; when not, nothing else here is known.
     pub parsed: bool,
+    /// It has a `return` outside any function: it runs as a function's body only.
+    pub returns: bool,
     /// The script with its strings, template texts, regular expressions and comments blanked (spaces).
     pub code: String,
     /// It writes into the page or acts on it: a property of something not its own set or deleted, a click, an event
@@ -1458,6 +1460,7 @@ fn read(script: &str) -> Shape {
             }
         }
         let mut shape = reader.shape;
+        shape.returns = Parser::new(&allocator, script, source_type).parse().diagnostics.has_errors();
         shape.code = String::from_utf8(code).unwrap_or_default();
         return shape;
     }
