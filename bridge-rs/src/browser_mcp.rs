@@ -820,24 +820,17 @@ pub fn page_cards(before: Option<&Value>) -> (bool, bool) {
     (cards, before.get("cardtext").and_then(Value::as_bool) == Some(true))
 }
 
-/// A script that would write or read a card's details (card-guards, 14/11), its `args` read with it: one holding a
-/// card's number; one sending the tab to a payment service (`script_goes_to_provider`); one naming a card's field
+/// A script that would write or read a card's details (card-guards, 14/11), as it runs (`script_expression`): one
+/// holding a card's number; one sending the tab to a payment service (`script_goes_to_provider`); one naming a card's field
 /// (`CARD_TARGET`) that writes a value, or touches one on a page with card fields; one reading all of a form's values
 /// while a card field holds text; one writing values and sending on a page with card fields. Decided from the page
-/// (`before`). The refusal's text, or None.
+/// (`before`). What it does is read from its syntax (script_shape.rs, third review of 14/11: raw text took words in
+/// strings for code and missed callbacks under other names). The refusal's text, or None.
 pub fn script_card_refusal(script: &str, before: Option<&Value>) -> Option<&'static str> {
-    script_refusal(script, "", before)
-}
-
-/// `script_card_refusal` with the script's `args` as text (read with it: a card's number, a card field's name). What
-/// the script does is read from its syntax (script_shape.rs, third review of 14/11: raw text took words in strings for
-/// code and missed callbacks under other names); a script that doesn't parse keeps the text rules (it runs nowhere).
-pub fn script_refusal(script: &str, args: &str, before: Option<&Value>) -> Option<&'static str> {
-    let text = if args.is_empty() { script.to_string() } else { format!("{script} {args}") };
-    if crate::card_details::holds_card_number(&text) {
+    if crate::card_details::holds_card_number(script) {
         return Some(SCRIPT_CARD_REFUSED);
     }
-    if script_goes_to_provider(&text) {
+    if script_goes_to_provider(script) {
         return Some(PROVIDER_SCRIPT_REFUSED);
     }
     let (cards, holds_text) = page_cards(before);
@@ -876,15 +869,15 @@ pub fn script_refusal(script: &str, args: &str, before: Option<&Value>) -> Optio
         // never left to the text rules, whose lists miss what runs later (postTask, locks…)
         return Some(SCRIPT_UNREADABLE_REFUSED);
     }
-    if CARD_TARGET.is_match(&crate::card_details::folded(&text))
-        && (WRITES.is_match(&text) || cards && VALUE_ACCESS.is_match(&text))
+    if CARD_TARGET.is_match(&crate::card_details::folded(script))
+        && (WRITES.is_match(script) || cards && VALUE_ACCESS.is_match(script))
     {
         return Some(SCRIPT_CARD_REFUSED);
     }
-    if holds_text && (FORM_DATA.is_match(&text) || ALL_FIELDS.is_match(&text) && VALUE_ACCESS.is_match(&text)) {
+    if holds_text && (FORM_DATA.is_match(script) || ALL_FIELDS.is_match(script) && VALUE_ACCESS.is_match(script)) {
         return Some(SCRIPT_CARD_REFUSED);
     }
-    if cards && WRITES.is_match(&text) && SENDS.is_match(&text) {
+    if cards && WRITES.is_match(script) && SENDS.is_match(script) {
         return Some(SCRIPT_FILLS_ON_CARDS_REFUSED);
     }
     // where the page shows a card's field or a provider's frame (or can't say): no script at all (hotfix of 15/11)
@@ -1683,16 +1676,17 @@ pub fn ran_from(evaluated: &Value, loader: String) -> Ran {
     Ran::Read(json!({"success": true, "result": result.get("value").cloned().unwrap_or(Value::Null), "error": null}), loader)
 }
 
-/// What the real server evaluates for an agent's script (dom_handler.execute_script): the script itself, or
-/// `(function () { script })(args…)` with its arguments.
+/// What runs for an agent's script, as the real server runs it (dom_handler.execute_script): the script itself, or
+/// `(function () { script })(args…)` when it has arguments or a `return` of its own (25/12: 36 « Illegal return
+/// statement » in 54 runs). Put in place of the script before any check (`call_tool_on`): they read what runs.
 pub fn script_expression(script: &str, args: Option<&Value>) -> String {
-    match args.and_then(Value::as_array).filter(|a| !a.is_empty()) {
-        Some(args) => {
-            let given: Vec<String> = args.iter().map(|a| serde_json::to_string(a).unwrap_or_else(|_| "null".into())).collect();
-            format!("(function() {{ {script} }})({})", given.join(","))
-        }
-        None => script.to_string(),
+    let given = args.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    if given.is_empty() && !crate::script_shape::shape(script).returns {
+        return script.to_string();
     }
+    let given: Vec<String> = given.iter().map(Value::to_string).collect();
+    // (a line of its own: the script may end with a comment)
+    format!("(function() {{ {script}\n}})({})", given.join(","))
 }
 
 /// A script's answer as the real server gives it (`success`, `result`, `error`, in text and structured).
@@ -8039,12 +8033,10 @@ it again."));
             // decided from what the page holds (`before`): no password field, nothing to write or read (fourth
             // review 13/11: a « mot de passe oublié » e-mail asked for by a script)
             let script = args.get("script").and_then(Value::as_str).unwrap_or("");
-            let given = args.get("args").map(Value::to_string).unwrap_or_default();
-            let with_args = format!("{script} {given}");
-            if let Some(text) = script_refusal(script, &given, before) {
+            if let Some(text) = script_card_refusal(script, before) {
                 return Some(refused(text));
             }
-            if page_holds(before).0 && (script_touches_password(&with_args) || script_reads_password(&with_args, before)) {
+            if page_holds(before).0 && (script_touches_password(script) || script_reads_password(script, before)) {
                 return Some(refused(SCRIPT_PASSWORD_REFUSED));
             }
             // a script never sends a form (audit 1.2): it only runs once V8 proves it only reads (`read_only`)
@@ -9412,7 +9404,13 @@ it again."));
             log(&format!("{tool}: not passed on: {}", gone.join(", ")));
         }
         let params = tamed.as_ref();
-        let args = params.and_then(|p| p.get("arguments")).and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut args = params.and_then(|p| p.get("arguments")).and_then(Value::as_object).cloned().unwrap_or_default();
+        if tool == "execute_script" {
+            let given = args.remove("args");
+            if let Some(Value::String(script)) = args.get_mut("script") {
+                *script = script_expression(script, given.as_ref());
+            }
+        }
         let mut instance = args.get("instance_id").and_then(Value::as_str).unwrap_or("").to_string();
 
         if let Some(refused) = refused_address(tool, &args) {
@@ -9698,7 +9696,7 @@ it again."));
         let mut document = None;
         let response = if tool == "execute_script" {
             let script = args.get("script").and_then(Value::as_str).unwrap_or("");
-            match self.read_only(&instance, &script_expression(script, args.get("args"))).await {
+            match self.read_only(&instance, script).await {
                 Ran::Read(answer, loader) => {
                     document = Some(loader);
                     script_answer(answer)
@@ -12288,8 +12286,20 @@ themselves). Do not use the browser until they hand it back: tell them you are w
                    "error": "TypeError: Cannot read properties of null (reading 'innerText')"}), "L1".into()));
         assert_eq!(ran_from(&json!({}), "L1".into()), Ran::Writes);
         // what the real server evaluates, and its answer's shape (`script_result` reads it)
-        assert_eq!(script_expression("return document.title", None), "return document.title");
-        assert_eq!(script_expression("return a + b", Some(&json!([1, "x"]))), "(function() { return a + b })(1,\"x\")");
+        assert_eq!(script_expression("document.title // return", None), "document.title // return");
+        assert_eq!(script_expression("const a = 1;\nreturn a // one", None), "(function() { const a = 1;\nreturn a // one\n})()");
+        assert_eq!(script_expression("[1].map(() => { return 2 })", None), "[1].map(() => { return 2 })");
+        // text that closes the function to run something else doesn't parse: it stays what the checks refuse
+        let way_out = "return 1 }); document.querySelector('#go').click(); (function() {";
+        assert_eq!(script_expression(way_out, None), way_out);
+        assert_eq!(script_card_refusal(way_out, None), Some(SCRIPT_UNREADABLE_REFUSED));
+        // the checks read what runs, the same with a `return` as without
+        for script in ["document.querySelector('#go').click(); return 1", "location.href = 'https://x.test'; return 1"] {
+            let bare = script.trim_end_matches(" return 1");
+            let page = json!({"cards": {}, "frames": 0});
+            assert_eq!(script_card_refusal(&script_expression(script, None), Some(&page)), script_card_refusal(bare, Some(&page)), "{script}");
+        }
+        assert_eq!(script_expression("return a + b", Some(&json!([1, "x"]))), "(function() { return a + b\n})(1,\"x\")");
         let answer = script_answer(json!({"success": true, "result": "Commande", "error": null}));
         assert_eq!(script_result(&answer), Some(json!("Commande")));
         assert!(NOT_WAYS.starts_with("execute_script only reads the page: to fill or click, use type_text"));
