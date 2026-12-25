@@ -409,8 +409,8 @@ async fn end_to_end_run_streams_french_colons_usage_todos_and_inprocess_mcp_elic
                         .body(Body::from(title_resp.to_string()))
                         .unwrap();
                 }
-                // Verify GLM reasoning floor is never disabled (patch 0011)
-                assert_eq!(body["reasoning_effort"], "low", "GLM must use low reasoning floor");
+                // GLM's floor is a provider's: at home, no level written = the server's own default
+                assert!(body.get("reasoning_effort").is_none());
 
                 let n = cc.fetch_add(1, Ordering::SeqCst);
                 let sse = if n == 0 {

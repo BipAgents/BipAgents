@@ -6,6 +6,7 @@ import yaml
 
 from bbkit.common import AUTH, read_sse, sse
 from bbkit.fakes import CLOSE
+from bbkit.servers import wait_until
 from conftest import managed_install, profile, wait_registered
 
 THINK = {"reasoning": {"enabled": True, "effort": "medium"}}
@@ -69,6 +70,26 @@ def test_calculations_think_and_plain_chat_answers_at_once(bridges, fakes):
     assert yaml.safe_load((folder / "config.yaml").read_text())["agent"]["reasoning_effort"] == "medium"
     assert options(bridge, fakes, 8, split) == THINK
     assert options(bridge, fakes, 9, "Salut") == OFF
+
+
+def test_a_group_s_simple_message_is_answered_at_once(bridges, fakes):
+    """25/12: once home servers read the level, a group's turns took the config's « medium », 11 s on Alex's Sparks."""
+    bridge = bridges.new()
+    home = managed_install(bridge, fakes, agents=(), public_hub_url="https://mini.ts.net:8642")
+    for name in ("coach", "cuisine"):
+        bridge.config["agents"][name] = {"hermes_url": f"{fakes.hermes.url}/p/{name}", "hermes_key": "k" * 32}
+        (profile(home, name) / "config.yaml").write_text(SPARK + "  reasoning_effort: medium\n")
+    bridge.start()
+    wait_registered(bridge, ["coach", "cuisine"])
+    room = bridge.post("/v1/rooms", headers=AUTH, json={"participants": ["coach", "cuisine"]}).json()["id"]
+    for n, (text, level) in enumerate([("@coach Salut !", OFF), ("@coach Combien font 12 x 7 ?", THINK)], 1):
+        sent = bridge.post(f"/v1/threads/room:{room}/messages", headers=AUTH,
+                           json={"text": text, "client_id": f"C1D00000-0000-4000-8000-00000000001{n}"})
+        assert sent.status_code == 200, sent.text
+        wait_until(lambda: len(fakes.hermes.started) >= n, timeout=30)
+        options = list(fakes.hermes.started.values())[n - 1]["model_options"]
+        assert options["reasoning"] == level["reasoning"], text
+        wait_until(lambda: bridge.get(f"/v1/threads/room:{room}", headers=AUTH).json()["room"]["answering"] == [], timeout=60)
 
 
 def test_a_new_agent_is_automatic(bridges, fakes):

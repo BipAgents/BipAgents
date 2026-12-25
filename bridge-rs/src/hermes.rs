@@ -1389,7 +1389,8 @@ impl HermesClient {
         }
     }
 
-    /// `POST /v1/runs` in a conversation: the run's id (it goes on in Hermes; follow it with `run`).
+    /// `POST /v1/runs` in a conversation: the run's id (it goes on in Hermes; follow it with `run`). A group's or another
+    /// agent's message: « Auto » decides on its words too, else the level in the config thinks on each of them.
     pub async fn start_run(
         &self,
         agent: &AgentConfig,
@@ -1397,7 +1398,12 @@ impl HermesClient {
         session_id: &str,
         instructions: Option<&str>,
     ) -> Result<String, HermesError> {
-        self.start_run_with(agent, text, session_id, instructions, None).await
+        let options = self.config.as_ref().and_then(|config| {
+            let config = config.get();
+            crate::agents_admin::auto_thinking(&config, agent).filter(|auto| !auto.floor)?; // (a floor is in the config)
+            crate::turn_thinking::turn_options(&config, agent, text, None)
+        });
+        self.start_run_with(agent, text, session_id, instructions, options).await
     }
 
     /// [`Self::start_run`] with this run's `model_options` (e.g. its thinking level, `{"reasoning": {...}}`).
