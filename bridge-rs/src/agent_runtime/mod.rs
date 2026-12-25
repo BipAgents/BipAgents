@@ -9,6 +9,7 @@ pub mod browser_vault;
 pub(crate) mod bubbles;
 pub mod builtin_tools;
 mod compaction;
+mod links;
 pub mod llm;
 mod local_time;
 pub mod mcp_bridge;
@@ -461,6 +462,12 @@ impl RunHandle {
     fn emit(&self, event: &str, data: Map<String, Value>) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).push_event(event, data);
         self.notify.notify_waiters();
+    }
+
+    fn say(&self, words: String) {
+        if !words.is_empty() {
+            self.emit("message.delta", Map::from_iter([("delta".to_owned(), json!(words))]));
+        }
     }
 
     /// Keep a failed write's words in the run, but never announce a delivery or
@@ -1897,9 +1904,7 @@ impl RustAgentRuntime {
             let notice = db
                 .read_only_notice_in(&lang)
                 .unwrap_or_else(|| "La base de ton Hermes a changé de format : BipAgents passe en lecture seule pour ne rien abîmer. Mets BipAgents à jour pour réécrire dedans.".into());
-            let mut d = Map::new();
-            d.insert("delta".into(), json!(notice));
-            handle.emit("message.delta", d);
+            handle.say(notice.clone());
             handle.set_terminal("completed", notice, None);
             return;
         }
@@ -1957,9 +1962,7 @@ impl RustAgentRuntime {
                     } else {
                         "Cette conversation est en cours dans ton Hermes : attends la fin de son tour avant de continuer ici."
                     };
-                    let mut d = Map::new();
-                    d.insert("delta".into(), json!(msg));
-                    handle.emit("message.delta", d);
+                    handle.say(msg.into());
                     handle.set_terminal("completed", msg.into(), None);
                     return;
                 }
@@ -2484,6 +2487,7 @@ impl RustAgentRuntime {
                     StreamInterrupt::None
                 }),
             };
+            let mut links = links::Links::default();
             let source_hint = handle.state.lock().unwrap_or_else(|e| e.into_inner())
                 .search.as_mut().and_then(sources::Search::next_hint);
             let response = if let Some(url) = open.take() {
@@ -2518,16 +2522,13 @@ impl RustAgentRuntime {
                             None => reply_hint(clock, !routine && !guest_turn && blocked_last_batch),
                         }
                     },
-                    |delta| {
-                        let mut d = Map::new();
-                        d.insert("delta".into(), json!(delta));
-                        h_delta.emit("message.delta", d);
-                    },
+                    |delta| h_delta.say(links.check(delta, false, &messages)),
                     |call_u| {
                         tracker_step.record(&model_step, call_u);
                     },
                 ).await
             };
+            handle.say(links.check("", true, &messages));
             let mut resp = match response {
                 Ok(r) => r,
                 Err(e) => {
@@ -2646,6 +2647,9 @@ impl RustAgentRuntime {
                     resp.tool_calls.clear();
                 }
             }
+            if !reading {
+                resp.content = links::Links::default().check(&resp.content, true, &messages);
+            }
             if resp.tool_calls.is_empty() {
                 // D-n5: on user Stop during final streaming, save whatever text was already displayed to `state.db`
                 // instead of losing it on reload!
@@ -2700,9 +2704,7 @@ impl RustAgentRuntime {
                             fragment("interrupted_by_steer");
                         }
                         if !final_output.is_empty() {
-                            let mut sep = Map::new();
-                            sep.insert("delta".into(), json!("\n\n"));
-                            handle.emit("message.delta", sep);
+                            handle.say("\n\n".into());
                             messages.push(assistant_message(&final_output, reasoning.filter(|_| flash), None));
                         }
                         let Ok(wrapped) = clarification.persist(&handle, &db, &session_id) else { return };
@@ -3025,9 +3027,7 @@ impl RustAgentRuntime {
                 .is_some_and(|m| navigation::taken(&call.name, m["content"].as_str().unwrap_or_default())));
             if let Some(line) = said.filter(|_| !step_failed && !more && taken()) {
                 if resp.content.trim().is_empty() {
-                    let mut d = Map::new();
-                    d.insert("delta".into(), json!(line));
-                    handle.emit("message.delta", d);
+                    handle.say(line.clone());
                 }
                 let stored = db.append_reply(&session_id, reply_uid(), &line, Some("stop"), None, None);
                 self.record_real_turn_ok(&agent.name);
@@ -3600,7 +3600,7 @@ impl RustAgentRuntime {
             if resp.tool_calls.is_empty() {
                 let live_cfg = self.config.get();
                 let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, profile);
-                let clean = scrub_vault_secrets(resp.content.trim(), &fresh_secrets);
+                let clean = scrub_vault_secrets(links::Links::default().check(resp.content.trim(), true, &msgs).as_str(), &fresh_secrets);
                 return Ok(if clean.is_empty() {
                     "Sub-agent completed without additional text.".into()
                 } else {

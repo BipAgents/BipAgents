@@ -2457,7 +2457,8 @@ async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_not
                 }))
             } else {
                 axum::Json(json!({
-                    "results": [{"title": format!("SearXNG {q}"), "url": "https://example.test/sx", "content": "Extrait searxng"}]
+                    "results": [{"title": "Google", "url": "http:///url?opi=89978449&q=CAESegHEIkXX", "content": "Sans adresse"},
+                        {"title": format!("SearXNG {q}"), "url": "https://example.test/sx", "content": "Extrait searxng"}]
                 }))
             }
         }),
@@ -2476,6 +2477,7 @@ async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_not
     cfg_ws.search.backend = "searxng".into();
     let sx_out = exec_web_search_with_config(&reqwest::Client::new(), &cfg_ws, &prof0, &ws_args).await.unwrap();
     assert!(sx_out.contains("SearXNG mutuelle famille") && sx_out.contains("Extrait searxng"), "local searxng must work: {sx_out}");
+    assert!(sx_out.find("example.test/sx") < sx_out.find("Sans adresse") && !sx_out.contains("CAES"), "a result without an address comes last: {sx_out}");
     let mut stale = prof0.clone();
     stale.env.insert("SEARXNG_URL".into(), "http://127.0.0.1:8888/".into());
     let corrected = exec_web_search_with_config(&reqwest::Client::new(), &cfg_ws, &stale, &ws_args).await.unwrap();
@@ -6945,6 +6947,44 @@ async fn navigation_preserves_cached_pages_prices_and_links_in_chat_and_tasks() 
         assert_eq!(sent, pages);
     }
     assert_eq!(db.load_active_messages(&sid).unwrap()[1].content.as_ref(), Some(&pages[0]));
+}
+
+/// Alex 25/12: a guessed link never reaches the person, not even while the answer is being written.
+#[tokio::test]
+async fn a_guessed_link_never_leaves_the_engine_and_a_read_one_does() {
+    let server = Router::new().route("/v1/chat/completions", post(|axum::Json(body): axum::Json<Value>| async move {
+        if body["tools"].is_null() {
+            return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
+        }
+        let words = "Deux adresses : [Le Moulin](https://www.booking.com/hotel/fr/le-moulin.fr.html) et https://lea.example.org/tarte !";
+        let chunks: String = words.split_inclusive(['/', '-', ' ']).map(|word| format!("data: {}\n\n", json!({"choices":[{"delta":{"content":word}}]}))).collect();
+        Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(format!("{chunks}data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":{},"finish_reason":"stop"}]})))).unwrap()
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &url, "glm-5.3-flash");
+    let db = StateDb::open(&profile::resolve_profile_dir(&cfg, &agent).0).unwrap();
+    let sid = db.create_session_for("Liens", "bip", Some("glm-5.3-flash"), false).unwrap();
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    let id = rt.start_run(&agent, json!("Le blog de Léa : https://lea.example.org/tarte. Et un hôtel ?"), &sid, None, None, None).unwrap();
+    let (mut events, mut shown, mut output) = (rt.run_events(&id).unwrap(), String::new(), Value::Null);
+    while let Some(Ok(ev)) = events.next().await {
+        match ev.r#type.as_str() {
+            "message.delta" => shown += ev.data["delta"].as_str().unwrap(),
+            "run.completed" => {
+                output = ev.data["output"].clone();
+                break;
+            }
+            kind => assert_ne!(kind, "run.failed", "{:?}", ev.data),
+        }
+    }
+    srv.abort();
+    assert_eq!(shown, "Deux adresses : Le Moulin et https://lea.example.org/tarte !");
+    assert_eq!(output, json!(shown));
+    assert_eq!(db.load_active_messages(&sid).unwrap().last().unwrap().content, Some(shown));
 }
 
 #[test]

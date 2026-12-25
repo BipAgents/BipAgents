@@ -2966,8 +2966,11 @@ const MOVED_OR_COVERED: &str = "The control moved or is covered. Check the curre
 pub const NAVIGATE_READABLE_CHARS: usize = 1_000;
 /// Readable text budget per page when `navigate` returns 2 pages in one call via `then_click` before the final controls.
 pub const COMPOUND_READABLE_CHARS: usize = 800;
-/// Links and buttons listed after a page's text, at most.
+/// Links and buttons listed after a page's text, at most: each address once and whole (its last parameters left out when
+/// it is long), one without words named by what is around it, and few buttons. Booking's list gave 4 hotels' addresses of
+/// 25, cut in the middle, Airbnb's none (25/12): the others' could only be made up.
 pub const READABLE_LINKS: usize = 40;
+pub const READABLE_BUTTONS: usize = 15;
 
 /// Added to `navigate`'s description (nav-speed, 2/12): its answer carries the page's text.
 pub const NAVIGATE_GIVES_TEXT: &str = "Returns a short page summary with controls, prices and alerts. Use actions for known steps. Skip get_page_content after a navigate.";
@@ -3238,11 +3241,13 @@ pub fn readable_script(start: usize, limit: usize) -> String {
 const m = document.querySelector('main, [role=main], article'); const mt = m ? f(m.innerText) : ''; \
 const main = mt.length >= 400 && mt.length >= all.length * 0.3; const t = main ? mt : all; const links = []; \
 const fields = []; const actions = []; \
-if ({start} === 0 && b) {{ const seen = new Set(); const pick = (root) => {{ for (const e of root.querySelectorAll('a[href], \
+if ({start} === 0 && b) {{ const seen = new Set(); let buttons = 0; const pick = (root, own) => {{ for (const e of root.querySelectorAll('a[href], \
 button, [role=button], input[type=submit]')) {{ if (links.length >= {READABLE_LINKS}) break; if (!e.getClientRects().length) \
-continue; const n = f(e.innerText || e.value || e.getAttribute('aria-label') || e.getAttribute('title') || '').slice(0, 60); if (!n || \
-seen.has(n)) continue; seen.add(n); const h = e.tagName === 'A' ? e.href : ''; links.push(h && !h.startsWith('javascript') \
-? n + ' -> ' + h.slice(0, 120) : n); }} }}; if (m) pick(m); pick(b); \
+continue; let h = e.tagName === 'A' && !e.href.startsWith('javascript') ? e.href : ''; const q = h.indexOf('?'); \
+if (h.length > 120 && q > 0) h = h.slice(0, Math.max(q, h.lastIndexOf('&', 120))); \
+const n = f(own ? e.innerText || e.value || e.getAttribute('aria-label') || e.getAttribute('title') : h && e.parentElement.innerText).slice(0, 60); \
+if (!n || seen.has(h || n) || !h && ++buttons > {READABLE_BUTTONS}) continue; seen.add(h || n); links.push(h ? n + ' -> ' + h : n); }} }}; \
+for (const root of [m, b]) if (root) {{ pick(root, true); pick(root, false); }} \
 for (const e of b.querySelectorAll('input, select, textarea')) {{ if (fields.length >= 20) break; \
 if (!e.getClientRects().length || getComputedStyle(e).visibility === 'hidden') continue; \
 const tp = (e.getAttribute('type') || (e.tagName === 'SELECT' ? 'select' : (e.tagName === 'TEXTAREA' ? 'textarea' : 'text'))).toLowerCase(); \
@@ -12616,6 +12621,27 @@ themselves). Do not use the browser until they hand it back: tell them you are w
             let Some(tab) = crate::card_fill::tab_targets(&mut cdp).await.unwrap().pop() else { continue };
             return (chrome, Proxy::attach_session_on(cdp, tab).await.unwrap());
         }
+    }
+
+    /// 25/12: Booking's list gave the addresses of 4 hotels out of 25, cut in the middle, Airbnb's of none.
+    #[tokio::test]
+    async fn a_page_gives_each_address_once_and_whole_whatever_its_buttons() {
+        if std::env::var_os("BIP_CHROME").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (_chrome, mut slot) = click_test_page(dir.path()).await;
+        let session = slot.session.clone();
+        let page = r#"document.body.innerHTML = Array.from({length: 20}, (_, i) => { const a = '<a href="https://hotels.test/hotel/fr/le-moulin-' + i
+            + '.fr.html?aid=304142&label=' + 'x'.repeat(200) + '&checkin=2027-01-16">'; return '<button>Sauvegarder ' + i + '</button>' + a + '</a>' + a + 'Moulin ' + i + '</a>' + a + 'Note ' + i + '</a>'; }).join('') + '<div><a style="padding:9px" href="https://rooms.test/rooms/7"></a><p>Studio du lac</p></div>'; true"#;
+        slot.cdp.evaluate(&session, slot.guard_ctx, page).await.unwrap();
+        let read = slot.cdp.evaluate(&session, slot.guard_ctx, &readable_script(0, READABLE_CHARS)).await.unwrap();
+        let text = readable_text(&read, 0, READABLE_CHARS).unwrap();
+        for i in 0..20 {
+            assert!(text.contains(&format!("Moulin {i} -> https://hotels.test/hotel/fr/le-moulin-{i}.fr.html?aid=304142")), "{i}: {text}");
+        }
+        assert!(text.contains("Studio du lac -> https://rooms.test/rooms/7") && !text.contains("xxx") && !text.contains("Note 3 ->") && text.contains("| Sauvegarder 14 |") && !text.contains("| Sauvegarder 15 |"), "{text}");
+        let _ = slot.cdp.call("Browser.close", json!({}), None).await;
     }
 
     #[tokio::test]
