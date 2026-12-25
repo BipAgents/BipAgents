@@ -565,11 +565,11 @@ async fn mandatory_reasoning_stream_retries_once_and_keeps_low_during_recovery()
     assert_eq!(usage.len(), 2);
     let bodies = peer.bodies.lock().unwrap();
     assert_eq!(bodies.len(), 3);
-    assert_eq!(bodies[0]["reasoning"]["effort"], "none");
+    assert_eq!(bodies[0]["reasoning_effort"], "none");
     assert_eq!(bodies[1]["stream"], true);
     assert_eq!(bodies[2]["stream"], false);
     for body in &bodies[1..] {
-        assert_eq!(body["reasoning"], json!({"effort":"low"}));
+        assert_eq!(body["reasoning_effort"], "low");
         assert!(body.get("chat_template_kwargs").is_none());
     }
 }
@@ -581,6 +581,38 @@ async fn mandatory_reasoning_never_retries_low_or_a_second_refusal() {
         peer.endpoint.default_reasoning_effort = Some(effort.into());
         assert!(peer.run(None, &mut String::new(), &mut vec![]).await.is_err());
         assert_eq!(peer.count(), count);
+    }
+}
+
+/// 1.3 sent home servers a `reasoning` object: they skipped it, and no level ever had any effect (Alex, 25/12).
+#[tokio::test]
+async fn a_home_server_gets_the_level_in_the_field_it_reads_and_answers_without_it_when_it_refuses() {
+    let options = |level: Value| CallOptions { reasoning: Some(level), ..Default::default() };
+    let mut peer = Peer::new(vec![]).await;
+    for (model, level, sent) in [
+        ("dgx-spark", json!({"enabled":true,"effort":"medium"}), "medium"),
+        ("dgx-spark", json!({"enabled":false}), "none"),
+        ("GLM-5.3-Flash-EXL3", json!({"enabled":false}), "low"),
+        ("GLM-5.3-Flash-EXL3", json!({"enabled":true,"effort":"high"}), "high"),
+    ] {
+        peer.endpoint.model = model.into();
+        let body = build_payload(&peer.endpoint, &[], &[], &options(level.clone()));
+        assert_eq!(body["reasoning_effort"], sent, "{model}");
+        assert!(body.get("reasoning").is_none());
+        let endpoint = ModelEndpoint { base_url: "https://openrouter.ai/api/v1".into(), ..peer.endpoint.clone() };
+        let routed = build_payload(&endpoint, &[], &[], &options(level));
+        assert_eq!(routed["reasoning"]["effort"], sent, "{model}");
+        assert!(routed.get("reasoning_effort").is_none());
+    }
+    const REFUSED: &str = "HTTP/1.1 400 Invalid\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"reasoning_effort: Input should be 'low', 'medium' or 'high'\"}}";
+    for (second, count) in [(OK, 2), (REFUSED, 2)] {
+        let mut peer = Peer::new(vec![REFUSED, second]).await;
+        peer.endpoint.default_reasoning_effort = Some("none".into());
+        let reply = peer.run(None, &mut String::new(), &mut vec![]).await;
+        assert_eq!((reply.is_ok(), peer.count()), (second == OK, count));
+        let bodies = peer.bodies.lock().unwrap();
+        assert_eq!(bodies[0]["reasoning_effort"], "none");
+        assert!(bodies[1].get("reasoning_effort").is_none());
     }
 }
 
