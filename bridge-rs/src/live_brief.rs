@@ -121,15 +121,19 @@ Previous notes:
 Messages since:
 {messages}
 
-Write the updated notes: what is being discussed, the decisions taken, what you promised or still have to do, the \
-names, dates and facts the person gave, their mood if it matters. At most 12 short lines, most important first, in \
-the language of the conversation. Only the notes.";
+Write the updated notes: what is being discussed, the decisions taken, what you promised and still have to do, the \
+names, dates and facts the person gave, their mood if it matters. It is now {now}: leave out the appointments, plans \
+and moods that are past and what is done; write each date in full, with its year, never « tomorrow » or « tonight ». \
+At most 12 short lines, most important first, in the language of the conversation. Only the notes.";
 
-/// `POINTS_REQUEST.format(points=…, messages=…)` (the values are not read for placeholders again).
-pub fn points_request(points: &str, messages: &str) -> String {
+/// Said of the notes and of the last exchanges, right where a call reads them.
+const OVER: &str = "what they plan for before now is over, don't mention it unless the person asks";
+
+/// `POINTS_REQUEST.format(points=…, messages=…, now=…)` (the values are not read for placeholders again).
+fn points_request(points: &str, messages: &str, now: &str) -> String {
     let (head, rest) = POINTS_REQUEST.split_once("{points}").expect("template");
     let (middle, tail) = rest.split_once("{messages}").expect("template");
-    format!("{head}{points}{middle}{messages}{tail}")
+    format!("{head}{points}{middle}{messages}{}", tail.replace("{now}", now))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -225,6 +229,24 @@ pub fn exchanges(messages: &[Dict]) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// « Tue 22 Dec 2026 10:05, 3 days ago » in the person's zone: with the date alone, GLM still took one past appointment
+/// in ten for a coming one (25/12).
+fn day_time(at: f64, zone: chrono_tz::Tz) -> String {
+    let Some(then) = zone.timestamp_opt(at as i64, 0).single() else { return String::new() };
+    let days = (chrono::Utc::now().with_timezone(&zone).date_naive() - then.date_naive()).num_days();
+    let ago = if days > 0 { format!(", {days} days ago") } else { String::new() };
+    format!("{}{ago}", then.format("%a %-d %b %Y %H:%M"))
+}
+
+/// `exchanges`, each with when it was said: a « tomorrow » of three days ago is past (25/12).
+fn dated(messages: &[Dict], zone: chrono_tz::Tz) -> Vec<(String, String)> {
+    let said = |m: &Dict| {
+        let at = seconds(m.get("timestamp")).map(|at| format!("({}) ", day_time(at, zone))).unwrap_or_default();
+        exchanges(std::slice::from_ref(m)).into_iter().map(move |(role, text)| (role, format!("{at}{text}")))
+    };
+    messages.iter().flat_map(said).collect()
 }
 
 pub fn transcript(pairs: &[(String, String)], limit: usize) -> String {
@@ -442,7 +464,12 @@ impl Briefs {
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         {
-            Some(Value::Object(map)) => map,
+            Some(Value::Object(mut map)) => {
+                if map.contains_key("points") && !map.contains_key("dated") {
+                    map.retain(|key, _| key == "calls"); // notes of before 1.3.2, without dates: written afresh
+                }
+                map
+            }
             _ => Map::new(),
         }
     }
@@ -471,7 +498,8 @@ impl Briefs {
 
     pub async fn brief(&self, agent: &AgentConfig, session: &str) -> Result<Dict, HermesError> {
         let state = self.load(&agent.name, session);
-        let messages = exchanges(&self.hermes.session_messages(agent, session).await?);
+        let zone = crate::dates::now::zone_of(&self.config.get(), agent);
+        let messages = dated(&self.hermes.session_messages(agent, session).await?, zone);
         let mut recent: Vec<(String, String)> = Vec::new();
         let mut size = 0;
         let start = messages.len().saturating_sub(RECENT_MESSAGES);
@@ -492,14 +520,15 @@ impl Briefs {
         }
         if let Some(points) = state.get("points").filter(|v| py::truthy(v)) {
             parts.push(format!(
-                "Key points of the conversation so far (your own notes):\n{}",
+                "Key points of the conversation so far (your own notes of {}; {OVER}):\n{}",
+                day_time(seconds(state.get("points_at")).unwrap_or(0.0), zone),
                 pystr::strip(&py::py_str(points))
             ));
         }
         if !recent.is_empty() {
-            parts.push(format!("Its last exchanges:\n{}", transcript(&recent, MESSAGE_CHARS)));
+            parts.push(format!("Its last exchanges ({OVER}):\n{}", transcript(&recent, MESSAGE_CHARS)));
         }
-        let calls = self.calls(agent, &state).await?;
+        let calls = self.calls(agent, &state, zone).await?;
         if !calls.is_empty() {
             parts.push(calls);
         }
@@ -510,7 +539,7 @@ impl Briefs {
         Ok(out)
     }
 
-    async fn calls(&self, agent: &AgentConfig, state: &Dict) -> Result<String, HermesError> {
+    async fn calls(&self, agent: &AgentConfig, state: &Dict, zone: chrono_tz::Tz) -> Result<String, HermesError> {
         let mut out: Vec<String> = Vec::new();
         let calls: Vec<Value> = state.get("calls").and_then(Value::as_array).cloned().unwrap_or_default();
         let start = calls.len().saturating_sub(CALLS_KEPT);
@@ -530,12 +559,7 @@ impl Briefs {
             };
             let text = pystr::head(&transcript(&said, 400), CALL_CHARS);
             if !text.is_empty() {
-                let when = Local
-                    .timestamp_micros((at * 1e6) as i64)
-                    .single()
-                    .map(|d| d.format("%d/%m %H:%M").to_string())
-                    .unwrap_or_default();
-                out.push(format!("Voice call of {when}:\n{text}"));
+                out.push(format!("Voice call of {}:\n{text}", day_time(at, zone)));
             }
         }
         Ok(if out.is_empty() {
@@ -607,7 +631,9 @@ impl Briefs {
         } else {
             &messages[messages.len().saturating_sub(40)..]
         };
-        let text = transcript(&exchanges(since), MESSAGE_CHARS);
+        let config = self.config.get();
+        let zone = crate::dates::now::zone_of(&config, agent);
+        let text = transcript(&dated(since, zone), MESSAGE_CHARS);
         if text.is_empty() {
             return Ok(false);
         }
@@ -615,9 +641,8 @@ impl Briefs {
             Some(v) if py::truthy(v) => py::py_str(v),
             _ => "(none yet)".to_string(),
         };
-        let request = points_request(pystr::strip(&points), &text);
+        let request = points_request(pystr::strip(&points), &text, &day_time(py::time_time(), zone));
         // thinking off, or GLM's « low » through EUrouter (« none » makes it answer nothing there)
-        let config = self.config.get();
         let options = crate::agents_admin::quick_turn_options(&config, agent);
         // Only this producer can request a disposable notes turn. A title, hidden
         // flag or prompt supplied to a normal chat never changes its persistence.
@@ -640,6 +665,7 @@ impl Briefs {
         let mut state = self.load(&agent.name, session); // a call may have been noted meanwhile
         state.insert("points".into(), json!(pystr::head(&points, 4000)));
         state.insert("points_at".into(), json!(py::time_time()));
+        state.insert("dated".into(), json!(true));
         state.insert("upto".into(), json!(messages.len()));
         if let Some(last) = messages.iter().filter_map(row).max() {
             state.insert("upto_row".into(), json!(last));

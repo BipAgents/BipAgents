@@ -58,11 +58,16 @@ pub fn bip_in(voice: &str, lang: &str) -> String {
     }
 }
 
+/// A default Bip in `lang`. In Spanish, Ours is too deep: Galet instead (Alex, 2026-12-25).
+fn default_in(voice: &str, lang: &str) -> String {
+    bip_in(if lang == "es" && voice == "pocket:ours" { "pocket:galet" } else { voice }, lang)
+}
+
 /// The voice of an agent nobody picked one for: its category's Bip in the language it writes in (2026-10-30: the
 /// agents of an English place spoke with the French Bips, the default `pocket:ours`).
 pub fn default_for(config: &Config, agent: &AgentConfig) -> String {
     let bip = format!("{}{}", crate::tts::POCKET_PREFIX, category_bip(agent.category.as_deref()));
-    bip_in(&bip, &crate::handback::language_of(config, agent))
+    default_in(&bip, &crate::handback::language_of(config, agent))
 }
 
 /// At start: an agent whose voice is still the untouched French default (the install's, or its category's Bip
@@ -79,7 +84,7 @@ pub fn heal_defaults(shared: &crate::config::SharedConfig) {
         if voice != config.default_voice && voice != category {
             continue;
         }
-        let healed = bip_in(&voice, &crate::handback::language_of(&config, agent));
+        let healed = default_in(&voice, &crate::handback::language_of(&config, agent));
         if healed == voice {
             continue;
         }
@@ -390,6 +395,13 @@ mod tests {
         assert_eq!(category_bip(Some("wellness")), "mousse");
         assert_eq!(category_bip(Some("tech")), "galet");
         assert_eq!(category_bip(None), "ours");
+        // the default only: Ours picked in Spanish carries its language and stays
+        assert_eq!(default_in("pocket:ours", "es"), "pocket:es/galet");
+        assert_eq!(default_in("pocket:es/ours", "es"), "pocket:es/ours");
+        assert_eq!(default_in("pocket:mousse", "es"), "pocket:es/mousse");
+        for (lang, voice) in [("fr", "pocket:ours"), ("en", "pocket:en/ours"), ("de", "pocket:de/ours"), ("nl", "pocket:nl/ours")] {
+            assert_eq!(default_in("pocket:ours", lang), voice);
+        }
     }
 
     #[test]

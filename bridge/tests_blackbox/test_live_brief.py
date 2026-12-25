@@ -2,6 +2,7 @@
 session (the bridge's background loop, 30 s after it starts), the calls that continued a conversation, and the
 recaps waiting for the next written message (tests/test_live_brief.py, over HTTP)."""
 import json
+import re
 import time
 
 import httpx
@@ -63,7 +64,7 @@ def test_a_brief_is_the_last_exchanges_without_tools_or_hidden_text(bridge, fake
     assert now is not None   # the call's start time, last (bridge-rs/src/dates/now.rs; what changes most, last)
     assert text.startswith("This is a voice call with the person. It continues the conversation summed up below")
     assert "Something to keep (a fact, a date, a size): file it at once with notebook_write" in text.split("\n\n")[0]
-    assert "Its last exchanges:\n" in text and "- The person: Et demain ?" in text and "- You: Grand soleil." in text
+    assert "Its last exchanges (what they plan for before now is over" in text and "- The person: Et demain ?" in text and "- You: Grand soleil." in text
     assert "message 11" in text and "message 5" not in text   # the last ones only
     assert "result" not in text and "bip:" not in text and "invisible" not in text
 
@@ -261,7 +262,7 @@ def test_the_key_points_are_written_in_a_throwaway_session_then_kept(bridge, fak
     assert hermes.deleted == [chat["session"]]      # nothing left in the agent's conversations
     assert wait_until(lambda: brief(bridge, session="s1").json()["points_at"])
     got = brief(bridge, session="s1").json()
-    assert "Key points of the conversation so far (your own notes):\n- Alex prépare un podcast" in got["text"]
+    assert re.search(r"Key points of the conversation so far \(your own notes of .* 20\d\d \d\d:\d\d; what .*\):\n- Alex prépare un podcast", got["text"])
     kept = json.loads((bridge.state_dir / "briefs" / "wellness" / "s1.json").read_text())
     assert kept["upto"] == len(talk(14)) == kept["count"] and kept["points"].startswith("- Alex")   # Hermes' count
     assert bridge.logged("live brief points")[0]["agent"] == "wellness"

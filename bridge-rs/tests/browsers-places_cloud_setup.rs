@@ -1188,6 +1188,18 @@ async fn an_english_claim_makes_the_whole_place_english_in_the_persons_zone() {
     shared.put_agent(changed);
     bipbridge::voices::heal_defaults(&shared);
     assert_eq!(shared.get().agents["agent"].voice.as_deref(), Some("pocket:ours")); // French: its own
+    // Spanish: Galet where Ours is the default, at start and for an agent with no voice; Ours picked stays
+    set_language("es");
+    bipbridge::voices::heal_defaults(&shared);
+    assert_eq!(shared.get().agents["agent"].voice.as_deref(), Some("pocket:es/galet"));
+    for (voice, spoken) in [(None, "pocket:es/galet"), (Some("pocket:es/ours"), "pocket:es/ours")] {
+        let mut changed = shared.get().agents["agent"].clone();
+        changed.voice = voice.map(String::from);
+        shared.put_agent(changed);
+        bipbridge::voices::heal_defaults(&shared);
+        let config = shared.get();
+        assert_eq!(bipbridge::voices::voice_for(&config, config.agents.get("agent"), Some("reading")), spoken);
+    }
     set_language("en");
 
     // an American in Paris: the country said in the line, since the zone doesn't
