@@ -2447,8 +2447,7 @@ pub fn with_thinking_floor(data: &Yaml, chosen: Option<&str>) -> Option<Yaml> {
     Some(out)
 }
 
-/// Flash thinks a little on every turn at a provider. At home a simple message is answered at once (Alex, 25/12): `low`
-/// took his Sparks 13 s on a small sum.
+/// Flash thinks a little on every turn at a provider. At home a simple message is answered at once (Alex, 25/12).
 fn flash_floor(data: &Yaml) -> bool {
     flash_profile(data) && !data.get("model").and_then(|m| m.get("base_url")).and_then(Yaml::as_str)
         .is_some_and(crate::outside_model::own_address)

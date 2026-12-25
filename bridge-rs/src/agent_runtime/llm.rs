@@ -639,7 +639,7 @@ pub fn build_payload(
 
     // Reasoning / thinking controls (patches 0010 & 0011):
     // A provider's GLM returns empty when reasoning is disabled -> enforce `low` floor, its default too (-74% cost, 3x
-    // faster). Not at home: the name may hide another model, that thinks 13 s at `low` (Alex's DeepSeek, 25/12).
+    // faster). Not at home: the name may hide another model, that thinks at `low` (Alex's DeepSeek, 25/12).
     // The flat field, as Hermes' custom provider sends it: a home server skips a `reasoning` object without a word, so
     // no level ever reached it (TensorFold, 25/12).
     let glm = is_glm_model(&endpoint.model) && !crate::outside_model::own_address(&endpoint.base_url);

@@ -73,7 +73,7 @@ def test_calculations_think_and_plain_chat_answers_at_once(bridges, fakes):
 
 
 def test_a_group_s_simple_message_is_answered_at_once(bridges, fakes):
-    """25/12: once home servers read the level, a group's turns took the config's « medium », 11 s on Alex's Sparks."""
+    """25/12: once home servers read the level, a group's turns took the config's « medium »."""
     bridge = bridges.new()
     home = managed_install(bridge, fakes, agents=(), public_hub_url="https://mini.ts.net:8642")
     for name in ("coach", "cuisine"):
