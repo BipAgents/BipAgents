@@ -608,13 +608,22 @@ def bridge(home, method, path, body=None, timeout=30):
 
 
 def gateways_answer(home, timeout=180):
-    """Each agent's Hermes gateway answers on this server (GET /v1/capabilities with the agent's own key)."""
+    """Each agent's Hermes gateway answers on this server (GET /v1/capabilities with the agent's own key). On the Rust
+    engine that gateway is off: the bridge says whether its engine is ready."""
     deadline = time.time() + timeout
     waiting = None
     while time.time() < deadline:
         waiting = []
-        for name, agent in (bridge_settings(home).get("agents") or {}).items():
+        settings = bridge_settings(home)
+        for name, agent in (settings.get("agents") or {}).items():
             if not isinstance(agent, dict) or not agent.get("hermes_url"):
+                continue
+            if (settings.get("hermes") or {}).get("rust_agent") is True:
+                try:
+                    if bridge(home, "GET", "/health", timeout=10).get("engine_ready") is not True:
+                        waiting.append(name)
+                except (OSError, ValueError):
+                    waiting.append(name)
                 continue
             request = urllib.request.Request(str(agent["hermes_url"]).rstrip("/") + "/v1/capabilities", headers={
                 "Authorization": "Bearer " + str(agent.get("hermes_key", ""))})
