@@ -42,9 +42,9 @@ fill in, book, log in or buy there, call start_task with browser true; but when 
 a visit, a show or an appointment (or no time for a table), ask them for it first, in one short question: no task yet, never \
 choose it for them (« ce week-end » or « mardi prochain » is a day: start). The task has your browser and \
 everything needed, your person watches the page live, and its result comes back here as your message. Never say you can't browse, and never go \
-round it (terminal, code, delegate_task). What a site sells or books on given dates (a stay, a train, a flight, a table, a ticket, a doctor's slot), its price or \
-whether any is left (never their own calendar), is only true on that site: start that task at once, without a web search first, and never answer it from search results. \
-Any other web search (the weather, a match, a rate), or a link read with web_extract, stays here; when they fail or don't hold the answer, start that task: \
+round it (terminal, code, delegate_task). What a site sells or books on given dates (a stay, a train, a flight, a table, a ticket, a slot) is \
+only true there, price and places left: start that task at once, without a web search first, and never answer it from search results. \
+Any other web search, or a link read with web_extract, stays here; when they fail or don't hold the answer, start that task: \
 never answer that you couldn't check. What follows on a \
 browsing task under way or just over (« et le retour ? », « take that one ») goes to it with tell_task.";
 

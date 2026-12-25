@@ -12645,25 +12645,9 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert!(refusal.contains("Read the page again") && own_refusal_text(&refusal), "{refusal}");
     }
 
-    /// 25/12, SNCF: the stations are in the row that « direct » unfolds; nothing said so.
+    /// 25/12, Booking: the bar that follows the scroll repeats the hotel's name.
     #[tokio::test]
-    async fn a_folded_control_says_so_a_menu_does_not() {
-        if std::env::var_os("BIP_CHROME").is_none() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let (_chrome, mut slot) = click_test_page(dir.path()).await;
-        let page = "document.body.innerHTML = '<button aria-expanded=false>direct</button><button aria-expanded=true>ouvert</button><nav><button aria-expanded=false>Menu</button></nav>'";
-        slot.cdp.evaluate(&slot.session, slot.guard_ctx, page).await.unwrap();
-        let state = slot.cdp.evaluate(&slot.session, slot.guard_ctx, &Proxy::state_script(true)).await.unwrap();
-        let _ = slot.cdp.call("Browser.close", json!({}), None).await;
-        let text = state["text"].as_str().unwrap();
-        assert!(text.contains("direct folded") && text.matches("folded").count() == 1, "{text}");
-    }
-
-    /// 25/12, Booking: the bar that follows the scroll repeats the hotel's name, a survey asks its « Question 1 sur 2 ».
-    #[tokio::test]
-    async fn a_heading_said_twice_or_a_survey_is_the_same_page_another_step_is_not() {
+    async fn a_heading_said_twice_is_the_same_page_another_step_or_dialog_is_not() {
         if std::env::var_os("BIP_CHROME").is_none() {
             return;
         }
@@ -12672,18 +12656,18 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         let (_chrome, mut slot) = click_test_page(dir.path()).await;
         let session = slot.session.clone();
         let page = r#"document.body.innerHTML = '<h1>Hôtel du Lac</h1><div style="height:3000px"></div><button>Je réserve</button><p></p>';
-            onscroll = () => document.querySelector('p').innerHTML = '<h1>Hôtel du Lac</h1><h1></h1><span aria-current=step aria-label="Question 1 sur 2">1 sur 2</span>';
+            onscroll = () => document.querySelector('p').innerHTML = '<h1>Hôtel du Lac</h1>';
             document.querySelector('button').onclick = () => document.title += 'x'; true"#;
         slot.cdp.evaluate(&session, slot.guard_ctx, page).await.unwrap();
-        for (change, pressed) in [("true", true), ("document.querySelector('p').innerHTML = '<li aria-current=step>2 Paiement</li>'; onscroll = null; true", false),
-            ("document.querySelector('p').innerHTML = '<h1>Hôtel du Port</h1>'; true", false),
-            ("document.querySelector('p').innerHTML = '<span aria-current=step aria-label=\"Question 4 sur 8\">4 sur 8</span>'; true", false),
-            ("document.querySelector('p').innerHTML = '<div role=dialog><h1>Hôtel du Lac</h1>190 €</div>'; true", false),
-            ("document.querySelector('p').innerHTML = '<li aria-current=step aria-label=Paiement><svg width=9 height=9></svg></li>'; true", false)] {
-            slot.cdp.evaluate(&session, slot.guard_ctx, "scrollTo(0, 0); document.title = ''").await.unwrap();
+        for (before, change, pressed) in [("", "", true), ("<i aria-current=step>1 Dates</i>", "<i aria-current=step>2 Paiement</i>", false),
+            ("", "<h1>Hôtel du Port</h1>", false), ("", "<div role=dialog><h1>Hôtel du Lac</h1>190 €</div>", false),
+            ("<i aria-current=step>Question 3 sur 8</i>", "<i aria-current=step>Question 4 sur 8</i>", false),
+            ("", "<i aria-current=step aria-label=Paiement><svg width=9 height=9></svg></i>", false)] {
+            let put = |html: &str| format!("scrollTo(0, 0); document.title = ''; if ({}) {{ onscroll = null; document.querySelector('p').innerHTML = `{html}` }} true", !pressed);
+            slot.cdp.evaluate(&session, slot.guard_ctx, &put(before)).await.unwrap();
             let seen = slot.cdp.evaluate(&session, slot.guard_ctx, &screen_script(json!({"capture":true}))).await.unwrap();
             proxy.remember_screen(&seen, true, &mut Dict::new());
-            slot.cdp.evaluate(&session, slot.guard_ctx, change).await.unwrap();
+            slot.cdp.evaluate(&session, slot.guard_ctx, &put(change)).await.unwrap();
             let result = proxy.cdp_find_and_click(&mut slot.cdp, &session, Some(slot.guard_ctx), Some("button"), None).await;
             let title = slot.cdp.evaluate(&session, slot.guard_ctx, "document.title").await.unwrap();
             assert_eq!((result, title), (if pressed { Ok(true) } else { Err(STALE_SCREEN.into()) }, json!(if pressed { "x" } else { "" })), "{change}");

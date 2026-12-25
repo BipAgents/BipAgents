@@ -7,14 +7,9 @@
   const headingNodes = [...document.querySelectorAll('h1,h2,h3,legend,[role=heading],[aria-current=step]')].filter(visible);
   const headings = headingNodes.map(e => clean(e.innerText));
   const primary = 'h1,[role=heading][aria-level="1"]';
-  // One heading said twice (Booking's bar that follows the scroll repeats the hotel's name) is the same page still, and
-  // a survey's first question no step of it: 25/12, a room's button refused 13 times.
-  const question = /^(?:question|frage|pregunta|domanda|vraag) 1\b/;
-  const title = [...new Set(headingNodes.map((e, i) => {
-    const step = e.matches('[aria-current=step]'), label = clean(e.getAttribute('aria-label'));
-    const h = (step || e.matches(primary)) && !question.test(label) && (headings[i] || step && label);
-    return h && (e.closest('dialog,[role=dialog],[aria-modal=true]') ? 'dialog ' : '') + h.slice(0,120);
-  }).filter(Boolean))].join('|');
+  // The bar that follows the scroll repeats the page's heading (Booking, 25/12): counted once, a dialog's apart.
+  const title = [...new Set(headingNodes.flatMap((e, i) => !e.matches(primary + ',[aria-current=step]') ? [] :
+    (e.closest('dialog,[role=dialog],[aria-modal=true]') ? 'dialog ' : '') + headings[i].slice(0,120)))].join('|');
   const contactFields = [...document.querySelectorAll('input,textarea')];
   const contact = contactFields.some(e => isContact(e));
   const details = /(?:coordonnees|vos informations|contact details|your details|guest details|passenger details|kontaktdaten|datos de contacto|dati personali|contactgegevens)/;

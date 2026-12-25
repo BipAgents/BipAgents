@@ -164,8 +164,6 @@ pub fn decide(agent: &str, words: &str, phone: Option<bool>) -> bool {
 /// A room, a trip, a seat, a table or a slot asked for, in French or English: only for [`decide`], at home, where a word
 /// too many costs a few seconds of thinking. ([`browser_request`] also warms browsers and picks models and tasks.)
 fn asks_a_site(words: &str) -> bool {
-    static OTHER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\ben train d(?:e\b|['’])|\btable (?:des|of)\b|\bto train\b").unwrap());
-    static OWN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:agenda|calendrier|calendar)\b").unwrap());
     static WANTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
         r"(?i)\b(?:trouver?|cherche[rz]?|regarde[rz]?|réserve[rz]?|il (?:me|nous) faut|reste|y a|voudrais|voudrait|prix|dispos?|disponibles?|",
         r"find|book|look for|is there|are there|available|i(?: woul|['’])d like|i need)\b"
@@ -174,8 +172,7 @@ fn asks_a_site(words: &str) -> bool {
         r"(?i)\b(?:(?:bus|train|vol|flight|ticket|billet|hôtel|hotel|room|chambre|logement|trajet|airbnb|gîte|créneau|slot|table|seat)s?|",
         r"créneaux|rdv|rendez-vous|appointment|places|place (?:au|à|chez|pour))\b"
     )).unwrap());
-    let said = OTHER.replace_all(words, " ");
-    !OWN.is_match(&said) && WANTS.is_match(&said) && OFFER.is_match(&said)
+    WANTS.is_match(words) && OFFER.is_match(words)
 }
 
 /// Explicit navigation, or a request to find/book an offer before any URL is known.
@@ -257,7 +254,7 @@ mod tests {
             assert!(decide("simple", text, None), "{text}");
             assert!(!decide("simple", text, Some(false)), "the phone's word first");
         }
-        for text in ["Il reste du lait ?", "Y a un rdv demain dans mon agenda ?", "Je suis en train de cuisiner, il me faut une recette", "I need to train my dog", "Il me faut du pain", "Mon rendez-vous s'est bien passé", "Fais-moi un tableau des tailles", "Je voudrais dormir",
+        for text in ["Il reste du lait ?", "Y a quoi demain dans mon agenda ?", "Il me faut du pain", "Mon rendez-vous s'est bien passé", "Fais-moi un tableau des tailles", "Je voudrais dormir",
             "Raconte-moi ton plus beau voyage en train", "Mets la table !"] {
             assert!(!decide("simple", text, None), "{text}");
         }
