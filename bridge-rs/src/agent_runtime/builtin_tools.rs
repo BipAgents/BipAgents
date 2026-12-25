@@ -581,12 +581,14 @@ async fn query_searxng(http: &reqwest::Client, base: &str, query: &str, limit: u
         .get("results")
         .and_then(Value::as_array)
         .map(|arr| {
-            arr.iter()
-                .take(limit)
+            // Google's come as « http:///url?…&q=CAES… » (25/12), no address to open nor give: after the others, without it
+            let link = |r: &Value| r["url"].as_str().filter(|url| !url.starts_with("http:///")).unwrap_or("").to_owned();
+            let (linked, bare): (Vec<_>, Vec<_>) = arr.iter().partition(|r| !link(r).is_empty());
+            linked.into_iter().chain(bare).take(limit)
                 .map(|r| {
                     json!({
                         "title": r.get("title").and_then(Value::as_str).unwrap_or(""),
-                        "url": r.get("url").and_then(Value::as_str).unwrap_or(""),
+                        "url": link(r),
                         "snippet": r.get("content").and_then(Value::as_str).unwrap_or(""),
                     })
                 })

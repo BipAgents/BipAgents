@@ -63,13 +63,19 @@ def expected(items, params):
     # a message sent and not stored yet (« being sent », or « Pas envoyé » once nothing runs) comes in every catch-up
     sending = next((k for k, i in enumerate(items) if i.get("sending") or i.get("not_sent")), n)
 
+    # a page the bridge sizes goes back to the fifth last message of the person's, two pages further at most
+    persons = [0] * 5 + [k for k, i in enumerate(items) if i["kind"] == "message" and i.get("role") == "person"]
+
+    def said(start):
+        return start if "limit" in params else min(start, max(persons[-5], start - 2 * LATEST))
+
     def latest(size):
-        return max(0, n - size), n, True, None, None
+        return said(max(0, n - size)), n, True, None, None
     if "around" in params:
         found = [k for k, i in enumerate(ids) if i == params["around"] or i.startswith(params["around"] + ".")]
         if not found:
             return latest(LATEST)
-        return max(0, found[0] - AROUND_BEFORE), n, True, ids[found[0]], None
+        return said(max(0, found[0] - AROUND_BEFORE)), n, True, ids[found[0]], None
     if "after" in params:
         if params["after"] not in cursors:
             return latest(LATEST)   # the phone's last item gone: the latest page, as the window

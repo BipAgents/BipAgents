@@ -170,7 +170,13 @@ struct Expected {
 
 fn expected(items: &[Item], w: &Want) -> Expected {
     let n = items.len();
-    let latest = |size: usize| Expected { range: n.saturating_sub(size)..n, reset: true, anchor: None, joins: None };
+    // a page the bridge sizes goes back to the fifth last message of the person's, two pages further at most
+    let said = |start: usize| {
+        let persons: Vec<usize> = (0..n).filter(|k| items[*k].body.get("role").is_some_and(|r| r == "person")).collect();
+        let fifth = persons.len().checked_sub(5).map_or(0, |k| persons[k]);
+        if w.chosen { start.min(fifth.max(start.saturating_sub(2 * LATEST_PAGE))) } else { start }
+    };
+    let latest = |size: usize| Expected { range: said(n.saturating_sub(size))..n, reset: true, anchor: None, joins: None };
     let size = |chosen: usize| if w.chosen { chosen } else { w.limit };
     // the first item at or after a cursor's place, and whether it is the cursor's own
     let place = |cursor: &str| {
@@ -182,7 +188,7 @@ fn expected(items: &[Item], w: &Want) -> Expected {
         let prefix = format!("{around}.");
         match items.iter().position(|i| &i.id == around || i.id.starts_with(&prefix)) {
             Some(k) => Expected {
-                range: k.saturating_sub(w.before_count)..w.after_count.map_or(n, |a| (k + 1 + a).min(n)),
+                range: if w.before_count == 0 { k } else { said(k.saturating_sub(w.before_count)) }..w.after_count.map_or(n, |a| (k + 1 + a).min(n)),
                 reset: true,
                 anchor: Some(items[k].id.clone()),
                 joins: None,

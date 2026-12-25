@@ -530,8 +530,8 @@ questions unless you truly cannot go on: choose sensible defaults and say which 
 where the person finds it: a page (create_page) for a table, a comparison or a dashboard; a file you make (a deck, a \
 Word document, a spreadsheet, a PDF, each version or style asked) given with give_file, and the MEDIA line it gives \
 you put in your report. If you are told to continue, pick up where you stopped instead of starting again. End with a \
-short report in the person's language: what you did, what you found or made and where it is, what is left or \
-uncertain. Write the steps of your task list without « ⇒ ». Only when you mark a step completed, rewrite its text to \
+short report in the person's language: what you did, what you found (with its page's link) or made and where it is, \
+what is left or uncertain. Write the steps of your task list without « ⇒ ». Only when you mark a step completed, rewrite its text to \
 end with « ⇒ » and what it found in a few words (« Read the current contract ⇒ MAIF, 312 € a year »): if the task \
 has to stop early, these lines say what it found.";
 /// `INSTRUCTIONS` for a browsing task (Alex 23/12: he watches the page, his next message goes on from it): no page of its
@@ -550,8 +550,8 @@ a detail is open (which city's shop, which size, which of two offers alike), tak
 one short sentence of your report, and give the result; give several offers side by side rather than asking which one. \
 Ask with clarify only when nothing at all can go on without their answer. As soon as you have what was asked, stop on that \
 page (the offers found, the basket): what they say next goes on from there. End with your report, short, in their \
-language: the answer itself, each option's name, time and price as the page shows them, and what you could not check. No \
-page of your own (create_page) nor file unless they asked for one. Only for work on several sites, keep a task list, and \
+language: the answer itself, each option's name, time, price and link (its own page's address) as the page gives them, and \
+what you could not check. No page of your own (create_page) nor file unless they asked for one. Only for work on several sites, keep a task list, and \
 end each step done with « ⇒ » and what it found: if the task has to stop early, these lines say it.";
 /// A browsing task starts on a short call (its first page is a second sooner): the request is the person's own message.
 /// Only when it does start from that message (`Launch::said`), not from a card, a login handed over or a report.
