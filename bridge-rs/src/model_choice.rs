@@ -323,7 +323,8 @@ async fn announced(config: &Config, agent: &AgentConfig, http: &reqwest::Client)
     }
     let key = Some(model.api_key.as_str()).filter(|k| !k.is_empty());
     let ids = listed(http, "custom", &model.base_url, key, Duration::from_secs(2)).await.unwrap_or_default();
-    let written = ids.iter().any(|id| id.strip_suffix(":latest").unwrap_or(id) == model.model); // (Ollama's tag)
+    // (Ollama adds « :latest » to a name without a tag)
+    let written = ids.iter().any(|id| *id == model.model || id.strip_suffix(":latest") == Some(model.model.as_str()));
     let name = if written { Some(model.model) } else { ids.into_iter().next() };
     (Some(model.base_url), name)
 }
