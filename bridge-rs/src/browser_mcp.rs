@@ -12645,6 +12645,22 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert!(refusal.contains("Read the page again") && own_refusal_text(&refusal), "{refusal}");
     }
 
+    /// 25/12, SNCF: the stations are in the row that « direct » unfolds; nothing said so.
+    #[tokio::test]
+    async fn a_folded_control_says_so_a_menu_does_not() {
+        if std::env::var_os("BIP_CHROME").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (_chrome, mut slot) = click_test_page(dir.path()).await;
+        let page = "document.body.innerHTML = '<button aria-expanded=false>direct</button><button aria-expanded=true>ouvert</button><nav><button aria-expanded=false>Menu</button></nav>'";
+        slot.cdp.evaluate(&slot.session, slot.guard_ctx, page).await.unwrap();
+        let state = slot.cdp.evaluate(&slot.session, slot.guard_ctx, &Proxy::state_script(true)).await.unwrap();
+        let _ = slot.cdp.call("Browser.close", json!({}), None).await;
+        let text = state["text"].as_str().unwrap();
+        assert!(text.contains("direct folded: click for its details") && text.matches("folded").count() == 1, "{text}");
+    }
+
     /// 25/12, Booking: the bar that follows the scroll repeats the hotel's name, a survey asks its « Question 1 sur 2 ».
     #[tokio::test]
     async fn a_heading_said_twice_or_a_survey_is_the_same_page_another_step_is_not() {
