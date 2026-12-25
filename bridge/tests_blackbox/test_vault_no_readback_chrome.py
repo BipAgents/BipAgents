@@ -543,6 +543,8 @@ def direct(cdp, script):
     """The script as V8 runs it in the page's own world with no side effect allowed (what read_only did before)."""
     got = cdp.call("Runtime.evaluate", {"expression": script, "throwOnSideEffect": True, "returnByValue": True,
                                         "silent": True, "timeout": 5000})
+    if "Illegal return" in got.get("exceptionDetails", {}).get("exception", {}).get("description", ""):
+        return direct(cdp, f"(function() {{ {script}\n}})()")   # a `return` of its own: run as a function's body (25/12)
     if "exceptionDetails" in got:
         return ("threw", got["exceptionDetails"].get("exception", {}).get("className", ""))
     return ("value", got["result"].get("value"))
