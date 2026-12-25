@@ -3,18 +3,21 @@ import contextlib
 import fcntl
 import json
 import os
+import random
+import shutil
 import signal
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from bipinstall import backup
-from test_backup import LockedRepository, T
+from test_backup import LAST, OLD, LockedRepository, T, printed
 from test_backup_activity import a_place
 
 
@@ -35,8 +38,9 @@ def test_backup_never_runs_cleanup_inline_and_cleanup_uses_one_quiet_history(tmp
     assert repo.calls == ["unlock", "cat", "backup"]
     original = (home / backup.STATE).read_bytes()
     assert backup.cleanup(home, T)["pruned"] == T
-    assert commands[-2] == ["forget", "--quiet", "--host", "place", "--group-by", "host", *backup.KEEP]
-    assert commands[-1] == ["prune", "--quiet", "--max-unused", "0"]
+    assert commands[3:] == [["unlock"], ["list", "snapshots", "--quiet"],
+                            ["snapshots", "--quiet", "--compact", OLD, LAST], ["forget", "--quiet", OLD],
+                            ["prune", "--quiet", "--max-unused", "0"]]
     assert (home / backup.STATE).read_bytes() == original
     assert limits["forget"] == 600 and limits["prune"] == 2400 and limits["unlock"] == 120
     assert 2400 < backup.THIN_BUDGET < 45 * 60
@@ -161,12 +165,12 @@ def test_cleanup_never_buffers_the_path_listing(monkeypatch):
 
 
 def test_a_changed_file_list_cannot_keep_forgotten_data_forever(tmp_path, monkeypatch):
-    import shutil
     if not shutil.which("restic"):
         pytest.skip("requires restic")
     home, db = a_place(tmp_path)
     env = backup.environment(backup.settings(home), home)
     monkeypatch.setattr(backup, "room_mb", lambda: None)
+    now = time.time()
 
     def restic(*args):
         return subprocess.run(["restic", *args], env=env, text=True, capture_output=True, check=True).stdout
@@ -175,11 +179,12 @@ def test_a_changed_file_list_cannot_keep_forgotten_data_forever(tmp_path, monkey
     gone, kept = home / "gone", home / "kept"
     gone.write_text("forget this")
     kept.write_text("keep this")
-    restic("backup", "--host", backup.HOST, "--time", "2026-10-01 10:00:00", str(gone), str(kept))
+    ours = ("backup", "--host", backup.HOST, "--tag", "bipagents", "--json", "--quiet", "--time")
+    restic(*ours, "2026-10-01 10:00:00", str(gone), str(kept))
     gone.unlink()
-    restic("backup", "--host", backup.HOST, "--time", "2026-11-01 10:00:00", str(kept))
-    backup.write_private(home / backup.STATE, {"last_ok": T})
-    assert backup.cleanup(home, T)["pruned"] == T
+    last = json.loads(restic(*ours, "2026-11-01 10:00:00", str(kept)).splitlines()[-1])["snapshot_id"]
+    backup.write_private(home / backup.STATE, {"last_ok": now, "snapshot": last})
+    assert backup.cleanup(home, now)["pruned"] == now
     snapshots = json.loads(restic("snapshots", "--json"))
     assert [s["paths"] for s in snapshots] == [[str(kept)]]
     restic("check", "--read-data")
@@ -254,10 +259,12 @@ if sys.argv[1] == "{action}":
     os.replace({str(marker)!r} + ".tmp", {str(marker)!r})
     time.sleep(60)
 elif sys.argv[1] == "backup":
-    print('{{"message_type":"summary","snapshot_id":"saved"}}')
+    print('{{"message_type":"summary","snapshot_id":"{LAST}"}}')
+elif sys.argv[1] in ("list", "snapshots"):
+    print({{"list": {printed(["list"])!r}, "snapshots": {printed(["snapshots", OLD, LAST])!r}}}[sys.argv[1]])
 """)
     fake.chmod(0o700)
-    assert backup.check(home, now=T)["snapshot"] == "saved"
+    assert backup.check(home, now=T)["snapshot"] == LAST
     start = time.monotonic()
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(backup.cleanup, home, T)
@@ -274,7 +281,7 @@ elif sys.argv[1] == "backup":
             assert acquired is None
         with server.open() as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        assert backup.check(other, now=T, wait=0)["snapshot"] == "saved"
+        assert backup.check(other, now=T, wait=0)["snapshot"] == LAST
         deferred = backup.cleanup(other, T)
         assert deferred["thin_failing_since"] == T and "thin_failed_at" not in deferred
         assert "thin_started_at" not in deferred and backup.thin_due(deferred, T + 1)
@@ -334,7 +341,7 @@ def test_timeout_diagnostics_use_only_process_state_and_slice_counters(tmp_path)
 
 def test_slow_forget_leaves_only_the_remaining_service_budget_for_prune(tmp_path, monkeypatch):
     home, db = a_place(tmp_path)
-    backup.write_private(home / backup.STATE, {"last_ok": T})
+    backup.write_private(home / backup.STATE, {"last_ok": T, "snapshot": LAST})
     monkeypatch.setattr(backup, "room_mb", lambda: None)
     elapsed = 0
     monkeypatch.setattr(backup, "time", SimpleNamespace(monotonic=lambda: elapsed))
@@ -345,7 +352,7 @@ def test_slow_forget_leaves_only_the_remaining_service_budget_for_prune(tmp_path
         limits[args[0]] = timeout
         if args[0] == "forget":
             elapsed += 590
-        return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 0, printed(args), "")
 
     monkeypatch.setattr(backup, "restic", restic)
     assert backup.cleanup(home, T)["pruned"] == T
@@ -360,7 +367,7 @@ def test_killing_python_leaves_restic_in_charge_until_it_exits(tmp_path, monkeyp
     server.touch()
     server.with_name("backup-thin.lock").touch()
     monkeypatch.setattr(backup, "SERVER_LOCK", server)
-    backup.write_private(home / backup.STATE, {"last_ok": T - 60})
+    backup.write_private(home / backup.STATE, {"last_ok": T - 60, "snapshot": LAST})
     marker = tmp_path / "child"
     fake = tmp_path / "restic"
     fake.write_text(f"""#!/usr/bin/env python3
@@ -371,6 +378,8 @@ if sys.argv[1] == {"backup" if operation == "backup" else "forget"!r}:
         f.write(str(os.getpid()))
     os.replace({str(marker)!r} + ".tmp", {str(marker)!r})
     time.sleep(60)
+elif sys.argv[1] in ("list", "snapshots"):
+    print({{"list": {printed(["list"])!r}, "snapshots": {printed(["snapshots", OLD, LAST])!r}}}[sys.argv[1]])
 """)
     fake.chmod(0o700)
     env = dict(os.environ, HOME=str(home), PYTHONPATH=str(Path(backup.__file__).resolve().parents[1]),
@@ -414,7 +423,7 @@ if sys.argv[1] == {"backup" if operation == "backup" else "forget"!r}:
     with (home / backup.THIN_LOCK).open() as lock:
         assert backup._take(lock.fileno(), time.monotonic() + 5)
     recovered = backup.run(home)
-    assert recovered["snapshot"] == "s2" and "last_error" not in recovered and "restic_blocked" not in recovered
+    assert recovered["snapshot"] == LAST and "last_error" not in recovered and "restic_blocked" not in recovered
     assert backup.cleanup(home, T + backup.THIN_RETRY)["pruned"] == T + backup.THIN_RETRY
 
 
@@ -450,3 +459,167 @@ def test_backup_reports_a_stop_that_does_not_release_the_service_lock(tmp_path, 
     assert blocked["last_ok"] == T and blocked["failed_at"] == T + 60
     assert blocked["last_error"] in capsys.readouterr().err
     assert backup.read_json(home / backup.THIN_STATE) == {"thin_started_at": T}
+
+
+RESTIC_RULE = ["--keep-within", "2h", "--keep-within-hourly", "48h", "--keep-within-daily", "20d"]
+
+
+def at(text):
+    """A UTC time of 2026, "10-25 00:30"."""
+    return datetime.strptime(f"2026-{text} +0000", "%Y-%m-%d %H:%M %z").timestamp()
+
+
+def every(minutes, start, end):
+    return [at(start) + 60 * minutes * n for n in range(int((at(end) - at(start)) // (60 * minutes)) + 1)]
+
+
+HISTORIES = {
+    "ordinary": every(1440, "10-01 09:07", "11-02 09:07") + every(35, "11-03 20:00", "11-04 12:00"),
+    "clock": every(1440, "10-05 22:30", "10-23 22:30") + every(20, "10-24 22:10", "10-25 04:50"),   # 3:00 is 2:00 again
+    "one": [at("10-30 10:00")],
+}
+
+
+@pytest.fixture
+def paris(monkeypatch):
+    monkeypatch.setenv("TZ", "Europe/Paris")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.skipif(not shutil.which("restic"), reason="requires restic")
+def test_the_rule_is_restic_s_own_and_foreign_snapshots_are_never_touched(tmp_path, monkeypatch, paris):
+    home, db = a_place(tmp_path)
+    monkeypatch.setattr(backup, "room_mb", lambda: None)
+    env = backup.environment(backup.settings(home), home)
+
+    def restic(*args, zone="Europe/Paris"):
+        return subprocess.run(["restic", *args], env={**env, "TZ": zone}, text=True, capture_output=True, check=True).stdout
+
+    def snapshot(name, when, host=backup.HOST, tag="bipagents"):
+        (home / name).touch()
+        local = datetime.fromtimestamp(when).astimezone()   # with its offset, as restic writes the time it takes itself
+        made = restic("backup", "--json", "--quiet", "--host", host, "--tag", tag, "--time", f"{local:%Y-%m-%d %H:%M:%S}",
+                      str(home / name), zone=f"Etc/GMT-{local.utcoffset().seconds // 3600}")
+        return json.loads(made.splitlines()[-1])["snapshot_id"]
+
+    def rule(*only):
+        group, = json.loads(restic("forget", "--dry-run", "--json", "--host", backup.HOST, "--tag", "bipagents",
+                                   "--group-by", "host", *only, *RESTIC_RULE))
+        return {found["id"] for found in group["remove"] or []}
+
+    restic("init")
+    with ThreadPoolExecutor(8) as pool:
+        made = {name: dict(zip(pool.map(lambda when: snapshot(name, when), times), times)) for name, times in HISTORIES.items()}
+        foreign = set(pool.map(lambda kw: snapshot("foreign", at("09-01 08:00"), **kw), [{"host": "other"}, {"tag": "theirs"}]))
+    for name, times in made.items():
+        dated = backup._times(list(times), restic("snapshots", "--compact", *times, zone="UTC"))
+        assert dated == times
+        assert set(backup._outdated(dated, time.time())) == rule("--path", str(home / name)), name
+    assert len(rule("--path", str(home / "clock"))) > 10 and not rule("--path", str(home / "one"))
+    everything = {name: when for times in made.values() for name, when in times.items()}
+    gone, last = rule(), max(everything, key=everything.get)
+    backup.write_private(home / backup.STATE, {"last_ok": time.time(), "snapshot": last, "files": 40_000})   # packs of 20
+    assert "pruned" in backup.cleanup(home)
+    assert set(restic("list", "snapshots").split()) == foreign | set(everything) - gone
+    restic("check", "--read-data")
+
+
+def test_a_doubtful_time_keeps_the_snapshot_and_a_part_of_the_history_lets_nothing_more_go(paris):
+    now = at("11-04 12:00")
+    assert backup._outdated({}, now) == [] == backup._outdated({"a": now + 60, "b": now + 86400}, now)
+    twins = {"old": now - 9 * 86400, "a": now - 5 * 86400, "b": now - 5 * 86400, "c": now - 5 * 86400 - 60, "new": now}
+    assert backup._outdated(twins, now) == ["c"]   # which of a and b is the later one isn't known
+    assert backup._outdated({**twins, "ahead": now + 40 * 86400}, now) == ["c"]   # a clock that ran ahead
+    draw = random.Random(5)
+    for _ in range(100):
+        times = {str(n): now - draw.choice((3, 72, 700)) * 3600 * draw.random() for n in range(150)}
+        gone = set(backup._outdated(times, now))
+        part = dict(draw.sample(sorted(times.items()), draw.randrange(1, 150)))
+        assert set(backup._outdated(part, now)) <= gone and max(times, key=times.get) not in gone
+
+
+def late_place(tmp_path, monkeypatch, count, **state):
+    """A paired place with `count` snapshots 5 minutes apart up to T, and a restic that holds them."""
+    home, db = a_place(tmp_path)
+    monkeypatch.setattr(backup, "room_mb", lambda: None)
+    history = {f"{n:064x}"[::-1]: T - 300 * n for n in range(count)}
+    backup.write_private(home / backup.STATE, {"last_ok": T, "snapshot": next(iter(history)), **state})
+    calls = []
+
+    def restic(args, env, timeout, **kwargs):
+        calls.append(args)
+        said = printed(args, history)
+        for name in args if args[0] == "forget" else ():
+            history.pop(name, None)
+        return subprocess.CompletedProcess(args, 0, said, "")
+
+    return home, history, calls, restic
+
+
+@pytest.mark.parametrize("broken", [
+    lambda args, said: (1, said) if args[0] == "list" else None,
+    lambda args, said: (0, "") if args[0] == "list" else None,
+    lambda args, said: (0, said.replace("0" * 64, "")) if args[0] == "list" else None,           # without the last backup
+    lambda args, said: (0, said + "warning: cut\n") if args[0] == "list" else None,
+    lambda args, said: (1, said) if args[0] == "snapshots" and "9" + "0" * 63 in args else None,
+    lambda args, said: (0, "\n".join(said.splitlines()[:-3])) if args[0] == "snapshots" else None,   # one unreadable
+    lambda args, said: (0, said.replace("2026-", "26-", 1)) if args[0] == "snapshots" else None,
+    lambda args, said: (0, said + said) if args[0] == "snapshots" else None,
+])
+def test_nothing_is_removed_unless_every_snapshot_is_listed_and_dated(tmp_path, monkeypatch, broken):
+    home, history, calls, restic = late_place(tmp_path, monkeypatch, 120)
+
+    def doubtful(args, env, **kwargs):
+        done = restic(args, env, **kwargs)
+        done.returncode, done.stdout = broken(args, done.stdout) or (0, done.stdout)
+        return done
+
+    monkeypatch.setattr(backup, "restic", doubtful)
+    state = backup.cleanup(home, T)
+    assert not {"forget", "prune"} & {args[0] for args in calls} and len(history) == 120
+    assert state["thin_error"].startswith(("list: ", "snapshots: ")) and state["thin_failed_at"] == T
+
+
+def test_a_late_place_catches_up_by_packs_over_passes(tmp_path, monkeypatch):
+    home, history, calls, restic = late_place(tmp_path, monkeypatch, 2300)
+    clock, slow = [0], {"snapshots": 60, "forget": 60}
+    last = next(iter(history))
+
+    def paced(args, env, timeout, **kwargs):
+        clock[0] += slow.get(args[0], 1)
+        return restic(args, env, timeout, **kwargs)
+
+    monkeypatch.setattr(backup, "restic", paced)
+    monkeypatch.setattr(backup, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    now, left = T, []
+    while "pruned" not in (state := backup.cleanup(home, now)):
+        left.append(len(history))
+        assert state["thin_failing_since"] == T and "thin_failed_at" not in state
+        assert backup.thin_due(state, now + 1)   # at the timer's next look, not in six hours
+        now += 420
+    assert left == sorted(left, reverse=True) and 1 <= len(left) <= 4 and state == {"pruned": now, "retention": backup.RETENTION}
+    assert last in history and len(history) == 2300 - len(backup._outdated({f"{n:064x}"[::-1]: T - 300 * n for n in range(2300)}, T))
+    assert max(len(args) for args in calls) == 3 + backup.THIN_PACK and [args[0] for args in calls].count("prune") == 1
+
+
+def test_a_pack_removed_stays_removed_and_a_prune_that_fails_again_waits(tmp_path, monkeypatch):
+    home, history, calls, restic = late_place(tmp_path, monkeypatch, 200, files=40_000)   # packs of 20
+    refused = ["forget", "prune", "prune"]
+
+    def failing(args, env, timeout, **kwargs):
+        if refused and args[0] == refused[0] and (args[0] == "prune" or len(history) < 180):
+            refused.pop(0)
+            return subprocess.CompletedProcess(args, 1, "", "refused")
+        return restic(args, env, timeout, **kwargs)
+
+    monkeypatch.setattr(backup, "restic", failing)
+    state = backup.cleanup(home, T)
+    assert len(history) == 160 and state["thin_error"] == "forget: exit 1: refused" and backup.thin_due(state, T + 1)
+    state = backup.cleanup(home, T + 420)
+    assert len(history) < 60 and state["thin_error"] == "prune: exit 1: refused" and backup.thin_due(state, T + 421)
+    state = backup.cleanup(home, T + 840)
+    assert not refused and not backup.thin_due(state, T + 841) and state["thin_failing_since"] == T
+    assert all(len(args) <= 3 + 20 for args in calls)

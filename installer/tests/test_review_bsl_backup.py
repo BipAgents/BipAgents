@@ -3,7 +3,7 @@ import json
 import subprocess
 
 from bipinstall import backup
-from test_backup import T, a_place
+from test_backup import LAST, T, a_place, printed
 
 
 def test_review_m2_a_prune_past_its_timeout_keeps_the_backup_that_worked_and_says_why(tmp_path, monkeypatch):
@@ -20,13 +20,13 @@ def test_review_m2_a_prune_past_its_timeout_keeps_the_backup_that_worked_and_say
         if args[0] == "prune":
             raise subprocess.TimeoutExpired(["restic", *args], timeout)
         if args[0] == "backup":
-            out = json.dumps({"message_type": "summary", "snapshot_id": "s9", "total_files_processed": 3,
+            out = json.dumps({"message_type": "summary", "snapshot_id": LAST, "total_files_processed": 3,
                               "total_bytes_processed": 10, "data_added": 1})
             return subprocess.CompletedProcess(args, 0, out, "")
-        return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 0, printed(args), "")
     monkeypatch.setattr(backup, "restic", restic)
     backup.run(home, now=T)
     cleanup = backup.cleanup(home, T)
     state = backup.read_json(home / backup.STATE)
-    assert state.get("last_ok") == T and state.get("snapshot") == "s9", state
+    assert state.get("last_ok") == T and state.get("snapshot") == LAST, state
     assert cleanup.get("thin_failed_at") == T and "prune" in cleanup.get("thin_error", ""), cleanup
