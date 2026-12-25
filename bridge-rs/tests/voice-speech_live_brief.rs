@@ -214,8 +214,34 @@ async fn the_key_points_are_written_in_a_throwaway_session_then_kept() {
     assert!(s.briefs.brief(&s.agent, "s1").await.unwrap()["text"].as_str().unwrap().contains("invité confirmé"));
     // the file as Python writes it
     let saved = s.briefs.load(&s.agent.name, "s1");
-    assert_eq!(saved.keys().collect::<Vec<_>>(), ["points", "points_at", "upto", "count"]);
+    assert_eq!(saved.keys().collect::<Vec<_>>(), ["points", "points_at", "dated", "upto", "count"]);
     assert_eq!(saved["count"], 20);
+}
+
+/// 25/12: « demain 15 h » came back three days later. The notes and the brief say when each thing was said; notes
+/// written before that are dropped, and written afresh from the last messages.
+#[tokio::test]
+async fn what_was_said_has_its_date() {
+    let s = setup().await;
+    let mut rows = talk(20, 0);
+    for row in &mut rows {
+        row["timestamp"] = json!(1_798_000_000.0); // Wed 23 Dec 2026, 05:26 in Paris
+    }
+    s.fake.lock().unwrap().add("s1", rows, "Discussion", 0.0);
+    let old = json!({"points": "- Dentiste demain 15 h", "points_at": 1.0, "upto": 24, "count": 24, "calls": []});
+    s.briefs.save(&s.agent.name, "s1", &obj(old)).unwrap();
+    let text = |brief: Map<String, Value>| brief["text"].as_str().unwrap().to_string();
+    let before = text(s.briefs.brief(&s.agent, "s1").await.unwrap());
+    assert!(!before.contains("Dentiste") && before.contains("- You: (Wed 23 Dec 2026 ") && before.contains(" days ago) "), "{before}");
+    let session = obj(json!({"id": "s1", "title": "Discussion", "message_count": 20, "last_active": 0.0}));
+    assert!(s.briefs.due(&s.agent.name, &session, time_time()));
+    assert!(s.briefs.refresh(&s.agent, "s1", Some(20)).await.unwrap());
+    let asked = s.fake.lock().unwrap().chats[0]["message"].as_str().unwrap().to_string();
+    let today = chrono::Local::now().format("%Y").to_string();
+    assert!(asked.contains("- The person: (Wed 23 Dec 2026 ") && !asked.contains("Dentiste"), "{asked}");
+    assert!(asked.contains("It is now ") && asked.rsplit("It is now ").next().unwrap().contains(&today), "{asked}");
+    let after = text(s.briefs.brief(&s.agent, "s1").await.unwrap());
+    assert!(after.contains("(your own notes of ") && after.contains("Alex prépare un podcast"), "{after}");
 }
 
 /// 22/12: past 500 rows a read is always the last 500, so the count of rows covered never moved again and the notes held
