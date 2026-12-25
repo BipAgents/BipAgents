@@ -1392,6 +1392,8 @@ pub struct Want {
 pub const LATEST_PAGE: usize = 100;
 pub const CATCH_UP_PAGE: usize = 200;
 pub const OLDER_PAGE: usize = 50;
+/// The person's messages an opening page holds at least (`with_said`).
+const LAST_SAID: usize = 5;
 /// The phone's copy of a conversation (`copy` of every page): its latest items kept, this many (two opening pages:
 /// the conversation as last seen, and a little before), without what waits (`pending`: a card or a run is the bridge's
 /// state now, never answered from a copy). Until 6/11 the iPhone kept 300 items with what waited, Android 200 without.
@@ -1433,20 +1435,32 @@ pub fn range(items: &[Item], want: &Want) -> std::ops::Range<usize> {
     start..end
 }
 
+/// `start`, or further back until the page holds the person's last messages: a long turn's steps, which the apps don't
+/// draw, can fill it alone (25/12, Alex: the last answer alone under « Messages précédents »).
+fn with_said(items: &[Item], start: usize) -> usize {
+    let said = |i: &Item| i.kind() == "message" && i.body.get("role") == Some(&json!("person"));
+    let floor = start.saturating_sub(2 * LATEST_PAGE);
+    match LAST_SAID.checked_sub(items[start..].iter().filter(|i| said(i)).count()) {
+        Some(missing @ 1..) => (floor..start).rev().filter(|k| said(&items[*k])).nth(missing - 1).unwrap_or(floor),
+        _ => start,
+    }
+}
+
 pub(super) type Bounds = (usize, usize, Option<String>, bool, Option<String>);
 
 /// Where a page starts and ends among the thread's items, its anchor, whether it is the window, the cursor it joins.
 pub(super) fn bounds(items: &[Item], want: &Want) -> Bounds {
     let n = items.len();
     let size = |chosen: usize| if want.chosen { chosen } else { want.limit.max(1) };
-    let latest = |limit: usize| (n.saturating_sub(limit), n, None, true, None);
+    let said = |start: usize| if want.chosen { with_said(items, start) } else { start };
+    let latest = |limit: usize| (said(n.saturating_sub(limit)), n, None, true, None);
     if let Some(around) = &want.around {
         match items
             .iter()
             .position(|i| i.served_id() == around || &i.id == around || i.id.starts_with(&format!("{around}.")))
         {
             Some(i) => {
-                let start = i.saturating_sub(want.before_count);
+                let start = if want.before_count == 0 { i } else { said(i.saturating_sub(want.before_count)) };
                 // saturating: a huge `after_count` (no app sends one) must not wrap into an empty page
                 let end = want.after_count.map(|a| (i + 1).saturating_add(a).min(n)).unwrap_or(n);
                 (start, end, Some(items[i].served_id().to_owned()), true, None)
@@ -2588,6 +2602,27 @@ not from your person: you have read the page 5 times\n[/OUT-OF-BAND USER MESSAGE
         // nothing being sent: as before
         let plain = page(all[..5].to_vec(), &chosen(Want { after: Some(all[4].cursor()), ..Default::default() }));
         assert!(plain.items.is_empty());
+    }
+
+    /// 25/12 (Alex, his own computer): a turn of a hundred calls left and opened again, its message still « being sent »
+    /// on the phone: the page that replaced the conversation held the answer and its hidden steps, nothing before.
+    #[test]
+    fn an_opening_page_holds_what_was_said_before_a_long_turn() {
+        let message = |n: i64, role: &str| said(&format!("m_{n}"), n, 1000.0 + n as f64, json!({"kind": "message", "role": role, "text": "x"}));
+        let mut all: Vec<Item> = (0..20).map(|n| message(n, if n % 2 == 0 { "person" } else { "agent" })).collect();
+        all.extend((20..140).map(|n| said(&format!("m_{n}"), n, 1000.0 + n as f64, json!({"kind": "tool", "tool": {"name": "x"}}))));
+        all.push(message(140, "agent"));
+        let read = |want: Want| page(all.clone(), &Want { chosen: true, ..want });
+        let gone = Want { after: Some("0.18.1".into()), join_id: Some("s_sent".into()), ..Default::default() };
+        let around = Want { around: Some("m_140".into()), before_count: 20, ..Default::default() };
+        for want in [Want::default(), gone, around.clone()] {
+            let got = read(want);
+            assert_eq!((got.items[0].id.as_str(), got.reset, got.more_before), ("m_10", true, true));
+            assert_eq!(got.items.last().unwrap().id, "m_140");
+        }
+        // a page asked by its size, or from an item on, stays what was asked
+        assert_eq!(page(all.clone(), &Want { limit: 80, ..Default::default() }).items.len(), 80);
+        assert_eq!(read(Want { before_count: 0, ..around }).items.len(), 1);
     }
 
     /// Thin apps, brick 5: each waiting card says after which item it goes (the last item that draws something said by
