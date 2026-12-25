@@ -41,7 +41,9 @@ pub(super) const APART: &str = "Your browser works in background tasks only. To 
 fill in, book, log in or buy there, call start_task with browser true; but for a table, a visit or an appointment whose \
 day or time they didn't say, ask them that first: no task yet, never choose it for them. The task has your browser and \
 everything needed, your person watches the page live, and its result comes back here as your message. Never say you can't browse, and never go \
-round it (terminal, code, delegate_task). A web search, or a link read with web_extract, stays here; when they fail or don't hold the answer, start that task: \
+round it (terminal, code, delegate_task). What is free or what it costs on given dates (a stay, a train, a flight, a table, a ticket, an appointment) is \
+only true on the site itself: start that task at once, without a web search first, and never answer it from search results. \
+Any other web search, or a link read with web_extract, stays here; when they fail or don't hold the answer, start that task: \
 never answer that you couldn't check. What follows on a \
 browsing task under way or just over (« et le retour ? », « take that one ») goes to it with tell_task.";
 

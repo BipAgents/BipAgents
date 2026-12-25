@@ -67,7 +67,7 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
     if allowed("web") {
         tools.push(ToolDef {
             name: "web_search".into(),
-            description: "Search the public web for up-to-date facts, pages, prices, or news.".into(),
+            description: "Search the public web for facts, pages or news. Its results are hours to months old: what is free, or what it costs, on given dates is only true on the site itself, in your browser if you have one.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
