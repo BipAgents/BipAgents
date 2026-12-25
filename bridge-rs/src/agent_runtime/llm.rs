@@ -336,15 +336,19 @@ fn reasoning_text(message: &Value) -> Option<&str> {
         .or_else(|| message["reasoning"].as_str())
 }
 
+/// OpenRouter takes a `reasoning` object; every other chat endpoint takes the flat `reasoning_effort`.
+fn openrouter(endpoint: &ModelEndpoint) -> bool {
+    endpoint.provider.eq_ignore_ascii_case("openrouter")
+        || url::Url::parse(&endpoint.base_url).is_ok_and(|url| url.host_str() == Some("openrouter.ai"))
+}
+
 fn flash_thinking(endpoint: &ModelEndpoint, opts: &CallOptions, body: &mut Map<String, Value>) {
     let requested = opts.reasoning.as_ref();
     let effort = requested.and_then(|r| r["effort"].as_str())
         .or(endpoint.default_reasoning_effort.as_deref()).unwrap_or("low");
     let disabled = opts.disable_thinking_for_recovery || effort == "none"
         || requested.is_some_and(|r| r["enabled"] == false);
-    let openrouter = endpoint.provider.eq_ignore_ascii_case("openrouter")
-        || url::Url::parse(&endpoint.base_url).is_ok_and(|url| url.host_str() == Some("openrouter.ai"));
-    if openrouter {
+    if openrouter(endpoint) {
         body.insert("reasoning".into(), if disabled { json!({"enabled": false}) } else { json!({"effort": effort}) });
     } else if disabled && !crate::model_route::pins(&endpoint.base_url) {
         body.insert("thinking".into(), json!({"type": "disabled"}));
@@ -633,8 +637,9 @@ pub fn build_payload(
     }
 
     // Reasoning / thinking controls (patches 0010 & 0011):
-    // GLM on EUrouter returns empty when reasoning is disabled -> enforce `low` floor!
-    // On EUrouter, match Hermes 0.23.6 (`reasoning_effort: "low"`), preserving `reasoning` on other endpoints.
+    // GLM returns empty when reasoning is disabled -> enforce `low` floor, its default too (-74% cost, 3x faster).
+    // The flat field, as Hermes' custom provider sends it: a home server skips a `reasoning` object without a word, so
+    // no level ever reached it (TensorFold, 25/12).
     let glm = is_glm_model(&endpoint.model);
     let on_eurouter = crate::model_route::pins(&endpoint.base_url);
     if flash {
@@ -648,51 +653,24 @@ pub fn build_payload(
         if let Some(effort) = mistral_effort(&endpoint.model, asked) {
             body.insert("reasoning_effort".into(), json!(effort));
         }
-    } else if opts.disable_thinking_for_recovery {
-        if glm {
-            if on_eurouter {
-                body.insert("reasoning_effort".into(), json!("low"));
+    } else {
+        let asked = match &opts.reasoning {
+            _ if opts.disable_thinking_for_recovery => Some("none"),
+            Some(r) if r["enabled"] == false => Some("none"),
+            Some(r) => Some(r["effort"].as_str().unwrap_or("none")),
+            None => endpoint.default_reasoning_effort.as_deref(),
+        };
+        let off = asked.is_some_and(|effort| effort.eq_ignore_ascii_case("none"));
+        let asked = if glm && (off || asked.is_none()) { Some("low") } else { asked };
+        if let Some(effort) = asked {
+            if openrouter(endpoint) {
+                body.insert("reasoning".into(), if off && !glm { json!({"enabled": false}) } else { json!({"effort": effort}) });
             } else {
-                body.insert("reasoning".into(), json!({"effort": "low"}));
-            }
-        } else {
-            if on_eurouter {
-                body.insert("reasoning_effort".into(), json!("none"));
-            } else {
-                body.insert("reasoning".into(), json!({"enabled": false}));
-            }
-            if endpoint.provider.eq_ignore_ascii_case("custom") {
-                body.insert("chat_template_kwargs".into(), json!({"enable_thinking": false, "thinking": false}));
+                body.insert("reasoning_effort".into(), json!(effort));
             }
         }
-    } else if let Some(r) = &opts.reasoning {
-        let mut r_val = r.clone();
-        if glm {
-            let disabled = r_val.get("enabled").and_then(Value::as_bool) == Some(false)
-                || r_val.get("effort").and_then(Value::as_str) == Some("none");
-            if disabled {
-                r_val = json!({"effort": "low"});
-            }
-        }
-        if on_eurouter {
-            let eff = r_val.get("effort").and_then(Value::as_str).unwrap_or(if glm { "low" } else { "none" });
-            body.insert("reasoning_effort".into(), json!(eff));
-        } else {
-            body.insert("reasoning".into(), r_val);
-        }
-    } else if let Some(eff) = &endpoint.default_reasoning_effort {
-        let eff_adj = if glm && eff.eq_ignore_ascii_case("none") { "low" } else { eff.as_str() };
-        if on_eurouter {
-            body.insert("reasoning_effort".into(), json!(eff_adj));
-        } else {
-            body.insert("reasoning".into(), json!({"effort": eff_adj}));
-        }
-    } else if glm {
-        // Default for GLM-5.3 Flash (offer-model-fixed.md 27/10): `low` (-74% cost, 3x faster, same quality).
-        if on_eurouter {
-            body.insert("reasoning_effort".into(), json!("low"));
-        } else {
-            body.insert("reasoning".into(), json!({"effort": "low"}));
+        if opts.disable_thinking_for_recovery && !glm && endpoint.provider.eq_ignore_ascii_case("custom") {
+            body.insert("chat_template_kwargs".into(), json!({"enable_thinking": false, "thinking": false}));
         }
     }
 
@@ -1326,6 +1304,9 @@ where
     if call.needs_reasoning {
         crate::model_route::enable_low(&mut payload);
     }
+    if call.no_effort {
+        payload.as_object_mut().and_then(|body| body.remove("reasoning_effort"));
+    }
 
     // Optional request dump for `token-lab` (`HERMES_DUMP_REQUESTS=1`).
     // Never persist a transient browser frame, even in a lab request dump.
@@ -1380,6 +1361,14 @@ where
         Err(err) if err.mandatory_reasoning && !call.needs_reasoning && !call.exhausted()
             && crate::model_route::enable_low(&mut payload) => {
             call.needs_reasoning = true;
+            call.send(request(&payload), opts, "model").await?
+        }
+        // A server that doesn't know the field, or not this level: its own default, rather than no answer. Never at the
+        // offer's router: GLM without its « low » costs more.
+        Err(err) if err.refused_effort && !call.no_effort && !call.exhausted()
+            && !crate::model_route::pins(&endpoint.base_url)
+            && payload.as_object_mut().is_some_and(|body| body.remove("reasoning_effort").is_some()) => {
+            call.no_effort = true;
             call.send(request(&payload), opts, "model").await?
         }
         result => result?,

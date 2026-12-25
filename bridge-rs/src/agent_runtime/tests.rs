@@ -410,8 +410,7 @@ async fn end_to_end_run_streams_french_colons_usage_todos_and_inprocess_mcp_elic
                         .unwrap();
                 }
                 // Verify GLM reasoning floor is never disabled (patch 0011)
-                let effort = body.get("reasoning").and_then(|r| r.get("effort")).and_then(Value::as_str);
-                assert_eq!(effort, Some("low"), "GLM must use low reasoning floor, got: {:?}", body.get("reasoning"));
+                assert_eq!(body["reasoning_effort"], "low", "GLM must use low reasoning floor");
 
                 let n = cc.fetch_add(1, Ordering::SeqCst);
                 let sse = if n == 0 {
@@ -6214,7 +6213,7 @@ fn deepseek_routes_replay_after_compaction_without_leaking_into_the_summary() {
     ep.model = "glm-5.3-flash".into();
     let glm = build_payload(&ep, &msgs, &tools, &CallOptions::default());
     assert!(!glm.to_string().contains("reasoning_content"));
-    assert_eq!(glm["reasoning"]["effort"], "low");
+    assert_eq!(glm["reasoning_effort"], "low");
 }
 
 #[tokio::test]
@@ -6935,7 +6934,7 @@ async fn navigation_preserves_cached_pages_prices_and_links_in_chat_and_tasks() 
     assert!(has(3, "mcp__stealth__get_page_links") && has(3, "tool_search") && !has(3, "memory"));
     for (i, effort) in ["medium", "medium", "medium", "high"].into_iter().enumerate() {
         assert_eq!(requests[i]["model"], "glm-5.3-flash");
-        assert_eq!(requests[i]["reasoning"]["effort"], effort, "request {i}");
+        assert_eq!(requests[i]["reasoning_effort"], effort, "request {i}");
     }
     for request in requests.iter() {
         let sent: Vec<_> = request["messages"].as_array().unwrap().iter()
@@ -7209,7 +7208,7 @@ async fn native_task_stops_on_three_equal_browser_reads_despite_planning() {
             }
             let n = {
                 let mut requests = log.lock().unwrap();
-                requests.push((body["tools"].clone(), body["reasoning"]["effort"].clone()));
+                requests.push((body["tools"].clone(), body["reasoning_effort"].clone()));
                 requests.len()
             };
             // Give the real stream consumer time to interrupt an already in-flight request.

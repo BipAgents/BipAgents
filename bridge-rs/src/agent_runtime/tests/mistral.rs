@@ -44,14 +44,16 @@ fn every_option() -> Vec<CallOptions> {
     all
 }
 
-/// The other models' requests, byte for byte as before Mistral's own rules (their hash, made on int-132 22b00a7db).
+/// The other models' requests, byte for byte: the offer's router (its hash made on int-132 5ab3fbc24, before home servers
+/// got the flat `reasoning_effort`), then everyone else's.
 #[test]
 fn glm_and_deepseek_receive_the_same_bytes() {
     use sha2::{Digest, Sha256};
     let tools = [json!({"type":"function","function":{"name":"web_search","parameters":{"type":"object"}}})];
-    let mut hash = Sha256::new();
+    let mut hashes = [Sha256::new(), Sha256::new()];
     let mut count = 0;
     for base in [EU, "https://openrouter.ai/api/v1", "https://api.deepseek.com/v1", "http://gpu:8000/v1"] {
+        let hash = &mut hashes[usize::from(base != EU)];
         for model in ["glm-5.3-flash", "z-ai/glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-v4", "gemma-4"] {
             for level in [None, Some("none"), Some("medium"), Some("high")] {
                 let ep = endpoint(base, model, level);
@@ -71,7 +73,8 @@ fn glm_and_deepseek_receive_the_same_bytes() {
         }
     }
     assert_eq!(count, 3200);
-    assert_eq!(hex::encode(hash.finalize()), "abd99014847d345790a5df43b5b30b7de4ef190af41f6ced976d2593f75cccde");
+    assert_eq!(hashes.map(|hash| hex::encode(hash.finalize())), ["7ab17e5361f2604e43f957aac25426dddd5c48aac1b54ed2ff7b3fc229c2b4ad",
+        "a3c6a758358b42d7a94b78fe19fd554642f867449f009970268dafd44b46d7a5"]);
 }
 
 /// Only `low` and `high` exist: the rest is HTTP 400 at EUrouter, and that was the end of the turn.
