@@ -38,8 +38,9 @@ pub(super) fn on_page(name: &str) -> bool {
 
 /// The browser's place in the prompt of a conversation's turn, instead of how to use it.
 pub(super) const APART: &str = "Your browser works in background tasks only. To open a website, look something up on it, \
-fill in, book, log in or buy there, call start_task with browser true; but for a table, a visit or an appointment whose \
-day or time they didn't say, ask them that first: no task yet, never choose it for them. The task has your browser and \
+fill in, book, log in or buy there, call start_task with browser true; but when they named no day for a stay, a trip, a table, \
+a visit, a show or an appointment (or no time for a table), ask them for it first, in one short question: no task yet, never \
+choose it for them (« ce week-end » or « mardi prochain » is a day: start). The task has your browser and \
 everything needed, your person watches the page live, and its result comes back here as your message. Never say you can't browse, and never go \
 round it (terminal, code, delegate_task). What is free or what it costs on given dates (a stay, a train, a flight, a table, a ticket, an appointment) is \
 only true on the site itself: start that task at once, without a web search first, and never answer it from search results. \

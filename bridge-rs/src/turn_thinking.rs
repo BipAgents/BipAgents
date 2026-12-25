@@ -155,9 +155,10 @@ pub fn options(think: bool, floor: bool) -> Value {
 }
 
 /// Whether this turn thinks: the phone's decision when it sent one, else the rule; never during a pause after a
-/// thinking turn without an answer.
+/// thinking turn without an answer. What only a site knows is no simple message (25/12: without thinking the model saw
+/// that the day was missing and chose one, 15 times in 18; thinking, it asked 6 times in 6).
 pub fn decide(agent: &str, words: &str, phone: Option<bool>) -> bool {
-    !paused(agent) && phone.unwrap_or_else(|| needs_thinking(words))
+    !paused(agent) && phone.unwrap_or_else(|| needs_thinking(words) || browser_request(words))
 }
 
 /// Explicit navigation, or a request to find/book an offer before any URL is known.
@@ -165,10 +166,11 @@ pub fn decide(agent: &str, words: &str, phone: Option<bool>) -> bool {
 pub(crate) fn browser_request(words: &str) -> bool {
     static INTENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
         r"(?i)\b(?:ouvre|ouvrir|va sur|navigue|visite|consulte|trouve|cherche|recherche|réserve|reserve|réserver|achète|acheter|propose|choisis|choisir|utilise le navigateur|",
+        r"trouver|chercher|reste|y a|voudrais|voudrait|prix|dispos?|disponibles?|is there|are there|available|i would like|i'd like|",
         r"open|visit|browse|go to|find|search|book|buy|suggest|choose|use the browser|suche|öffne|buche|busca|abre|reserva|cerca|apri|prenota|zoek|boek)\b"
     )).unwrap());
     static OFFER: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-        r"(?i)\b(?:bus|train|vol|flight|ticket|billet|hôtel|hotel|room|chambre|logement|zimmer|flug|vuelo|habitacion|camera|kamer|trajet)\b"
+        r"(?i)\b(?:(?:bus|train|vol|flight|ticket|billet|hôtel|hotel|room|chambre|logement|zimmer|flug|vuelo|habitacion|camera|kamer|trajet|airbnb|gîte|créneau|slot|table|seat)s?|créneaux|places|place (?:au|à|chez|pour))\b"
     ).unwrap());
     // The runtime stamps the request before building its tool catalogue.
     // Drop that first line only, then ignore instructions appended to tasks.
@@ -231,6 +233,18 @@ mod tests {
         assert!(browser_request("Open the browser"));
         assert!(browser_request("<!--bip:now 10:00, Europe/Paris (UTC+01:00)-->\nOpen the browser"));
         assert!(browser_request("Choisis une chambre pour un adulte"));
+        // a room, a trip, a seat, a table, a slot: no simple message, however short
+        for text in ["trouve moi un airbnb à Biarritz pour 4 avec parking", "il reste des chambres à Honfleur ce week-end ?",
+            "tu peux me trouver une chambre d’hôtes près de Sarlat ?", "je voudrais une table pour 6 chez Paul Bocuse",
+            "reste t il des places pour Le Roi Lion", "Y a de la place au Bouillon Chartier demain midi ?", "prix du bus Rennes Paris",
+            "Regarde s’il y a un créneau chez un dentiste à Rennes", "Are there seats left on the train to Bath?"] {
+            assert!(browser_request(text) && decide("simple", text, None), "{text}");
+            assert!(!decide("simple", text, Some(false)), "the phone's word first");
+        }
+        for text in ["Il reste du lait ?", "Y a quoi demain dans mon agenda ?", "Fais-moi un tableau des tailles", "Je voudrais dormir",
+            "Raconte-moi ton plus beau voyage en train", "Mets la table !"] {
+            assert!(!decide("simple", text, None), "{text}");
+        }
         assert!(!browser_request("<!--bip:now 10:00-->\nMerci\n<!--bip:task-rules open the browser -->"));
         assert!(!browser_request("Merci <!--bip:task-rules use the browser -->"));
         assert_eq!(options(decide("simple", "Bonjour", None), auto.floor)["reasoning"]["effort"], "low");
