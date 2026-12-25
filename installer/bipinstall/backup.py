@@ -1236,12 +1236,12 @@ def _plain_snapshot(env: Dict[str, str]) -> str:
     """Check the manifest in memory before writing any file to a plain target.
     Pin that same snapshot for restore, even if a newer one arrives."""
     import re
-    result = restic(["snapshots", "--host", HOST, "--latest", "1", "--group-by", "host", "--json"], env)
+    # `latest`, not `--latest 1`: that one gives a snapshot per list of files, so a file come or gone refused the restore.
+    result = restic(["snapshots", "--host", HOST, "--json", "latest"], env)
     try:
         if result.returncode:
             raise ValueError
-        group, = json.loads(result.stdout)
-        snapshot, = group["snapshots"]
+        snapshot, = json.loads(result.stdout)
         identity = snapshot["id"]
         path, = [p for p in snapshot["paths"] if p.endswith("/" + str(STAGE / "manifest.json"))]
         if not re.fullmatch("[0-9a-f]{64}", identity):

@@ -216,7 +216,7 @@ def test_locked_backup_is_rejected_before_plain_staging(tmp_path, monkeypatch):
     def restic(args, env, **kwargs):
         calls.append(args[0])
         assert args[0] != "restore"
-        value = [{"snapshots": [{"id": snapshot, "paths": [f"/old/{backup.STAGE}/manifest.json"]}]}]
+        value = [{"id": snapshot, "paths": [f"/old/{backup.STAGE}/manifest.json"]}]
         if args[0] == "dump":
             assert args[1] == snapshot
             value = {"roots": {"data": "/old/space/open/data"}}
