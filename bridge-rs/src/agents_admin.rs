@@ -2447,6 +2447,12 @@ pub fn with_thinking_floor(data: &Yaml, chosen: Option<&str>) -> Option<Yaml> {
     Some(out)
 }
 
+/// Flash thinks a little on every turn at a provider. At home a simple message is answered at once (Alex, 25/12).
+fn flash_floor(data: &Yaml) -> bool {
+    flash_profile(data) && !data.get("model").and_then(|m| m.get("base_url")).and_then(Yaml::as_str)
+        .is_some_and(crate::outside_model::own_address)
+}
+
 fn flash_profile(data: &Yaml) -> bool {
     data.get("model").and_then(|m| m.get("default").or_else(|| m.get("name")))
         .and_then(Yaml::as_str).is_some_and(crate::agent_runtime::llm::is_deepseek_flash)
@@ -2469,10 +2475,10 @@ pub(crate) fn flash_background_options(config: &Config, agent: &AgentConfig) -> 
 /// (`gateway/platforms/api_server_request_options.py`); to a custom server « enabled: false » goes out as
 /// `reasoning_effort: none`, « effort: low » as `reasoning_effort: low`.
 pub fn quick_turn_options(config: &Config, agent: &AgentConfig) -> Value {
-    // DeepSeek Flash keeps GLM's floor, unless the person turned thinking off for this Bip: Flash follows « none ».
+    // DeepSeek Flash keeps GLM's floor at a provider, unless the person turned thinking off for this Bip: Flash follows « none ».
     let off = chosen_thinking(&profile_folder(config, agent)).as_deref() == Some("none");
     let floor = read_config(config, agent)
-        .is_ok_and(|d| thinking_floor(&d) || (flash_profile(&d) && !off));
+        .is_ok_and(|d| thinking_floor(&d) || (flash_floor(&d) && !off));
     if floor {
         json!({"reasoning": {"enabled": true, "effort": GLM_THINKING}})
     } else {
@@ -2523,7 +2529,7 @@ pub fn auto_thinking_of(data: &Yaml, chosen: Option<&str>) -> Option<AutoThinkin
     }
     let glm = data.get("model").and_then(|m| m.get("default")).and_then(Yaml::as_str)
         .is_some_and(crate::agent_runtime::llm::is_glm_model);
-    Some(AutoThinking { floor: thinking_floor(data) || flash_profile(data), glm })
+    Some(AutoThinking { floor: thinking_floor(data) || flash_floor(data), glm })
 }
 
 /// The agent's config as its turns read it (offer_model.rs).

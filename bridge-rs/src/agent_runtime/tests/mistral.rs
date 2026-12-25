@@ -74,7 +74,7 @@ fn glm_and_deepseek_receive_the_same_bytes() {
     }
     assert_eq!(count, 3200);
     assert_eq!(hashes.map(|hash| hex::encode(hash.finalize())), ["7ab17e5361f2604e43f957aac25426dddd5c48aac1b54ed2ff7b3fc229c2b4ad",
-        "a3c6a758358b42d7a94b78fe19fd554642f867449f009970268dafd44b46d7a5"]);
+        "8c1146292549acd564a319e313400d3ceddd81f91e147dc2d14832ae7139ac35"]);
 }
 
 /// Only `low` and `high` exist: the rest is HTTP 400 at EUrouter, and that was the end of the turn.
