@@ -592,7 +592,8 @@ async fn a_home_server_gets_the_level_in_the_field_it_reads_and_answers_without_
     for (model, level, sent) in [
         ("dgx-spark", json!({"enabled":true,"effort":"medium"}), "medium"),
         ("dgx-spark", json!({"enabled":false}), "none"),
-        ("GLM-5.3-Flash-EXL3", json!({"enabled":false}), "low"),
+        ("GLM-5.3-Flash-EXL3", json!({"enabled":false}), "none"),
+        ("DeepSeek-V4.1-Flash-1214", json!({"enabled":false}), "none"),
         ("GLM-5.3-Flash-EXL3", json!({"enabled":true,"effort":"high"}), "high"),
     ] {
         peer.endpoint.model = model.into();
@@ -601,7 +602,8 @@ async fn a_home_server_gets_the_level_in_the_field_it_reads_and_answers_without_
         assert!(body.get("reasoning").is_none());
         let endpoint = ModelEndpoint { base_url: "https://openrouter.ai/api/v1".into(), ..peer.endpoint.clone() };
         let routed = build_payload(&endpoint, &[], &[], &options(level));
-        assert_eq!(routed["reasoning"], if sent == "none" { json!({"enabled":false}) } else { json!({"effort":sent}) }, "{model}");
+        let routed_level = if sent == "none" && model.starts_with("GLM") { "low" } else { sent }; // a provider's GLM
+        assert_eq!(routed["reasoning"], if routed_level == "none" { json!({"enabled":false}) } else { json!({"effort":routed_level}) }, "{model}");
         assert!(routed.get("reasoning_effort").is_none());
     }
     const REFUSED: &str = "HTTP/1.1 400 Invalid\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"reasoning_effort: Input should be 'low', 'medium' or 'high'\"}}";

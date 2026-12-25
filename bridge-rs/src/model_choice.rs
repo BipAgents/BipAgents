@@ -298,8 +298,8 @@ pub async fn view(config: &Config, agent: &AgentConfig, http: &reqwest::Client) 
     }
     let chosen = chosen(config, agent);
     let hub = AgentConfig { name: "default".into(), ..Default::default() }; // the install's own profile
-    let own = async { if chosen.is_some() { announced(config, agent, http).await } else { None } };
-    let (default, own) = tokio::join!(announced(config, &hub, http), own);
+    let own = async { if chosen.is_some() { announced(config, agent, http).await.1 } else { None } };
+    let ((default_url, default), own) = tokio::join!(announced(config, &hub, http), own);
     let default = default.or_else(|| default_model(config));
     Some(json!({
         "choice": if chosen.is_some() { "own" } else { "default" },
@@ -308,20 +308,25 @@ pub async fn view(config: &Config, agent: &AgentConfig, http: &reqwest::Client) 
         "base_url": chosen.as_ref().and_then(|c| c.base_url.clone()),
         "key_hint": chosen.as_ref().and_then(|c| c.key_hint.clone()),
         "default_model": default,
+        "default_base_url": default_url,
         "providers": PRESETS.iter().map(|p| p.id).collect::<Vec<_>>(),
     }))
 }
 
-/// The one model the person's own server says it serves: such a server often answers whatever name it is asked, and
-/// the name written here may be an old one. None (the written name stays): a cloud service, no answer, several models.
-async fn announced(config: &Config, agent: &AgentConfig, http: &reqwest::Client) -> Option<String> {
+/// The person's own server: its address, and the model it says it serves. Such a server often answers whatever name it
+/// is asked, and the name written here may be an old one: unless the server lists it, the first it lists is shown (Alex's
+/// lists its model, then an alias). No address: a cloud service. No model (the written name stays): no answer.
+async fn announced(config: &Config, agent: &AgentConfig, http: &reqwest::Client) -> (Option<String>, Option<String>) {
     let model = crate::agent_runtime::profile::load_profile(config, agent).model;
     if model.base_url.is_empty() || crate::outside_model::known_cloud_address(&model.base_url) {
-        return None;
+        return (None, None);
     }
     let key = Some(model.api_key.as_str()).filter(|k| !k.is_empty());
-    let mut ids = listed(http, "custom", &model.base_url, key, Duration::from_secs(2)).await.ok()?;
-    ids.pop().filter(|_| ids.is_empty())
+    let ids = listed(http, "custom", &model.base_url, key, Duration::from_secs(2)).await.unwrap_or_default();
+    // (Ollama adds « :latest » to a name without a tag)
+    let written = ids.iter().any(|id| *id == model.model || id.strip_suffix(":latest") == Some(model.model.as_str()));
+    let name = if written { Some(model.model) } else { ids.into_iter().next() };
+    (Some(model.base_url), name)
 }
 
 // -- a turn that failed --------------------------------------------------------------------------------------------
@@ -583,7 +588,7 @@ async fn put_choice(
     Ok(web::ok(view(&config, &agent, &state.http).await.unwrap_or(Value::Null)))
 }
 
-/// The models a provider lists with this key: ids only.
+/// The models a provider lists with this key: ids only, in its order.
 async fn listed(http: &reqwest::Client, provider: &str, base: &str, key: Option<&str>, wait: Duration) -> Result<Vec<String>, Value> {
     let mut request = http.get(format!("{}/models", base.trim_end_matches('/'))).timeout(wait);
     if provider == "anthropic" {
@@ -597,14 +602,11 @@ async fn listed(http: &reqwest::Client, provider: &str, base: &str, key: Option<
         return Err(json!({"error": status_problem(status), "status": status.as_u16()}));
     }
     let data: Value = resp.json().await.map_err(|_| json!({"error": "unreachable"}))?;
-    let mut ids: Vec<String> = data
+    Ok(data
         .get("data")
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).map(str::to_string).collect())
-        .unwrap_or_default();
-    ids.sort();
-    ids.dedup();
-    Ok(ids)
+        .unwrap_or_default())
 }
 
 async fn post_models(
@@ -617,7 +619,9 @@ async fn post_models(
     let base = address(preset, body.base_url.as_deref())?;
     let key = key_to_try(&state.config(), &agent, preset, &base, body.key.as_deref());
     let ids = listed(&state.http, preset.id, &base, key.as_deref(), Duration::from_secs(20)).await;
-    let ids = ids.map_err(|why| HttpError::json(400, why))?;
+    let mut ids = ids.map_err(|why| HttpError::json(400, why))?;
+    ids.sort();
+    ids.dedup();
     Ok(web::ok(json!({"models": ids})))
 }
 
