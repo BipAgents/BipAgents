@@ -64,17 +64,17 @@
  },
  "es": {
   "intro": [
-   {"say": "¡Hola, soy Bip!", "length": 2.16, "levels": "000000017720000000016612200000000"},
-   {"say": "Busco en la web y reservo por ti.", "length": 2.64, "levels": "0000039301976428851013121363210100000000"},
-   {"say": "Te recuerdo todo lo que importa.", "length": 2.4, "levels": "000005340098582008575302101100000000"},
-   {"say": "Y te preparo un agente para cada tema: tu presupuesto, tu salud, tu casa.", "length": 5.36, "levels": "000001062352999840584233210542021000000000002032200631000000212154000101211000000"},
-   {"say": "Cuéntame, ¿qué tienes entre manos ahora?", "length": 3.12, "levels": "00000001994567510000003306762321234321211000000"}
+   {"say": "¡Hola, soy Bip!", "length": 2.08, "levels": "00000069631000000011761340000000"},
+   {"say": "Busco en la web y reservo por ti.", "length": 2.08, "levels": "49404886477723412256430200100000"},
+   {"say": "Te recuerdo todo lo que importa.", "length": 2.32, "levels": "00000646009735000766530430110000000"},
+   {"say": "Y te preparo un agente para cada tema: tu presupuesto, tu salud, tu casa.", "length": 5.2, "levels": "000001255270999751573303203540132100000000004142200731011011334420011321100000"},
+   {"say": "Cuéntame, ¿qué tienes entre manos ahora?", "length": 2.56, "levels": "004643321000000240665252356541233210000"}
   ],
   "home": [
-   {"say": "Estos son tus agentes. Toca uno para escribirle.", "length": 4.56, "levels": "000003405329522211210000000000000000000000070467981522002111000000000"},
-   {"say": "Con el más, creas otro.", "length": 2.32, "levels": "00000754441010000000178631110000000"},
-   {"say": "Aquí abajo, tu Cuaderno: lo que tus agentes saben de ti.", "length": 4.8, "levels": "000011079572100000000110323300000000000000000314011304640111534230000000"},
-   {"say": "Y aquí conectas tu correo y tu calendario.", "length": 3.52, "levels": "00000025105216660140120212785100000002113222210000000"}
+   {"say": "Estos son tus agentes. Toca uno para escribirle.", "length": 4.24, "levels": "0000074083991555185011100000000000000000834999926420143511100000"},
+   {"say": "Con el más, creas otro.", "length": 1.92, "levels": "00000986685221007952470010000"},
+   {"say": "Aquí abajo, tu Cuaderno: lo que tus agentes saben de ti.", "length": 4.64, "levels": "0002019933201000000044033441210000000000000027624663981644857530200000"},
+   {"say": "Y aquí conectas tu correo y tu calendario.", "length": 2.72, "levels": "00000077072999018143474898403255554221000"}
   ],
   "cards": [
    "Buscar y reservar",
