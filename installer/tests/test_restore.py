@@ -179,6 +179,37 @@ def a_fresh_place(tmp_path, monkeypatch, repo_dir):
 
 
 @pytest.mark.skipif(shutil.which("restic") is None, reason="no restic here")
+def test_the_check_before_a_restore_reads_the_newest_backup_of_our_host_whatever_its_files(tmp_path):
+    """`--latest 1` gave one snapshot per list of files: once a file had come or gone, the check refused the restore."""
+    manifest, note = tmp_path / backup.STAGE / "manifest.json", tmp_path / "note"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"roots": {"data": "/old/data"}}')
+    note.touch()
+    env = {**os.environ, "RESTIC_REPOSITORY": str(tmp_path / "repo"), "RESTIC_PASSWORD": "k",
+           "RESTIC_CACHE_DIR": str(tmp_path / "cache")}
+
+    def restic(*args):
+        return subprocess.run(["restic", *args], env=env, text=True, capture_output=True, check=True).stdout
+
+    def snapshot(day, *files, host=backup.HOST, tag="bipagents"):
+        made = restic("backup", "--json", "--quiet", "--host", host, "--tag", tag, "--time", f"2026-12-{day} 10:00:00",
+                      *map(str, files))
+        return json.loads(made.splitlines()[-1])["snapshot_id"]
+
+    restic("init")
+    newest = snapshot("03", manifest)
+    snapshot("02", manifest, note)
+    snapshot("01", manifest)
+    snapshot("04", manifest, host="other")
+    before, = json.loads(restic("snapshots", "--host", backup.HOST, "--latest", "1", "--group-by", "host", "--json"))
+    assert len(before["snapshots"]) == 2 and max(before["snapshots"], key=lambda s: s["time"])["id"] == newest
+    assert backup._plain_snapshot(env) == newest
+    # by host alone, as before and as `restore latest`: a backup of ours made by hand, without our tag, counts
+    by_hand = snapshot("05", manifest, tag="theirs")
+    assert backup._plain_snapshot(env) == by_hand
+
+
+@pytest.mark.skipif(shutil.which("restic") is None, reason="no restic here")
 def test_a_backup_never_carries_the_bridge_s_own_binaries(tmp_path, monkeypatch):
     """They come from the install (rustbridge.py, ~/.local/share/bipagents/bridge/<key>/), as for a planned move."""
     from bipinstall import moving
@@ -237,7 +268,7 @@ class FakeRestic:
                                         len(listing), "total_bytes_processed": 1, "data_added": 1}))
         if args[0] == "snapshots":
             paths = ["/" + str(p.relative_to(self.store)) for p in self.store.rglob("manifest.json")]
-            return done(out=json.dumps([{"snapshots": [{"id": "a" * 64, "paths": paths}]}]))
+            return done(out=json.dumps([{"id": "a" * 64, "paths": paths}]))
         if args[0] == "dump":
             assert args[1] == "a" * 64
             return done(out=(self.store / args[2].lstrip("/")).read_text())

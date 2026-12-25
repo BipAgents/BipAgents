@@ -1287,12 +1287,12 @@ def progress(base: Path, step: int, done: bool = False, error: Optional[str] = N
 def _plain_snapshot(env: Dict[str, str]) -> str:
     """Check the manifest in memory before writing any file to a plain target.
     Pin that same snapshot for restore, even if a newer one arrives."""
-    result = restic(["snapshots", "--host", HOST, "--latest", "1", "--group-by", "host", "--json"], env)
+    # `latest`, not `--latest 1`: that one loads every snapshot at once (THIN_SLICE) and gives one per list of files.
+    result = restic(["snapshots", "--host", HOST, "--json", "latest"], env)
     try:
         if result.returncode:
             raise ValueError
-        group, = json.loads(result.stdout)
-        snapshot, = group["snapshots"]
+        snapshot, = json.loads(result.stdout)
         identity = snapshot["id"]
         path, = [p for p in snapshot["paths"] if p.endswith("/" + str(STAGE / "manifest.json"))]
         if not re.fullmatch("[0-9a-f]{64}", identity):
