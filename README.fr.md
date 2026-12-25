@@ -95,7 +95,7 @@ Choisis ton modèle puis scanne le QR code dans [l’app](https://bipagents.com/
 **Chez Kerfy Studio** · [Demande un code pour la bêta gratuite](https://bipagents.com/fr/code/) et profite d’un espace privé dans l’UE.
 Les places sont limitées. Les formules payantes ouvriront après la bêta.
 
-- Chaque semaine, **Solo** inclut 1,20 € de **crédit IA**, **Duo** 2,40 € et **Famille** 7,20 € (jusqu'à 6 personnes).
+- Chaque semaine, **Solo** inclut 1,20 € de **crédit IA**, **Plus** 3,60 €, **Duo** 2,40 € et **Famille** 4,80 € (jusqu'à 6 personnes).
   En Duo et en Famille, le crédit est partagé. L'app estime le nombre de messages que ça représente.
   Une tâche dans le navigateur consomme plus qu'un simple message.
 - Le crédit se renouvelle le lundi à 4 h, à l'heure de l'espace de la personne qui paie.

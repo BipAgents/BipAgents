@@ -93,7 +93,7 @@ Choose your model, then scan the QR code in the [app](https://bipagents.com/beta
 **Hosted by Kerfy Studio** · [Request a free beta code](https://bipagents.com/code/) for a private space in the EU.
 Places are limited. Paid plans open after the beta.
 
-- **Weekly AI credit** is shared across the plan. **Solo** includes €1.20, **Duo** €2.40 and **Famille** €7.20
+- **Weekly AI credit** is shared across the plan. **Solo** includes €1.20, **Plus** €3.60, **Duo** €2.40 and **Famille** €4.80
   (up to 6 people). The app estimates how many messages that covers. Browser tasks use more than simple messages.
 - Credit renews on Mondays at 4 am in the time zone set for the paying member's space.
   Unused weekly credit expires then. You keep any credit you bought until you use it.
