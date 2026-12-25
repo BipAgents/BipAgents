@@ -424,27 +424,6 @@ def test_with_restic_backups_follow_the_changes_and_keep_the_last_two_hours(tmp_
     assert backup.cleanup(home, T2 + 7 * MIN)["pruned"] == T2   # then once a day again
 
 
-@pytest.mark.skipif(shutil.which("restic") is None, reason="no restic here")
-def test_the_thinning_keeps_everything_of_the_last_two_hours(tmp_path):
-    """restic's forget with backup.KEEP over snapshots 10 minutes apart: those of the last two hours all kept, before
-    them one an hour."""
-    repo = tmp_path / "repo"
-    env = {**os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD": "k", "RESTIC_CACHE_DIR": str(tmp_path / "c")}
-    subprocess.run(["restic", "init"], env=env, check=True, capture_output=True)
-    (tmp_path / "f").write_text("x")
-    now = time.time()
-    for k in range(18):   # three hours, every 10 minutes
-        at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - (17 - k) * 10 * MIN))
-        (tmp_path / "f").write_text(str(k))
-        subprocess.run(["restic", "backup", str(tmp_path / "f"), "--host", backup.HOST, "--time", at], env=env,
-                       check=True, capture_output=True)
-    subprocess.run(["restic", "forget", "--host", backup.HOST, *backup.KEEP], env=env, check=True,
-                   capture_output=True)
-    left = json.loads(subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True,
-                                     check=True).stdout)
-    assert 13 <= len(left) <= 15   # the last 2 h (12 or 13 of them), then the last one of each hour before
-
-
 # -- units, migration, the seat agent ----------------------------------------------------------------------------------
 
 def test_the_units_look_every_5_minutes_at_their_own_minute_and_the_button_still_backs_up_now(tmp_path):
@@ -468,8 +447,6 @@ def test_the_units_look_every_5_minutes_at_their_own_minute_and_the_button_still
     assert "OnCalendar=*:0/5\n" in timer and "RandomizedDelaySec=4min\n" in timer
     assert "FixedRandomDelay=true\n" in timer and "Unit=bipagents-backup-check.service\n" in timer
     assert "hourly" not in timer and "Persistent" not in timer
-    assert "--keep-within" in backup.KEEP and backup.KEEP[backup.KEEP.index("--keep-within") + 1] == "2h"
-    assert backup.KEEP[2:] == ["--keep-within-hourly", "48h", "--keep-within-daily", "20d"]
 
 
 def test_a_running_browser_s_databases_are_tried_once_then_go_as_they_are(tmp_path, monkeypatch):
@@ -622,17 +599,15 @@ def test_no_backup_rule_keeps_anything_past_30_days():
     """« Oublie ça » says « Disparaît aussi des sauvegardes sous 30 jours », every copy counted (Alex 10/11, option B):
     the last snapshot holding it 20 days, the next daily thinning, the guichet's trash 5 days (`backup_trash_days`,
     purged hourly), the bucket's old versions 1 day (guichet `backups versions --apply`). No restic rule may keep a
-    snapshot longer than 20 calendar days, even on a place that was off for a while: --keep-within-* rules only (never
-    --keep-daily N, which counts days that have a snapshot, nor weekly, monthly, yearly or --keep-last); and the prune
-    leaves no unused piece in a pack still partly used (--max-unused 0)."""
-    rules = dict(zip(backup.KEEP[0::2], backup.KEEP[1::2]))
-    assert set(rules) == {"--keep-within", "--keep-within-hourly", "--keep-within-daily"}
-    assert all(r.startswith("--keep-within") for r in rules)
-
-    def hours(span):
-        return int(span[:-1]) * {"h": 1, "d": 24}[span[-1]]
-    assert all(hours(v) <= 24 * backup.KEEP_DAYS for v in rules.values()) and backup.KEEP_DAYS == 20
-    assert hours(rules["--keep-within-daily"]) == 24 * 20
+    snapshot longer than 20 calendar days, even on a place that was off for a while (never a count of days that have a
+    snapshot); and the prune leaves no unused piece in a pack still partly used (--max-unused 0)."""
+    now = 1_800_000_000.0
+    for days_off in (0, 5, 19):
+        times = {str(day): now - (day + (days_off if day else 0)) * 86400 for day in range(60)}
+        gone = backup._outdated(times, now)
+        assert all((now - at) / 86400 <= 20.05 for name, at in times.items() if name not in gone)
+        assert len(times) - len(gone) == 21 - days_off
+    assert backup.KEEP_DAYS == 20
     assert backup.PRUNE == ["--max-unused", "0"]
     # Charge both attempts (one genuine failure, then success) for two full preemptions each.
     # Include the 10 s stop grace, timer accuracy, the initial spread and a safety backup waiting
