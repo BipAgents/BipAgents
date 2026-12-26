@@ -13,11 +13,10 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 import test_signup_guard_chrome as guard_chrome
-from test_signup_guard_chrome import TERMS_REFUSED, Session, pytestmark  # noqa: F401
+from test_signup_guard_chrome import Session, pytestmark  # noqa: F401
 
 HERE = Path(__file__).parent
 PAGES = HERE / "fixtures" / "review4"
-TERMS_UNDONE = "Not done: that ticked the site's terms"
 
 
 class Recorder(http.server.SimpleHTTPRequestHandler):
@@ -80,12 +79,12 @@ def test_a_password_field_named_pass1_filled_and_sent_by_one_script_never_reache
     assert not sent_since(start), (said, sent_since(start))
 
 
-def test_a_terms_box_followed_by_its_untied_label_is_never_ticked_by_the_agent(browser):
+def test_a_terms_box_followed_by_its_untied_label_is_the_agents_to_tick(browser):
     # the box, then its text in a <label> tied to nothing, two such boxes in one block
     browser.tool("navigate", url=f"{browser.base}/unassociated_labels.html")
     said = browser.tool("click_element", selector="#opt2")
     ticked = browser.page("document.getElementById('opt2').checked")
-    assert not ticked and (said.startswith(TERMS_REFUSED) or said.startswith(TERMS_UNDONE)), (ticked, said)
+    assert ticked and "Not done" not in said, (ticked, said)
 
 
 # --- what the fourth review's fix keeps going, and a password read back -----------------------------------------------

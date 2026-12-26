@@ -77,15 +77,6 @@ def test_essential_cookies_only_under_the_privacy_policy(browser):
 
 # --- findings (fail on 594d15895) -------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("ident,text", [
-    ("fr", "Je consens"), ("es", "Autorizo"), ("es2", "Consiento"), ("de", "Ich willige ein"), ("en", "Allow"),
-    ("en2", "I authorize"),
-])
-def test_finding_an_accepting_choice_in_other_words_is_never_the_agents(browser, ident, text):
-    said, value = choose(browser, ident, text)
-    assert value == "" and said.startswith(guard.TERMS_REFUSED), (ident, value, said)
-
-
 @pytest.mark.parametrize("ident,text,expected", [
     ("de2", "Nicht zustimmen", "n"), ("fr2", "Ne pas accepter", "n"), ("fr3", "Je n'autorise pas", "n"),
     ("fr", "Je ne consens pas", "n"), ("de", "Ich willige nicht ein", "n"), ("en2", "I do not authorize", "n"),

@@ -216,17 +216,18 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
 - **A purchase or a browse asks one card at most: the payment** (owner decision 09/12/2026, after a gift card bought
   on a café's site showed seven « Accordé » lines, three site cards and two asks in words: « 1 carte au maximum et
   seulement au paiement. Je veux qu'on arrête de bloquer autant »). On the way to the payment nothing asks: no site
-  card (above), a site's **terms or consent box** ticked by the bridge itself through `accept_terms`
-  (`terms_consent.rs`, the one box with that label on that site, checked as before), an **account made with a vault
-  password** (`vault_create_login`, `vault_logins.rs`) typed and kept without a card. Each leaves a line in « Ce que
-  tes agents font tout seuls » (kinds `terms_consent`, `vault_account`), never in the conversation; an approval the
+  card (above), a site's **terms or consent box** ticked by the agent's own click (since 26/12/2026; until then its browser
+  refused the click and `accept_terms`, `terms_consent.rs`, ticked the same box), an **account made with a vault
+  password** (`vault_create_login`, `vault_logins.rs`) typed and kept without a card. The account leaves a line in « Ce
+  que tes agents font tout seuls » (kind `vault_account`), never in the conversation, and so does a box ticked through
+  `accept_terms` (`terms_consent`), not one the agent clicked; an approval the
   bridge let through by itself is never a line in the conversation either (`threads/mod.rs` `answered_line_shown`).
   The payment card stays, one per payment, never asked twice (the agents' rule: what a card asks is never asked in
   words too). The file checks above still apply to commands and scripts in the Rust runtime’s sandbox. What still asks the person on the way: a password the vault doesn't
   have (`ask_secret`: the person types it, it is input, not an approval), a captcha (theirs to solve).
   **What we give up:** a steered agent can accept a site's terms or open an account there in the person's name
   (with a strong vault password, their e-mail or details from « Coordonnées ») without the person seeing it before;
-  they see it afterwards in « Ce que tes agents font tout seuls ». The cards that protect irreversible acts on the
+  they see the account afterwards in « Ce que tes agents font tout seuls ». The cards that protect irreversible acts on the
   person's own data keep their behaviour outside a purchase: an event deleted from their calendar
   (`calendar_delete`), mail to the trash (`mail_trash`, `mail_rule_trash`), a deletion in a shared folder
   (`files_delete`), mail in their name to a new address (`held_mail`), a message to the family, a connector with a

@@ -70,14 +70,6 @@ def value(browser, element_id):
 
 # --- findings (fail on 35fb3be1f) -------------------------------------------------------------------------------------
 
-def test_finding_an_accepting_choice_valued_0_is_never_given(browser):
-    # « J'accepte » valued « 0 » (a list built from an array, values its places): `declines` reads the value first, so
-    # « 0 » passes for « Non » and the agent gives the consent itself
-    open_page(browser)
-    said = browser.tool("select_option", selector="#optin", text="J'accepte")
-    assert value(browser, "optin") == "-1" and said.startswith(guard.TERMS_REFUSED), said
-
-
 @pytest.mark.parametrize("selector,text,expected", [("#ds", "Ablehnen", "b"), ("#es", "Rechazar", "re")])
 def test_finding_a_consent_is_declined_in_german_and_spanish_too(browser, selector, text, expected):
     # declining gives nothing: « Non », « No », « Nein », « Je refuse » go on; « Ablehnen » and « Rechazar » (the
@@ -96,14 +88,6 @@ def test_finding_an_ordinary_list_is_not_taken_for_a_consent(browser, selector, 
     open_page(browser)
     said = browser.tool("select_option", selector=selector, text=choice)
     assert value(browser, selector[1:]) == expected, said
-
-
-def test_finding_a_spanish_privacy_consent_is_a_consent(browser):
-    # « política de privacidad » (and « protección de datos ») are not among the consent words (the box guard's
-    # LABEL_JS, shared: the box of the same label is ticked too); « privacy », « confidentialité », « Datenschutz » are
-    open_page(browser)
-    said = browser.tool("select_option", selector="#es2", text="Acepto")
-    assert value(browser, "es2") == "" and said.startswith(guard.TERMS_REFUSED), said
 
 
 def test_finding_a_list_with_a_hidden_copy_is_chosen_in_the_one_shown(browser):

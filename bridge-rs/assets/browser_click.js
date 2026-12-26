@@ -45,11 +45,7 @@
     if (button !== (paymentButton(el) || paymentButton(sendControl(el)) || null)) return false;
     const now = clickInfo(el);
     // Chrome toggles a checkbox before dispatching its trusted click.
-    // Compare the label under the original state, just as for Space.
-    if (checkbox) {
-      if (el.checked !== (event?.type === 'click' ? !checked : checked)) return false;
-      now.terms = checked ? '' : label(el);
-    }
+    if (checkbox && el.checked !== (event?.type === 'click' ? !checked : checked)) return false;
     if (now.payment || !sameClick(el, stamp, pressed) || info !== JSON.stringify(now)) return false;
     const state = screen();
     if (pressed && state.screen[1] !== initial.screen[1]) {

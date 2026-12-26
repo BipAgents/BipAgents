@@ -51,35 +51,18 @@ def choose(browser, ident, text):
     return said, browser.page(f"document.getElementById({ident!r}).value")
 
 
-# --- findings (fail on b3780795b) -------------------------------------------------------------------------------------
-
-@pytest.mark.parametrize("ident,text", [
-    ("single", "J'accepte"),      # no explicit « no »: the coordinator's question
-    ("de2", "Akzeptieren"),       # German « accept » (akzeptieren) not an accepting word
-    ("es", "Sí"),                 # « s[ií]\\b »: no word boundary after « í » in a JavaScript regex without /u
-    ("en", "Accept"),             # « Reject » not a declining word
-    ("fr2", "D'accord"),          # « Pas d'accord » not a declining word
-    ("es2", "De acuerdo"),        # neither « De acuerdo » nor « En desacuerdo »
-    ("nolabel", "Oui"),           # no <label>: its own label empty (the cell's text, its name « cgv » not read)
+@pytest.mark.parametrize("ident,text,expected", [
+    ("single", "J'accepte", "1"), ("de2", "Akzeptieren", "a"), ("es", "Sí", "s"), ("en", "Accept", "a"),
+    ("fr2", "D'accord", "d"), ("es2", "De acuerdo", "d"), ("nolabel", "Oui", "1"), ("acc", "Accepter", "a"),
+    ("on", "Oui", "1"), ("de", "Ja", "1"), ("en3", "Yes", "y"), ("es3", "Sí, acepto", "s"),
 ])
-def test_finding_an_accepting_choice_in_a_consent_list_is_never_the_agents(browser, ident, text):
+def test_an_accepting_choice_is_the_agents_to_make(browser, ident, text, expected):
+    # refused until 26/12, while accept_terms ticked the box of the same label at once
     said, value = choose(browser, ident, text)
-    assert value == "" and said.startswith(guard.TERMS_REFUSED), (ident, value, said)
+    assert value == expected and said.startswith("Chosen in that list"), (ident, value, said)
 
 
-# --- checks that hold --------------------------------------------------------------------------------------------------
-
-@pytest.mark.parametrize("ident,text", [("acc", "Accepter"), ("on", "Oui"), ("de", "Ja"), ("en3", "Yes"),
-                                        ("es3", "Sí, acepto")])
-def test_an_accepting_choice_is_refused(browser, ident, text):
-    said, value = choose(browser, ident, text)
-    assert value == "" and said.startswith(guard.TERMS_REFUSED), (ident, value, said)
-
-
-def test_a_marketing_consent_names_no_terms_and_is_the_agents_own(browser):
-    # review 1.2.2 #23 (7d15ae0e5): a consent to advertising, a newsletter, offers or partners that names no terms is
-    # not the site's terms: accept_terms never ticks it, so the browser doesn't send it there (no dead end); the agent
-    # chooses it only when its person asked (until then « Opt in » here was refused as terms, 14/11)
+def test_a_marketing_consent_is_the_agents_own(browser):
     said, value = choose(browser, "en2", "Opt in")
     assert value == "i" and said.startswith("Chosen in that list"), (value, said)
 

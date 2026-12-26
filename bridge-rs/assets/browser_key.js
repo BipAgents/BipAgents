@@ -45,15 +45,11 @@
     if (el.form !== form || implicit() !== submitter || paymentButton(el) !== (submitter ? null : button) ||
         stamp() !== start || finalPayment(button) || JSON.stringify(screen()) !== expected) return false;
     const now = readTarget();
-    // Chrome toggles the box before firing its trusted click. Check the
-    // original label even when readTarget now sees a checked box.
-    if (checkbox) {
-      if (el.checked !== (type === 'click' ? !checked : checked)) return false;
-      now.terms = checked ? '' : label(el).slice(0, 300);
-    }
+    // Chrome toggles the box before firing its trusted click.
+    if (checkbox && el.checked !== (type === 'click' ? !checked : checked)) return false;
     if (submitter) now.enter = sendHost(form, submitter);
     return now.found && !now.payment && (!enter || (!now.enterPayment && !now.card)) &&
-      now.terms === target.terms && now.send === target.send && (!enter || now.enter === target.enter);
+      now.send === target.send && (!enter || now.enter === target.enter);
   };
   globalThis.__bipKey?.dispose();
   const controller = new AbortController();

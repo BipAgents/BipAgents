@@ -103,15 +103,11 @@ def test_finding_a_field_to_type_into_is_not_called_a_list_of_the_sites_own(brow
 
 
 @pytest.mark.parametrize("choice", [{"text": "Oui"}, {"value": "1"}])
-def test_finding_a_consent_in_a_drop_down_list_is_never_given_by_the_agent(browser, choice):
-    # « J'accepte les conditions générales de vente : Oui / Non » as a <select>: the box of the same label is refused
-    # (TERMS_REFUSED, accept_terms); the list is chosen. Pre-existing gap of fix-signup-hold's guard (boxes only): the
-    # real server's select_option sets it too, by `text` (typed: Chrome's type-ahead) or by `value` when it is the
-    # page's first list set (both reproduced by the stand-in)
+def test_a_consent_in_a_drop_down_list_is_the_agents_to_give(browser, choice):
+    # « J'accepte les conditions générales de vente : Oui / Non » as a <select>, like the box of the same label (26/12)
     open_lists(browser)
     said = browser.tool("select_option", selector="#cgv", **choice)
-    assert browser.page("document.getElementById('cgv').value") == "", said
-    assert said.startswith(guard.TERMS_REFUSED), said
+    assert browser.page("document.getElementById('cgv').value") == "1", said
     # « Non » gives nothing: chosen
     said = browser.tool("select_option", selector="#cgv", text="Non")
     assert browser.page("document.getElementById('cgv').value") == "0", said

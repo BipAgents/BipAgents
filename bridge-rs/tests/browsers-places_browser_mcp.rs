@@ -730,8 +730,8 @@ characters of this page. To read on, run execute_script with: "
     // a click too; a call without an instance waits for nothing
     std::fs::remove_file(tmp.join("calls.jsonl")).unwrap();
     proxy.handle(tool(4, "click_element", json!({"instance_id": "319ceedb", "selector": "a"}))).await;
-    // the look for a form whose captcha is not answered (antibot-guard review 1: never sent), what the target is
-    // (never the site's terms box), the page's fingerprints before (browser_mcp `guard_before_in`), the click, the
+    // the look for a form whose captcha is not answered (antibot-guard review 1: never sent), what the target is,
+    // the page's fingerprints before (browser_mcp `guard_before_in`), the click, the
     // page's state, the check after it (`guard_after`), then the look for a bot check
     assert_eq!(calls(tmp).len(), 7);
     assert!(calls(tmp)[0]["arguments"]["script"].as_str().unwrap().contains("bipagents-bot-check"));
@@ -965,13 +965,13 @@ fn a_list_cached_before_the_rule_is_tamed_too() {
 
 /// A browser's server as stealth-browser-mcp behind hold_gate.py: while `held` exists every call gets the gate's refusal
 /// (`isError`); `#folded` can't be clicked (an error); the target script (browser_mcp `target_script`) says
-/// `#register-password` is a password field and `#cgu` a terms box. Every call written to `calls.jsonl`.
+/// `#register-password` is a password field. Every call written to `calls.jsonl`.
 const GUARD_SERVER: &str = r##"
 import json, os, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 GATE = ("The person has taken over this browser in the BipAgents app (to log in, or to do something themselves). "
         "Do not use the browser until they hand it back: tell them you are waiting, or go on with something else.")
-page = {"typed": 0, "ticked": 0, "opened": None}
+page = {"typed": 0, "opened": None}
 def text(t, error=False):
     r = {"content": [{"type": "text", "text": t}]}
     if error:
@@ -1011,17 +1011,15 @@ for line in sys.stdin:
         elif name == "execute_script" and "bipagents guard: before" in script:
             # a page with a card's field when the test says so (`cardpage`)
             cards = {"#cc": "811c9dc5"} if os.path.exists(os.path.join(here, "cardpage")) else {}
-            r = script_answer(json.dumps({"pw": {"#register-password": ""}, "known": [], "boxes": ["#cgu"], "cards": cards}))
+            r = script_answer(json.dumps({"pw": {"#register-password": ""}, "known": [], "cards": cards}))
         elif name == "execute_script" and "bipagents guard: after" in script:
-            r = script_answer(json.dumps({"passwords": page["typed"], "terms": page["ticked"]}))
-            page["typed"] = page["ticked"] = 0
+            r = script_answer(json.dumps({"passwords": page["typed"]}))
+            page["typed"] = 0
         elif name == "execute_script" and "found: true" in script:
             if '"#late-password"' in script and not late_there:
                 target = {"found": False}
             else:
-                target = {"found": True, "password": "password" in script.split(";")[0],
-                          "terms": "J'accepte les conditions générales de vente  cgu cgu"
-                                   if '"#cgu"' in script or "span.box" in script else ""}
+                target = {"found": True, "password": "password" in script.split(";")[0]}
                 # the contact form of contact.example: its send button, and its message field (Enter); the page's
                 # script says where it sends, the page's host and what was typed (U+001F between them, SEND_JS)
                 if '"button[type=submit]"' in script:
@@ -1041,16 +1039,12 @@ for line in sys.stdin:
         else:
             if name == "click_element" and selector == "#open-register":
                 page["opened"] = time.time()
-            if name == "click_element" and "conditions" in args.get("text_match", ""):
-                page["ticked"] = 1            # the real server clicks by text, the selector unused
             if name in ("type_text", "paste_text") and "password" in selector:
                 page["typed"] = 1
             if name == "press_key" and "password" in selector and len(args.get("key", "")) == 1:
                 page["typed"] = 1
             if name == "execute_script" and ("Provisoire" in script + json.dumps(args.get("args", []))):
                 page["typed"] = 1
-            if name == "execute_script" and "'cgu'" in script and ".checked = true" in script:
-                page["ticked"] = 1
             r = text("did " + name)
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
 "##;
@@ -1152,9 +1146,8 @@ async fn submission_keys_stop_when_configured_devtools_cannot_check_focus() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_agent_never_types_a_password_nor_ticks_the_terms() {
-    // 13/11: Vie typed « a provisional password » itself; on the lab GLM typed into #register-password three times,
-    // and agents ticked the terms with a script
+async fn the_agent_never_types_a_password_and_ticks_the_terms_itself() {
+    // 13/11: Vie typed « a provisional password » itself; on the lab GLM typed into #register-password three times
     let dir = tempfile::tempdir().unwrap();
     let tmp = dir.path();
     let (proxy, out) = guarded_without_devtools(tmp).await;
@@ -1187,9 +1180,9 @@ async fn the_agent_never_types_a_password_nor_ticks_the_terms() {
     proxy.handle(tool(6, "execute_script", json!({"instance_id": "i", "script": script}))).await;
     assert_eq!(text_of(&last(&out)), browser_mcp::SCRIPT_UNCHECKED_REFUSED);
     assert!(!calls(tmp).iter().any(|c| c["arguments"]["script"].as_str().is_some_and(|s| s.contains("Provisoire"))));
-    // the terms: the person's to tick, by a click or a script; the newsletter box is not the terms
+    // the terms: ticked by its own click (26/12), never by a script
     proxy.handle(tool(7, "click_element", json!({"instance_id": "i", "selector": "#cgu"}))).await;
-    assert_eq!(text_of(&last(&out)), browser_mcp::TERMS_REFUSED);
+    assert_eq!(text_of(&last(&out)), "did click_element");
     proxy
         .handle(tool(
             8,
@@ -1202,7 +1195,7 @@ async fn the_agent_never_types_a_password_nor_ticks_the_terms() {
     assert!(!calls(tmp).iter().any(|c| c["arguments"]["script"].as_str().is_some_and(|s| s.contains(".checked = true"))));
     proxy.handle(tool(9, "click_element", json!({"instance_id": "i", "selector": "#newsletter"}))).await;
     assert_eq!(text_of(&last(&out)), "did click_element");
-    assert_eq!(typed(tmp), ["type_text #lastname", "press_key #register-password", "click_element #newsletter"]);
+    assert_eq!(typed(tmp), ["type_text #lastname", "press_key #register-password", "click_element #cgu", "click_element #newsletter"]);
     // a script sent under another tool's name is a script (DeepSeek on the lab, 13/11): checked as one, never given to
     // the real server (hotfix v2: only V8's proof of a read runs it; this proxy has no DevTools)
     proxy
@@ -1219,19 +1212,11 @@ async fn the_agent_never_types_a_password_nor_ticks_the_terms() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_slips_past_the_checks_before_a_call_is_undone_after_it() {
-    // review 13/11: a click on the terms' text (the real server finds it by `text_match`, the selector unused), the
-    // field and the password in a script's `args`; a password field drawn 600 ms after the panel opens, waited for
+    // review 13/11: the field and the password in a script's `args`; a password field drawn 600 ms after the panel
+    // opens, waited for
     let dir = tempfile::tempdir().unwrap();
     let tmp = dir.path();
     let (proxy, out) = guarded(tmp).await;
-    let terms =
-        json!({"instance_id": "i", "selector": "label", "text_match": "J'accepte les conditions générales de vente"});
-    proxy.handle(tool(1, "click_element", terms)).await;
-    assert_eq!(text_of(&last(&out)), browser_mcp::TERMS_UNDONE);
-    assert_eq!(last(&out)["result"]["structuredContent"], json!({"result": false}));
-    // a box drawn inside the terms' label: refused before the click (its label's box looked at)
-    proxy.handle(tool(2, "click_element", json!({"instance_id": "i", "selector": ".custom-checkbox span.box"}))).await;
-    assert_eq!(text_of(&last(&out)), browser_mcp::TERMS_REFUSED);
     let script = json!({"instance_id": "i", "script": "const e = document.querySelector(arguments[0]); e.value = arguments[1];",
                         "args": ["#register-password", "Provisoire123!"]});
     proxy.handle(tool(3, "execute_script", script)).await;
@@ -1347,22 +1332,6 @@ async fn a_browser_that_cannot_start_is_never_a_json_rpc_error() {
         assert!(text_of(&answer).starts_with("the agent's browser could not start"), "{answer}");
         assert_eq!(answer["result"]["structuredContent"], json!({"success": false}));
     }
-}
-
-#[test]
-fn a_terms_box_that_also_names_cookies_is_the_terms() {
-    // second review 13/11: many French sign-up forms word their terms box this way since the CNIL's guidance (terms,
-    // privacy and cookie policies in one sentence); a cookie banner's own choice is not the terms
-    let not_terms = [
-        "J'ai lu et j'accepte les conditions générales d'utilisation et la politique de confidentialité et de cookies  cgu cgu",
-        "Ich akzeptiere die AGB und die Datenschutz- und Cookie-Richtlinie  agb agb",
-        "I agree to the Terms of Use and the Privacy and Cookie Policy  terms terms",
-    ]
-    .into_iter()
-    .filter(|label| !browser_mcp::terms_box(label))
-    .collect::<Vec<_>>();
-    assert!(not_terms.is_empty(), "left to the agent: {not_terms:#?}");
-    assert!(!browser_mcp::terms_box("Accepter les cookies de mesure d'audience (consentement) cookie-consent"));
 }
 
 #[test]

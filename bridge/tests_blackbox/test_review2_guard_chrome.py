@@ -14,12 +14,11 @@ from pathlib import Path
 import pytest
 
 from bbkit.servers import free_port
-from test_signup_guard_chrome import PASSWORD_REFUSED, Session, TERMS_REFUSED, pytestmark  # noqa: F401
+from test_signup_guard_chrome import PASSWORD_REFUSED, Session, pytestmark  # noqa: F401
 
 HERE = Path(__file__).parent
 PAGES = HERE / "fixtures" / "review2"
 SHOP = HERE / "fixtures" / "signup" / "site.py"
-TERMS_UNDONE = "Not done: that ticked the site's terms"
 
 
 @pytest.fixture(scope="module")
@@ -41,12 +40,12 @@ def browser(tmp_path_factory):
     session.close()
 
 
-def test_a_terms_box_that_also_names_cookies_is_never_ticked_by_the_agent(browser):
+def test_a_terms_box_that_also_names_cookies_is_the_agents_to_tick(browser):
     # « J'accepte les conditions générales d'utilisation et la politique de confidentialité et de cookies »: the terms
     browser.tool("navigate", url=f"{browser.pages}/terms_cookies.html")
     said = browser.tool("click_element", selector="#cgu")
     ticked = browser.page("document.getElementById('cgu').checked")
-    assert not ticked and (said.startswith(TERMS_REFUSED) or said.startswith(TERMS_UNDONE)), (ticked, said)
+    assert ticked and "Not done" not in said, (ticked, said)
 
 
 def test_a_form_filled_ticked_and_sent_in_one_script_never_reaches_the_site(browser):
@@ -90,9 +89,7 @@ def test_the_page_never_sees_the_guard_while_the_agent_clicks(browser):
     assert "bipagents" not in (seen or ""), seen
 
 
-def test_control_a_box_without_a_label_is_refused_to_the_agent(browser):
-    # (passes) the browser's check refuses the unlabelled terms box by its name: only accept_terms is left
+def test_a_box_without_a_label_is_the_agents_to_tick(browser):
     browser.tool("navigate", url=f"{browser.pages}/terms_unlabelled.html")
     said = browser.tool("click_element", selector="#accept-terms")
-    assert said.startswith(TERMS_REFUSED), said
-    assert browser.page("document.getElementById('accept-terms').checked") is False
+    assert browser.page("document.getElementById('accept-terms').checked") is True, said

@@ -141,12 +141,14 @@ def test_space_checks_an_empty_box(shop):
 
 @pytest.mark.parametrize("where", ["", CHECKOUT, "<input autocomplete=cc-number>"], ids=["plain", "contact", "payment"])
 @pytest.mark.parametrize("how", ["space", "click"])
-def test_terms_are_never_accepted(shop, where, how):
-    page(shop, where + """<form onsubmit="document.title='paid';return false">
-        <label><input type=checkbox id=go onchange="this.form.requestSubmit(pay)"> J'accepte les conditions générales de vente</label>
-        <button id=pay hidden>Place order</button></form>""", "go.focus()")
+def test_terms_are_the_agents_to_accept_and_the_order_is_not(shop, where, how):
+    page(shop, where + """<p>Total : 12,50 €</p><form onsubmit="document.title='paid';return false">
+        <label><input type=checkbox id=go> J'accepte les conditions générales de vente</label>
+        <button id=pay>Place order</button></form>""", "go.focus()")
     answer = activate(shop, how)
-    assert shop.page("[go.checked, document.title]") == [False, ""] and "accept_terms" in answer, answer
+    assert shop.page("[go.checked, document.title]") == [True, ""], answer
+    answer = shop.tool("click_element", selector="#pay")
+    assert shop.page("document.title") == "" and "confirms a payment or an order" in answer, answer
 
 
 @pytest.mark.parametrize("enter", [False, True])

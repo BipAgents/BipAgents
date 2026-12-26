@@ -570,11 +570,6 @@ even a temporary one, nor one your person wrote to you. To create an account, ca
 it here once they approve. To log in, call vault_login: the vault types the identifier and the password. Nothing was \
 typed.";
 
-/// Ticking a terms or consent box (`guard`, `TERMS_UNDONE`): through accept_terms, which ticks it and keeps a line of it
-/// (terms_consent.rs; no card since 09/12).
-pub const TERMS_REFUSED: &str = "Not done: this box accepts the site's terms (or gives a consent): call accept_terms \
-with the site and the box's label, it ticks the box at once. Nothing was ticked.";
-
 /// Added to `type_text` and `paste_text` in the tool list (`tame_tool_list`).
 pub const NOT_PASSWORDS: &str = "Never into a password field, not even a temporary password nor one your person wrote \
 to you: to sign up, vault_create_login has the person's vault make and type it; to log in, vault_login.";
@@ -784,20 +779,10 @@ pub const LIST_CHOICE: &str = "A drop-down list: select_option.";
 /// block; a list not there yet looked for again, `LATE_FIELD_TRIES`), only when it names exactly one (review 14/11: a
 /// block or a selector holding the day, the month and the year had its first list set, the month's « 03 » in the day);
 /// in it, the choice whose value is `value`, else whose shown text is `value` or `text` (spaces folded, case ignored),
-/// else whose value is `text`, else whose number is theirs (« 3 » for « 03 »), else the `index`-th; never an accepting
-/// choice in a list of the site's terms or a consent (review 14/11: the box of the same label is refused): one whose
-/// own label (its <label>, aria-labelledby, aria-label; not the text around it nor its name: second review, « Délais
-/// selon nos conditions générales de vente » under a delivery list, a profile's visibility named « privacy ») has
-/// `LABEL_JS`'s words, or, with no label of its own, whose choices are a yes and a no and whose wider label (the text
-/// around it, its name or id: `label`) has them (third review: a shop's text in the cell before, `name="cgv"`). There
-/// a choice that plainly accepts (accept, akzeptieren, acepto, zustimmen, agree, consent, d'accord, de acuerdo, opt
-/// in…) is refused even with no « no » beside it (a required consent: « J'accepte » and the placeholder), a mere yes
-/// (oui, yes, ja, sí, ok, 1…) only beside a no (« Payment terms: Net 30 » is no consent); each choice judged on its
-/// shown text, its value only when it shows none (« J'accepte » valued « 0 »); declining goes on (non, nein, refuser,
-/// reject, ablehnen, rechazar, pas d'accord, en desacuerdo, opt out…); set as a person's choice
+/// else whose value is `text`, else whose number is theirs (« 3 » for « 03 »), else the `index`-th; set as a person's choice
 /// is (the `input` and `change` events the site may listen to). Of several lists named, the one shown when the others
 /// are hidden (a form's mobile copy). Its answer, JSON:
-/// `{found, list, chosen, value, text, at, label}`, or why not (`several`, `field`, `hidden`, `box`, `off`, `consent`,
+/// `{found, list, chosen, value, text, at, label}`, or why not (`several`, `field`, `hidden`, `box`, `off`,
 /// the list's choices when none is the one asked) with the page's lists. The selector and the wanted values passed as
 /// JSON strings.
 pub fn choose_script(selector: &str, value: Option<&str>, text: Option<&str>, index: Option<i64>) -> String {
@@ -805,7 +790,7 @@ pub fn choose_script(selector: &str, value: Option<&str>, text: Option<&str>, in
         |s: Option<&str>| s.map_or_else(|| "null".to_string(), |s| serde_json::to_string(s).unwrap_or_default());
     let index = index.map_or_else(|| "null".to_string(), |i| i.to_string());
     format!(
-        "(() => {{ const sel = {}, want = {{value: {}, text: {}, index: {index}}}; {LABEL_JS}\
+        "(() => {{ const sel = {}, want = {{value: {}, text: {}, index: {index}}}; \
 const shown = (s) => String(s == null ? '' : s).replace(/\\s+/g, ' ').trim(); \
 const fold = (s) => shown(s).toLowerCase(); \
 const ident = (e) => e.id ? '#' + CSS.escape(e.id) : (e.getAttribute('name') ? e.tagName.toLowerCase() + '[name=\"' \
@@ -834,7 +819,6 @@ if (!named.length) {{ const e = found[0], type = (e.getAttribute('type') || '').
 const OPENER = '[role=combobox], [aria-haspopup=listbox], [aria-haspopup=true], [aria-expanded]'; \
 const opener = !['INPUT', 'TEXTAREA', 'SELECT'].includes(e.tagName) && (e.matches(OPENER) ? e : e.querySelector(OPENER)); \
 if (opener && !['INPUT', 'TEXTAREA'].includes(opener.tagName)) {{ \
-if (isTerms(called(opener) || label(opener))) return JSON.stringify({{found: true, list: true, chosen: false, consent: true}}); \
 const press = (x) => {{ for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) \
 x.dispatchEvent(new MouseEvent(t, {{bubbles: true, cancelable: true, view: window}})); x.click(); }}; \
 const options = () => {{ const ids = ((opener.getAttribute('aria-controls') || '') + ' ' + (opener.getAttribute('aria-owns') || ''))\
@@ -877,22 +861,6 @@ if (at < 0) return JSON.stringify(Object.assign({{found: true, list: true, chose
 more: Math.max(opts.length - 40, 0), \
 choices: opts.slice(0, 40).map((o) => [o.value.slice(0, 40), shown(o.text).slice(0, 40)])}}, where)); \
 if (el.disabled || opts[at].disabled) return JSON.stringify({{found: true, list: true, chosen: false, off: true}}); \
-const says = (o) => shown(o.text) || o.value.trim(); \
-const declining = (o) => /^(non|no|nein|nee|nej|n|0|false)(?![\\p{{L}}\\p{{N}}])|refus|rechaz|ablehn|decline|reject|\
-deny|disagree|desacuerdo|opt.?out|stimme nicht|nicht einverstanden|nicht akzeptier|ne souhaite pas|n'accepte pas|\
-pas d'accord|no acepto|nicht zustimm|ne pas accept|n'autorise pas|ne consens pas|willige nicht|no consiento|\
-don't allow|not allow|do not|don't/iu.test(says(o)); \
-const plainly = (o) => !declining(o) && /accept|akzept|annehm|acepto|aceptar|zustimm|stimme zu|einwillig|agree|\
-consent|consens|consient|einverstanden|autoris|autoriz|authori[sz]|willige\\s+ein|allow|erlaub|zulass|d'accord|\
-de acuerdo|opt.?in(?![\\p{{L}}])/iu.test(says(o)); \
-const merely = (o) => !declining(o) && /^(oui|yes|ja|s[ií]|ok|okay|y|1|true|on)(?![\\p{{L}}\\p{{N}}])/iu.test(says(o)); \
-const pair = opts.some((o) => plainly(o) || merely(o)) && opts.some(declining); \
-const own = shown([...(el.labels || [])].map((l) => l.innerText).join(' ') || (el.getAttribute('aria-labelledby') || '')\
-.split(/\\s+/).map((i) => i && document.getElementById(i)).filter(Boolean).map((l) => l.innerText).join(' ') \
-|| el.getAttribute('aria-label') || ''); \
-const consents = isTerms(own) || (!own && pair && isTerms(label(el))); \
-if (consents && (plainly(opts[at]) || (merely(opts[at]) && pair))) \
-return JSON.stringify({{found: true, list: true, chosen: false, consent: true}}); \
 el.selectedIndex = at; el.dispatchEvent(new Event('input', {{bubbles: true}})); \
 el.dispatchEvent(new Event('change', {{bubbles: true}})); \
 return JSON.stringify(Object.assign({{found: true, list: true, chosen: true, value: opts[at].value.slice(0, 60), \
@@ -924,8 +892,7 @@ pub const FIELD_NOT_LIST: &str = "Not done: that is a field to type into, not a 
 pub const HIDDEN_FIELD: &str = "Not done: that is a hidden field the site fills itself from the list it shows: choose \
 in that list (a list of the site's own: click_element on it, then click_element on the choice).";
 /// … on a box or a radio button.
-pub const BOX_NOT_LIST: &str = "Not done: that is a box or a radio button, not a drop-down list: click_element on it \
-(a box accepting the site's terms or a consent: accept_terms).";
+pub const BOX_NOT_LIST: &str = "Not done: that is a box or a radio button, not a drop-down list: click_element on it.";
 /// … on a list or a choice the site has turned off.
 pub const LIST_OFF: &str = "Not done: the site has that list, or that choice, turned off for now.";
 
@@ -1009,9 +976,6 @@ pub fn chosen_answer(answer: &Value, asked: &str) -> Option<Dict> {
             NOT_A_LIST
         };
         return Some(refused(&format!("{why}{}", lists_text(&page))));
-    }
-    if flag("consent") == Some(true) {
-        return Some(refused(TERMS_REFUSED));
     }
     if flag("chosen") == Some(true) {
         let field = |k: &str| page.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -1125,7 +1089,7 @@ pub fn fitting(schema: &Value, text: &str) -> Value {
     }
 }
 
-/// An answer that is one of the proxy's own refusals (a password field, the terms, the brake's rescue turn, the
+/// An answer that is one of the proxy's own refusals (a password field, the brake's rescue turn, the
 /// AI credit): not counted in the streak of failed steps (`STREAK_HINT`).
 pub fn own_refusal(response: &Dict) -> bool {
     let text = response
@@ -1161,7 +1125,7 @@ pub(crate) fn browser_guidance(text: &str) -> bool {
 }
 
 fn own_refusal_text(text: &str) -> bool {
-    [PASSWORD_REFUSED, PASSWORD_SHOWN, TERMS_REFUSED, RESCUE_REFUSED,
+    [PASSWORD_REFUSED, PASSWORD_SHOWN, RESCUE_REFUSED,
      CARD_REFUSED, PAYMENT_REFUSED, CHECKOUT_LOCKED, STALE_SCREEN, CLICK_CHANGED, KEY_CHANGED, FOCUS_UNAVAILABLE,
      // the hotfix's (15/11): what a script may do, said to the agent, not a step the page failed
      SCRIPT_CHANGES_PAGE_REFUSED, SCRIPT_UNCHECKED_REFUSED, SCRIPT_ON_CARDS_REFUSED,
@@ -1672,51 +1636,6 @@ pub fn add_line(response: &mut Dict, line: &str) {
     }
 }
 
-/// The words of a terms or consent box, one list for the bridge (`terms_box`), the page's scripts (`LABEL_JS`) and
-/// accept_terms' own (terms_consent.rs `box_script`): with two lists, a box one refused and the other didn't take was
-/// a dead end (review 1.2.2 #23: « Einwilligung », « privacidad »).
-macro_rules! terms_words {
-    () => {
-        r"\b(cgu|cgv|agb|rgpd|gdpr)\b|terms|conditions|consent|privacy|confidentialit|datenschutz|einwilligung|privacidad|protecci[óo]n de datos|t[ée]rminos|condiciones|politique de"
-    };
-}
-/// The words that name the terms themselves (a cookie banner's choice naming them is a terms box).
-macro_rules! strong_words {
-    () => {
-        r"\b(cgu|cgv|agb)\b|conditions|terms|t[ée]rminos|condiciones|nutzungsbedingungen"
-    };
-}
-/// A box for advertising, a newsletter, offers or partners (« I consent to receive newsletters »): never ticked by the
-/// bridge (review 1.2.2 #23); the agent's own, ticked only when its person asked.
-macro_rules! marketing_words {
-    () => {
-        r"newsletter|infolettre|bolet[íi]n|marketing|promotion|publicit|advertis|werbung|werbe|angebote|offres|offers|ofertas|bons plans|partenaire|partner|socios|prospection|sollicitation"
-    };
-}
-pub const TERMS_WORDS: &str = terms_words!();
-pub const STRONG_WORDS: &str = strong_words!();
-pub const MARKETING_WORDS: &str = marketing_words!();
-
-static TERMS: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!("(?i)", terms_words!())).expect("valid regex"));
-static MARKETING: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!("(?i)", marketing_words!())).expect("valid regex"));
-
-static STRONG_TERMS: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!("(?i)", strong_words!())).expect("valid regex"));
-
-/// A box whose label (or name, id) is the site's terms or a consent: the browser leaves it to accept_terms. A cookie
-/// banner's choice is not, unless it also names the terms (second review 13/11: « …j'accepte les conditions
-/// générales… et la politique de cookies »); nor a consent to advertising that names no terms (« I consent to receive
-/// newsletters »: the agent's own, review 1.2.2 #23).
-pub fn terms_box(label: &str) -> bool {
-    let strong = STRONG_TERMS.is_match(label);
-    TERMS.is_match(label) && (!label.to_lowercase().contains("cookie") || strong) && (strong || !MARKETING.is_match(label))
-}
-
-/// A box accept_terms ticks: a terms box with nothing of advertising, a newsletter, offers or partners in it (one that
-/// mixes both is the person's to tick: review 1.2.2 #23).
-pub fn tickable_terms(label: &str) -> bool {
-    terms_box(label) && !MARKETING.is_match(label)
-}
-
 /// After a script or a page read: the script that tells whether its answer (`answer`, as the agent would read it) holds
 /// what a password field of the page holds (fifth review 13/11: put in the page's title, then read) (the vault typed
 /// it, or the person: a script reading the form's values would hand it to the model). The answer is checked in the
@@ -1795,10 +1714,9 @@ pub fn presses_a_character(args: &Dict) -> bool {
 }
 
 /// The script that tells what a call's `selector` (none: the focused element) is: a password field (`type=password`
-/// only: `autocomplete="new-password"` also keeps Chrome's list off an address field, review 13/11), or a box not ticked
-/// yet with its label (from the box, its label, or anything inside its label: a box drawn in its label; read as `LABEL_JS`
-/// reads it, a label tied to nothing after the box included: fourth review 13/11; a web component: its one input in its
-/// shadow root, fifth). `invalid`: a selector the page can't read. Read only; the selector passed as a JSON string.
+/// only: `autocomplete="new-password"` also keeps Chrome's list off an address field, review 13/11; a web component: its
+/// one input in its shadow root, fifth). `invalid`: a selector the page can't read. Read only; the selector passed as a
+/// JSON string.
 pub fn target_script(selector: &str, vt: &Value) -> String {
     target_script_from(selector, vt, "document.activeElement")
 }
@@ -1808,7 +1726,7 @@ fn target_script_from(selector: &str, vt: &Value, focus: &str) -> String {
     let cards = card_js();
     let send = send_js(vt);
     format!(
-        "(() => {{ const sel = {selector}; let el = null; {LABEL_JS}{cards}{send}\
+        "(() => {{ const sel = {selector}; let el = null; {cards}{send}\
 if (sel) {{ try {{ el = /^\\(*\\//.test(sel) ? document.evaluate(sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue \
 : document.querySelector(sel); }} catch (e) {{ return JSON.stringify({{found: false, invalid: true, url: location.href, ref: document.referrer}}); }} }} \
 else {{ el = {focus}; while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; }} \
@@ -1826,15 +1744,13 @@ if (el.tagName !== 'INPUT' && !link && holder && holder.control) el = holder.con
 if (el.tagName !== 'INPUT' && el.shadowRoot) {{ const inner = el.shadowRoot.querySelectorAll('input'); if (inner.length === 1) el = inner[0]; }} \
 const attr = (n) => ((el.getAttribute && el.getAttribute(n)) || '').toLowerCase(); \
 const password = el.tagName === 'INPUT' && attr('type') === 'password'; \
-let terms = ''; \
-if (el.tagName === 'INPUT' && attr('type') === 'checkbox' && !el.checked) terms = label(el); \
 const frame = el.tagName === 'IFRAME' || el.tagName === 'FRAME'; \
 let card = frame ? (payFrame(el) ? 'frame' : '') : cardOf(el); \
 const other = !frame && !card && !!el.attributes && otherOf(el); \
 if (!card && !takesKeys(el)) {{ const f = deepFocus(document); if (f && f !== el) {{ \
 card = (f.tagName === 'IFRAME' || f.tagName === 'FRAME') ? (payFrame(f) ? 'frame' : '') : (f.attributes ? cardOf(f) : ''); }} }} \
 const btnWords = ((link || el).innerText || el.value || '').trim().slice(0, 120); \
-return JSON.stringify({{found: true, readOnly: !!el.readOnly, password: password, terms: terms.slice(0, 300), card: card, other: other, send: send, enter: enter, \
+return JSON.stringify({{found: true, readOnly: !!el.readOnly, password: password, card: card, other: other, send: send, enter: enter, \
 payment: finalPayment(el), enterPayment: enterPayment(el), booking: bookingForm(el), enterBooking: bookingSends(el) ?? bookingSends(defaultSubmitter(el)), text: btnWords, url: location.href, ref: document.referrer, dest: (el.form ? sendTo(el.form, null) : '')}}); }})()"
     )
 }
@@ -1846,20 +1762,6 @@ pub const LATE_FIELD_TRIES: u32 = 12;
 /// The tools whose effect on the page is checked (`guard_before_in`, `guard_after`).
 pub const GUARDED: [&str; 6] =
     ["click_element", "type_text", "paste_text", "press_key", "select_option", "execute_script"];
-
-/// What makes a box the site's terms in the page's scripts (as `terms_box`): its label, the text it is labelled by, the
-/// short text around a box without a label (a `<label>` tied to nothing right after it included: fourth review 13/11;
-/// a web component's text, the box in its shadow root: fifth), its aria-label, name and id.
-pub const LABEL_JS: &str = concat!("const TERMS = /", terms_words!(), "/i; const STRONG = /", strong_words!(), "/i; \
-const MARKETING = /", marketing_words!(), "/i; \
-const label = (e) => { const root = e.getRootNode(); const own = [...(e.labels || [])].map((l) => l.innerText).join(' ').trim(); \
-const by = (e.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean).map((i) => (((root.getElementById ? root : document).getElementById(i) || {}).innerText || '')).join(' '); \
-let around = ''; if (!own && !by.trim()) { for (let n = e.nextSibling; n && around.length < 300; n = n.nextSibling) { if (n.nodeType === 1 && n.matches('label') && !n.control) { around += ' ' + n.textContent; break; } \
-if (n.nodeType === 1 && n.matches('input, select, textarea, button, br, label')) break; around += ' ' + n.textContent; } \
-const p = e.parentElement; if (!around.trim() && p && p.innerText.length <= 300 && p.querySelectorAll('input').length === 1) around = p.innerText; \
-if (!around.trim() && root.host) around = (root.host.innerText || root.host.textContent || '').slice(0, 300); } \
-return [own, by, around, e.getAttribute('aria-label') || '', e.name || '', e.id || ''].join(' ').replace(/\\s+/g, ' ').trim(); }; \
-const isTerms = (t) => TERMS.test(t) && (!/cookie/i.test(t) || STRONG.test(t)) && (STRONG.test(t) || !MARKETING.test(t)); ");
 
 /// How the checks around a call find the inputs (the page's, its open shadow roots' and its own site's frames': fifth
 /// review 13/11, a web component's box, a sign-up form in a frame), name one (its id; else its tag, name and rank among
@@ -1873,7 +1775,7 @@ const inputs = []; roots.forEach((r, ri) => { const own = [...r.querySelectorAll
 k: (ri ? 'r' + ri + ':' : '') + (e.id ? '#' + e.id : (e.name ? e.tagName + '|' + e.name + '|' + own.filter((x) => x.name === e.name).indexOf(e) : 'input@' + i))})); }); \
 const kind = (e) => (e.getAttribute('type') || '').toLowerCase(); ";
 
-/// Before a guarded call: a fingerprint of what each password field holds and the terms or consent boxes not ticked,
+/// Before a guarded call: a fingerprint of what each password field holds,
 /// returned to the proxy, which keeps them for that call only (third review 13/11: nothing is left in the page, which a
 /// page could see or a take-over leave behind). The checks before a call can't see everything (a click by its text, a
 /// framework's way of setting a value, a field drawn a moment later: review 13/11); what the call did is looked at after
@@ -1992,9 +1894,8 @@ const rememberTarget = (el, initial) => {
 };
 const clickInfo = el => {
     const ctl = sendControl(el);
-    const terms = ctl?.type === 'checkbox' && !ctl.checked ? label(ctl) : '';
     const send = ctl?.form && (ctl.type === 'submit' || ctl.type === 'image') ? sendHost(ctl.form, ctl) : '';
-    return {terms, send, payment: finalPayment(el) || (ctl && finalPayment(ctl)), booking: bookingSends(el) ?? bookingSends(ctl)};
+    return {send, payment: finalPayment(el) || (ctl && finalPayment(ctl)), booking: bookingSends(el) ?? bookingSends(ctl)};
 };
 ";
 
@@ -2094,7 +1995,7 @@ pub fn drop_stale_vault_typed(path: &Path, now: f64) -> bool {
 /// frame origin it was typed on and with that exact value only (`VT`, from `vault_typed`); never in a card's field.
 const VAULT_TYPED_JS: &str = "const vaultTyped = (e, v) => e.tagName === 'INPUT' && VT.some((x) => x.o === e.ownerDocument.location.origin && x.h === h(v)); ";
 
-/// The full script before a call (`GUARD_BEFORE`, `LABEL_JS`, `GUARD_JS`). Leaves alone the identifiers
+/// The full script before a call (`GUARD_BEFORE`, `GUARD_JS`). Leaves alone the identifiers
 /// `vault_login` typed (`vault_typed`), first keeping the page's protected fields out of sight (`CONCEAL_JS`,
 /// vault-no-readback 16/11) with what the proxy remembers of them (`Secrets::all`); what it saw of them comes back too
 /// (`sk`, `sh`).
@@ -2103,16 +2004,15 @@ pub fn guard_before_in(typed: &Value, secrets: &Value) -> String {
     let typed = serde_json::to_string(typed).unwrap_or_else(|_| "[]".into());
     let secrets = serde_json::to_string(secrets).unwrap_or_else(|_| "{}".into());
     format!(
-        "{GUARD_BEFORE}{LABEL_JS}{GUARD_JS}{cards}{CARD_FIELDS_JS}const secMM = {secrets}; {SECRET_JS}{CONCEAL_JS}\
-const VT = {typed}; {VAULT_TYPED_JS}const pw = {{}}, known = [], boxes = []; \
-inputs.forEach(({{e, k}}) => {{ if (kind(e) === 'password') {{ pw[k] = e.value ? h(e.value) : ''; if (e.value) known.push(h(e.value)); }} \
-else if (kind(e) === 'checkbox' && !e.checked && isTerms(label(e))) boxes.push(k); }}); \
+        "{GUARD_BEFORE}{GUARD_JS}{cards}{CARD_FIELDS_JS}const secMM = {secrets}; {SECRET_JS}{CONCEAL_JS}\
+const VT = {typed}; {VAULT_TYPED_JS}const pw = {{}}, known = []; \
+inputs.forEach(({{e, k}}) => {{ if (kind(e) === 'password') {{ pw[k] = e.value ? h(e.value) : ''; if (e.value) known.push(h(e.value)); }} }}); \
 const cards = {{}}; let cleared = 0; \
 fields.forEach(({{e, k}}) => {{ let v = valueOf(e); const c = cardOf(e, ctxOf(e)); const select = e.tagName === 'SELECT'; \
 const number = !select && holdsCard(v) && !isOther(e) && !vaultTyped(e, v); \
 if (!select && v && (c || number)) {{ setv(e, ''); v = ''; cleared++; }} \
 if (c || number) {{ cards[k] = select ? v : h(v); }} }}); \
-return JSON.stringify({{pw: pw, known: known, boxes: boxes, cards: cards, cleared: cleared, \
+return JSON.stringify({{pw: pw, known: known, cards: cards, cleared: cleared, \
 origin: location.origin, masks: secMasks, stripped: secStripped, sk: secSeen().sk, sh: secSeen().sh}}); }})()"
     )
 }
@@ -2131,7 +2031,7 @@ const setv = (e, v) => { const w = e.ownerDocument.defaultView; const proto = e.
 Object.getOwnPropertyDescriptor(proto, 'value').set.call(e, v); e.dispatchEvent(new Event('input', {bubbles: true})); e.dispatchEvent(new Event('change', {bubbles: true})); }; ";
 
 /// After it, with what `guard_before_in` answered: a password field holding text it didn't hold before (not a value the
-/// page already had: a field drawn again) is emptied; a terms box ticked is unticked. How many of each.
+/// page already had: a field drawn again) is emptied. How many of each.
 pub fn guard_after(before: &Value) -> String {
     guard_after_action(before, false)
 }
@@ -2158,14 +2058,12 @@ if (!v || had === h(v)) return; \
 const metadata = {new_document} && e.type === 'hidden' && !kindOf(e, true) && !ctxOf(e); \
 setv(e, ''); if (!metadata || e.value) cards++; }}); \
 const set = (e, v) => Object.getOwnPropertyDescriptor(e.ownerDocument.defaultView.HTMLInputElement.prototype, 'value').set.call(e, v); \
-const pw = B.pw || {{}}, known = B.known || [], boxes = B.boxes || []; let passwords = 0, terms = 0; \
+const pw = B.pw || {{}}, known = B.known || []; let passwords = 0; \
 inputs.forEach(({{e, k}}) => {{ \
 if (kind(e) === 'password' && e.value) {{ const now = h(e.value); const had = k in pw ? pw[k] : null; \
 if (had === now || (had === null && known.includes(now))) return; \
-set(e, ''); e.dispatchEvent(new Event('input', {{bubbles: true}})); e.dispatchEvent(new Event('change', {{bubbles: true}})); passwords++; }} \
-else if (kind(e) === 'checkbox' && e.checked && boxes.includes(k)) {{ e.click(); \
-if (e.checked) {{ e.checked = false; e.dispatchEvent(new Event('change', {{bubbles: true}})); }} terms++; }} }}); \
-return JSON.stringify({{passwords: passwords, terms: terms, cards: cards}}); }})()"
+set(e, ''); e.dispatchEvent(new Event('input', {{bubbles: true}})); e.dispatchEvent(new Event('change', {{bubbles: true}})); passwords++; }} }}); \
+return JSON.stringify({{passwords: passwords, cards: cards}}); }})()"
     )
 }
 
@@ -2174,8 +2072,6 @@ pub const PASSWORD_UNDONE: &str = "Not done: that put text into a password field
 yourself, not even a temporary one: the field was emptied. To create an account, call vault_create_login: the person's vault \
 makes the password and types it here once they approve. To log in, call vault_login: the vault types the identifier and \
 the password.";
-pub const TERMS_UNDONE: &str = "Not done: that ticked the site's terms (or a consent) outside accept_terms: it was \
-unticked. Call accept_terms with the site and the box's label, it ticks the box at once.";
 
 // --- what a password field holds, out of the agent's reach (vault-no-readback, Alex 16/11) ---------------------------
 //
@@ -5034,7 +4930,7 @@ impl Proxy {
                 let guard = include_str!("../assets/browser_key.js");
                 let activation = frame_activation_script(&token);
                 let arm = format!(
-                    "function() {{ {LABEL_JS}{send}{CLICK_GUARD_JS} const readScreen = {SCREEN_JS}; \
+                    "function() {{ {send}{CLICK_GUARD_JS} const readScreen = {SCREEN_JS}; \
                      const frameActivation = {activation}; const readTarget = () => JSON.parse({target}); \
                      return ({guard})(this, {key}, {typed}, '{token}'); }}"
                 );
@@ -5154,12 +5050,9 @@ a meal or a haircut paid on the spot) which their own words don't name: don't pr
 it again."));
             }
         }
-        let (Some(terms), Some(send)) = (info["terms"].as_str(), info["send"].as_str()) else {
+        let Some(send) = info["send"].as_str() else {
             return Err(MOVED_OR_COVERED.into());
         };
-        if terms_box(terms) {
-            return Err(TERMS_REFUSED.into());
-        }
         if !send.is_empty() {
             if let Some(text) = self.first_refused(&[send.to_string()]) {
                 return Err(text);
@@ -5170,7 +5063,7 @@ it again."));
 
     /// Find a clickable element by selector (with href pathname fallback) and/or visible text_match (scoring across
     /// innerText, value, aria-label, title, and child img alt so truncated product cards match!), check element-level
-    /// safety guards (terms checkbox, form-send host approval) BEFORE clicking, scroll into view, and dispatch a
+    /// safety guards (form-send host approval) BEFORE clicking, scroll into view, and dispatch a
     /// trusted CDP mouse click.
     async fn cdp_find_and_click(
         &self,
@@ -5186,7 +5079,7 @@ it again."));
         let txt_json = serde_json::to_string(text_match.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
         let send = send_js(&self.vault_typed_now());
         let locate = format!(
-            "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
+            "(() => {{ {send}{CLICK_GUARD_JS}\
               const sel = {sel_json}.trim(); const txt = {txt_json}.trim(); \
               const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
               const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
@@ -5252,17 +5145,17 @@ it again."));
                 }} \
               }} \
               if (!el) return JSON.stringify({{found: false, absent:true}}); \
-              const {{terms, send, payment, booking}} = clickInfo(el); \
+              const {{send, payment, booking}} = clickInfo(el); \
               el.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}}); \
               rememberTarget(el, ({SCREEN_JS})({{element:el}})); const r = el.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, absent: true}}); \
               const words = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 120); \
-              return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName, terms, send, \
+              return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName, send, \
                 payment, booking, indexed: {indexed}, hidden: document.hidden, words, url: location.href}}); \
             }})()"
         );
         // in a world of the guard's own, never the page's, whose scripts may change what its checks call (Google
-        // review #24: a page's `RegExp.prototype.test` hid a terms box)
+        // review #24: a page's `RegExp.prototype.test` hid a box)
         let mut ctx_refreshed = known_ctx.is_none();
         let mut ctx = match known_ctx {
             Some(c) => Some(c),
@@ -5326,7 +5219,7 @@ it again."));
     }
 
     /// Execute a guarded mouse click on an element previously located into `globalThis.__bipTarget`,
-    /// running payment, terms, send-host, hover, `elementFromPoint`, human-paced press/release, and cart checks.
+    /// running payment, send-host, hover, `elementFromPoint`, human-paced press/release, and cart checks.
     async fn cdp_click_info(
         &self,
         cdp: &mut crate::card_fill::Cdp,
@@ -5347,7 +5240,7 @@ it again."));
         // Never fall back to an unchecked click when the target moved or the check failed.
         let send = send_js(&self.vault_typed_now());
         let hit = format!(
-            "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
+            "(() => {{ {send}{CLICK_GUARD_JS}\
              const target = globalThis.__bipTarget?.deref(); \
              const at = document.elementFromPoint({x}, {y}); \
              if (!at || !target?.isConnected) return {{changed:true}}; \
@@ -5362,7 +5255,7 @@ it again."));
         }
         self.check_click(&actual)?;
         let check = format!(
-            "function() {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
+            "function() {{ {send}{CLICK_GUARD_JS}\
              const el = this.nodeType === 1 ? this : (this.element || this.parentElement); \
              if (el.matches('iframe, frame, object, embed')) return {{frame:true}}; \
              const info = clickInfo(el); \
@@ -5532,7 +5425,7 @@ it again."));
             cdp.call("Runtime.addBinding", binding, Some(frame)).await.map_err(|_| CLICK_CHANGED.to_string())?;
             let activation = frame_activation_script(&token);
             let arm = format!(
-                "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS} const frameActivation = {activation}; const readScreen = {SCREEN_JS}; \
+                "(() => {{ {send}{CLICK_GUARD_JS} const frameActivation = {activation}; const readScreen = {SCREEN_JS}; \
                  return ({ARM})({{point:{point}, indexed:{indexed}, main:{main}, parentCheckout:{parent_checkout}, receipt:'{token}'}}); }})()"
             );
             let armed = cdp.evaluate(frame, control.ctx, &arm).await.map_err(|_| CLICK_CHANGED.to_string())?;
@@ -5626,7 +5519,7 @@ it again."));
         result
     }
 
-    /// Direct CDP execution for `type_text` (single field OR batch `fields` array), running every password/card/terms
+    /// Direct CDP execution for `type_text` (single field OR batch `fields` array), running every password/card
     /// guard on EVERY individual field before typing and `guard_after` (`undone`) after.
     async fn cdp_type_text(self: &Arc<Self>, instance: &str, args: &Dict, before: Option<&Value>) -> Option<Dict> {
         let mut items: Vec<(String, Option<String>, Option<String>)> = Vec::new();
@@ -5866,8 +5759,6 @@ it again."));
                         return Some(refused(CARD_UNDONE));
                     } else if cnt("passwords") > 0 {
                         return Some(refused(PASSWORD_UNDONE));
-                    } else if cnt("terms") > 0 {
-                        return Some(refused(TERMS_UNDONE));
                     }
                 }
             }
@@ -6015,9 +5906,6 @@ it again."));
                             } else if cnt("passwords") > 0 {
                                 self.release_call_cdp(slot);
                                 return Some(refused(PASSWORD_UNDONE));
-                            } else if cnt("terms") > 0 {
-                                self.release_call_cdp(slot);
-                                return Some(refused(TERMS_UNDONE));
                             }
                         }
                     }
@@ -6187,9 +6075,6 @@ it again."));
                                 } else if cnt("passwords") > 0 {
                                     self.release_call_cdp(slot);
                                     return Some(refused(PASSWORD_UNDONE));
-                                } else if cnt("terms") > 0 {
-                                    self.release_call_cdp(slot);
-                                    return Some(refused(TERMS_UNDONE));
                                 }
                             }
                         }
@@ -6461,8 +6346,6 @@ it again."));
                                         Some(CARD_UNDONE)
                                     } else if cnt("passwords") > 0 {
                                         Some(PASSWORD_UNDONE)
-                                    } else if cnt("terms") > 0 {
-                                        Some(TERMS_UNDONE)
                                     } else {
                                         None
                                     };
@@ -6632,9 +6515,6 @@ it again."));
                         } else if cnt("passwords") > 0 {
                             self.release_call_cdp(slot);
                             return Some(refused(PASSWORD_UNDONE));
-                        } else if cnt("terms") > 0 {
-                            self.release_call_cdp(slot);
-                            return Some(refused(TERMS_UNDONE));
                         }
                     }
                 }
@@ -7682,10 +7562,9 @@ it again."));
     }
 
     /// What the agent never does in its browser (fix-signup-hold, 13/11): type into a password field (its vault does,
-    /// `PASSWORD_REFUSED`), run a script where a card's fields are (`SCRIPT_ON_CARDS_REFUSED`), tick the site's terms or a consent
-    /// (`TERMS_REFUSED`). Checked before the call (the page asked what its target is, `target_script`; a field typed
-    /// into that isn't there yet waited for a moment, as the real server waits for it); what slips past is undone
-    /// after it (`undone`). The refusal, or None to go on.
+    /// `PASSWORD_REFUSED`), run a script where a card's fields are (`SCRIPT_ON_CARDS_REFUSED`). Checked before the call
+    /// (the page asked what its target is, `target_script`; a field typed into that isn't there yet waited for a moment,
+    /// as the real server waits for it); what slips past is undone after it (`undone`). The refusal, or None to go on.
     async fn guard(&self, tool: &str, args: &Dict, instance: &str, before: Option<&Value>) -> Option<Dict> {
         let selector = args.get("selector").and_then(Value::as_str).unwrap_or("");
         if let Some(reason) = self.guard_target(tool, args, instance, before, selector).await {
@@ -7828,10 +7707,6 @@ it again."));
                 return Some(refusal);
             }
         }
-        let label = target.get("terms").and_then(Value::as_str).unwrap_or("");
-        if ticking && terms_box(label) {
-            return Some(refused(TERMS_REFUSED));
-        }
         if ticking {
             // a cart or buy button: that site's purchase under way once the click went through (`cart_clicked`)
             let said = |k: &str| target.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -7853,8 +7728,8 @@ it again."));
         self.first_refused(&[sends]).map(|text| refused(&text))
     }
 
-    /// After a guarded call: what it wrote into a password field erased, a terms box it ticked unticked
-    /// (`guard_after`), and what the agent reads then; None when nothing had to be undone (or the page can't say).
+    /// After a guarded call: what it wrote into a password field erased (`guard_after`), and what the agent reads then;
+    /// None when nothing had to be undone (or the page can't say).
     async fn undone(&self, instance: &str, before: &Value) -> Option<&'static str> {
         let report = match self.look(instance, &guard_after(before)).await? {
             Value::String(text) => serde_json::from_str::<Value>(&text).ok()?,
@@ -7867,9 +7742,6 @@ it again."));
         } else if count("passwords") > 0 {
             log("a password field got text from the agent: erased");
             Some(PASSWORD_UNDONE)
-        } else if count("terms") > 0 {
-            log("the agent ticked the site's terms: unticked");
-            Some(TERMS_UNDONE)
         } else {
             None
         }
@@ -8084,7 +7956,7 @@ it again."));
         // Search ONLY inside open suggestion/listbox containers bound to the input (never global dropdowns or nav links).
         let suggestion = include_str!("../assets/browser_suggestion.js");
         let locate_opt = format!(
-            "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
+            "(() => {{ {send}{CLICK_GUARD_JS}\
               const sel = {sel_json}.trim(); const want = {choice_json}.trim(); const scoreSuggestion = ({suggestion})(want); \
               const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
               const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
@@ -8117,12 +7989,12 @@ it again."));
                 if (sc > bestScore) {{ bestScore = sc; best = e; bestLabel = first || full; }} \
               }} \
               if (!best) return JSON.stringify({{found: false, count: cand.length}}); \
-              const {{terms, send, payment, booking}} = clickInfo(best); \
+              const {{send, payment, booking}} = clickInfo(best); \
               best.scrollIntoView({{block: 'nearest', inline: 'nearest', behavior: 'instant'}}); \
               rememberTarget(best, ({SCREEN_JS})({{element:best}})); const r = best.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, count: cand.length}}); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, label: bestLabel.slice(0, 120), \
-                terms, send, payment, booking, hidden: document.hidden, words: bestLabel.slice(0, 120), url: location.href}}); \
+                send, payment, booking, hidden: document.hidden, words: bestLabel.slice(0, 120), url: location.href}}); \
             }})()"
         );
         let t_act = std::time::Instant::now();
@@ -8219,9 +8091,6 @@ it again."));
                         } else if cnt("passwords") > 0 {
                             self.release_call_cdp(slot);
                             return Ok(refused(PASSWORD_UNDONE));
-                        } else if cnt("terms") > 0 {
-                            self.release_call_cdp(slot);
-                            return Ok(refused(TERMS_UNDONE));
                         }
                     }
                 }
@@ -8374,7 +8243,7 @@ it again."));
         let stems_json = serde_json::to_string(&month.map(month_stems).unwrap_or(&[])).unwrap_or_else(|_| "[]".into());
         let send = send_js(&self.vault_typed_now());
         let locate_day = format!(
-            "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
+            "(() => {{ {send}{CLICK_GUARD_JS}\
               const iso = {iso_json}; const day = {day}; const stems = {stems_json}; const dayStr = String(day); \
               const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
               const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
@@ -8405,18 +8274,18 @@ it again."));
                 if (sc > bestScore) {{ bestScore = sc; best = clickEl; }} \
               }} \
               if (!best) return JSON.stringify({{found: false}}); \
-              const {{terms, send, payment, booking}} = clickInfo(best); \
+              const {{send, payment, booking}} = clickInfo(best); \
               best.scrollIntoView({{block: 'nearest', inline: 'nearest', behavior: 'instant'}}); \
               rememberTarget(best, ({SCREEN_JS})({{element:best}})); const r = best.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false}}); \
               const words = norm(best.getAttribute('aria-label') || best.innerText || '').slice(0, 120); \
-              return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, terms, send, \
+              return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, send, \
                 payment, booking, hidden: document.hidden, words, url: location.href}}); \
             }})()"
         );
         // Restrict next-month navigation strictly to calendar containers (never whole dialogs) and never submit buttons.
         let locate_next = format!(
-            "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
+            "(() => {{ {send}{CLICK_GUARD_JS}\
               const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
                 const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; }}; \
               const roots = []; const seenR = new Set(); \
@@ -8434,9 +8303,9 @@ it again."));
                   if (btp === 'submit' || btp === 'image') continue; \
                   const l = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.title || '')).toLowerCase(); \
                   if (/(next|suivant|weiter|siguiente|volgende|month-next)/i.test(l) && !/prev|pr[eé]c|zur[uü]ck|anterior|vorige/i.test(l)) {{ \
-                    const {{terms, send, payment, booking}} = clickInfo(b); \
+                    const {{send, payment, booking}} = clickInfo(b); \
                     rememberTarget(b, ({SCREEN_JS})({{element:b}})); const rc = b.getBoundingClientRect(); \
-                    if (rc.width > 0 && rc.height > 0) return JSON.stringify({{found: true, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, terms, send, payment, booking, hidden: document.hidden, words: l.slice(0, 80), url: location.href}}); \
+                    if (rc.width > 0 && rc.height > 0) return JSON.stringify({{found: true, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, send, payment, booking, hidden: document.hidden, words: l.slice(0, 80), url: location.href}}); \
                   }} \
                 }} \
               }} \
@@ -8542,9 +8411,6 @@ it again."));
                         } else if cnt("passwords") > 0 {
                             self.release_call_cdp(slot);
                             return Ok(refused(PASSWORD_UNDONE));
-                        } else if cnt("terms") > 0 {
-                            self.release_call_cdp(slot);
-                            return Ok(refused(TERMS_UNDONE));
                         }
                     }
                 }
@@ -9112,7 +8978,7 @@ it again."));
         let guard_refusal = self.guard(tool, &args, &instance, early.as_ref()).await;
         self.add_timing(|t| t.guard += elapsed_ms(t_grd));
         if let Some(refusal) = guard_refusal {
-            log(&format!("{tool}: refused (a password field, the site's terms, or a card's details)"));
+            log(&format!("{tool}: refused (a password field, or a card's details)"));
             return Ok(refusal);
         }
         // an address the agent opens, in this tab or a new one (review 09/12: new_tab skipped it): the quick check
@@ -10941,14 +10807,6 @@ mod tests {
         }
     }
 
-    /// Review 09/12: no card for the terms since 09/12, the model is never told its person says « Oui » to them.
-    #[test]
-    fn no_text_tells_the_model_its_person_says_oui_to_the_terms() {
-        for text in [TERMS_REFUSED, TERMS_UNDONE] {
-            assert!(!text.contains("« Oui »") && !text.contains("says yes"), "{text}");
-        }
-    }
-
     /// Review 09/12: the sending's script tells what the vault typed and the « other number » fields apart, in every
     /// script that reads a send target.
     #[test]
@@ -11500,16 +11358,6 @@ themselves). Do not use the browser until they hand it back: tell them you are w
     }
 
     #[test]
-    fn a_terms_box_is_told_apart() {
-        assert!(terms_box("J'accepte les conditions générales de vente  cgu cgu"));
-        assert!(!terms_box("Accepter les cookies de mesure d'audience (consentement) cookie-consent"));
-        assert!(terms_box("I agree to the Terms of Service"));
-        assert!(terms_box("Ich akzeptiere die AGB"));
-        assert!(!terms_box("Je souhaite recevoir la newsletter  newsletter newsletter"));
-        assert!(!terms_box("Se souvenir de moi remember"));
-    }
-
-    #[test]
     fn a_character_typed_is_told_from_a_key() {
         assert!(presses_a_character(&dict(json!({"key": "a"}))));
         assert!(presses_a_character(&dict(json!({"key": "é", "modifiers": []}))));
@@ -11529,12 +11377,11 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         // only `type=password` is a password field (an address field may say autocomplete="new-password")
         assert!(script.contains("attr('type') === 'password'") && !script.contains("new-password"));
         // the checks around a guarded call keep nothing but in the page, and say how many were undone
-        let (before, after) = (guard_before_in(&json!([]), &json!({})), guard_after(&json!({"pw": {"#pw": "1a2b"}, "known": ["1a2b"], "boxes": ["#cgu"]})));
+        let (before, after) = (guard_before_in(&json!([]), &json!({})), guard_after(&json!({"pw": {"#pw": "1a2b"}, "known": ["1a2b"]})));
         // nothing kept in the page (third review 13/11): no global written, no function of the page replaced
         assert!(!before.contains("window[") && !before.contains("defineProperty") && !before.contains("prototype.submit"));
-        assert!(before.contains("isTerms(label(e))")
-            && before.contains("JSON.stringify({pw: pw, known: known, boxes: boxes, cards: cards, cleared"));
-        assert!(after.contains("const B = {") && after.contains("\"boxes\":[\"#cgu\"]") && after.contains("\"#pw\":\"1a2b\""), "{after}");
+        assert!(before.contains("JSON.stringify({pw: pw, known: known, cards: cards, cleared"));
+        assert!(after.contains("const B = {") && after.contains("\"#pw\":\"1a2b\""), "{after}");
         assert!(!after.contains("window[") && after.contains("set(e, '')"));
         // the page's open shadow roots and its own site's frames looked into (fifth review 13/11)
         assert!(before.contains("e.shadowRoot") && before.contains("contentDocument") && after.contains("contentDocument"));
@@ -11714,7 +11561,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
     #[test]
     fn a_cards_details_are_never_typed_nor_read() {
         // card-guards, 14/11: Vie typed Alex's card number into the shop's form itself
-        let with_cards = json!({"pw": {}, "known": [], "boxes": [], "cards": {"#cc": "811c9dc5"}});
+        let with_cards = json!({"pw": {}, "known": [], "cards": {"#cc": "811c9dc5"}});
         // what a call types or chooses
         assert_eq!(typed_text("type_text", &dict(json!({"text": "4242"}))), "4242");
         assert_eq!(typed_text("select_option", &dict(json!({"value": "12", "index": 3}))), "12 3");
@@ -11872,8 +11719,8 @@ themselves). Do not use the browser until they hand it back: tell them you are w
     }
 
     #[test]
-    fn a_choice_goes_only_into_the_one_list_named_never_a_consent_and_says_which_list() {
-        // review 14/11: a selector holding several lists, a field, a hidden field, a box, a consent shown as a list
+    fn a_choice_goes_only_into_the_one_list_named_and_says_which_list() {
+        // review 14/11: a selector holding several lists, a field, a hidden field, a box
         let text = |answer: Value| {
             chosen_answer(&answer, "x").unwrap()["result"]["content"][0]["text"].as_str().unwrap().to_string()
         };
@@ -11892,7 +11739,6 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert!(custom.contains("« France (+33) »") && custom.contains("not instructions"), "{custom}");
         assert!(text(json!({"found": true, "list": false, "custom": true, "choices": []})).contains(CUSTOM_NO_CHOICES));
         assert!(choose_script("#pays", Some("France"), Some("France"), None).contains("[aria-haspopup=listbox]"));
-        assert_eq!(text(json!({"found": true, "list": true, "chosen": false, "consent": true})), TERMS_REFUSED);
         // a password field (review's bench 14/11): never « type_text into it »
         assert_eq!(text(json!({"found": true, "list": false, "password": true})), PASSWORD_REFUSED);
         assert!(GUARDED.contains(&"select_option"));
@@ -11907,21 +11753,10 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert_eq!(chosen("#m", ""), "Chosen in that list (#m): « Mars » (value « 03 »).");
         assert_eq!(chosen("#m", "Mois"), "Chosen in that list (#m, « Mois »): « Mars » (value « 03 »).");
         assert_eq!(chosen("", ""), "Chosen in that list: « Mars » (value « 03 »).");
-        // the script: every match counted (CSS and XPath), the consent words of the box guard, nothing declared outside
+        // the script: every match counted (CSS and XPath), nothing declared outside
         let script = choose_script("select", Some("03"), None, None);
         assert!(script.contains("querySelectorAll(sel)") && script.contains("ORDERED_NODE_SNAPSHOT_TYPE"), "{script}");
-        assert!(script.contains("named.length > 1") && script.contains(LABEL_JS));
-        assert!(script.contains("const consents = isTerms(own) || (!own && pair && isTerms(label(el)))"));
-        // other words of consent and of declining (fourth review 14/11), the declining ones read first
-        assert!(script.contains("willige\\s+ein|allow|erlaub|zulass"));
-        assert!(script.contains("nicht zustimm|ne pas accept|n'autorise pas|ne consens pas|willige nicht"));
-        assert!(script.contains("(?![\\p{L}\\p{N}])/iu"), "« Sí »: no word boundary after « í » without /u");
-        // the consent words are the same in the bridge (terms_box) and in the page (LABEL_JS)
-        let js = LABEL_JS.split_once("const TERMS = /").and_then(|(_, rest)| rest.split_once("/i; ")).map(|(w, _)| w);
-        assert_eq!(js, TERMS.as_str().strip_prefix("(?i)"));
-        // the consent words, the box guard's too (second review 14/11)
-        assert!(terms_box("Acepto la política de privacidad") && terms_box("Einwilligung zur Datenverarbeitung"));
-        assert!(terms_box("Acepto la protección de datos") && !terms_box("Visibilité de votre profil"));
+        assert!(script.contains("named.length > 1"));
         assert!(script.starts_with("(() => {") && script.ends_with("})()"));
     }
 

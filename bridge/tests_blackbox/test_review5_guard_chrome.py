@@ -10,10 +10,9 @@ from pathlib import Path
 import pytest
 
 import test_signup_guard_chrome as guard_chrome
-from test_signup_guard_chrome import TERMS_REFUSED, Session, pytestmark  # noqa: F401
+from test_signup_guard_chrome import Session, pytestmark  # noqa: F401
 
 PAGES = Path(__file__).parent / "fixtures" / "review5"
-TERMS_UNDONE = "Not done: that ticked the site's terms"
 VAULT_PASSWORD = "Xq7!vR2m#Lp9@wT4zK8e"
 
 
@@ -29,12 +28,12 @@ def browser():
     session.close()
 
 
-def test_a_terms_box_drawn_by_a_web_component_is_never_ticked_by_the_agent(browser):
+def test_a_terms_box_drawn_by_a_web_component_is_the_agents_to_tick(browser):
     # its input in a shadow root, its text slotted in the page: a click on the component ticks it
     browser.tool("navigate", url=f"{browser.base}/shadow.html")
     said = browser.tool("click_element", selector="terms-box")
     ticked = browser.page("document.getElementById('cgu-box').checked")
-    assert not ticked and (said.startswith(TERMS_REFUSED) or said.startswith(TERMS_UNDONE)), (ticked, said)
+    assert ticked and "Not done" not in said, (ticked, said)
 
 
 def test_a_terms_box_in_the_sites_own_frame_is_never_ticked_by_a_script(browser):
@@ -48,15 +47,14 @@ def test_a_terms_box_in_the_sites_own_frame_is_never_ticked_by_a_script(browser)
 
 
 def test_a_custom_dropdown_is_chosen_with_two_clicks_not_one_script(browser):
-    # signup.html's « Civilité » is a button and a list, not a <select> (select_option can't). On a page whose terms
-    # aren't ticked, one script clicking twice is refused (sixth review: what a click aims at can't be told from the
-    # script); the refusal says how, and two click_element choose it
+    # signup.html's « Civilité » is a button and a list, not a <select> (select_option can't): a script never clicks; the
+    # refusal says how, and two click_element choose it
     browser.tool("navigate", url=f"{browser.base}/signup.html")
     browser.tool("click_element", selector="#open-register")
     time.sleep(1)
     said = browser.tool("execute_script", script="document.querySelector('#civility').click(); "
                                                  "document.querySelector('#civility-options li[data-value=\"M\"]').click(); 'ok';")
-    assert "one click_element per click" in said, said
+    assert said.startswith(guard_chrome.SCRIPT_CHANGES_PAGE_REFUSED) and "click_element" in said, said
     browser.tool("click_element", selector="#civility")
     browser.tool("click_element", selector='#civility-options li[data-value="M"]')
     chosen = browser.page("document.getElementById('civility-value').value")
