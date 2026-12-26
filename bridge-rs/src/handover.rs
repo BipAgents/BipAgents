@@ -75,7 +75,7 @@ pub fn tools() -> Vec<Value> {
             "site": {"type": "string", "description": "the shop's site, e.g. exemple.fr"},
             "amount": {"type": "string", "description": "the total to pay as the page shows it, e.g. 34.90"},
             "currency": {"type": "string", "description": "e.g. EUR"},
-            "items": {"type": "string", "description": "what is in the cart, in a few words, in the person's language, e.g. « Robe bleue taille 38, livraison en point relais »"},
+            "items": {"type": "string", "description": "what is in the cart, in a few words, in the person's language (the article, its size, how it is delivered)"},
             "checkout_url": {"type": "string", "description": "the https address of the payment page or of the cart"},
         }, "required": ["site", "amount", "currency", "items", "checkout_url"]},
         "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true},

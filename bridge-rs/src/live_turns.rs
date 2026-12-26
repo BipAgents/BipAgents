@@ -144,8 +144,8 @@ pub fn with_call_rules(text: &str) -> std::borrow::Cow<'_, str> {
 pub const NOTE: &str = "<!--bip:note\nYour person said this to have it filed, not answered. File it now with notebook_write, \
 one call per page (its name, a first name is enough, no search first; a place or subject is not a person: give its \
 kind): « Label : value », the same label replaces the \
-old fact, a correction too. Never a code or password: say in a few words you don't keep those. Then answer only « OK, \
-noté » in your language.\n-->";
+old fact, a correction too. Never a code or password: say in a few words you don't keep those. Then answer only that it is \
+noted, in your language.\n-->";
 
 /// `text` with its `<!--bip:note … -->` (wherever it is: the first turn has the call's prelude before it) in the
 /// bridge's words; other hidden notes (`<!--bip:notes-->`…) and a text without one unchanged.

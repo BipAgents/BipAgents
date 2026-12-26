@@ -99,7 +99,7 @@ at most.",
         json!({
             "name": WRITE,
             "description": "Write on a Carnet page, by name, nickname or contact (made if missing; several match: ask \
-which). One section a call, one short fact an item, « Label : value » when short (« Pointure : 36 »): a label already \
+which). One section a call, one short fact an item, « Label : value » when short, in their language: a label already \
 there is replaced. Health facts too: kept apart. Close family and friends (close) get a person page; others, a line on their \
 group's area page. fix corrects; forget shows what would be erased, they confirm. ask (not clarify): one \
 question for a fact this page lacks, never health or money unless they raised it. Never passwords, codes or ID numbers.",

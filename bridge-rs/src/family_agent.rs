@@ -1132,7 +1132,7 @@ fn read_tool() -> Value {
     json!({
         "name": NOTEBOOK_READ,
         "description": "Read the family Carnet, shared by every member of the family and editable in their app: its \
-    lists (shopping « Courses », shared tasks, the family's dates) with their items and ids, and its pages.",
+    lists (shopping, shared tasks, the family's dates) with their items and ids, and its pages.",
         "inputSchema": {"type": "object", "properties": {}},
     })
 }

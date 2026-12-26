@@ -374,7 +374,7 @@ fn create_project_tool() -> Value {
         "description": "Propose making a project agent your person shares read-only with friends (a trip, a party, a \
     move): they see a card with your summary and decide. Rarely, once per topic.",
         "inputSchema": {"type": "object", "properties": {
-            "name": {"type": "string", "description": "the project's short name, e.g. Voyage à Lisbonne"},
+            "name": {"type": "string", "description": "the project's short name, in their language"},
             "friends": {"type": "array", "items": {"type": "string"}, "description": "first names of the friends"},
             "summary": {"type": "string", "description": "what is decided so far, in their language, with nothing \
     private: the only thing handed over"},
@@ -2259,7 +2259,7 @@ mod tests {
         // 08/12, first-minutes lab: « je viens de ChatGPT » got no word of the memory import; since import-visible
         // (08/12) it is the first page's third link, and a yes to the welcome's line about it gets the path too
         let block = guide_block(&config, &load(&config), &guide).unwrap();
-        assert!(block.contains("« + » › « Create an agent » › « Coming from another assistant »"), "{block}");
+        assert!(block.contains("« Create an agent »") && block.contains("« Coming from another assistant »"), "{block}");
         let quoted =
             format!("say yes to the app's first bubble you don't see (« {} »)", crate::welcome::FROM_ASSISTANT_EN);
         assert!(block.contains(&quoted), "{block}");

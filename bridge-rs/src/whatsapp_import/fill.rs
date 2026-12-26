@@ -52,7 +52,7 @@ nothing else:
 people: the humans in the chat or named in it, other than your person: who they are to your person and durable facts \
 (work, family, where they live, tastes, plans), under 20 words each. Their names exactly as written.
 subjects: projects and topics the chat keeps coming back to (a trip, a house sale, a wedding…), with durable facts.
-dates: events and appointments with a day (« on se voit samedi » sent on a Thursday is that Saturday's date: work it \
+dates: events and appointments with a day (« see you Saturday » sent on a Thursday is that Saturday's date: work it \
 out from the message's date), birthdays; `person`: who it is with, when someone.
 tasks: what your person promised or was asked to do, with its day when there is one.
 Leave out small talk, greetings, jokes, one-off logistics already done. Never write passwords, codes, card, account \

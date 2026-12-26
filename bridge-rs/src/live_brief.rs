@@ -105,7 +105,7 @@ pub const LIVE_TITLE: &str = "Live";
 /// waits on the line, one notebook_write without a search first (10/11: the agents' rule says search first, a second
 /// model call before « noté »). A turn the phone sent to be filed has its own note (live_turns.rs `NOTE`).
 pub const CARNET: &str = "Something to keep (a fact, a date, a size): file it at once with notebook_write, one call \
-a page, no notebook_search before, then only « OK, noté » or the like, nothing added.";
+a page, no notebook_search before, then only that it is noted, nothing added.";
 /// What the apps put in a message for the agent only (a call's opening, a call's recap): never shown to the person.
 static HIDDEN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?s)<!--\s*bip:.*?-->").unwrap());
 

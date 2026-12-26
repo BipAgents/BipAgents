@@ -209,15 +209,19 @@ def test_a_search_going_round_in_circles_still_ends(web):
     assert states(place)[0][1] == "loop" and len(place.pages) < 100, (states(place), len(place.pages))
 
 
-def test_the_way_to_take_over_stays_after_a_bot_check(web):
+@pytest.mark.parametrize("again", [False, True])
+def test_the_way_to_take_over_stays_after_a_bot_check(web, again):
     """Nobody came within the wait, the task is over: the released apps still find « Prendre la main » where they read it
-    (BrowserCards `asksHand`: the last page step since the person's last message), until they write again."""
+    (BrowserCards `asksHand`: the last page step since the person's last message), until they write again. `again`: the
+    task tried the site once more, refused (Alex 26/12: told to take over, no button)."""
     stop = ("Stopped: a bot check (DataDome) on trains.fr still blocks your browser. Your person was told and can take over "
             "your browser to pass it. Tell them in one short sentence, then stop.")
 
     def script(turn, n, whole):
         if turn == "chat":
             return start(url=HOME) if n == 1 else {"content": "Un contrôle bloque le site." if n == 2 else "D'accord."}
+        if again and n == 1:
+            return use("navigate", server="stealth", url=HOME + "billets")
         return {"content": "Un contrôle anti-robot bloque trains.fr."}
 
     def hand():
@@ -230,7 +234,7 @@ def test_the_way_to_take_over_stays_after_a_bot_check(web):
         return bool(steps) and "Stopped: a bot check" in steps[-1]
 
     place = web(script)
-    place.says({HOME: stop})
+    place.says({HOME: stop, "billets": "Refused: a bot check on trains.fr stopped your browser in this turn."})
     place.ask("m1", ASK)
     assert wait_until(lambda: place.told("Un contrôle bloque le site."), timeout=30), place.why()
     assert hand(), page(place.bridge, place.thread)["items"]

@@ -41,7 +41,7 @@ pub fn tool() -> Value {
     json!({
         "name": TOOL_NAME,
         "description": "A live map in the app (move, zoom, « Open in Maps » per place): use it whenever the person asks \
-    for a map, a « carte », places to see, a tour or a way somewhere; never generate an image of a map, never draw one \
+    for a map, places to see, a tour or a way somewhere; never generate an image of a map, never draw one \
     in a page. Give each place by its NAME (in the local language when you know it: « Castelo de São Jorge ») or its \
     ADDRESS (« 12 rue de Rivoli »), and area (the town): \
     the bridge finds the exact spots itself. Never write coordinates from memory (they land in the sea); « lat, lon » \
@@ -57,8 +57,8 @@ pub fn tool() -> Value {
                 "note": {"type": "string", "description": "a short line under it (hours, why go)"},
                 "color": {"type": "string", "description": "red, blue, green, orange, purple, teal, yellow, pink or #rrggbb"}},
                 "required": ["place"]}},
-            "area": {"type": "string", "description": "the town or region all the places are in (« Lisbonne, Portugal »): the search stays there"},
-            "title": {"type": "string", "description": "the map's title (« Lisbonne en 5 monuments »)"},
+            "area": {"type": "string", "description": "the town or region all the places are in (« Lisbon, Portugal »): the search stays there"},
+            "title": {"type": "string", "description": "the map's title, in their language"},
             "center": {"type": "string", "description": "without markers: the place the map shows"},
             "zoom": {"type": "integer", "minimum": 3, "maximum": 18, "description": "default: what fits the markers"},
             "line": {"type": "boolean", "description": "an itinerary: the way through the markers along the streets, in \

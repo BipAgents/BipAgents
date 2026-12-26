@@ -1034,7 +1034,7 @@ happens): BipAgents \
         "notify": {"type": "string", "enum": ["on_change", "on_condition"], "description": "on_change: wake you when its state changes; on_condition: when its \"condition\" is true (a balance under a threshold)"},
         "purchase": {"type": "object", "description": "when it watches something to BUY as soon as it is there (tickets on sale, back in stock): the person then gets ready in the app (account, card, alarm, a rehearsal) and, when it fires, you go to the payment page and pay_with_card at once: they approve in seconds", "properties": {
             "site": {"type": "string", "description": "the shop's site, e.g. ticketmaster.fr"},
-            "what": {"type": "string", "description": "what to buy, a few words, e.g. « 2 billets Stromae, Paris 12/03 »"},
+            "what": {"type": "string", "description": "what to buy, a few words (how many, of what, which day)"},
             "price": {"type": "string", "description": "the price expected, e.g. 45.00 (leave out if unknown)"},
             "currency": {"type": "string", "description": "e.g. EUR"},
         }, "required": ["site", "what"]},

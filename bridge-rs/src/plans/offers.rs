@@ -1610,7 +1610,7 @@ don't ask them again in words. What you can offer here, now:\n{}",
             "properties": {
                 "kind": {"type": "string", "enum": kinds},
                 "label": {"type": "string", "maxLength": LABEL_MAX, "description": "the question on the card"},
-                "about": {"type": "string", "maxLength": ABOUT_MAX, "description": "what it is about (« Mariage samedi »)"},
+                "about": {"type": "string", "maxLength": ABOUT_MAX, "description": "what it is about, in their language"},
                 "prompt": {"type": "string", "maxLength": PROMPT_MAX, "description": "what you'll do at their yes, \
 exactly, plain text (shown to them under « i »): for the kinds you do"},
                 "params": {"type": "object", "description": "for the kinds the app does itself (shown to them \

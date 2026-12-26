@@ -423,6 +423,18 @@ pub fn french_in(text: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// A French word in `text`, for a person who reads `lang` (« la », « un »… are Spanish too, « des » German).
+#[cfg(test)]
+pub fn french_said(text: &str, lang: &str) -> Option<String> {
+    static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:je|j'|c'est|d'|mes|ton|ta|tes|toi|les|une|des|du|pour|dans|sur|qui|sont|tous|lundi|quand|avec|oui|payer|cuisine|agenda|maison|le|la|et|un|au|moi|dis|rappelle|ce|cet|cette|prochain|mardi|samedi|demain|noté|perso|courses?|billets?|heure|cartes?|livraison|pointure|taille)\b|[êèçàùœ]").unwrap());
+    let theirs: &[&str] = match lang {
+        "de" => &["des", "du", "es"],
+        "es" => &["la", "un", "perso", "agenda", "tu", "les", "des", "es", "au", "sur"],
+        _ => &[],
+    };
+    WORDS.find_iter(text).map(|m| m.as_str().to_string()).find(|w| !theirs.contains(&w.to_lowercase().as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,7 +453,6 @@ mod tests {
             }
         }
         let re = |r: &str| Regex::new(r).unwrap();
-        let french = re(r"(?i)[êèçàùœ]|\b(?:je|j'|c'est|d'|mes|ton|ta|tes|toi|les|une|des|du|pour|dans|sur|qui|sont|tous|lundi|quand|avec|oui|payer|cuisine|agenda|maison|le|la|et|un|au|moi|dis|rappelle)\b");
         let english = re(r"\b(?:the|your|you|and|with|never|person|their|for|not|this|when|it)\b");
         let quote = re(r"«[^»\n]*»");
         // the comments out, a text written on several lines on one
@@ -461,9 +472,9 @@ mod tests {
             let shown = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
             let as_written = ["src/agent_runtime", "src/browser_mcp.rs", "egress"].iter().any(|p| shown.starts_with(p));
             for line in text.lines().filter(|l| english.find_iter(l).count() > 2) {
-                for said in quote.find_iter(line).map(|q| q.as_str()).filter(|q| french.is_match(q)) {
+                for said in quote.find_iter(line).map(|q| q.as_str()).filter(|q| french_said(q, "en").is_some()) {
                     let stays = |lang: &str| localize(said, lang) == said;
-                    if as_written || french.is_match(&localize(said, "en")) || ["de", "es"].into_iter().any(stays) {
+                    if as_written || french_said(&localize(said, "en"), "en").is_some() || ["de", "es"].into_iter().any(stays) {
                         left.push(format!("{shown}: {said}"));
                     }
                 }
