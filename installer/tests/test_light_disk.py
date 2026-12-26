@@ -39,6 +39,18 @@ def test_environments_are_made_without_uvs_cache():
     assert "--torch-backend" not in runner.log[1]
 
 
+def test_uv_works_on_the_disk_never_in_tmp(tmp_path, monkeypatch):
+    """/tmp is memory on a server: PyTorch's 1 GB there filled a reserve place's part, its install stood still for
+    10 minutes (lab, 25/12)."""
+    uv = tmp_path / "uv"
+    uv.write_text(f'#!/bin/sh\necho "$2 ${{TMPDIR:-/tmp}}" >> {tmp_path}/ran\n')
+    uv.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    monkeypatch.setenv("TMPDIR", "/tmp")
+    venv(tmp_path / "pocket", hermes.Runner())
+    assert "install /var/tmp" in (tmp_path / "ran").read_text().splitlines()
+
+
 def test_pockets_own_models_get_pytorch_without_cuda_on_linux(monkeypatch):
     import bipinstall.__main__ as main
     monkeypatch.setattr(main.sys, "platform", "linux")
