@@ -911,3 +911,17 @@ def test_a_stuck_stopped_place_moves_and_a_failed_one_gets_its_manager_back(tmp_
     failed = [s for s in pm.states(root) if s["id"] == "m-0123457"][0]
     assert (failed["phase"], failed["result"]) == ("failed", "rolled back")
     assert turned == ["off", "on"] and steps[-1] == "resume"
+
+
+def test_a_place_on_the_rust_engine_answers_by_its_bridge_not_by_the_old_gateway(tmp_path, monkeypatch):
+    """1.3 turns the Hermes gateway off: a move waited three minutes for it, then went back (lab, 25/12)."""
+    settings = {"hermes": {"rust_agent": True}, "agents": {"agent": {"hermes_url": "http://127.0.0.1:9/p/agent"}}}
+    said = {"engine": "rust", "engine_ready": True}
+    monkeypatch.setattr(pm, "bridge_settings", lambda home: settings)
+    monkeypatch.setattr(pm, "bridge", lambda home, method, path, timeout=30: said if path == "/health" else {})
+    monkeypatch.setattr(pm.time, "sleep", lambda s: None)
+    assert pm.gateways_answer(str(tmp_path), timeout=1) == []
+    said["engine_ready"] = False
+    assert pm.gateways_answer(str(tmp_path), timeout=0.2) == ["agent"]
+    settings["hermes"]["rust_agent"], said["engine_ready"] = False, True   # still on Hermes: its gateway is asked
+    assert pm.gateways_answer(str(tmp_path), timeout=0.2) == ["agent"]
