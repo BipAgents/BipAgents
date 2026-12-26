@@ -570,12 +570,6 @@ even a temporary one, nor one your person wrote to you. To create an account, ca
 it here once they approve. To log in, call vault_login: the vault types the identifier and the password. Nothing was \
 typed.";
 
-/// A script writing or reading a password field (`script_touches_password`).
-pub const SCRIPT_PASSWORD_REFUSED: &str = "Not done: a script never writes or reads a password field. To create an \
-account, call vault_create_login: the person's vault makes the password and types it once they approve; to log in, \
-vault_login. If your script only fills other fields, run it again without anything about passwords. Nothing \
-was run.";
-
 /// Ticking a terms or consent box (`guard`, `TERMS_UNDONE`): through accept_terms, which ticks it and keeps a line of it
 /// (terms_consent.rs; no card since 09/12).
 pub const TERMS_REFUSED: &str = "Not done: this box accepts the site's terms (or gives a consent): call accept_terms \
@@ -654,20 +648,6 @@ with the person's confirmation or hand_over_payment can finish checkout. ", noth
 /// of 24/12 booked tonight for one, name typed and button pressed at once; a hotel's price is nowhere called a total).
 const READ_FIRST_START: &str = "Not pressed yet: ";
 
-/// A script on a card's field, or holding a card's number (`script_card_refusal`).
-pub const SCRIPT_CARD_REFUSED: &str = "Not done: a script never writes or reads a payment card's field (its number, \
-expiry, security code or holder), nor holds a card's number. Payments go only through pay_with_card (your person \
-confirms in the app); if it can't fill the form, hand the payment over with hand_over_payment. \
-Never ask your person for a card's details. Nothing was run.";
-
-/// A script sending the tab to a payment service's page (`script_goes_to_provider`): only the shop's own pages send it
-/// there (card_fill.rs `reached_from`).
-pub const PROVIDER_SCRIPT_REFUSED: &str = "Not done: a script never sends your browser to another page (a payment \
-service's included), nor adds links, forms or frames to a page, nor rewrites where they go; it never uses the page's \
-location but to read its address (location.href), never holds a javascript: address, never opens a window nor \
-writes the document: open an address with navigate, follow the page's own links and buttons with click_element, so \
-a payment page is always the shop's own. Nothing was run.";
-
 /// What the agent reads when the check after its call erased a card's details.
 pub const CARD_UNDONE: &str = "Not done: that put a payment card's details into the page, and you never type them \
 yourself: they were erased. Payments go only through pay_with_card (your person confirms in the app); if it \
@@ -680,77 +660,11 @@ pay_with_card, and when it can't, hand_over_payment.";
 
 /// Added to `execute_script` in the tool list (`tame_tool_list`).
 pub const NOT_WAYS: &str = "execute_script only reads the page: to fill or click, use type_text, click_element or \
-select_option. Never to send the browser to another page or to add links, forms, frames or HTML to a page \
-(refused: open an address with navigate, follow the page's own links with click_element); never to use the page's \
-location but to read its address (location.href), nor to write the site's storage or cookies; never on a page that \
-shows payment card fields (no script runs there). A script runs at once and ends: it never writes or clicks from a \
-timer, a listener, an observer or another callback, nor after an await; it names what it writes plainly, and never \
-changes how the page's own code works.";
+select_option. No async function, no timer. Never on a page that shows payment card fields (no script runs there).";
 
-/// A script that writes or clicks later (second review of 14/11: an observer set on the step before the card form
-/// filled it when drawn and pressed « Payer »; third: the same through `scheduler.postTask`, `navigator.locks`).
-pub const SCRIPT_LATER_REFUSED: &str = "Not done: this script writes or clicks later, from a function given to a \
-timer, a listener, an observer, a promise or another callback, or after an await. A script runs at once and ends: \
-read what you need and return it directly; fill fields with type_text or select_option and click with click_element; \
-to wait, call your tools again. Nothing was run.";
-
-/// Code that runs later at all (even to read) where the page has card fields or a provider's frame.
-pub const SCRIPT_LATER_ON_CARDS_REFUSED: &str = "Not done: on a page with payment card fields, a script runs at once \
-and ends: no timers, listeners, observers or other callbacks, even to read. Read what you need and return it \
-directly. Nothing was run.";
-
-/// Fields or labels renamed where the page has card fields (second review of 14/11: `data-kind = 'iban'`).
-pub const SCRIPT_RENAMES_REFUSED: &str = "Not done: on a page with payment card fields, a script never renames fields \
-or labels (an id, a name, a data- attribute, a label's text, an attribute) nor removes elements. Read the page as it \
-is; fill the other fields with type_text or select_option and click with click_element. Nothing was run.";
-
-/// A property written or called by a name made as the script runs (second review of 14/11: `a['hr' + 'ef'] = …`,
-/// `Reflect.set(form, 'act' + 'ion', …)`, `createElement(String.fromCharCode(97))`).
-pub const SCRIPT_HIDDEN_NAMES_REFUSED: &str = "Not done: this script writes or calls something by a name made as it \
-runs (pieces put together, decoded, taken from a variable, or through Reflect). Write plain names in the script \
-(el.value = …, el.click()); decode data on your side, not in the page. Nothing was run.";
-
-/// Code run from text.
-pub const SCRIPT_TEXT_CODE_REFUSED: &str = "Not done: this script runs code from text (eval, Function, a timer or an \
-on… attribute given a string, import()). Write the code itself in the script. Nothing was run.";
-
-/// A script that doesn't parse (fourth review of 15/11: refused, never judged by the text rules).
-pub const SCRIPT_UNREADABLE_REFUSED: &str = "Not done: your browser can't read this script as JavaScript: check its \
-syntax (a bracket, a quote, a stray character). Write it so it parses, runs at once and returns what you need; act \
-with type_text, select_option and click_element. Nothing was run.";
-
-/// A script too long or too deeply nested to be read safely (script_shape.rs `MAX_SCRIPT_BYTES`, `MAX_NESTING`; fourth
-/// review of 15/11: the parser's recursion must never exhaust a stack, which aborts the bridge).
-pub const SCRIPT_TOO_BIG_REFUSED: &str = "Not done: this script is too long or nests too deeply for your browser to \
-check it (32 KB and a few hundred levels at most). Write a shorter script, or read the page in smaller steps (one \
-part at a time). Nothing was run.";
-
-/// Fields filled and the form sent (or a button pressed) by a script where the page has card fields.
-pub const SCRIPT_FILLS_ON_CARDS_REFUSED: &str = "Not done: on a page with payment card fields, a script never fills \
-fields and sends the form or presses its buttons. Fill the other fields with type_text or select_option and press \
-the page's own button with click_element; the card is paid only through pay_with_card. Nothing was run.";
-
-/// A script changing how the page's own code works (its prototypes, a property's definition, the document's or the
-/// window's own functions): the guard's look in the page's world, when its own can't be had, would read through it.
-pub const SCRIPT_TAMPERS_REFUSED: &str = "Not done: a script never changes how the page's own code or the browser's \
-works (prototypes, defineProperty, the document's or the window's functions). Read the page as it is, and act with \
-click_element, type_text or select_option. Nothing was run.";
-
-/// A script that writes or clicks where cards may be, while the guard can't look from a world of its own (DevTools
-/// out of reach: `look`). Reading goes on.
-pub const SCRIPT_BLIND_REFUSED: &str = "Not done: on this page your browser can't check a script that writes or \
-clicks right now (a payment card's fields may be there). Use click_element, type_text or select_option, which are \
-checked; a script that only reads goes on. Nothing was run.";
-
-/// A script writing what outlives the page (script_shape.rs `stores`, hotfix of 15/11: a cart fragment kept in
-/// sessionStorage brought a reader back into the shop's page at its next load).
-pub const SCRIPT_STORAGE_REFUSED: &str = "Not done: a script never writes the site's storage (localStorage, \
-sessionStorage, IndexedDB, the caches, cookies, the window's name, the history's state): what a page keeps there may \
-run again at its next load. Read what you need and return it directly; keep notes on your side. Nothing was run.";
-
-/// Any script where the page shows a payment card's field or a payment service's frame (hotfix of 15/11, the seventh
-/// review on production: a script on the card form itself typed a number and pressed « Payer »). No proof that a
-/// script only reads is at hand here: none runs there.
+/// Any script where the page shows a payment card's field. V8 lets no script type there (`read_only`), but a card drawn
+/// beside its form is in no field the guard empties: a script would read it, coded past `hide_cards` (26/12, played). A
+/// payment service's frame is out of a script's reach.
 pub const SCRIPT_ON_CARDS_REFUSED: &str = "Not done: this page shows payment card fields, and no script runs on such a \
 page. Read it with get_page_content or take_screenshot; fill the other fields with type_text or select_option and \
 click with click_element; the card is paid only through pay_with_card, or by your person (hand_over_payment). \
@@ -767,134 +681,6 @@ reads). Nothing was run.";
 pub const SCRIPT_UNCHECKED_REFUSED: &str = "Not done: your browser can't check this script right now, and it runs a \
 script only once it is sure the script only reads. Read the page with get_page_content; fill or click with type_text, \
 click_element or select_option. Nothing was run.";
-
-/// What names a card's field in a script (on `card_details::folded` text): its autocomplete token, the usual names and
-/// ids, in four languages.
-static CARD_TARGET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"\bcc ?(number|num|exp|csc|name)|card ?(number|num\b|no\b|holder|verification|expir|cvc|cvv|code)|cardnumber|ccnum|\bcvc|\bcvv|\bcsc\b|cryptogramme|exp ?date|expdate|expiry|nameoncard|numero ?(de )?(la )?carte|\bnum ?carte|kartennummer|kartenprufnummer|ablaufdatum|karteninhaber|tarjeta",
-    )
-    .expect("valid regex")
-});
-/// What sends the tab somewhere from a script (with a payment service's host: `script_goes_to_provider`).
-static NAVIGATES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)\blocation\b\s*(=[^=]|\.\s*(href\s*=[^=]|assign|replace))|\bopen\s*\(|\.(action|href)\s*=[^=]|setattribute\s*\(\s*["'`](action|href|formaction)|formaction|\.submit\s*\(|requestsubmit|\.click\s*\("#,
-    )
-        .expect("valid regex")
-});
-
-/// What sends the tab somewhere or makes a new way out of the page, whatever address it holds (review of 14/11: a
-/// provider's host built from parts, from atob, or a link added then clicked, « link » in the history like the shop's
-/// own): an assignment to `location`, `window.open`, a link's or a form's address rewritten, HTML put into the page,
-/// a link, form or frame created.
-static MAKES_WAY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)\blocation\b\s*(=[^=]|\[|\.\s*(href\s*=[^=]|assign|replace|protocol\s*=|host(name)?\s*=|pathname\s*=|search\s*=))|\bopen\s*\(|\.\s*(action|href|formaction|srcdoc)\s*=[^=]|\[\s*["'`](action|href|formaction|srcdoc|innerhtml|outerhtml)["'`]\s*\]\s*=[^=]|setattribute\s*\(\s*["'`](action|href|formaction|src|srcdoc|xlink:href)|setattributens|\b(inner|outer)html\s*\+?=[^=]|insertadjacenthtml|document\s*\.\s*write|createcontextualfragment|domparser|parsehtmlunsafe|sethtmlunsafe|createelement(ns)?\s*\([^)]*["'`]\s*(a|form|iframe|frame|base|meta|area|link|object|embed|svg)\s*["'`]|cloneNode|\.\s*replaceWith\s*\(|import\s*\("#,
-    )
-    .expect("valid regex")
-});
-
-/// What changes how the page's own code works: a prototype's member set, a property defined, a prototype swapped, a
-/// built-in's or the document's / window's own function replaced (a look in the page's world would read through it).
-static TAMPERS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i:prototype\s*(?:\.\s*[\w$]+|\[[^\]]*\])\s*=(?:[^=]|$)|defineproperty|defineproperties|setprototypeof|__proto__|__definegetter__|__definesetter__|object\s*\.\s*assign\s*\(\s*[\w$.\s]*\bprototype\b)|\b(?:JSON|Math|String|Array|Object|Reflect|RegExp|Function|Element|Node|EventTarget|HTML\w*Element|Document|Window|Event|MutationObserver|Promise)\s*\.\s*[\w$]+\s*=(?:[^=]|$)|\b(?:document|window|self|globalThis)\s*\.\s*(?:querySelector\w*|getElement\w*|createElement\w*|addEventListener|removeEventListener|dispatchEvent|evaluate|getComputedStyle|getSelection|fetch|XMLHttpRequest|MutationObserver|setTimeout|setInterval|JSON|String|Object|Array|Element|Node|Reflect|Proxy|Event|HTML\w*Element)\s*=(?:[^=]|$)",
-    )
-    .expect("valid regex")
-});
-
-/// A script naming a payment service's host (card_fill.rs `provider_hosts`) and sending the tab or a form somewhere,
-/// or one that makes a way out of the page at all (`MAKES_WAY`).
-pub fn script_goes_to_provider(script: &str) -> bool {
-    let lower = script.to_lowercase();
-    MAKES_WAY.is_match(script)
-        || NAVIGATES.is_match(script) && crate::card_fill::provider_hosts().iter().any(|h| lower.contains(h))
-}
-
-/// What the page held before a call about cards (`guard_before_in`'s `cards`, `frames`, `cardtext`): card fields or a
-/// payment provider's frame, and whether a card field holds text. None (the page couldn't say): both, to be safe.
-pub fn page_cards(before: Option<&Value>) -> (bool, bool) {
-    let Some(before) = before else { return (true, true) };
-    let cards = before.get("cards").and_then(Value::as_object).is_some_and(|c| !c.is_empty())
-        || before.get("frames").and_then(Value::as_u64).unwrap_or(0) > 0;
-    (cards, before.get("cardtext").and_then(Value::as_bool) == Some(true))
-}
-
-/// A script (as it runs: `script_expression`) that holds a card's number, sends the tab to a payment service, names a
-/// card's field (`CARD_TARGET`) and writes a value, or touches card fields the page shows (`before`). Read from its
-/// syntax (script_shape.rs, 14/11: raw text took words in strings for code). The refusal's text, or None.
-pub fn script_card_refusal(script: &str, before: Option<&Value>) -> Option<&'static str> {
-    if crate::card_details::holds_card_number(script) {
-        return Some(SCRIPT_CARD_REFUSED);
-    }
-    if script_goes_to_provider(script) {
-        return Some(PROVIDER_SCRIPT_REFUSED);
-    }
-    let (cards, holds_text) = page_cards(before);
-    let shape = crate::script_shape::shape(script);
-    if shape.too_big {
-        return Some(SCRIPT_TOO_BIG_REFUSED);
-    }
-    if shape.parsed {
-        if shape.code_from_text {
-            return Some(SCRIPT_TEXT_CODE_REFUSED);
-        }
-        // the page's location, a javascript: address, a window opened, the document written (hotfix of 15/11)
-        if shape.makes_way {
-            return Some(PROVIDER_SCRIPT_REFUSED);
-        }
-        if shape.stores {
-            return Some(SCRIPT_STORAGE_REFUSED);
-        }
-        if shape.hidden_names {
-            return Some(SCRIPT_HIDDEN_NAMES_REFUSED);
-        }
-        if TAMPERS.is_match(&shape.code) {
-            return Some(SCRIPT_TAMPERS_REFUSED);
-        }
-        if shape.acts_later {
-            return Some(SCRIPT_LATER_REFUSED);
-        }
-        if cards && shape.later {
-            return Some(SCRIPT_LATER_ON_CARDS_REFUSED);
-        }
-        if cards && shape.renames {
-            return Some(SCRIPT_RENAMES_REFUSED);
-        }
-    } else {
-        // what doesn't parse doesn't run in the page either (a syntax error in V8 too, over the fourth review's tries):
-        // never left to the text rules, whose lists miss what runs later (postTask, locks…)
-        return Some(SCRIPT_UNREADABLE_REFUSED);
-    }
-    if CARD_TARGET.is_match(&crate::card_details::folded(script))
-        && (WRITES.is_match(script) || cards && VALUE_ACCESS.is_match(script))
-    {
-        return Some(SCRIPT_CARD_REFUSED);
-    }
-    if holds_text && (FORM_DATA.is_match(script) || ALL_FIELDS.is_match(script) && VALUE_ACCESS.is_match(script)) {
-        return Some(SCRIPT_CARD_REFUSED);
-    }
-    if cards && WRITES.is_match(script) && SENDS.is_match(script) {
-        return Some(SCRIPT_FILLS_ON_CARDS_REFUSED);
-    }
-    // where the page shows a card's field or a provider's frame (or can't say): no script at all (hotfix of 15/11)
-    cards.then_some(SCRIPT_ON_CARDS_REFUSED)
-}
-
-/// Without the guard's own world (DevTools out of reach, `look`): a script that writes or clicks (script_shape.rs
-/// `acts`) where the page has card fields, a provider's frame or a card field holding text, or can't be read (second
-/// review of 14/11: a browser set up before the DevTools secret looked silently through the page's own world, which
-/// an earlier script may have changed). Its text, or None. Pages without cards keep their scripts: there, the checks
-/// after the call still undo a password or a ticked terms box.
-pub fn blind_refusal(script: &str, before: Option<&Value>) -> Option<&'static str> {
-    let (cards, holds_text) = page_cards(before);
-    if !(cards || holds_text) {
-        return None;
-    }
-    let shape = crate::script_shape::shape(script);
-    (!shape.parsed || shape.acts).then_some(SCRIPT_BLIND_REFUSED)
-}
 
 /// An address the agent opens (`navigate`, `new_tab`) holding a card's number, as written or decoded (review of
 /// 14/11: `navigate …&cc=4242…` sent it to the site in its address).
@@ -1375,11 +1161,10 @@ pub(crate) fn browser_guidance(text: &str) -> bool {
 }
 
 fn own_refusal_text(text: &str) -> bool {
-    [PASSWORD_REFUSED, SCRIPT_PASSWORD_REFUSED, SCRIPT_SENDS_REFUSED, PASSWORD_SHOWN, TERMS_REFUSED, RESCUE_REFUSED,
+    [PASSWORD_REFUSED, PASSWORD_SHOWN, TERMS_REFUSED, RESCUE_REFUSED,
      CARD_REFUSED, PAYMENT_REFUSED, CHECKOUT_LOCKED, STALE_SCREEN, CLICK_CHANGED, KEY_CHANGED, FOCUS_UNAVAILABLE,
-     SCRIPT_CARD_REFUSED, PROVIDER_SCRIPT_REFUSED,
      // the hotfix's (15/11): what a script may do, said to the agent, not a step the page failed
-     SCRIPT_CHANGES_PAGE_REFUSED, SCRIPT_UNCHECKED_REFUSED, SCRIPT_STORAGE_REFUSED, SCRIPT_ON_CARDS_REFUSED,
+     SCRIPT_CHANGES_PAGE_REFUSED, SCRIPT_UNCHECKED_REFUSED, SCRIPT_ON_CARDS_REFUSED,
      // vault-no-readback (16/11)
      SELECTOR_VALUE_REFUSED, TEXT_MATCH_REFUSED, SHOT_UNMASKED_REFUSED]
         .contains(&text)
@@ -1649,6 +1434,10 @@ pub enum Ran {
     Unchecked,
 }
 
+/// Beside the answer of a script that ran while the page held a password: without it, a script comparing the two fields
+/// of a sign-up reads « empty » and the agent has the vault type again.
+const PASSWORDS_ASIDE: &str = "the password fields are filled; a script always reads them as empty";
+
 /// `Runtime.evaluate`'s answer (`throwOnSideEffect`) read: V8's « Possible side-effect » (an EvalError), a termination
 /// (the time out) or a promise are no proof of a read; another exception is the page's own error, thrown before
 /// anything was done (a read that failed: `success` false, as the real server says it).
@@ -1675,15 +1464,25 @@ pub fn ran_from(evaluated: &Value, loader: String) -> Ran {
 }
 
 /// What runs for an agent's script, as the real server runs it: the script itself, or `(function () { script })(args…)`
-/// with arguments or a `return` of its own. In place of the script before any check (`call_tool_on`).
+/// with arguments (`read_only` does the same for a `return` of its own). In place of the script before any check
+/// (`call_tool_on`).
 pub fn script_expression(script: &str, args: Option<&Value>) -> String {
     let given = args.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    if given.is_empty() && !crate::script_shape::shape(script).returns {
+    if given.is_empty() {
         return script.to_string();
     }
     let given: Vec<String> = given.iter().map(Value::to_string).collect();
-    format!("(function() {{ {script}\n}})({})", given.join(",")) // (the script may end with a comment)
+    as_function(script, &given.join(","))
 }
+
+fn as_function(script: &str, args: &str) -> String {
+    format!("(function() {{ {script}\n}})({args})") // (the script may end with a comment)
+}
+
+/// An async function: the one thing V8's check lets leave something behind. What it returns may hold a `then` of the
+/// script's, called once the check is over: it clicked, typed and sent (26/12, Chrome 156). It never gives an answer here
+/// (a promise is no read), and can't be hidden: the keyword takes no escape, and V8 refuses code made from text.
+static ASYNC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\basync\b").expect("valid regex"));
 
 /// A script's answer as the real server gives it (`success`, `result`, `error`, in text and structured).
 pub fn script_answer(answer: Value) -> Dict {
@@ -1873,20 +1672,6 @@ pub fn add_line(response: &mut Dict, line: &str) {
     }
 }
 
-static PASSWORD_TARGET: LazyLock<Regex> = LazyLock::new(|| {
-    // « pass » alone is not a password (#passenger-firstname, passager_nom: review 13/11)
-    Regex::new(
-        r#"(?i)(getelementbyid|queryselector(all)?|getelementsbyname|closest|matches)\s*\(\s*["'`][^"'`]*(password|passwd|passwort|mot.?de.?passe|motdepasse|\bmdp\b|\bpwd\b|kennwort|contrase)|\btype\s*(=|:|===?)\s*["'`\\]*password|\.(password|passwd|pwd|motdepasse|mot_de_passe)\w*\b"#,
-    )
-    .expect("valid regex")
-});
-static VALUE_ACCESS: LazyLock<Regex> = LazyLock::new(|| {
-    // the native setter frameworks need (`getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set`) too
-    Regex::new(
-        r#"(?i)\.value\b|setattribute\s*\(\s*["'`]value|getownpropertydescriptor|inserttext|execcommand|setrangetext|keyboardevent|inputevent|\.val\s*\("#,
-    )
-    .expect("valid regex")
-});
 /// The words of a terms or consent box, one list for the bridge (`terms_box`), the page's scripts (`LABEL_JS`) and
 /// accept_terms' own (terms_consent.rs `box_script`): with two lists, a box one refused and the other didn't take was
 /// a dead end (review 1.2.2 #23: « Einwilligung », « privacidad »).
@@ -1915,13 +1700,6 @@ pub const MARKETING_WORDS: &str = marketing_words!();
 static TERMS: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!("(?i)", terms_words!())).expect("valid regex"));
 static MARKETING: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!("(?i)", marketing_words!())).expect("valid regex"));
 
-/// A script that writes or reads a password field: it names one (by its id, name or type) and touches a field's value;
-/// its `args` read with it (execute_script runs `(function() { script })(args)`). Writes it misses are undone after it
-/// ran (`guard_after`).
-pub fn script_touches_password(script: &str) -> bool {
-    PASSWORD_TARGET.is_match(script) && VALUE_ACCESS.is_match(script)
-}
-
 static STRONG_TERMS: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!("(?i)", strong_words!())).expect("valid regex"));
 
 /// A box whose label (or name, id) is the site's terms or a consent: the browser leaves it to accept_terms. A cookie
@@ -1938,114 +1716,6 @@ pub fn terms_box(label: &str) -> bool {
 pub fn tickable_terms(label: &str) -> bool {
     terms_box(label) && !MARKETING.is_match(label)
 }
-
-static SENDS: LazyLock<Regex> = LazyLock::new(|| {
-    // a form sent, or a button clicked (an app without a form sends on its button's click: third review 13/11)
-    // jQuery's `.trigger('submit')` too (fifth review 13/11: many shops load it); `submit.call(form)`, `form['submit']()`
-    // (seventh)
-    Regex::new(
-        r#"(?i)requestsubmit|\.submit\s*\(|\.click\s*\(|new\s+(submit|mouse|pointer)?event\s*\(\s*["'`](submit|click)|\.trigger(handler)?\s*\(\s*["'`](submit|click)|\b(submit|click)\b\s*(\.\s*(call|apply|bind)\b|["'`]\s*\]\s*\()"#,
-    )
-    .expect("valid regex")
-});
-static WRITES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)\.value\s*\+?=[^=]|\[\s*["'`]value["'`]\s*\]\s*\+?=[^=]|setattribute\s*\(\s*["'`]value|getownpropertydescriptor|object\.assign|inserttext|execcommand|setrangetext|keyboardevent|inputevent|\.val\s*\(\s*[^)\s]|\.(prop|attr)\s*\(\s*["'`]value"#,
-    )
-    .expect("valid regex")
-});
-static TICKS_BOX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)\.checked\s*=[^=]|\[\s*["'`]checked["'`]\s*\]\s*=[^=]|(set|toggle)attribute\s*\(\s*["'`]checked|\.(prop|attr)\s*\(\s*["'`]checked"#,
-    )
-    .expect("valid regex")
-});
-static LOOPS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\bfor\s*\(|\bwhile\s*\(|\.(forEach|map|flatMap|some|every|reduce)\s*\(").expect("valid regex")
-});
-
-/// What the page held before a call (`guard_before_in`'s answer): password fields, terms boxes not ticked yet. None (the
-/// page couldn't say): both, to be safe.
-pub fn page_holds(before: Option<&Value>) -> (bool, bool) {
-    let Some(before) = before else { return (true, true) };
-    let passwords = before.get("pw").and_then(Value::as_object).is_some_and(|pw| !pw.is_empty());
-    let terms = before.get("boxes").and_then(Value::as_array).is_some_and(|boxes| !boxes.is_empty());
-    (passwords, terms)
-}
-
-static ROOT_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^r\d+:").expect("valid regex"));
-static ALL_FIELDS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)queryselectorall|getelementsbytagname|\.elements\b|\.forms\b|\$\s*\(\s*["'`]:?input|activeelement"#)
-        .expect("valid regex")
-});
-static FORM_DATA: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bformdata\b|serializearray|\.serialize\s*\(").expect("valid regex")
-});
-
-/// The id or name of an input as `guard_before_in` keys it (`#cgu`, `INPUT|cgu|0`, `r2:#cgu`); None for one known by its
-/// rank only.
-fn name_of(key: &str) -> Option<String> {
-    let key = ROOT_PREFIX.replace(key, "");
-    if let Some(id) = key.strip_prefix('#') {
-        return Some(id.to_string());
-    }
-    let mut parts = key.split('|');
-    match (parts.next(), parts.next()) {
-        (Some(_), Some(name)) if !name.is_empty() => Some(name.to_string()),
-        _ => None,
-    }
-}
-
-/// Whether a script names an input (its id or name as a whole word of a selector or a string).
-fn mentions(script: &str, name: &str) -> bool {
-    Regex::new(&format!(r"(^|[^\w-]){}($|[^\w-])", regex::escape(name))).map_or(true, |r| r.is_match(script))
-}
-
-/// Whether a script names one of the inputs `before` lists under `field` (`pw` keys, `boxes`); one known by its rank
-/// only counts as named when `unnamed` says so; the page couldn't say: named.
-fn names_one(script: &str, before: Option<&Value>, field: &str, unnamed: bool) -> bool {
-    let Some(before) = before else { return true };
-    let keys: Vec<String> = match before.get(field) {
-        Some(Value::Object(map)) => map.keys().cloned().collect(),
-        Some(Value::Array(list)) => list.iter().filter_map(|k| k.as_str().map(str::to_string)).collect(),
-        _ => Vec::new(),
-    };
-    keys.iter().any(|k| name_of(k).map_or(unnamed, |name| mentions(script, &name)))
-}
-
-/// A script that reads what a password field holds, on a page that has one (`before`): one it names by its id or name
-/// (`#pass1`: fifth review 13/11, then encoded or put in the page's title), or all of a form's values (or the focused
-/// field's: sixth) while a password field holds text (the vault typed it).
-pub fn script_reads_password(script: &str, before: Option<&Value>) -> bool {
-    let holds_text = before.is_none_or(|b| {
-        b.get("pw").and_then(Value::as_object).is_some_and(|pw| pw.values().any(|v| v.as_str().is_some_and(|f| !f.is_empty())))
-    });
-    VALUE_ACCESS.is_match(script) && names_one(script, before, "pw", false)
-        || holds_text && (FORM_DATA.is_match(script) || ALL_FIELDS.is_match(script) && VALUE_ACCESS.is_match(script))
-}
-
-/// A script that would change what a page sends and send it at once, the site getting it before the check after the
-/// call: on a page with a password field, it writes a value and sends the form or clicks (second review 13/11: set from
-/// a table, then `requestSubmit()`; third: the app's button clicked; fourth: fields named otherwise, `#pass1`); on a page
-/// whose terms aren't ticked, it ticks a box, clicks in a loop, or clicks twice (fourth: the box ticked by its own
-/// `.click()`; fifth: jQuery's `.val()`, `.prop('checked')`, `.trigger('submit')`; sixth: the terms' label found by its
-/// text and clicked, then the button: what a click aims at can't be told from a script's words; a drop-down list of the
-/// site's own takes two click_element), and sends. Decided from the page, not the script's words (`before`,
-/// `page_holds`): a shop's filters or a « mot de passe oublié » e-mail sent by a script go on (fourth review).
-pub fn script_fills_and_sends(script: &str, before: Option<&Value>) -> bool {
-    let (passwords, terms) = page_holds(before);
-    let actions = SENDS.find_iter(script).count();
-    let several = actions > 1 || actions >= 1 && LOOPS.is_match(script);
-    actions > 0 && (passwords && WRITES.is_match(script) || terms && (TICKS_BOX.is_match(script) || several))
-}
-
-/// A script that would both fill and send a form (`script_fills_and_sends`).
-pub const SCRIPT_SENDS_REFUSED: &str = "Not done: on a page with a password field or terms not accepted yet, a script \
-never changes a field or a box and clicks or sends, nor clicks twice, in the same run (the site would get it before \
-the app's check). Do it step by step with your browser's tools: type_text, select_option… for the fields, one \
-click_element per click (a list of the site's own: open it, then click the choice), vault_create_login for the \
-password (the vault types it), accept_terms for the terms (it ticks the box at once), then click_element on the \
-form's button. Nothing was run.";
 
 /// After a script or a page read: the script that tells whether its answer (`answer`, as the agent would read it) holds
 /// what a password field of the page holds (fifth review 13/11: put in the page's title, then read) (the vault typed
@@ -2437,13 +2107,12 @@ pub fn guard_before_in(typed: &Value, secrets: &Value) -> String {
 const VT = {typed}; {VAULT_TYPED_JS}const pw = {{}}, known = [], boxes = []; \
 inputs.forEach(({{e, k}}) => {{ if (kind(e) === 'password') {{ pw[k] = e.value ? h(e.value) : ''; if (e.value) known.push(h(e.value)); }} \
 else if (kind(e) === 'checkbox' && !e.checked && isTerms(label(e))) boxes.push(k); }}); \
-const cards = {{}}; let cardtext = false, cleared = 0, frames = 0; \
-roots.forEach((r) => {{ for (const f of r.querySelectorAll('iframe, frame')) if (payFrame(f)) frames++; }}); \
+const cards = {{}}; let cleared = 0; \
 fields.forEach(({{e, k}}) => {{ let v = valueOf(e); const c = cardOf(e, ctxOf(e)); const select = e.tagName === 'SELECT'; \
 const number = !select && holdsCard(v) && !isOther(e) && !vaultTyped(e, v); \
 if (!select && v && (c || number)) {{ setv(e, ''); v = ''; cleared++; }} \
 if (c || number) {{ cards[k] = select ? v : h(v); }} }}); \
-return JSON.stringify({{pw: pw, known: known, boxes: boxes, cards: cards, cardtext: cardtext, cleared: cleared, frames: frames, \
+return JSON.stringify({{pw: pw, known: known, boxes: boxes, cards: cards, cleared: cleared, \
 origin: location.origin, masks: secMasks, stripped: secStripped, sk: secSeen().sk, sh: secSeen().sh}}); }})()"
     )
 }
@@ -2614,6 +2283,13 @@ let back = 0; for (let i = st.length - 1; i >= 0; i--) { const [e, w, a, v] = st
 if (w === 1) { const now = e.getAttribute(a); if (now === '') { e.setAttribute(a, v); n++; } else if (now !== null) back++; } \
 else if (w === 2) { if (e.data === '') { e.data = v; n++; } else back++; } else if (e.value === '') { quiet(e, v); n++; } else back++; \
 } catch (x) {} } return JSON.stringify({n: n, back: back}); })()";
+
+/// The site's storage out of the agent's world, in every window a script reaches from this one: V8 takes `localStorage.k` for
+/// a read, and a site may keep a password or a session there. The page's own world is not touched.
+const NO_STORAGE: &str = "(() => { const seen = new Set(); const hide = (w) => { if (!w || seen.has(w)) return; seen.add(w); \
+try { for (const k of ['localStorage', 'sessionStorage']) for (const o of [w, w.Window.prototype]) Object.defineProperty(o, k, {value: undefined}); } catch (x) {} \
+for (let i = 0; i < w.length; i++) hide(w[i]); try { hide(w.opener); hide(w.parent); } catch (x) {} }; hide(window); \
+return window.localStorage === undefined && window.sessionStorage === undefined; })()";
 
 /// Tools that read the page without `guard_before_in` before them: `CONCEAL_JS` runs first (`conceal_script`), and their
 /// answer is checked (`shows_password_with`). get_page_content's own reading (`readable_script`) shows no field's value
@@ -8006,7 +7682,7 @@ it again."));
     }
 
     /// What the agent never does in its browser (fix-signup-hold, 13/11): type into a password field (its vault does,
-    /// `PASSWORD_REFUSED`), run a script on one (`SCRIPT_PASSWORD_REFUSED`), tick the site's terms or a consent
+    /// `PASSWORD_REFUSED`), run a script where a card's fields are (`SCRIPT_ON_CARDS_REFUSED`), tick the site's terms or a consent
     /// (`TERMS_REFUSED`). Checked before the call (the page asked what its target is, `target_script`; a field typed
     /// into that isn't there yet waited for a moment, as the real server waits for it); what slips past is undone
     /// after it (`undone`). The refusal, or None to go on.
@@ -8032,17 +7708,9 @@ it again."));
         selector: &str,
     ) -> Option<Dict> {
         if tool == "execute_script" {
-            // decided from what the page holds (`before`): no password field, nothing to write or read (fourth
-            // review 13/11: a « mot de passe oublié » e-mail asked for by a script)
-            let script = args.get("script").and_then(Value::as_str).unwrap_or("");
-            if let Some(text) = script_card_refusal(script, before) {
-                return Some(refused(text));
-            }
-            if page_holds(before).0 && (script_touches_password(script) || script_reads_password(script, before)) {
-                return Some(refused(SCRIPT_PASSWORD_REFUSED));
-            }
-            // a script never sends a form (audit 1.2): it only runs once V8 proves it only reads (`read_only`)
-            return script_fills_and_sends(script, before).then(|| refused(SCRIPT_SENDS_REFUSED));
+            // what a script may do is V8's to say (`read_only`); what the page's card fields hold is no script's to read
+            let cards = before.is_none_or(|b| b["cards"].as_object().is_some_and(|c| !c.is_empty()));
+            return cards.then(|| refused(SCRIPT_ON_CARDS_REFUSED));
         }
         // select_option's `text` is typed into what it is aimed at by the real server (`send_keys`), and a `value` may
         // be a password too (review's bench 14/11: aimed at « #register-password »); a list's choice is never made on
@@ -9436,17 +9104,10 @@ it again."));
         }
         // what the page holds before a script or a list's choice (a card's field holding text emptied first), for the
         // check before (`guard`) and after (`undone`)
-        let (early, own_world) = match matches!(tool, "execute_script" | "select_option") && !instance.is_empty() {
-            true => self.page_before_in(&instance).await,
-            false => (None, true),
+        let early = match matches!(tool, "execute_script" | "select_option") && !instance.is_empty() {
+            true => self.page_before(&instance).await,
+            false => None,
         };
-        if tool == "execute_script" && !own_world {
-            let script = args.get("script").and_then(Value::as_str).unwrap_or("");
-            if let Some(text) = blind_refusal(script, early.as_ref()) {
-                log("execute_script: refused (it acts where cards may be; the guard can't look from its own world)");
-                return Ok(refused(text));
-            }
-        }
         let t_grd = std::time::Instant::now();
         let guard_refusal = self.guard(tool, &args, &instance, early.as_ref()).await;
         self.add_timing(|t| t.guard += elapsed_ms(t_grd));
@@ -9836,11 +9497,6 @@ it again."));
 
     /// What the page holds before a guarded call (`guard_before_in`); None when it can't say.
     async fn page_before(&self, instance: &str) -> Option<Value> {
-        self.page_before_in(instance).await.0
-    }
-
-    /// `page_before`, and whether the guard looked from its own world (`look_in`).
-    async fn page_before_in(&self, instance: &str) -> (Option<Value>, bool) {
         let typed = match self.config.get("busy").and_then(Value::as_str).filter(|p| !p.is_empty()) {
             Some(busy) => {
                 let (path, now) = (Path::new(busy).with_file_name(VAULT_TYPED_FILE), crate::py::time_time());
@@ -9852,8 +9508,7 @@ it again."));
             }
             None => json!([]),
         };
-        let (read, own) = self.look_in(instance, &guard_before_in(&typed, &self.secrets_now())).await;
-        let mut before = match read {
+        let mut before = match self.look(instance, &guard_before_in(&typed, &self.secrets_now())).await {
             Some(Value::String(text)) => serde_json::from_str::<Value>(&text).ok(),
             _ => None,
         };
@@ -9868,7 +9523,7 @@ it again."));
         if cleared > 0 {
             log(&format!("{cleared} card field(s) held a card's details before the call: emptied"));
         }
-        (before, own)
+        before
     }
 
     /// A script of the agent's ran on a page: its origin and the time written down (`scripts.jsonl` beside `busy`,
@@ -9912,16 +9567,11 @@ it again."));
     /// Through the real server's execute_script (the page's own world) only when DevTools can't be reached (no port,
     /// an older setting, the browser held for a payment).
     async fn look(&self, instance: &str, script: &str) -> Option<Value> {
-        self.look_in(instance, script).await.0
+        self.look_in_with_fallback(instance, script, script).await.0
     }
 
     /// `look`, and whether it ran in the guard's own world. Never silently in the page's (second review of 14/11: a
-    /// browser set up before the DevTools secret looked there with nothing said): the log says so once while it lasts,
-    /// and a script that writes or clicks where cards may be is refused (`blind_refusal`).
-    async fn look_in(&self, instance: &str, script: &str) -> (Option<Value>, bool) {
-        self.look_in_with_fallback(instance, script, script).await
-    }
-
+    /// browser set up before the DevTools secret looked there with nothing said): the log says so once while it lasts.
     async fn look_in_with_fallback(&self, instance: &str, script: &str, fallback: &str) -> (Option<Value>, bool) {
         match self.isolated(instance, script).await {
             Ok(value) => {
@@ -9933,8 +9583,7 @@ it again."));
             Err(()) => {
                 if !self.blind.swap(true, Ordering::SeqCst) {
                     log("WARNING: the guard can't look from a world of its own (DevTools not reached: its port, the \
-                         browser's secret in cdp_secret_file): it looks through the page's own world, and scripts that \
-                         write or click where cards may be are refused");
+                         browser's secret in cdp_secret_file): it looks through the page's own world");
                 }
                 (self.script(instance, fallback).await, false)
             }
@@ -9961,6 +9610,9 @@ it again."));
     /// the tab (the same document, none of the page's variables), while the page's password fields and their copies are
     /// set aside (`hide_script`, `RESTORE_SCRIPT`). The tab's document (its loader id) with it.
     async fn read_only(&self, instance: &str, expression: &str) -> Ran {
+        if ASYNC.is_match(expression) {
+            return Ran::Writes;
+        }
         let Some(port) = self.config.get("cdp_port").and_then(Value::as_u64).filter(|p| (1..65536).contains(p)) else {
             return Ran::Unchecked;
         };
@@ -9998,6 +9650,9 @@ it again."));
         let Some(agent) = isolated_world(&mut cdp, &session, &frame, "bipagents-agent").await else {
             return Ran::Unchecked;
         };
+        if !matches!(cdp.evaluate(&session, agent, NO_STORAGE).await, Ok(Value::Bool(true))) {
+            return Ran::Unchecked;
+        }
         let hidden = match cdp.evaluate(&session, guard, &hide_script(&self.secrets_now())).await {
             Ok(Value::String(text)) => serde_json::from_str::<Value>(&text).ok(),
             _ => None,
@@ -10009,10 +9664,16 @@ it again."));
             return Ran::Unchecked;
         };
         self.learn(&hidden);
-        let params = json!({"expression": expression, "contextId": agent, "throwOnSideEffect": true,
-                            "returnByValue": true, "silent": true, "timeout": READ_ONLY_MS, "awaitPromise": false,
-                            "userGesture": false});
-        let evaluated = cdp.call("Runtime.evaluate", params, Some(&session)).await;
+        let mut params = json!({"expression": expression, "contextId": agent, "throwOnSideEffect": true,
+                                "returnByValue": true, "silent": true, "timeout": READ_ONLY_MS, "awaitPromise": false,
+                                "userGesture": false});
+        let mut evaluated = cdp.call("Runtime.evaluate", params.clone(), Some(&session)).await;
+        // a `return` outside any function: V8 ran nothing, the script is a function's body
+        if evaluated.as_ref().is_ok_and(|e| e["exceptionDetails"]["exception"]["description"].as_str()
+            .is_some_and(|d| d.starts_with("SyntaxError: Illegal return"))) {
+            params["expression"] = json!(as_function(expression, ""));
+            evaluated = cdp.call("Runtime.evaluate", params, Some(&session)).await;
+        }
         let restored = cdp.evaluate(&session, guard, RESTORE_SCRIPT).await;
         let count = hidden.get("hidden").and_then(Value::as_u64).unwrap_or(0);
         if count > 0 {
@@ -10033,7 +9694,11 @@ it again."));
             return Ran::Unchecked;
         }
         let Ok(evaluated) = evaluated else { return Ran::Unchecked };
-        ran_from(&evaluated, loader)
+        let mut ran = ran_from(&evaluated, loader);
+        if let (Ran::Read(answer, _), true) = (&mut ran, count > 0) {
+            answer["note"] = json!(PASSWORDS_ASIDE);
+        }
+        ran
     }
 
     /// The target id of the tab the real server drives for `instance` (fast 2 ms CDP lookup when only one page tab
@@ -11279,7 +10944,7 @@ mod tests {
     /// Review 09/12: no card for the terms since 09/12, the model is never told its person says « Oui » to them.
     #[test]
     fn no_text_tells_the_model_its_person_says_oui_to_the_terms() {
-        for text in [SCRIPT_SENDS_REFUSED, TERMS_REFUSED, TERMS_UNDONE] {
+        for text in [TERMS_REFUSED, TERMS_UNDONE] {
             assert!(!text.contains("« Oui »") && !text.contains("says yes"), "{text}");
         }
     }
@@ -11638,7 +11303,7 @@ out of your reach";
     fn the_skill_gives_the_same_script() {
         let skill = crate::browsers::skill();
         assert!(skill.contains(&format!("`{AROUND_A_WORD}`")), "visible-browser/SKILL.md § 2 and AROUND_A_WORD");
-        assert!(skill.contains("version: 1.21.0"));
+        assert!(skill.contains("version: 1.22.0"));
         assert!(skill.contains("`actions` on navigate or click_element"));
         // optional (Hermes patch 0037), so its description names every case its rules are for (review 08/12: « Logins,
         // pay, captchas only » left out orders and sendings, sign-ups, blocked sites, Chrome's warnings, downloads)
@@ -11652,8 +11317,7 @@ out of your reach";
         assert!(skill.contains("nothing may be typed on that page, not\n   even by you"));
         // 16/11: logging in is vault_login's, both fields, the agent naming one when several fit
         assert!(skill.contains("call `vault_login` on that page") && skill.contains("with the `id` of the one the person"));
-        assert!(skill.contains("runs at once and ends"), "no timers, observers…: the second review of 14/11");
-        assert!(skill.contains("never changes where a page goes"));
+        assert!(skill.contains("No async function, and no script where a page has card fields"));
         // card-guards, 14/11: never a card's details typed or asked; the hand-over when the vault can't fill the form
         assert!(skill.contains("never ask the person for them") && skill.contains("`ask_secret` refuses it"));
         assert!(skill.contains("call `hand_over_payment`, the person"));
@@ -11836,32 +11500,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
     }
 
     #[test]
-    fn a_script_on_a_password_field_or_the_terms_is_told_apart() {
-        for script in [
-            "document.getElementById('register-password').value = 'Provisoire123!'",
-            "document.querySelector('#register-password-confirmation').value='x'",
-            "const p = document.querySelector('input[type=password]'); p.value = 'a';",
-            "document.querySelector('input[type=\"password\"]').dispatchEvent(new InputEvent('input'))",
-            "document.getElementsByName('motdepasse')[0].value = 'x'",
-            "document.getElementById('pwd').focus(); document.execCommand('insertText', false, 'x')",
-            // review 13/11: a framework's native setter, a form's named field
-            "const p = document.querySelector('#register-password'); const set = \
-             Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(p, 'x');",
-            "const f = document.getElementById('register-form'); f.password.value = 'x'; f.password_confirmation.value = 'x';",
-        ] {
-            assert!(script_touches_password(script), "{script}");
-        }
-        for script in [
-            AROUND_A_WORD,
-            "document.getElementById('lastname').value = 'Testeur'",
-            "return document.querySelector('#password-rules').innerText",
-            "JSON.stringify([...document.forms].map(f => f.id))",
-            // a train or plane ticket's passenger is no password (review 13/11)
-            "document.querySelector('#passenger-firstname').value = 'Camille'",
-            "document.querySelector('[name=passager_nom]').value = 'Testeur'",
-        ] {
-            assert!(!script_touches_password(script), "{script}");
-        }
+    fn a_terms_box_is_told_apart() {
         assert!(terms_box("J'accepte les conditions générales de vente  cgu cgu"));
         assert!(!terms_box("Accepter les cookies de mesure d'audience (consentement) cookie-consent"));
         assert!(terms_box("I agree to the Terms of Service"));
@@ -11894,7 +11533,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         // nothing kept in the page (third review 13/11): no global written, no function of the page replaced
         assert!(!before.contains("window[") && !before.contains("defineProperty") && !before.contains("prototype.submit"));
         assert!(before.contains("isTerms(label(e))")
-            && before.contains("JSON.stringify({pw: pw, known: known, boxes: boxes, cards: cards, cardtext: cardtext, cleared"));
+            && before.contains("JSON.stringify({pw: pw, known: known, boxes: boxes, cards: cards, cleared"));
         assert!(after.contains("const B = {") && after.contains("\"boxes\":[\"#cgu\"]") && after.contains("\"#pw\":\"1a2b\""), "{after}");
         assert!(!after.contains("window[") && after.contains("set(e, '')"));
         // the page's open shadow roots and its own site's frames looked into (fifth review 13/11)
@@ -12073,62 +11712,9 @@ themselves). Do not use the browser until they hand it back: tell them you are w
     }
 
     #[test]
-    fn a_cards_details_are_never_typed_nor_scripted() {
+    fn a_cards_details_are_never_typed_nor_read() {
         // card-guards, 14/11: Vie typed Alex's card number into the shop's form itself
-        let empty = json!({"pw": {}, "known": [], "boxes": [], "cards": {}, "cardtext": false});
-        let with_cards = json!({"pw": {}, "known": [], "boxes": [], "cards": {"#cc": "811c9dc5"}, "cardtext": false});
-        let typed = json!({"pw": {}, "known": [], "boxes": [], "cards": {"#cc": "1a2b3c"}, "cardtext": true});
-        // a card's number anywhere in a script, its args included
-        for script in [
-            "document.querySelector('#notes').value = '4242 4242 4242 4242'",
-            "(function(n){ document.forms[0].elements[0].value = n })('4242424242424242')",
-        ] {
-            assert_eq!(script_card_refusal(script, Some(&empty)), Some(SCRIPT_CARD_REFUSED), "{script}");
-        }
-        // a card's field named and written, whatever the page holds
-        for script in [
-            "document.querySelector('input[autocomplete=cc-number]').value = x",
-            "document.getElementById('cardNumber').value = '1'",
-            "document.querySelector('#cvc').value = '123'",
-            "$('#card-expiry').val('12/30')",
-            "document.querySelector('[name=\"numero_carte\"]').setAttribute('value', '1')",
-            "const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(document.querySelector('#cc-exp'), '1230')",
-        ] {
-            assert_eq!(script_card_refusal(script, Some(&empty)), Some(SCRIPT_CARD_REFUSED), "{script}");
-        }
-        // read where the page has card fields
-        assert_eq!(script_card_refusal("return document.querySelector('#cvc').value", Some(&with_cards)),
-                   Some(SCRIPT_CARD_REFUSED));
-        assert_eq!(script_card_refusal("return document.querySelector('#cvc').value", Some(&empty)), None);
-        // all of a form's values read while a card field holds text
-        let all = "return [...document.querySelectorAll('input')].map(e => e.value)";
-        assert_eq!(script_card_refusal(all, Some(&typed)), Some(SCRIPT_CARD_REFUSED));
-        assert_eq!(script_card_refusal(all, Some(&with_cards)), Some(SCRIPT_ON_CARDS_REFUSED));
-        assert_eq!(script_card_refusal(all, None), Some(SCRIPT_CARD_REFUSED), "the page couldn't say");
-        // values written and sent on a page with card fields
-        let fill = "for (const e of document.querySelectorAll('input')) e.value = 'x'; document.forms[0].submit()";
-        assert_eq!(script_card_refusal(fill, Some(&with_cards)), Some(SCRIPT_FILLS_ON_CARDS_REFUSED));
-        assert_eq!(script_card_refusal(fill, Some(&empty)), None);
-        // the tab sent to a payment service's page (only the shop's own pages send it there)
-        for script in [
-            "location.href = 'https://payment.cawl-solutions.fr/hostedcheckout/x'",
-            "window.open('https://checkout.stripe.com/c/pay/x')",
-            "document.forms[0].action = 'https://secure.payzen.eu/vads-payment/'; document.forms[0].submit()",
-        ] {
-            assert_eq!(script_card_refusal(script, Some(&empty)), Some(PROVIDER_SCRIPT_REFUSED), "{script}");
-        }
-        // ordinary scripts go on where no card field is shown; where one is, none runs (hotfix of 15/11)
-        for script in [
-            AROUND_A_WORD,
-            "document.getElementById('lastname').value = 'Testeur'",
-            "return location.href",
-            "return [...document.querySelectorAll('a')].map(a => a.href).filter(h => h.includes('stripe.com'))",
-            "document.querySelector('#siret').value = '73282932000074'",
-            "return document.title",
-        ] {
-            assert_eq!(script_card_refusal(script, Some(&empty)), None, "{script}");
-            assert_eq!(script_card_refusal(script, Some(&with_cards)), Some(SCRIPT_ON_CARDS_REFUSED), "{script}");
-        }
+        let with_cards = json!({"pw": {}, "known": [], "boxes": [], "cards": {"#cc": "811c9dc5"}});
         // what a call types or chooses
         assert_eq!(typed_text("type_text", &dict(json!({"text": "4242"}))), "4242");
         assert_eq!(typed_text("select_option", &dict(json!({"value": "12", "index": 3}))), "12 3");
@@ -12147,116 +11733,12 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         let target = target_script("#cc", &json!([]));
         assert!(target.contains("cardOf(el)") && target.contains("payFrame(el)") && target.contains("document.evaluate"));
         assert!(target.contains("cawl-solutions.fr") && target.contains("js.stripe.com"));
-        assert!(guard_before_in(&json!([]), &json!({})).contains("cardtext: cardtext") && guard_after(&with_cards).contains("cards++"));
+        assert!(guard_before_in(&json!([]), &json!({})).contains("cards: cards") && guard_after(&with_cards).contains("cards++"));
         assert!(GUARDED.contains(&"select_option"));
-        // review of 14/11: a way out of the page made by a script, however its address is written; timers where the
-        // page has card fields (or a provider's frame); a card's number in an address
-        for script in [
-            "location.href = 'https://payment.cawl-' + 'solutions.fr/x'",
-            "location.href = atob('aHR0cHM6Ly9wYXltZW50LmNhd2wtc29sdXRpb25zLmZyL3g=')",
-            "const a = document.createElement('a'); a.href = x; document.body.append(a); a.click()",
-            "document.body.insertAdjacentHTML('beforeend', '<a id=z href=x>Payer</a>')",
-            "document.querySelector('#box').innerHTML = '<form action=x></form>'",
-            "document.forms[0]['action'] = x",
-            "window.location = x",
-            "open(x)",
-        ] {
-            assert_eq!(script_card_refusal(script, Some(&empty)), Some(PROVIDER_SCRIPT_REFUSED), "{script}");
-        }
-        let frames = json!({"pw": {}, "known": [], "boxes": [], "cards": {}, "frames": 1, "cardtext": false});
-        // code that runs later, even to read, where the page has card fields or a provider's frame
-        for script in ["setTimeout(() => {}, 10)", "document.addEventListener('input', f)", "new MutationObserver(f)",
-                       "fetch(u).then(r => r.text())", "x.oninput = f", "scheduler.postTask(f)"] {
-            assert_eq!(script_card_refusal(script, Some(&with_cards)), Some(SCRIPT_LATER_ON_CARDS_REFUSED), "{script}");
-            assert_eq!(script_card_refusal(script, Some(&frames)), Some(SCRIPT_LATER_ON_CARDS_REFUSED), "{script}");
-        }
-        // second review of 14/11: set on the step before the card form, an observer filled it and pressed « Payer »;
-        // third: the same through scheduler.postTask and navigator.locks. A write or a click that may run later is
-        // refused on every page, whatever registers it (read from the script's syntax: script_shape.rs)
-        for script in ["setTimeout(() => { document.querySelector('#cc').value = '1'; }, 10)",
-                       "new MutationObserver(() => { const f = document.querySelector('#later input'); f.value = v; \
-                        document.querySelector('#later button').click(); }).observe(document.body, {childList: true})",
-                       "const tick = () => { const f = document.querySelector('#f'); if (f) f.value = v; else \
-                        scheduler.postTask(tick, {delay: 100}); }; tick(); 'ok'",
-                       "const tick = () => navigator.locks.request('x', () => { b.click(); }); tick();",
-                       "(async () => { await x; document.querySelector('#cc').value = v; })()",
-                       "fetch(u).then(() => { b.click(); })", "Promise.resolve().then(() => f.submit())",
-                       "video.onended = () => { form.submit(); }", "setTimeout(btn.click.bind(btn), 100)"] {
-            assert_eq!(script_card_refusal(script, Some(&empty)), Some(SCRIPT_LATER_REFUSED), "{script}");
-        }
-        // what only reads, now or later, goes on where no card is; and what writes at once
-        for script in ["fetch(u).then(r => r.text())", "(async () => { const r = await fetch(u); return r.status; })()",
-                       "const one = 1; return one + document.title.length", "return [...document.links].map((a) => \
-                        ({text: a.innerText, href: a.href}))", "return document.querySelector('.online').innerText",
-                       "setTimeout(() => console.log(document.title), 10)", "window.onload = f",
-                       "(async () => { document.querySelector('#q').value = 'x'; document.querySelector('#s').submit(); })()",
-                       "[d, m, y].forEach((e) => e.dispatchEvent(new Event('change', {bubbles: true})))"] {
-            assert_eq!(script_card_refusal(script, Some(&empty)), None, "{script}");
-        }
-        // what changes how the page's own code works (the guard's look in the page's world, when DevTools can't be
-        // had, would read through it): refused everywhere
-        for script in ["Object.defineProperty(HTMLInputElement.prototype, 'name', {get() { return 'iban'; }})",
-                       "String.prototype.match = function () { return null; }", "x.__proto__ = y",
-                       "Object.setPrototypeOf(a, b)", "document.querySelectorAll = () => []",
-                       "Element.prototype['querySelector'] = f",
-                       "Object.defineProperties(HTMLInputElement.prototype, {name: {get() { return 'iban'; }}})",
-                       "Object.assign(String.prototype, {match() { return null; }})"] {
-            assert_eq!(script_card_refusal(script, Some(&empty)), Some(SCRIPT_TAMPERS_REFUSED), "{script}");
-        }
-        // the framework's own setter, only read (fix-signup-hold), is no change of the page's code
-        let framework = "const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; return 1";
-        assert_eq!(script_card_refusal(framework, Some(&empty)), None);
-        // what it writes or calls named at run time (rw5), code run from text: each its own text (third review)
-        for script in ["const a = document.createElement(String.fromCharCode(97)); a['hr' + 'ef'] = u; a.click()",
-                       "Reflect.set(f, 'act' + 'ion', u); f.submit()", "a[`hr${e}`] = u", "el['cli' + 'ck']()"] {
-            assert_eq!(script_card_refusal(script, Some(&empty)), Some(SCRIPT_HIDDEN_NAMES_REFUSED), "{script}");
-        }
-        // the window's location by a name made at run time: refused as a way out (hotfix of 15/11)
-        assert_eq!(script_card_refusal("window['loc' + 'ation'] = u", Some(&empty)), Some(PROVIDER_SCRIPT_REFUSED));
-        for script in ["eval(code)", "new Function(code)()", "setTimeout('document.forms[0].submit()', 10)",
-                       "el.setAttribute('onclick', 'pay()')"] {
-            assert_eq!(script_card_refusal(script, Some(&empty)), Some(SCRIPT_TEXT_CODE_REFUSED), "{script}");
-        }
-        // a tagged template is a call given text (fourth review of 15/11): a timer's or Function's runs it as code
-        for script in ["setTimeout`document.title = 1 //${1500}`; 'ok'", "(0, setTimeout)`x //${1500}`",
-                       "Function`b.click()`()", "const t = setTimeout; t('b.click()', 10)",
-                       "[() => b.click()].forEach(setTimeout)", "(cond ? setTimeout : f)('b.click()', 10)"] {
-            assert_eq!(script_card_refusal(script, Some(&empty)), Some(SCRIPT_TEXT_CODE_REFUSED), "{script}");
-        }
-        assert_eq!(script_card_refusal("return String.raw`a\\b`", Some(&empty)), None);
-        // too long or too deep to read safely: refused, never parsed (fourth review: a stack overflow aborts the bridge)
-        let deep = format!("return {}1{}", "[".repeat(5000), "]".repeat(5000));
-        assert_eq!(script_card_refusal(&deep, Some(&empty)), Some(SCRIPT_TOO_BIG_REFUSED));
-        let long = "document.title;\n".repeat(3000);
-        assert_eq!(script_card_refusal(&long, Some(&empty)), Some(SCRIPT_TOO_BIG_REFUSED));
-        assert!(SCRIPT_TOO_BIG_REFUSED.contains("smaller steps"));
-        // a script that doesn't parse runs nowhere: refused, never judged by the text rules (fourth review)
-        for script in ["x = `\\unicode`; scheduler.postTask(() => b.click(), {delay: 100})", "return (1", "a b c"] {
-            assert_eq!(script_card_refusal(script, Some(&empty)), Some(SCRIPT_UNREADABLE_REFUSED), "{script}");
-        }
-        assert!(SCRIPT_UNREADABLE_REFUSED.contains("check its syntax"));
-        // decoding data, an array of strings joined, words in strings: no code of their own (third review)
-        for script in ["return JSON.parse(atob(document.getElementById('d').textContent)).price",
-                       "return ['Prix : ' + p.innerText, 'Stock : ' + s.innerText].join('\\n')",
-                       "return document.querySelector('[onclick=\"addToCart(42)\"]').innerText",
-                       "return document.body.innerText.includes('new MutationObserver(f); postMessage')"] {
-            assert_eq!(script_card_refusal(script, Some(&empty)), None, "{script}");
-        }
-        // on a checkout, reading into the script's own object is no rename (third review)
-        let own = "const o = {}; o.name = document.querySelector('h1').innerText; return o";
-        assert_eq!(script_card_refusal(own, Some(&empty)), None);
-        assert_eq!(script_card_refusal(own, Some(&with_cards)), Some(SCRIPT_ON_CARDS_REFUSED));
-        assert_eq!(script_card_refusal("document.getElementById('numero').dataset.kind = 'iban'", Some(&with_cards)),
-                   Some(SCRIPT_RENAMES_REFUSED));
-        // every refusal says what to do instead
-        for text in [SCRIPT_LATER_REFUSED, SCRIPT_RENAMES_REFUSED, SCRIPT_FILLS_ON_CARDS_REFUSED, SCRIPT_TAMPERS_REFUSED] {
-            assert!(text.contains("click_element") && text.ends_with("Nothing was run."), "{text}");
-        }
-        assert!(SCRIPT_HIDDEN_NAMES_REFUSED.contains("plain names") && SCRIPT_TEXT_CODE_REFUSED.contains("code itself"));
         assert!(address_holds_card(&dict(json!({"url": "https://shop.example/pay?cc=4242424242424242&exp=1230"}))));
         assert!(address_holds_card(&dict(json!({"url": "https://shop.example/?n=4242%204242%204242%204242"}))));
         assert!(!address_holds_card(&dict(json!({"url": "https://shop.example/commande/12345?siret=73282932000074"}))));
-        for refusal in [CARD_REFUSED, SCRIPT_CARD_REFUSED, CARD_UNDONE] {
+        for refusal in [CARD_REFUSED, CARD_UNDONE] {
             assert!(refusal.contains("pay_with_card") && refusal.contains("hand_over_payment"), "{refusal}");
             assert!(crate::names::french_said(refusal, "en").is_none(), "no button by its French name: {refusal}");
             assert!(refusal.contains("Never ask your person") || refusal.contains("never ask your person"), "{refusal}");
@@ -12289,18 +11771,10 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert_eq!(ran_from(&json!({}), "L1".into()), Ran::Writes);
         // what the real server evaluates, and its answer's shape (`script_result` reads it)
         assert_eq!(script_expression("document.title // return", None), "document.title // return");
-        assert_eq!(script_expression("const a = 1;\nreturn a // one", None), "(function() { const a = 1;\nreturn a // one\n})()");
-        assert_eq!(script_expression("[1].map(() => { return 2 })", None), "[1].map(() => { return 2 })");
-        // text that closes the function to run something else doesn't parse: it stays what the checks refuse
-        let way_out = "return 1 }); document.querySelector('#go').click(); (function() {";
-        assert_eq!(script_expression(way_out, None), way_out);
-        assert_eq!(script_card_refusal(way_out, None), Some(SCRIPT_UNREADABLE_REFUSED));
-        // the checks read what runs, the same with a `return` as without
-        for script in ["document.querySelector('#go').click(); return 1", "location.href = 'https://x.test'; return 1"] {
-            let bare = script.trim_end_matches(" return 1");
-            let page = json!({"cards": {}, "frames": 0});
-            assert_eq!(script_card_refusal(&script_expression(script, None), Some(&page)), script_card_refusal(bare, Some(&page)), "{script}");
-        }
+        assert_eq!(as_function("const a = 1;\nreturn a // one", ""), "(function() { const a = 1;\nreturn a // one\n})()");
+        // what V8's check lets leave something behind; a word that only holds it is no async function
+        assert!(ASYNC.is_match("1;async()=>({then(r){}})") && ASYNC.is_match("({async m(){}})"));
+        assert!(!ASYNC.is_match("return document.querySelector('.asynchrone').innerText"));
         assert_eq!(script_expression("return a + b", Some(&json!([1, "x"]))), "(function() { return a + b\n})(1,\"x\")");
         let answer = script_answer(json!({"success": true, "result": "Commande", "error": null}));
         assert_eq!(script_result(&answer), Some(json!("Commande")));
@@ -12308,27 +11782,6 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         for text in [SCRIPT_CHANGES_PAGE_REFUSED, SCRIPT_UNCHECKED_REFUSED] {
             assert!(text.contains("type_text") && text.contains("click_element") && text.ends_with("Nothing was run."));
         }
-    }
-
-    #[test]
-    fn without_its_own_world_the_guard_refuses_scripts_that_act_where_cards_may_be() {
-        // second review of 14/11: a browser set up before the guard's DevTools secret looked through the page's own
-        // world, silently; now, without its own world, a script that writes or clicks is refused where the page has
-        // card fields, a provider's frame or card text, or can't be read; reading goes on, and pages without cards too
-        let empty = json!({"pw": {}, "known": [], "boxes": [], "cards": {}, "cardtext": false, "frames": 0});
-        let cards = json!({"pw": {}, "known": [], "boxes": [], "cards": {"#cc": "811c9dc5"}, "cardtext": false});
-        let frames = json!({"pw": {}, "known": [], "boxes": [], "cards": {}, "cardtext": false, "frames": 1});
-        for script in ["document.querySelector('#go').click()", "document.querySelector('#notes').value = 'x'",
-                       "document.forms[0].submit()", "el.dispatchEvent(new Event('change'))", "x.remove()"] {
-            assert_eq!(blind_refusal(script, Some(&cards)), Some(SCRIPT_BLIND_REFUSED), "{script}");
-            assert_eq!(blind_refusal(script, Some(&frames)), Some(SCRIPT_BLIND_REFUSED), "{script}");
-            assert_eq!(blind_refusal(script, None), Some(SCRIPT_BLIND_REFUSED), "{script}");
-            assert_eq!(blind_refusal(script, Some(&empty)), None, "{script}");
-        }
-        for script in ["return document.title", "return [...document.querySelectorAll('h2')].map((h) => h.innerText)"] {
-            assert_eq!(blind_refusal(script, Some(&cards)), None, "{script}");
-        }
-        assert!(SCRIPT_BLIND_REFUSED.contains("click_element") && SCRIPT_BLIND_REFUSED.contains("Nothing was run"));
     }
 
     /// Review of 13/11: chrome-untrusted: is Chrome's own pages too. Neither the bridge nor the policy stopped it, and

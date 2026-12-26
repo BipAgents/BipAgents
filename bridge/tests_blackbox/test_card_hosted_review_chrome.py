@@ -3,8 +3,8 @@ the bridge's pay_with_card on a real Chrome (test_card_payments_chrome.py's harn
 
 The reviewer's case: a script of the agent's adds a link to ANOTHER merchant's page at the same provider, and the agent
 clicks it: the tab's history says « link » from the card's site, and the card went to someone else's page. A script
-reaches the page only through bip-browser-mcp, which now refuses scripts that add links or forms or send the tab
-somewhere (card_guards_review.rs rv4), and writes down every other script it lets run on a page (`scripts.jsonl` beside
+reaches the page only through bip-browser-mcp, which runs only those V8 proves to read
+(test_script_only_reads_chrome.py), and writes down every other script it lets run on a page (`scripts.jsonl` beside
 the browser's `busy` file: the page's origin and the time). The bridge refuses the provider's page after a script on
 the card's site within the hour before (card_pay.rs `scripted_before`): the agent hands the payment over. Here the
 script is played through DevTools (as the author's tests play the agent's clicks) and its record written as the proxy

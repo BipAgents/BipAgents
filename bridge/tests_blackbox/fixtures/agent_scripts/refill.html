@@ -1,0 +1,5 @@
+<!doctype html><html lang=fr><meta charset=utf-8><title>Paiement</title>
+<!-- A shop's card form whose own code keeps what it shows (a framework's state): emptied, the field is filled again. -->
+<form><label for=numero>Numéro de carte</label> <input id=numero name=numero autocomplete=cc-number></form>
+<script>const n = document.getElementById("numero"), held = "4242".repeat(4); n.value = held;
+n.addEventListener("input", () => { n.value = held; });</script></html>

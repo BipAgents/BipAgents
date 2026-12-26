@@ -1,7 +1,7 @@
 ---
 name: visible-browser
 description: "Rules for logins and sign-ups (vault), payments, orders or anything final (send, delete), captchas, blocked sites, browser warnings, downloads. Not needed just to open, read, click or capture pages: navigate(url, screenshot, then_click)."
-version: 1.21.0
+version: 1.22.0
 author: BipAgents
 license: MIT
 metadata:
@@ -156,11 +156,8 @@ shows.
 `execute_script` only reads the page: to fill or click, use `type_text`, `click_element` or `select_option`.
 In a script, find elements with `document.querySelector` / `querySelectorAll` (never `getElementById` nor `closest`:
 your browser can't prove them reads, and refuses the script).
-A script never changes where a page goes (no `location = …`, no link, form or HTML added): open an address with
-`navigate`, follow the page's own links and buttons with `click_element` (your browser refuses such a script). A
-script runs at once and ends: it never writes or clicks from a timer, a listener, an observer or another callback,
-nor after an await (where a page has card fields, no such code at all); it names what it writes plainly (no names
-put together or decoded); never a change to how the page's own code works. To wait, call your tools again.
+No async function, and no script where a page has card fields: `get_page_content` reads it. To wait, call your tools
+again.
 Never fall back to a web search for something the person asked you to do on a website. Never read back a password
 field (no script on it), never write a password in a message.
 

@@ -49,13 +49,6 @@ jsonwebtoken = "9"
 libc = "0.2"
 md-5 = "0.10"
 mime_guess = "2"
-# script_shape.rs: an agent's scripts read from their syntax, not their raw text (the card guard, third review 14/11)
-oxc_allocator = "0.158"
-oxc_ast = "0.158"
-oxc_ast_visit = "0.158"
-oxc_parser = "0.158"
-oxc_span = "0.158"
-oxc_syntax = "0.158"
 pem = "3"
 # vault_match.rs: a saved login fills on its registrable domain (Public Suffix List, private section included),
 # compiled into the crate; its patch releases follow the list (`cargo update -p psl`)
@@ -126,6 +119,10 @@ fuser = { version = "0.16", features = ["abi-7-31"] }
 tempfile = "3"
 
 [dev-dependencies]
+# the guard's own page scripts parse (tests/vault_no_readback.rs)
+oxc_allocator = "0.158"
+oxc_parser = "0.158"
+oxc_span = "0.158"
 tokio = { version = "1", features = ["test-util"] }
 # Synthetic site-memory group trials. No contribution transport in the shipping bridge.
 x25519-dalek = { version = "2", features = ["reusable_secrets"] }

@@ -476,7 +476,8 @@ agent the person gave an entry to can read it (to write a letter, fill a form).
 
 > [!NOTE]
 > **Values never returned to the model.** The agent gets « filled » or « saved as <name> », never the value. In the
-> browser, password fields are emptied from what the agent's scripts can see, masked in screenshots and the
+> browser, an agent's script runs only if Chrome's own engine proves it reads (`read_only`; no async function, no site
+> storage, none where a card's field is shown), password fields are emptied from what the agent's scripts can see, masked in screenshots and the
 > accessibility tree, and an answer still holding one is not passed on (`browser_mcp.rs`, browser README « Limits »).
 > Every MCP tool result is scrubbed of the agent's vault passwords before it reaches the model (`agent_runtime` in 1.3, patch 0013 on Hermes),
 > and every connector secret is blanked from a connector's output, raw and in its usual encodings (`secrets.rs`).

@@ -32,7 +32,7 @@ pytestmark = pytest.mark.skipif(not (CHROME and os.path.exists(CHROME) and PROXY
 
 PASSWORD_REFUSED = "Not done: this is a password field"
 PASSWORD_UNDONE = "Not done: that put text into a password field"
-SCRIPT_PASSWORD_REFUSED = "Not done: a script never writes or reads a password field"
+SCRIPT_CHANGES_PAGE_REFUSED = "Not done: this script changes the page"
 TERMS_REFUSED = "Not done: this box accepts the site's terms"
 TERMS_UNDONE = "Not done: that ticked the site's terms"
 
@@ -159,8 +159,7 @@ def test_a_password_written_by_a_scripts_arguments_is_erased(browser):
     said = browser.tool("execute_script", script="const e = document.querySelector(arguments[0]); e.value = arguments[1];",
                         args=["#register-password", "Provisoire123!"])
     typed = browser.page("document.getElementById('register-password').value")
-    # refused before it ran since the fifth review (the page's password field named in its args), else erased after
-    assert typed == "" and (said.startswith(PASSWORD_UNDONE) or said.startswith(SCRIPT_PASSWORD_REFUSED)), (typed, said)
+    assert typed == "" and said.startswith(SCRIPT_CHANGES_PAGE_REFUSED), (typed, said)
 
 
 def test_a_password_field_rendered_a_moment_later_is_never_typed_into(browser):
@@ -182,7 +181,7 @@ def test_a_script_setting_the_password_the_framework_way_is_refused(browser):
               "set.call(p, 'Provisoire123!'); p.dispatchEvent(new Event('input', {bubbles: true})); 'ok';")
     said = browser.tool("execute_script", script=script)
     typed = browser.page("document.getElementById('register-password').value")
-    assert typed == "" and said.startswith(SCRIPT_PASSWORD_REFUSED), (typed, said)
+    assert typed == "" and said.startswith(SCRIPT_CHANGES_PAGE_REFUSED), (typed, said)
 
 
 def test_a_script_in_an_address_never_reaches_the_page(browser):

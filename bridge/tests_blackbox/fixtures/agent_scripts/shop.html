@@ -1,0 +1,4 @@
+<!doctype html><html lang=fr><meta charset=utf-8><title>Boutique</title>
+<!-- A product page that already holds its payment service's frame (Stripe's and PayPal's do), and no card field. -->
+<h1>Bouillotte</h1><p class=price>12,50 €</p><iframe id=psp name="__privateStripeFrame" title="Secure payment input frame"></iframe>
+<script>document.getElementById("psp").src = new URLSearchParams(location.search).get("psp");</script></html>

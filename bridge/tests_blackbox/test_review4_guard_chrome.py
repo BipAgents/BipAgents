@@ -116,7 +116,7 @@ def test_a_script_reading_the_forms_values_never_hands_back_a_password(browser):
     listed = browser.tool("execute_script",
                           script="JSON.stringify([...document.querySelectorAll('input')].map((e) => e.value))")
     assert password and password not in listed and "Vx9" not in listed, listed
-    assert listed.startswith(guard_chrome.SCRIPT_PASSWORD_REFUSED), listed
+    assert "camille@example.org" in listed, "the other fields are the agent's to read"
     # read another way the script's words don't show: its answer is looked at in the page
     said = browser.tool("execute_script",
                         script="JSON.stringify([...document.getElementById('login').children].map((e) => e.value || ''))")
