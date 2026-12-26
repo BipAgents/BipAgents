@@ -243,6 +243,20 @@ fn tool_diet_order_first_guest_turn_closed_tools_and_vault_scrub() {
     assert_eq!(guest_resolved.by_name.len(), 2);
     assert!(!guest_resolved.by_name.contains_key("memory"));
 
+    // our rules' short names are the tools they are, called alone, through tool_call or in a batch
+    let call = |name: &str, args: Value| {
+        let mut calls = [crate::agent_runtime::llm::ToolCall { id: "c".into(), name: name.into(), arguments: args.to_string() }];
+        resolved.complete_names(&mut calls);
+        (calls[0].name.clone(), serde_json::from_str::<Value>(&calls[0].arguments).unwrap())
+    };
+    assert_eq!(call("ping_tool", json!({"name":"rare_tool"})), ("mcp__bipagents__ping_tool".into(), json!({"name":"rare_tool"})));
+    assert_eq!(call("tool_call", json!({"name":"rare_tool","arguments":{}})).1, json!({"name":"mcp__bipagents__rare_tool","arguments":{}}));
+    assert_eq!(call("tool_call", json!({"calls":[{"name":"rare_tool"},{"name":"unknown"}]})).1,
+        json!({"calls":[{"name":"mcp__bipagents__rare_tool"},{"name":"unknown"}]}));
+    assert!(crate::agent_runtime::tools::run_tool_describe(&resolved, "rare_tool").contains("mcp__bipagents__rare_tool"));
+    assert_eq!(crate::agent_runtime::tools::run_tool_search_multi(&resolved, &["ping_tool".into()], 5), "`mcp__bipagents__ping_tool` is already among your tools: call it.");
+    assert_eq!(guest_resolved.full_name("memory"), "memory");
+
     // Patch 0024: closed_tools & custom note
     let closed = ClosedTools::from_model_options(Some(&json!({
         "closed_tools": ["delegate_task", "mcp__stealth__*"],
@@ -7096,6 +7110,8 @@ async fn page_in_a_task(main: &str, browsing: &str, host: &str) {
     let db = StateDb::open(&dir).unwrap();
     let http = reqwest::Client::builder().no_proxy().resolve("eurouter.test", addr).build().unwrap();
     let rt = Arc::new(RustAgentRuntime::new(http, SharedConfig::new(cfg.clone())));
+    // (a minute passing under load adds the clock's line to a turn's last request)
+    *rt.test_time.lock().unwrap() = Some("2026-10-25T01:30:00Z".parse().unwrap());
     let levels = json!({"reasoning":{"effort":"low"},"browser_reasoning":{"effort":"high"}});
     // (what the turn is, its request) → its model, whether it has the browser, its requests
     let turns = [

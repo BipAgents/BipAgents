@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
+use super::llm::ToolCall;
 use super::profile::LoadedProfile;
 
 /// Native tools permitted inside a `guest_turn` alongside explicitly listed `mcp__*` tools (patch 0018).
@@ -280,6 +281,48 @@ pub struct ResolvedToolset {
     pub all_names: HashSet<String>,
 }
 
+impl ResolvedToolset {
+    /// The servers' tools with this short name (`confirm_payment`: the card's and Link's).
+    pub fn bearers(&self, name: &str) -> Vec<&str> {
+        let short = |full: &str| full.strip_prefix("mcp__").and_then(|n| n.split_once("__")).is_some_and(|(_, n)| n == name);
+        let mut found: Vec<&str> = self.by_name.keys().map(String::as_str).filter(|full| short(full)).collect();
+        found.sort_unstable();
+        found
+    }
+
+    /// The full name of a tool asked by its short one, when a single tool bears it. Our rules say `start_task`; asked so
+    /// through `tool_call`, « not available for this turn » came back and the agent told its person it can't (26/12).
+    pub fn full_name<'a>(&'a self, name: &'a str) -> &'a str {
+        match self.bearers(name)[..] {
+            [full] if !self.by_name.contains_key(name) => full,
+            _ => name,
+        }
+    }
+
+    /// The model's calls with their tools' full names, batches included: everything after reads them so.
+    pub(super) fn complete_names(&self, calls: &mut [ToolCall]) {
+        for call in calls {
+            call.name = self.full_name(&call.name).to_string();
+            let Some(mut args) = (call.name == "tool_call").then(|| serde_json::from_str::<Value>(&call.arguments).ok()).flatten() else {
+                continue;
+            };
+            let before = args.clone();
+            let complete = |item: &mut Value| {
+                if let Some(name) = item.get_mut("name") {
+                    if let Some(full) = name.as_str().map(|short| self.full_name(short).to_string()) {
+                        *name = full.into();
+                    }
+                }
+            };
+            args.get_mut("calls").and_then(Value::as_array_mut).into_iter().flatten().for_each(complete);
+            complete(&mut args);
+            if args != before {
+                call.arguments = args.to_string();
+            }
+        }
+    }
+}
+
 /// Assembles the canonical, cache-stable toolset for a turn:
 /// - Applies `guest_turn` filter (patch 0018: only listed tools, all direct, zero meta-search tools).
 /// - Suppresses built-in `message_agent` whenever an MCP `message_agent` exists (patch 0016).
@@ -440,7 +483,13 @@ fn run_tool_search_limited(toolset: &ResolvedToolset, query: &str, limit: usize)
     }
 
     if by_group.is_empty() {
-        return format!("No deferred tools matched `{query}`.");
+        // (a tool it already has isn't in the list searched)
+        let full = toolset.full_name(query.trim());
+        return if toolset.by_name.contains_key(full) {
+            format!("`{full}` is already among your tools: call it.")
+        } else {
+            format!("No deferred tools matched `{query}`.")
+        };
     }
     let mut out = String::new();
     for (group, items) in by_group {
@@ -483,7 +532,7 @@ pub(crate) fn protected_result<'a>(name: &str, body: &'a str) -> Option<&'a str>
 }
 
 pub fn run_tool_describe(toolset: &ResolvedToolset, name: &str) -> String {
-    match toolset.by_name.get(name) {
+    match toolset.by_name.get(toolset.full_name(name)) {
         Some(def) => serde_json::to_string_pretty(&json!({
             "name": def.name,
             "description": def.description,
@@ -500,7 +549,7 @@ pub fn run_tool_describe_multi(toolset: &ResolvedToolset, names: &[String]) -> S
     }
     let items: Vec<Value> = names
         .iter()
-        .map(|name| match toolset.by_name.get(name) {
+        .map(|name| match toolset.by_name.get(toolset.full_name(name)) {
             Some(def) => json!({
                 "name": def.name,
                 "description": def.description,

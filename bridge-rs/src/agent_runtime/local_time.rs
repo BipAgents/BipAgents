@@ -28,8 +28,10 @@ impl RustAgentRuntime {
 /// place's zone and the towns asked about: « Je cherche les vols… » to an English person, 5 first calls of 8, none of 8
 /// with it (26/12).
 pub(super) fn written_in(line: &str, words: &str) -> String {
-    let said = crate::threads::timeline::title_text(words);
-    match said.and_then(|said| crate::handback::detect_text_language(&said)) {
+    use crate::threads::timeline::{message_parts, own_text};
+    let said = own_text(words).map(|own| message_parts(&own, "s", 0).0).unwrap_or_default();
+    let said = crate::family_thread::unframe(&said).map_or(said.clone(), |(_, rest)| rest);
+    match crate::handback::own_language(&said) {
         Some(lang) => {
             let lang = crate::souls::language_name(lang);
             line.replace("-->", &format!(", written in {lang}: answer in it unless asked otherwise-->"))

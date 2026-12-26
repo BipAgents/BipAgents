@@ -3242,7 +3242,7 @@ mod tests {
                 texts.push((name, result["content"][0]["text"].as_str().unwrap().to_string()));
             }
             for (what, text) in texts {
-                let found = crate::names::french_said(&text, lang);
+                let found = crate::names::french_said(&text.replace("\"du\" in German", ""), lang);
                 assert!(if lang == "fr" { what != "soul" || text.contains("Carnet") } else { found.is_none() }, "{lang} {what}: {found:?} {text}");
             }
             if lang != "fr" {
@@ -3314,6 +3314,52 @@ mod tests {
             let left: Vec<String> = texts.iter().filter_map(|t| Some(format!("{}: {t}", crate::names::french_said(t, lang)?))).collect();
             assert!(texts.len() > 300 && left.is_empty(), "{lang}: {}", left.join("\n"));
         }
+    }
+
+    /// Review of 26/12: our rules say `start_task`, the engine only knew `mcp__bipagents__start_task` and answered « not
+    /// available for this turn »: « the browser isn't available, I can't ». Every tool our texts name is found by it.
+    #[test]
+    fn the_engine_finds_every_tool_our_texts_name() {
+        use crate::agent_runtime::{builtin_tools::builtin_tool_defs, profile::load_profile, tools::{ResolvedToolset, ToolDef, ToolSource}};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(40));
+        config.hermes.home = dir.path().to_string_lossy().into_owned();
+        let mut profile = load_profile(&config, &AgentConfig { name: "vie".into(), ..Default::default() });
+        profile.sandboxed = true;
+        let servers = [
+            (crate::sandbox::SERVER_NAME, json!(crate::sandbox::tools())),
+            (crate::card_pay::SERVER_NAME, json!(crate::card_pay::tools())),
+            (crate::link_wallet::SERVER_NAME, json!(crate::link_wallet::tools())),
+            (crate::vault_logins::SERVER_NAME, json!(crate::vault_logins::tools())),
+            (crate::handover::SERVER_NAME, json!(crate::handover::tools())),
+            (crate::connectors::SERVER_NAME, json!(crate::connectors::tools())),
+        ];
+        let names = |list: &Value| -> Vec<String> {
+            list.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+        };
+        let mut full: Vec<String> = servers.iter().flat_map(|(s, list)| names(list).into_iter().map(move |n| format!("mcp__{s}__{n}"))).collect();
+        let apart: Vec<String> = servers.iter().flat_map(|(_, list)| names(list)).collect();
+        let served = names(&json!(every_served_tool()));
+        full.extend(served.iter().filter(|n| !apart.contains(n)).map(|n| format!("mcp__{SERVER_NAME}__{n}")));
+        full.extend(builtin_tool_defs(&profile).into_iter().map(|t| t.name));
+        full.extend(["tool_search", "tool_describe", "tool_call"].map(String::from));
+        let tool = |name: &String| (name.clone(), ToolDef { name: name.clone(), description: String::new(), input_schema: json!({}),
+            source: ToolSource::Builtin, untrusted: false, read_only_hint: false });
+        let engine = ResolvedToolset { direct_schemas: vec![], expanded_schemas: vec![], by_name: full.iter().map(tool).collect(),
+            deferred_names: Default::default(), all_names: Default::default() };
+        let known: std::collections::HashSet<&str> =
+            served.iter().map(String::as_str).chain(crate::tool_kinds::HERMES_TOOLS.iter().copied()).collect();
+        let word = regex::Regex::new(r"\b[a-z]+(?:_[a-z]+)+\b").unwrap();
+        let (mut named, mut lost) = (0, std::collections::BTreeSet::new());
+        for (file, line) in crate::names::english_lines() {
+            for name in word.find_iter(&line).map(|m| m.as_str()).filter(|w| known.contains(w)) {
+                named += 1;
+                if !engine.by_name.contains_key(engine.full_name(name)) && engine.bearers(name).is_empty() {
+                    lost.insert(format!("{file}: {name}"));
+                }
+            }
+        }
+        assert!(named > 300 && lost.is_empty(), "{named}: {lost:#?}");
     }
 
     /// Alex 26/12, a call with the family's agent: « I'll prepare the list for after the call », then « I can't »: the

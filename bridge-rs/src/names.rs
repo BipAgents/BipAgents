@@ -396,6 +396,9 @@ pub fn agent_language(config: &crate::config::Config, agent: &str) -> String {
     }
 }
 
+#[cfg(test)]
+pub(crate) use tests::english_lines;
+
 /// A French word in `text`, the app's French names among them, for a person who reads `lang` (« la », « un »… are Spanish
 /// too, « des » German). The apps' strings have their own check (scripts/french-names-check.py).
 #[cfg(test)]
@@ -417,8 +420,8 @@ mod tests {
     /// what its texts quote: no English text of the bridge (a tool, a rule, a result, a note) quotes French but the app's
     /// labels, which `localize` puts in the agent's language; and the engine's, the browser helper's and the proxy's,
     /// which don't go through it, quote none.
-    #[test]
-    fn no_text_for_a_model_quotes_french_to_say() {
+    /// The lines of the product's source that hold English prose, each with its file.
+    pub(crate) fn english_lines() -> Vec<(String, String)> {
         fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap().flatten() {
                 let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
@@ -428,7 +431,6 @@ mod tests {
         }
         let re = |r: &str| Regex::new(r).unwrap();
         let english = re(r"\b(?:the|your|you|and|with|never|person|their|for|not|this|when|it)\b");
-        let quote = re(r"«[^»\n]*»");
         // the comments out, a text written on several lines on one
         let joins = [(re(r"(?m)^\s*//.*$"), ""), (re(r"(?m)\s// .*$"), ""), (re(r"\\\n\s*"), ""), (re("\",\\n\\s*\""), "")];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -436,7 +438,7 @@ mod tests {
         sources(&root.join("src"), &mut files);
         assert!(files.len() > 300, "{}", files.len());
         sources(&root.join("egress/src"), &mut files);
-        let mut left = Vec::new();
+        let mut lines = Vec::new();
         for path in files {
             let source = std::fs::read_to_string(&path).unwrap();
             let mut text = source.split("\n#[cfg(test)]\nmod ").next().unwrap().to_string();
@@ -444,13 +446,21 @@ mod tests {
                 text = what.replace_all(&text, *by).into_owned();
             }
             let shown = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            lines.extend(text.lines().filter(|l| english.find_iter(l).count() > 2).map(|l| (shown.clone(), l.to_string())));
+        }
+        lines
+    }
+
+    #[test]
+    fn no_text_for_a_model_quotes_french_to_say() {
+        let quote = Regex::new(r"«[^»\n]*»").unwrap();
+        let mut left = Vec::new();
+        for (shown, line) in english_lines() {
             let as_written = ["src/agent_runtime", "src/browser_mcp.rs", "egress"].iter().any(|p| shown.starts_with(p));
-            for line in text.lines().filter(|l| english.find_iter(l).count() > 2) {
-                for said in quote.find_iter(line).map(|q| q.as_str()).filter(|q| french_said(q, "en").is_some()) {
-                    let stays = |lang: &str| localize(said, lang) == said;
-                    if as_written || french_said(&localize(said, "en"), "en").is_some() || ["de", "es"].into_iter().any(stays) {
-                        left.push(format!("{shown}: {said}"));
-                    }
+            for said in quote.find_iter(&line).map(|q| q.as_str()).filter(|q| french_said(q, "en").is_some()) {
+                let stays = |lang: &str| localize(said, lang) == said;
+                if as_written || french_said(&localize(said, "en"), "en").is_some() || ["de", "es"].into_iter().any(stays) {
+                    left.push(format!("{shown}: {said}"));
                 }
             }
         }

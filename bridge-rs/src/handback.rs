@@ -140,94 +140,77 @@ static SPACE_BEFORE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+([,.)…
 static EMPTY_MARKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(\s*\)|«\s*»|\[\s*\]").expect("valid regex"));
 static DOUBLE_MARKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[,;:]\s*([.,;:!?])").expect("valid regex"));
 
+/// The words that tell a language; the last row's only make it doubtful (Portuguese, Italian).
+static TELLING: [(&str, &str); 6] = [
+    ("fr", "bonjour salut merci pour avec dans sur mon ton votre notre les des une est sont pas plus que qui \
+        quoi quand comment rappelle rappel écris ecris envoie cherche fais ajoute demain chaque semaine \
+        matin soir moi toi tu vous je nous peux préparer donne température première premiere vendredi chat \
+        forfait aussi sans mais très tres tout tous cette cet aux du au être avoir ce ça et le la il elle \
+        non oui résume regarde traduis corrige aujourd'hui week"),
+    ("en", "the and for with from this that what when where please thanks thank remind write send search check \
+        tomorrow today every week morning my your our can could would should about into just hello need have \
+        will also without only first friday evening to you are how which why there find show look tell give \
+        chat plus"),
+    ("de", "hallo danke bitte ich du wir sie und oder nicht mein dein für mit auf aus ein eine der die das ist \
+        sind kannst erinnere schreib morgen heute jeden woche auch ohne aber sehr will also des"),
+    ("es", "hola gracias para con sin pero porque qué cómo cuándo dónde recuérdame escribe envía busca mañana \
+        hoy cada semana tengo puedes quiero mi tu los las una del también por favor todo esta este que la le"),
+    ("nl", "bedankt alsjeblieft ik jij wij het een van voor met niet mijn jouw vandaag elke herinner schrijf \
+        stuur zoek graag ook naar maar zonder week morgen die der"),
+    ("", "não você vocês obrigado obrigada uma meu minha isso preciso amanhã pode hoje fazer estou che sono \
+        grazie di della gli ciao vorrei domani puoi voglio è dove oggi posso perché anche questo"),
+];
+
 /// Lightweight, deterministic language detector for natural user prose (`fr`, `en`, `de`, `es`, `nl`).
 /// Used when a personal Hermes profile has no explicit BipAgents language tag in `SOUL.md` so offers,
 /// read-only notices, and instant replies still speak the person's actual language (A-1, C-n3, D-n3).
 pub fn detect_text_language(text: &str) -> Option<&'static str> {
+    language_said(text, false)
+}
+
+/// What isn't the person's own words: addresses, quotes, and what comes after « : ».
+static NOT_THEIRS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)\S+://\S+|\bwww\.\S+|\S+@\S+|«.*?(?:»|$)|“.*?(?:”|$)|".*?(?:"|$)|`.*?(?:`|$)|:(?:\s.*|$)"#).expect("valid regex")
+});
+
+/// The language of the person's own words, only when nothing makes it doubtful: « Résume ce mail : Hi Camille, thank
+/// you… » was told as English, and answered so 11 times of 18 (26/12). Several lines or a long text may be pasted.
+pub fn own_language(text: &str) -> Option<&'static str> {
+    let text = text.trim();
+    let pasted = text.contains('\n') || text.chars().count() > 300;
+    (!pasted).then(|| language_said(&NOT_THEIRS.replace_all(text, " "), true)).flatten()
+}
+
+/// `sure`: names are left out (« the Place des Vosges »), and a word of another language only makes it None.
+fn language_said(text: &str, sure: bool) -> Option<&'static str> {
     // the person's words only: the bridge's hidden notes are in English (spoken.rs `REMINDER`)
-    let words = crate::threads::timeline::NOTES.replace_all(text, "");
-    let trimmed = words.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let low = trimmed.to_lowercase().replace('’', "'");
-    let mut scores: [(&str, usize); 5] = [("fr", 0), ("en", 0), ("de", 0), ("es", 0), ("nl", 0)];
-
-    // High-signal punctuation / contractions / diacritics
-    if low.contains('ç') || low.contains('œ') || low.contains("aujourd'hui") || low.contains("c'est")
-        || low.contains("j'") || low.contains("l'") || low.contains("d'") || low.contains("qu'")
-        || low.contains("n'") || low.contains("s'appelle")
-    {
-        scores[0].1 += 2;
-    }
-    if low.contains('ß') || low.contains('ä') || low.contains('ö') || low.contains('ü') {
-        scores[2].1 += 2;
-    }
-    if low.contains('¿') || low.contains('¡') || low.contains('ñ') {
-        scores[3].1 += 2;
-    }
-
-    const FR: &[&str] = &[
-        "bonjour", "salut", "merci", "pour", "avec", "dans", "sur", "mon", "ton", "votre", "notre", "les", "des",
-        "une", "est", "sont", "pas", "plus", "que", "qui", "quoi", "quand", "comment", "rappelle", "rappel",
-        "écris", "ecris", "envoie", "cherche", "fais", "ajoute", "demain", "chaque", "semaine", "matin", "soir",
-        "moi", "toi", "tu", "vous", "je", "nous", "peux", "préparer", "donne", "température", "première", "premiere", "vendredi", "chat", "forfait", "aussi",
-        "sans", "mais", "très", "tres", "tout", "tous", "cette", "cet", "aux", "du", "au", "être", "avoir",
-    ];
-    const EN: &[&str] = &[
-        "the", "and", "for", "with", "from", "this", "that", "what", "when", "where", "please", "thanks", "thank",
-        "remind", "write", "send", "search", "check", "tomorrow", "today", "every", "week", "morning", "my",
-        "your", "our", "can", "could", "would", "should", "about", "into", "just", "hello", "need", "have",
-        "will", "also", "without", "only", "first", "friday", "evening", "to", "you", "are", "how", "which", "why",
-        "there", "find", "show", "look", "tell", "give",
-    ];
-    const DE: &[&str] = &[
-        "hallo", "danke", "bitte", "ich", "du", "wir", "sie", "und", "oder", "nicht", "mein", "dein", "für", "mit",
-        "auf", "aus", "ein", "eine", "der", "die", "das", "ist", "sind", "kannst", "erinnere", "schreib", "morgen",
-        "heute", "jeden", "woche", "auch", "ohne", "aber", "sehr",
-    ];
-    const ES: &[&str] = &[
-        "hola", "gracias", "para", "con", "sin", "pero", "porque", "qué", "cómo", "cuándo", "dónde", "recuérdame",
-        "escribe", "envía", "busca", "mañana", "hoy", "cada", "semana", "tengo", "puedes", "quiero", "mi", "tu",
-        "los", "las", "una", "del", "también", "por", "favor", "todo", "esta", "este",
-    ];
-    const NL: &[&str] = &[
-        "bedankt", "alsjeblieft", "ik", "jij", "wij", "het", "een", "van", "voor", "met", "niet", "mijn", "jouw",
-        "vandaag", "elke", "herinner", "schrijf", "stuur", "zoek", "graag", "ook", "naar", "maar", "zonder",
-    ];
-
-    for raw_tok in low.split(|c: char| !c.is_alphabetic() && c != '\'') {
-        let tok = raw_tok.trim_matches('\'');
-        if tok.is_empty() {
+    let text = crate::threads::timeline::NOTES.replace_all(text, "").replace('’', "'");
+    let words: Vec<&str> =
+        text.split(|c: char| !c.is_alphabetic() && c != '\'').map(|w| w.trim_matches('\'')).filter(|w| !w.is_empty()).collect();
+    let named = |i: usize| i > 0 && words.get(i).is_some_and(|w| w.contains(char::is_uppercase));
+    let mut told = vec![[0, 0, 0, if text.contains(['¿', '¡']) { 2 } else { 0 }, 0, 0]];
+    for (i, word) in words.iter().enumerate() {
+        let link = matches!(*word, "des" | "du" | "la" | "le" | "les" | "aux" | "sur" | "del" | "las" | "los" | "van" | "der");
+        if sure && (named(i) || link && named(i + 1)) {
             continue;
         }
-        if FR.contains(&tok) {
-            scores[0].1 += 1;
+        let word = word.to_lowercase();
+        let mut marks = TELLING.map(|(_, list)| usize::from(list.split(' ').any(|w| w == word)));
+        let french = word.starts_with("n'") || ["c'est", "j'", "l'", "d'", "qu'", "s'appelle"].iter().any(|s| word.contains(s));
+        for (at, spelled) in [(0, french || word.contains(['ç', 'œ'])), (2, word.contains(['ß', 'ä', 'ö', 'ü'])),
+            (3, word.contains('ñ')), (5, word.contains(['ã', 'õ', 'ò', 'ì']))]
+        {
+            marks[at] += if spelled { 2 } else { 0 };
         }
-        if EN.contains(&tok) {
-            scores[1].1 += 1;
-        }
-        if DE.contains(&tok) {
-            scores[2].1 += 1;
-        }
-        if ES.contains(&tok) {
-            scores[3].1 += 1;
-        }
-        if NL.contains(&tok) {
-            scores[4].1 += 1;
-        }
+        told.push(marks);
     }
-
-    scores.sort_by_key(|a| std::cmp::Reverse(a.1));
-    let (best_lang, best_score) = scores[0];
-    let second_score = scores[1].1;
-    let greeting = matches!(low.trim_matches(|c: char| !c.is_alphabetic()),
+    let mut scores: Vec<(usize, usize)> = (0..5).map(|at| (told.iter().map(|m| m[at]).sum(), at)).collect();
+    scores.sort_by_key(|s| std::cmp::Reverse(s.0));
+    let (score, best) = scores[0];
+    let doubtful = sure && told.iter().any(|m| m[5] > 0 || m[best] == 0 && m.iter().any(|n| *n > 0));
+    let greeting = matches!(text.to_lowercase().trim_matches(|c: char| !c.is_alphabetic()),
         "bonjour" | "merci" | "salut" | "hello" | "thanks" | "danke" | "hola" | "gracias" | "bedankt");
-    if (best_score >= 2 || greeting) && best_score > second_score {
-        Some(best_lang)
-    } else {
-        None
-    }
+    ((score >= 2 || greeting) && score > scores[1].0 && !doubtful).then_some(TELLING[best].0)
 }
 
 /// Learn once, before the first turn can write a page or offer an action. Only the

@@ -2613,6 +2613,7 @@ impl RustAgentRuntime {
                 return;
             }
 
+            toolset.complete_names(&mut resp.tool_calls);
             // Some models emit tool calls even with no schemas. Fall back to the hub's plain line
             // before storing or dispatching any part of the batch.
             if (rescue || example_only) && !resp.tool_calls.is_empty() {
@@ -3189,6 +3190,8 @@ impl RustAgentRuntime {
         let Some(def) = toolset.by_name.get(&effective_name) else {
             return refused(if navigation::on_page(&effective_name) && toolset.by_name.contains_key(navigation::START) {
                 navigation::CLOSED.into()
+            } else if let several @ [_, _, ..] = &toolset.bearers(&effective_name)[..] {
+                format!("Several tools are called `{effective_name}`: call the one you began with by its full name ({}).", several.join(", "))
             } else {
                 format!("Tool `{effective_name}` is not available for this turn.")
             });
@@ -3597,7 +3600,7 @@ impl RustAgentRuntime {
                     tr_sub.record(&sub_model, u);
                 },
             );
-            let resp = tokio::select! {
+            let mut resp = tokio::select! {
                 biased;
                 _ = handle.wait_for_stop() => return Ok("Sub-agent cancelled by parent.".into()),
                 result = request => match result {
@@ -3606,6 +3609,7 @@ impl RustAgentRuntime {
                 },
             };
 
+            parent_toolset.complete_names(&mut resp.tool_calls);
             if resp.tool_calls.is_empty() {
                 let live_cfg = self.config.get();
                 let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, profile);

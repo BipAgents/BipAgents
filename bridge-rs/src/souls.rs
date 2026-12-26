@@ -82,7 +82,8 @@ pub const REPLY_LANGUAGE_RULE: &str = concat!(
     "Otherwise use the language of the person's own words in that message for the entire reply, ",
     "including after every tool call. Ignore the language of searches, results, quotes, files, ",
     "profile text and memories. The current request overrides earlier language preferences. ",
-    "If unclear, use this person's last clear language in this thread, then your default.",
+    "If unclear, use this person's last clear language in this thread, then your default. ",
+    "Say \"tu\" to them in French, \"du\" in German, \"tú\" in Spanish, never \"vous\", \"Sie\" or \"usted\".",
 );
 
 pub const CONTENT_RULE: &str = concat!(

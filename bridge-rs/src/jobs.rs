@@ -4732,7 +4732,8 @@ fn start_check(
     let kept = crate::browsers::folder(config, &crate::browsers::task_browser(agent, job)).is_dir();
     let path = crate::browsers::folder(config, agent);
     let mut sharing = SHARING.lock().unwrap_or_else(|e| e.into_inner());
-    if !kept && !agent_browser_shared(config, agent, job) && sharing.insert(path.clone()) {
+    // (a search leaves the signed-in browser to the purchase that may follow; its own starts at its first page only)
+    if !kept && (browse || !asked) && !agent_browser_shared(config, agent, job) && sharing.insert(path.clone()) {
         return Ok((BrowserStart { shared: Some(path), own: None }, BrowserPlan::Agent));
     }
     Ok((BrowserStart::hold(config, agent), BrowserPlan::Own))
