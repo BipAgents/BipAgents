@@ -397,7 +397,7 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
     if allowed("browser") && profile.browser_vault_only {
         tools.push(ToolDef {
             name: "browser_vault".into(),
-            description: "What your person's vault holds for you, and the 2FA code of a saved login. Secrets never enter the conversation. Actions: list (their logins as handles, with when to use each); enter_code (after the password, on that login's own site: types the code made from its saved authenticator key; no_code_field: approve on their device). To log in, use `vault_login`. A code the site sent by SMS or e-mail: your person types it on the page themselves (« Prendre la main »). For payment cards, use `pay_with_card`.".into(),
+            description: "What your person's vault holds for you, and the 2FA code of a saved login. Secrets never enter the conversation. Actions: list (their logins as handles, with when to use each); enter_code (after the password, on that login's own site: types the code made from its saved authenticator key; no_code_field: approve on their device). To log in, use `vault_login`. A code the site sent by SMS or e-mail: your person takes over your browser and types it on the page themselves. For payment cards, use `pay_with_card`.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1489,8 +1489,8 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
                     entries.retain(|e| !e.contains(old));
                     if entries.len() == before {
                         return Err(format!(
-                            "memory remove: entry not found in {file}, nothing removed. Don't say it is gone: the other \
-target or the Carnet may hold it."
+                            "memory remove: entry not found in {file}, nothing removed. Don't say it is gone: the \
+other target or their notebook may hold it."
                         ));
                     }
                     applied += 1;
@@ -1504,7 +1504,7 @@ target or the Carnet may hold it."
     super::profile::record_bipagents_authored_memory(&profile.data_dir, &profile.agent_name, &authored_now);
     let used_chars: usize = entries.join("\n§\n").chars().count();
     // a removal alone is often « oublie ça »: what it did not touch is said (not when room is made for something new)
-    let left = if only_removes { " Removed here only: the Carnet may still hold it." } else { "" };
+    let left = if only_removes { " Removed here only: their notebook may still hold it." } else { "" };
     Ok(format!(
         "Updated {file} ({applied} op(s) applied, {} entries, {used_chars}/{limit} chars).{left}",
         entries.len()

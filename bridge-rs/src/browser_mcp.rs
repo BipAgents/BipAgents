@@ -376,6 +376,8 @@ pub const CHECK_KEEP_SECONDS: f64 = 1800.0;
 pub const CHECK_STOP_START: &str = "Stopped: a bot check";
 /// How the refusal to open a site handed over starts (not a step the page failed: `own_refusal`).
 pub const CHECK_REFUSED_START: &str = "Refused: a bot check";
+/// How the answer about a page still on its check starts (`check_again_text`).
+pub const CHECK_AGAIN_START: &str = "This page is still the bot check of";
 /// The person passed the check and handed the browser back.
 pub const CHECK_PASSED: &str = "Your person passed the site's bot check in your browser and handed it back: go on \
 from this page (read it first).";
@@ -516,7 +518,7 @@ pub fn check_refused_text(site: &str) -> String {
 
 /// A page of a site handed over still showing its check (read again): no second card, no second wait.
 pub fn check_again_text(site: &str) -> String {
-    format!("This page is still the bot check of {site}: don't try to get past it; your person was told.")
+    format!("{CHECK_AGAIN_START} {site}: don't try to get past it; your person was told.")
 }
 
 // --- no pause, said plainly (fix-signup-hold, 13/11) --------------------------------------------------------------
@@ -537,8 +539,7 @@ pub const GATE_PERSON: &str = "The person has taken over this browser";
 
 /// What the agent reads instead (`person_holds_text`).
 pub const PERSON_HOLDS: &str = "Not done: your person has taken over your browser in the BipAgents app right now. \
-Don't use the browser until they hand it back: tell them in one short sentence that you'll go on as soon as they hand \
-it back (« Rendre la main »), then stop there. Once they do, your browser answers again at once.";
+Don't use the browser until they hand it back: tell them in one short sentence that you'll go on as soon as they hand it back, then stop there. Once they do, your browser answers again at once.";
 
 /// So many failed browser steps in a row get `STREAK_HINT` (and every so many after).
 pub const FAILURE_STREAK: u32 = 3;
@@ -11826,7 +11827,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         let mut held = dict(json!({"result": {"isError": true, "content": [{"type": "text", "text": gate}]}}));
         assert!(person_holds_text(&mut held));
         assert_eq!(held["result"]["content"][0]["text"], PERSON_HOLDS);
-        assert!(PERSON_HOLDS.contains("Rendre la main") && PERSON_HOLDS.contains("at once"));
+        assert!(PERSON_HOLDS.contains("at once"));
         // the hint after failed steps never sends the agent back to the panel's title (lab 13/11)
         assert!(STREAK_HINT.contains("don't click it again") && !STREAK_HINT.contains("only appears after a click"));
         assert!(FIELDS_SCRIPT.contains("tabindex") && !FIELDS_SCRIPT.contains(".value"));

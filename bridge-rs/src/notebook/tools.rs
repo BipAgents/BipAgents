@@ -104,8 +104,8 @@ there is replaced. Health facts too: kept apart. Close family and friends (close
 group's area page. fix corrects; forget shows what would be erased, they confirm. ask (not clarify): one \
 question for a fact this page lacks, never health or money unless they raised it. Never passwords, codes or ID numbers.",
             "inputSchema": {"type": "object", "properties": {
-                "page": {"type": "string", "description": "« <First Last> » (person), « Rénovation cuisine » (subject), « Maison » (area)"},
-                "kind": {"type": "string", "description": "always for a new page. person: a human only; area: a home, place, group or part of life; subject: a project; self: « Toi »; trip: one journey, « Kyoto, avr. 2026 »", "enum": kinds},
+                "page": {"type": "string", "description": "« <First Last> » (person), a short name (subject, area)"},
+                "kind": {"type": "string", "description": "always for a new page. person: a human only; area: a home, place, group or part of life; subject: a project; self: « Toi »; trip: one journey, its place, month and year", "enum": kinds},
                 "section": {"type": "string", "description": sections_described(), "enum": super::template::all_ids()},
                 "facts": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
                 "summary": {"type": "string", "description": "« En bref », 2–3 lines"},
@@ -849,7 +849,7 @@ fn task(config: &Config, agent: &str, arguments: &Dict, turn: &Turn, health: boo
             let phone = if !added.reminder {
                 ""
             } else if super::reminder_in_calendar(config, &task.id) {
-                " Phone reminder too: in their Android phone's calendar, with an alert (« dans ton agenda »)."
+                " Phone reminder too: in their Android phone's calendar, with an alert."
             } else {
                 " Phone reminder too."
             };

@@ -714,12 +714,12 @@ pub fn take_toi(stored: &mut Stored, facts: &[String], now: f64) -> usize {
         if carries_link(text) {
             // an agent may have written it there (notebook_write: the small models' way, module doc): kept on the
             // page, never copied into the agents' memory (audit 11/11, PI-9); its key is recorded below all the same
-            tracing::info!("shared memory: a « Toi » fact with a link left on the page only");
+            tracing::info!("shared memory: a fact with a link left on the page only");
             continue;
         }
         if health_held(text) {
             // health stays on the page (2026-11-23): never in every agent's memory
-            tracing::info!("shared memory: a « Toi » fact about health left on the page only");
+            tracing::info!("shared memory: a fact about health left on the page only");
             continue;
         }
         if !in_common(stored, k) {

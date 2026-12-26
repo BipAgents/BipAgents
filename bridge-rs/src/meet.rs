@@ -994,7 +994,7 @@ card with their free slots, computed from their calendar, and chooses what to of
 and you learn nothing of the other side.",
         "inputSchema": {"type": "object", "properties": {
             "household": {"type": "string", "description": "the relative's household, as family_members names it"},
-            "title": {"type": "string", "description": "what for, short, in their language (« Dîner »)"},
+            "title": {"type": "string", "description": "what for, short, in their language"},
             "minutes": {"type": "integer", "description": "how long, default 120"},
             "from": {"type": "string", "description": "first day, YYYY-MM-DD (default tomorrow)"},
             "to": {"type": "string", "description": "last day, YYYY-MM-DD (default two weeks)"},

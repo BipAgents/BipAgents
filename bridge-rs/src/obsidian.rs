@@ -354,8 +354,8 @@ pub enum BadPath {
 impl BadPath {
     fn said(&self) -> &'static str {
         match self {
-            BadPath::Empty => "Give the note's path in the vault, e.g. « Projets/Maison.md ».",
-            BadPath::Outside => "That path leaves the vault: give a path inside it, e.g. « Projets/Maison.md ».",
+            BadPath::Empty => "Give the note's path in the vault, e.g. « Projects/House.md ».",
+            BadPath::Outside => "That path leaves the vault: give a path inside it, e.g. « Projects/House.md ».",
             BadPath::Hidden => "Obsidian's own folders (.obsidian, .trash…) are not for you.",
             BadPath::Kind => "Only notes (.md), bases (.base) and canvases (.canvas) can be written.",
             BadPath::Link => "That note is a link to somewhere else: it can't be used.",
@@ -1028,7 +1028,7 @@ async fn approved(state: &AppState, agent: &AgentConfig, tool: &'static str, wha
 pub fn tools() -> Vec<Value> {
     let read_only = json!({"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false});
     let writes = json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false});
-    let note = "the note's path in the vault, e.g. « Projets/Maison.md » (as obsidian_list or obsidian_search gave it)";
+    let note = "the note's path in the vault, e.g. « Projects/House.md » (as obsidian_list or obsidian_search gave it)";
     vec![
         json!({"name": "obsidian_list", "description": "The notes and subfolders of one folder of your person's \
 Obsidian vault (its top without `folder`), the most recent notes first.",

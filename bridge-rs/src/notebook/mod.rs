@@ -1940,7 +1940,7 @@ fn note_locked_with(
     {
         return refuse(
             "This page gathers several trips: make one trip page per journey, named by its place and month \
-             (« Amsterdam, déc. 2021 »), with its start and end; this page can stay a subject linking them.",
+             (its place, month and year), with its start and end; this page can stay a subject linking them.",
         );
     }
     // someone folded into their group's page (groups.rs): their facts go there as « Name : fact » lines, until three

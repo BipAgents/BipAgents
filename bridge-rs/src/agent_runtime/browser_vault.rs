@@ -368,7 +368,7 @@ pub async fn exec_browser_vault(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or("No authenticator key is saved for this login. If the site sent its code by SMS or e-mail, your person \
-                types it on the page themselves (« Prendre la main »).")?;
+takes over your browser and types it on the page themselves.")?;
     let site = item
         .get("origin")
         .and_then(Value::as_str)

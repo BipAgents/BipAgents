@@ -774,8 +774,8 @@ fn note_for(card: &Card) -> String {
     let pct = if card.level >= 100 { "full".to_string() } else { format!("{} % full", card.level) };
     let mut text = format!(
         "Your person's space (their agents' working space, not a storage: 5 GB) is {pct}; your {} take {} ({} files). \
-In your next reply, tell them in one or two plain sentences in their language, e.g. « Ton espace est plein à 80 % ; mes \
-podcasts prennent 300 Mo. », and that a card with the choices waits in their approvals: keep the last {}, put them in \
+In your next reply, tell them in one or two plain sentences in their language, and that a card with the choices waits \
+in their approvals: keep the last {}, put them in \
 the Archives, send them to their phone, or delete them. Don't touch the files yourself: the bridge applies their choice.",
         kind_en(&card.kind),
         size_en(card.kind_bytes),
@@ -797,15 +797,6 @@ fn add_note(store: &mut Store, agent: &str, line: String) {
     if notes.len() > 5 {
         notes.remove(0);
     }
-}
-
-/// One note to every agent of the place for its next turn (heavy_work.rs's backstop).
-pub fn note_all(config: &Config, line: &str) {
-    let _ = change(config, |store| {
-        for agent in config.agents.keys() {
-            add_note(store, agent, line.to_string());
-        }
-    });
 }
 
 /// What waits for `agent`'s next turn with the person (forgotten here), as a part the apps hide.

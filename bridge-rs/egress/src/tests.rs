@@ -619,7 +619,7 @@ fn bot_checks_and_captcha_services_are_never_reached_by_programs() {
     assert_eq!(bot_hosts::never("api.hcaptcha.com"), Some(bot_hosts::Never::Check));
     assert_eq!(bot_hosts::never("api.2captcha.com"), Some(bot_hosts::Never::Solver));
     assert_eq!(bot_hosts::never(SITE), None);
-    assert!(body(BOT_CHECK).unwrap().contains("« Prendre la main »"));
+    assert!(body(BOT_CHECK).unwrap().contains("in your browser"));
 }
 #[tokio::test]
 async fn phone_exit_hosts_go_to_the_hub_never_direct() {

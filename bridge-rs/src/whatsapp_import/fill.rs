@@ -54,7 +54,7 @@ people: the humans in the chat or named in it, other than your person: who they 
 subjects: projects and topics the chat keeps coming back to (a trip, a house sale, a wedding…), with durable facts.
 dates: events and appointments with a day (« on se voit samedi » sent on a Thursday is that Saturday's date: work it \
 out from the message's date), birthdays; `person`: who it is with, when someone.
-tasks: what your person promised or was asked to do (« je t'envoie le devis »), with its day when there is one.
+tasks: what your person promised or was asked to do, with its day when there is one.
 Leave out small talk, greetings, jokes, one-off logistics already done. Never write passwords, codes, card, account \
 or social security numbers, addresses of others, nor health details. Write in the chat's language. Nothing worth \
 keeping: {\"people\": [], \"subjects\": [], \"dates\": [], \"tasks\": []}.";

@@ -263,8 +263,8 @@ pub fn card_field(text: &str, card_context: bool) -> Option<&'static str> {
 
 /// What the agent reads when a secure-field card asks for a card's details (`asks_for_card`: `ask_secret`).
 pub const SECRET_REFUSED: &str = "Refused: a card in the app never asks your person for a payment card's number, \
-expiry, holder or security code, and you never type them yourself. Nothing was asked. Tell your person so in one short \
-plain sentence (e.g. « Je ne peux pas te demander les infos d'une carte bancaire. »): no tool names, no rules. To pay, \
+expiry, holder or security code, and you never type them yourself. Nothing was asked. Tell your person so in one \
+short plain sentence, in the language they write in: no tool names, no rules. To pay, \
 use pay_with_card (your person confirms with « Oui, payer »); if it can't fill the form, use hand_over_payment \
 (« Panier prêt »).";
 

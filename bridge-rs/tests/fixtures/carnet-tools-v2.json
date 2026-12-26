@@ -50,11 +50,11 @@
    "properties": {
     "page": {
      "type": "string",
-     "description": "« <First Last> » (person), « Rénovation cuisine » (subject), « Maison » (area)"
+     "description": "« <First Last> » (person), a short name (subject, area)"
     },
     "kind": {
      "type": "string",
-     "description": "always for a new page. person: a human only; area: a home, place, group or part of life; subject: a project; self: « Toi »; trip: one journey, « Kyoto, avr. 2026 »",
+     "description": "always for a new page. person: a human only; area: a home, place, group or part of life; subject: a project; self: « Toi »; trip: one journey, its place, month and year",
      "enum": [
       "person",
       "subject",

@@ -971,8 +971,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rules_own_english_promise_is_caught() {
-        // souls.rs ENGLISH_EXAMPLES gives « I'll get that ready » for « je te prépare ça »
+    fn an_english_promise_to_get_it_ready_is_caught() {
         assert!(promises("I'll get that ready for you."));
         assert!(promises("I'll get 2-3 finds ready for €5."));
         assert!(promises("Je te déniche ça."));

@@ -489,10 +489,14 @@ pub(crate) fn browses(job: &Dict) -> bool {
 
 /// A browsing task a person asked for in a conversation: what they'd do in a browser themselves. It has a conversation
 /// turn's rights: it starts at once and goes on whatever the place's room (Alex 14/12: only heavy work waits, never the
-/// browser a person asked for; no-blocking-capacity), and its questions and cards reach them (`mark_attended`). Not one
-/// another agent started (« agent:<id> »).
+/// browser a person asked for; no-blocking-capacity), and its questions and cards reach them (`mark_attended`).
 fn browses_for_them(job: &Dict) -> bool {
-    browses(job) && from_of(job).is_some() && !tk::str_or_empty(job.get("proposed_by")).starts_with("agent:")
+    browses(job) && asked_for(job)
+}
+
+/// A task a person asked for in a conversation, not one another agent started (« agent:<id> »).
+fn asked_for(job: &Dict) -> bool {
+    from_of(job).is_some() && !tk::str_or_empty(job.get("proposed_by")).starts_with("agent:")
 }
 
 /// The conversation `session` is one a task can report to: the agent's turns there open no page themselves (engine
@@ -1738,7 +1742,7 @@ impl Jobs {
         // it works in its agent's own browser: warm, watched, and the only one that logs in and pays
         let browse = browses(job);
         // both checks and the start's hold at once (`start_check`): starts at once each see the others' browsers
-        let asked = browses_for_them(job);
+        let asked = asked_for(job);
         let started = tokio::task::spawn_blocking(move || start_check(&c, &name, &id, &memory, browse, asked)).await?;
         let (browser_start, plan) = match started {
             Ok(go) => go,
@@ -3348,13 +3352,19 @@ fn found_so_far(job: &Dict, output: &str) -> String {
 }
 
 /// What the task's last call of its browser answered when a bot check still blocked the page and its person hadn't come
-/// (browser_mcp.rs `CHECK_STOP_START`): the way to take over stays in their conversation (`left_checks`).
+/// (browser_mcp.rs `CHECK_STOP_START`): the way to take over stays in their conversation (`left_checks`). The same site
+/// tried again after it answers less (refused, still its check): the check is still where it stands.
 fn left_on_a_check(rows: &[Dict]) -> Option<String> {
-    let last = rows.iter().rev().find(|row| {
-        row.get("role") == Some(&json!("tool"))
-            && row.get("tool_name").and_then(Value::as_str).is_some_and(|name| name.contains("stealth"))
-    })?;
-    let text = tk::str_or_empty(last.get("content"));
+    use crate::browser_mcp::{CHECK_AGAIN_START, CHECK_REFUSED_START};
+    let text = rows
+        .iter()
+        .rev()
+        .filter(|row| {
+            row.get("role") == Some(&json!("tool"))
+                && row.get("tool_name").and_then(Value::as_str).is_some_and(|name| name.contains("stealth"))
+        })
+        .map(|row| tk::str_or_empty(row.get("content")))
+        .find(|text| ![CHECK_AGAIN_START, CHECK_REFUSED_START].iter().any(|again| text.contains(again)))?;
     let stop = &text[text.find(crate::browser_mcp::CHECK_STOP_START)?..];
     Some(stop.lines().next().unwrap_or_default().to_string())
 }
@@ -3552,8 +3562,7 @@ pub fn start_task_tool() -> Value {
     It runs on its own, in a conversation of its own with all your tools, while you go on \
     talking with your person here; your report comes back here as your message when it ends. Then tell them in one \
     plain sentence what you started, and stop: don't do the work here as well. For an idea of your own, ask them \
-    first. Never for something at a later time or on a schedule (« dans 2 minutes », « demain à 8 h », « tous les \
-    matins »): it would run now; that is a routine (routine_schedule, with its date and time).",
+    first. Never for something at a later time or on a schedule (in 2 minutes, tomorrow at 8, every morning): it would run now; that is a routine (routine_schedule, with its date and time).",
         "inputSchema": {"type": "object", "properties": {
             "title": {"type": "string", "description": "a few words, in the person's language"},
             "browser": {"type": "boolean", "description": "true when it opens a website in your browser: to look \
@@ -3562,8 +3571,7 @@ pub fn start_task_tool() -> Value {
     validation: the app asks when ready)"},
             "url": {"type": "string", "description": "with browser: the address to open first, one you know (the site's \
     home page, a link they gave), never a guess"},
-            "say": {"type": "string", "description": "your sentence to your person, in the language of their last \
-    message, shown at once (« Je regarde les trains, je te dis. »): it ends your turn here, so leave it out when you still have something else to do for them. \
+            "say": {"type": "string", "description": "your sentence to your person, in the language of their last message, shown at once: it ends your turn here, so leave it out when you still have something else to do for them. \
     Never a result nor an approval in it"},
             "instructions": {"type": "string", "description": "everything needed to do the task without this \
     conversation: the goal, what the person said, where to look, what to make. With browser, one short sentence: it reads \
@@ -4039,7 +4047,7 @@ pub fn stop_task_tool() -> Value {
     json!({
         "name": STOP_TASK,
         "description": "Stop one of your background tasks (its id from the « Under way » note) when your person no \
-    longer wants it (« laisse tomber la carte »). Then tell them in one sentence.",
+    longer wants it. Then tell them in one sentence.",
         "inputSchema": {"type": "object", "properties": {"id": {"type": "string", "description": "the task's id"}},
             "required": ["id"]},
     })
@@ -4543,8 +4551,8 @@ pub fn started(outcome: anyhow::Result<Dict>, agent: &AgentConfig) -> anyhow::Re
         Ok(job) if job.get("reason") == Some(&json!(SPACE_REASON)) || job.get("reason") == Some(&json!(MEMORY_REASON)) => {
             tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job queued by the agent");
             Ok(tool_text(
-                "Queued in the background: this space is busy right now, so it starts by itself as soon as there is \
-room, and your report comes back here when it ends. Tell your person in one plain sentence that it will be done a bit \
+                "Queued in the background: too much is running right now, so it starts by itself in a while, and your \
+report comes back here when it ends. Tell your person in one plain sentence that it will be done a bit \
 later in the background, and stop here: don't do the work in this turn.",
                 false,
             ))
@@ -4558,8 +4566,7 @@ later in the background, and stop here: don't do the work in this turn.",
             tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job started by the agent");
             Ok(tool_text(
                 "Started in the background: it works on its own while you go on with your person here, and your \
-report comes back here when it ends. Tell them in one plain sentence what you started (e.g. « Je m'en occupe en \
-arrière-plan, je te dis quand c'est prêt. »), and stop here.",
+report comes back here when it ends. Tell them in one plain sentence what you started, in the language they write in, and stop here.",
                 false,
             ))
         }
@@ -4699,7 +4706,8 @@ impl Drop for BrowserStart {
 ///     under the floor                                                                waits (« memory »)
 ///
 /// A task that has a browser of its own already (paused mid-run) keeps it; one that `browse`s for its person takes its
-/// agent's, unless another task has it. One a person `asked` for (`browses_for_them`) never waits.
+/// agent's, unless another task has it. One a person `asked` for never waits for memory, with a browser or not (a
+/// search is no heavy work: `heavy_work` holds that back); only a full disk holds one that doesn't browse.
 fn start_check(
     config: &crate::config::Config,
     agent: &str,
@@ -4710,7 +4718,7 @@ fn start_check(
 ) -> Result<(BrowserStart, BrowserPlan), StartWait> {
     let _gate = START_GATE.lock().unwrap_or_else(|e| e.into_inner());
     let (wait, place_fits) = crate::heavy_work::task_room(config, agent);
-    if let Some(why) = wait.filter(|_| !asked) {
+    if let Some(why) = wait.filter(|why| !asked || !browse && *why == "space") {
         return Err(StartWait::Room(why));
     }
     if !browse
@@ -5424,6 +5432,21 @@ mod tests {
         for refused in [NOT_A_TASK, "Not passed on: …", "No such task of yours here: …", "Nothing passed on: …", "I can't keep working …"] {
             assert!(!taken(refused), "{refused}");
         }
+    }
+
+    /// Alex 26/12: « take over the browser » in a task's report and no button under it. The app shows it on « Stopped: … »,
+    /// which the task's next tries on that site (refused, still its check) hid.
+    #[test]
+    fn a_check_tried_again_still_waits_for_the_hand() {
+        use crate::browser_mcp::{check_again_text, check_refused_text, check_stop_text};
+        let row = |text: String| json!({"role": "tool", "tool_name": "mcp__stealth__navigate", "content": text}).as_object().cloned().unwrap();
+        let (page, stop) = (row("Kayak: 1 545 €".into()), row(check_stop_text("vietnamairlines.com", "Akamai")));
+        let again = [row(check_refused_text("vietnamairlines.com")), row(check_again_text("vietnamairlines.com"))];
+        for tries in 0..=2 {
+            let rows = [&[page.clone(), stop.clone()], &again[..tries]].concat();
+            assert!(left_on_a_check(&rows).is_some_and(|s| s.starts_with("Stopped: a bot check")), "{tries}");
+        }
+        assert_eq!(left_on_a_check(&[stop, page]), None, "it went on to another page");
     }
 
     #[test]

@@ -505,7 +505,7 @@ pub fn card_done(config: &Config, action: &str) -> anyhow::Result<()> {
 
 // -- what stays in « Autres »: the nightly model ------------------------------------------------------------------
 
-pub const INSTRUCTIONS: &str = "You file notes of a person's notebook (their « Carnet ») in categories. Each note \
+pub const INSTRUCTIONS: &str = "You file notes of a person's notebook in categories. Each note \
 below is a page no keyword placed, or one a weak keyword did: its number, its title, then a few of its lines. Give \
 each note the one or two categories it clearly belongs to, from: people (family, friends, the people they know), money \
 (budget, bills, purchases, subscriptions, bank, savings), home (the house or flat, repairs, garden, household, \

@@ -869,6 +869,14 @@ async fn short_of_memory_a_browsing_task_shares_its_agents_browser_and_waits_onl
     assert_eq!((third["memory_free_mb"].as_u64(), third["memory_floor_mb"].as_u64()), (Some(300), Some(512)));
     assert_eq!(board.resume_after_memory().await, 0, "still under the floor: it keeps waiting");
     assert!(!own(&id));
+    // what a person asked for in a conversation never waits for memory, its page in the browser or not (Alex 26/12)
+    for (browse, prompt) in [(true, "Compare les hôtels de Da Nang."), (false, "Cherche l'histoire de Da Nang.")] {
+        let launch = jobs::Launch { browse: Some(browse), ..Default::default() };
+        let asked = board.create_launched(&agent, "Da Nang", prompt, None, "asked", Some("api_1"), launch).await.unwrap();
+        assert_eq!(asked["state"], "running", "browser {browse}: {asked:?}");
+        let _ = board.pause_for_move(&id_of(&asked)).await;
+        forget(&config, &agent, &id_of(&asked)).await;
+    }
     // stopped before they are forgotten: a run still going (its rounds, slower on a loaded server) saved its task back
     // after its file was removed, so the agent's browser read as taken below (red once under load, 1/12)
     for job in [&first, &second, &third] {

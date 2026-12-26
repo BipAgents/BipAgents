@@ -46,7 +46,7 @@ round it (terminal, code, delegate_task). What a site sells or books on given da
 only true there, price and places left: start that task at once, without a web search first, and never answer it from search results. \
 Any other web search, or a link read with web_extract, stays here; when they fail or don't hold the answer, start that task: \
 never answer that you couldn't check. What follows on a \
-browsing task under way or just over (« et le retour ? », « take that one ») goes to it with tell_task.";
+browsing task under way or just over (the way back, take that one) goes to it with tell_task.";
 
 /// The answer to a browser's tool called in a conversation (an earlier version's history shows some).
 pub(super) const CLOSED: &str = "Not done: your browser works in background tasks only. Call start_task with browser \

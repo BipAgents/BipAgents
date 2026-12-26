@@ -768,8 +768,7 @@ pub fn closed_tool(name: &str, friend: bool) -> Option<Dict> {
 pub fn sent_files_rule(person: &str) -> String {
     format!(
         "The files and photos sent to you by everyone who uses you ({person} and the other members) are \
-seen by all of them: {person}'s photos come with their message; read a document with read_sent_file (the path of its « Pièce \
-jointe » line), and with no path it lists everyone's files, who sent each. Never send them outside the family."
+seen by all of them: {person}'s photos come with their message; read a document with read_sent_file (the path on its line), and with no path it lists everyone's files, who sent each. Never send them outside the family."
     )
 }
 

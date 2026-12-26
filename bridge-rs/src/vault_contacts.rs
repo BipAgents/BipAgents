@@ -367,7 +367,7 @@ pub fn tools() -> Vec<Value> {
     });
     let mut save_props = fields.as_object().cloned().unwrap_or_default();
     save_props.insert("label".into(), json!({"type": "string", "description": "a short name, e.g. « Domicile » or « Kerfy Studio (pro) »"}));
-    save_props.insert("hint".into(), json!({"type": "string", "description": "when to use it, in the person's words, e.g. « pour tout ce qui concerne la société »"}));
+    save_props.insert("hint".into(), json!({"type": "string", "description": "when to use it, in the person's words"}));
     vec![
         json!({
             "name": READ,
@@ -376,18 +376,18 @@ pub fn tools() -> Vec<Value> {
         an e-mail, a message or a form (a sign-up, a delivery): in a web form, type each field yourself as the entry has \
         it (browser_vault is only for logins saved for a site, never for these). Never make a detail up, \
         not even a placeholder: one a form requires and the entry lacks, ask the person for that one only, then \
-        offer to keep it (vault_save_contact_details). When the person names an entry (« mon adresse pro »), call \
+        offer to keep it (vault_save_contact_details). When the person names an entry (their work address), call \
         with its label. Personal data: use it only for what the person asked.",
             "inputSchema": {"type": "object", "properties": {
-                "label": {"type": "string", "description": "the entry to use, as the person names it (« mon adresse \
-        pro »); leave out only to see which entries there are"},
+                "label": {"type": "string", "description": "the entry to use, as the person names it; leave out only \
+to see which entries there are"},
             }},
             "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false},
         }),
         json!({
             "name": SAVE,
-            "description": format!("Keep contact details (coordonnées) in the person's vault when they ask you to \
-        (« garde mon adresse pro »): a label, when to use it, and the fields they gave. The person sees and edits it \
+            "description": format!("Keep contact details (coordonnées) in the person's vault when they ask you to: a \
+label, when to use it, and the fields they gave. The person sees and edits it \
         in the vault. Call again with the same label to change an entry you saved. {SAVE_RULE}"),
             "inputSchema": {"type": "object", "properties": save_props, "required": ["label"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
@@ -952,7 +952,6 @@ mod tests {
         assert_eq!(tools[1]["inputSchema"]["required"], json!(["label"]));
         // the person names an entry: the model is asked for its label
         assert!(tools[0]["description"].as_str().unwrap().contains("call with its label"));
-        assert!(tools[0]["inputSchema"]["properties"]["label"]["description"].as_str().unwrap().contains("mon adresse"));
     }
 
     #[test]

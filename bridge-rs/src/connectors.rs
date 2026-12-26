@@ -1026,7 +1026,8 @@ pub fn tools() -> Vec<Value> {
         "tool": {"type": "string", "description": "the connector's tool to call"},
         "arguments": {"type": "object"},
     }});
-    let watch = json!({"type": "object", "description": "makes it a watcher (« préviens-moi quand… »): BipAgents \
+    let watch = json!({"type": "object", "description": "makes it a watcher (they want to be told when something \
+happens): BipAgents \
         runs its program by itself, with no model call, and wakes you with ONE turn only when what it prints changes. \
         Leave schedule out.", "properties": {
         "every": {"type": "string", "description": "how often it checks: « 15m » (the least, only for a slot to grab), « 30m », « 1h », « 6h », « 1d »: the longest that still works"},
@@ -1038,7 +1039,7 @@ pub fn tools() -> Vec<Value> {
             "currency": {"type": "string", "description": "e.g. EUR"},
         }, "required": ["site", "what"]},
         "until": {"type": "string", "description": "its end, when your person said one: a date (2026-11-30, through that day) or a date and time. One you set up on your own with no end: after 90 days your person is asked whether to keep it, and it never stops without them"},
-        "once": {"type": "boolean", "description": "true: it stops once it has told your person (« préviens-moi quand les billets sont en vente »)"},
+        "once": {"type": "boolean", "description": "true: it stops once it has told your person (when the tickets go on sale)"},
     }, "required": ["every", "notify"]});
     let fields = json!({
         "name": {"type": "string", "description": "its name for the person, e.g. « Garmin »"},
@@ -1070,7 +1071,7 @@ pub fn tools() -> Vec<Value> {
                 "name": {"type": "string", "description": "its name: lower-case letters, digits, _ (e.g. garmin); the connector reads GARMIN_USERNAME / GARMIN_PASSWORD"},
                 "site": {"type": "string", "description": "the service's site, e.g. connect.garmin.com"},
                 "kind": {"type": "string", "enum": ["password", "token", "code"]},
-                "identifier_label": {"type": "string", "description": "the label of the identifier field, in the person's language, e.g. « E-mail de ton compte Garmin »"},
+                "identifier_label": {"type": "string", "description": "the label of the identifier field, in the person's language"},
                 "identifier": {"type": "string", "description": "the identifier, only if the person already gave it (prefilled; they can change it)"},
                 "reason": {"type": "string", "description": "why, in a few words the person understands"},
                 "connector": {"type": "string", "description": "the connector's name, if it exists already"},
@@ -1811,7 +1812,7 @@ async fn connector_mcp(
             let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18").to_string();
             Ok(rpc(&rid, json!({"protocolVersion": version, "capabilities": {"tools": {"listChanged": false}},
                                 "serverInfo": {"name": entry_name(&conn.slug), "version": crate::VERSION},
-                                "instructions": format!("{} (connecteur fait par {}, approuvé par la personne)", conn.description, agent.display_name)})))
+                                "instructions": format!("{} (a connector made by {}, approved by the person)", conn.description, agent.display_name)})))
         }
         "ping" => Ok(rpc(&rid, json!({}))),
         // without their outputSchema: any text answer is then valid for Hermes' MCP client (`served_tools`)

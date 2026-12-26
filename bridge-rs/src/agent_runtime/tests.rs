@@ -8840,7 +8840,7 @@ async fn browser_vault_types_a_saved_keys_code_on_its_own_site_only() {
     let none = super::browser_vault::exec_browser_vault(&http, &cfg, &profile, &ask("none")).await.unwrap_err();
     let plain = super::browser_vault::exec_browser_vault(&http, &cfg, &profile, &ask("plain")).await.unwrap_err();
     assert!(typed.lock().unwrap().is_empty() && none.contains("no site"), "{none}");
-    assert!(plain.contains("« Prendre la main »"), "{plain}");
+    assert!(plain.contains("takes over your browser"), "{plain}");
     super::browser_vault::exec_browser_vault(&http, &cfg, &profile, &ask("own")).await.unwrap();
     let typed = typed.lock().unwrap().clone();
     assert!(typed.len() == 1 && typed[0].len() == 6 && typed[0].chars().all(|c| c.is_ascii_digit()), "{typed:?}");

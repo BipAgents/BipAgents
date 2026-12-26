@@ -802,7 +802,7 @@ pub fn tool() -> Value {
         "description": "Your person's standard dates coming up, computed for them: clock changes (daylight saving time) \
     in their time zone, public holidays of their country and region, and French school holidays of their zone. Also \
     their time zone and the date and time where they are. Use it before planning around a date (a trip, a delivery, \
-    a routine at night), or when they ask « c'est férié lundi ? », « quand sont les vacances ? ».",
+    a routine at night), or when they ask about a public holiday or the school holidays.",
         "inputSchema": {
             "type": "object",
             "properties": {
