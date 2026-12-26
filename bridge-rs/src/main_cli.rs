@@ -301,6 +301,13 @@ pub fn main(argv: Vec<String>) -> i32 {
         }
     }
     setup_logging("info");
+    if args.command == "serve" {
+        let source = args.config.as_deref().map(py::expand).unwrap_or_else(config_path);
+        if let Err(error) = crate::start_over::finish(source.as_ref()) {
+            eprintln!("the place's new start is not done: {error}"); // nothing served; systemd starts it again
+            return 1;
+        }
+    }
     // Serving, a config that doesn't load is replaced by its last good copy (config::load_config_at_start).
     let loaded = if args.command == "serve" {
         crate::config::load_config_at_start(args.config.as_deref())
