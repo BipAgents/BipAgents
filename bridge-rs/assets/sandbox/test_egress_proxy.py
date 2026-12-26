@@ -831,7 +831,7 @@ def test_bot_checks_and_captcha_services_are_never_reached_by_programs(tmp_path,
     for host in ("api.2captcha.com", "api.capsolver.com"):
         assert out[host].startswith("HTTP/1.1 403 Captcha-solving service refused"), (host, out[host])
     assert out["www.lemonde.fr"].startswith("HTTP/1.1 200")
-    assert "« Prendre la main »" in proxy.BODIES[proxy.BOT_CHECK] and reports_of(reports) == []
+    assert "in your browser" in proxy.BODIES[proxy.BOT_CHECK] and reports_of(reports) == []
 
     # a connector, on the connectors' network, even with the host on its list
     strict = tmp_path / "strict"

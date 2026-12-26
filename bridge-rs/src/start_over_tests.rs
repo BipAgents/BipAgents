@@ -211,6 +211,8 @@ fn only_the_guichets_order_for_this_place_now_is_taken() {
     // SAFETY: flock on a descriptor held by this test.
     assert_eq!(unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&held), libc::LOCK_EX) }, 0);
     assert_eq!(said(&signed(json!({}))), None, "an update under way");
-    drop(held);
+    // let go by name: another test's program being started holds a copy of `held` for a moment (the public CI, 27/12)
+    // SAFETY: flock on a descriptor held by this test.
+    assert_eq!(unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&held), libc::LOCK_UN) }, 0);
     accept(&config(home), &signed(json!({})), NOW).unwrap();
 }
