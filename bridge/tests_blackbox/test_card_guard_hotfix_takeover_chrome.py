@@ -1,7 +1,7 @@
 """Hotfix of 15/11 (card-guards on production, the seventh review: a reader set by a script read the card the person
 typed once they took the agent's browser). Before the person takes it (« Payer dans le navigateur de l'agent », the
 Bureau), the page is reloaded through DevTools when a script of the agent's ran on this document, whenever (hotfix v2;
-bip-browser-mcp writes each one down in scripts.jsonl with its document, browser_mcp.rs `note_script`), or for an
+bip-browser-mcp writes each one down in scripts.jsonl with its document, browser_mcp.rs `note_code`), or for an
 earlier proxy's line, on its site within the hour: what the script set up there is gone before they type. A page no
 script ran on is left as it is; when the reload can't be done, the browser is not taken (409 « page_not_fresh »).
 A real Chromium; the bridge on its DevTools directly (no container, no relay)."""
@@ -69,7 +69,7 @@ def page(port, expression):
 
 
 def scripted(folder, origin, ago=0.0, doc=None):
-    """A script of the agent's written down on `origin`, `ago` seconds ago (as bip-browser-mcp's `note_script`), on the
+    """A script of the agent's written down on `origin`, `ago` seconds ago (as bip-browser-mcp's `note_code`), on the
     document `doc` (DevTools' loader id; an earlier proxy's line names none)."""
     line = {"t": time.time() - ago, "origin": origin}
     if doc:

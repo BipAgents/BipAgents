@@ -3469,7 +3469,7 @@ pub fn loads_a_page(tool: &str) -> bool {
     matches!(tool, "navigate" | "click_element" | "go_back" | "go_forward" | "reload_page")
 }
 
-/// Where bip-browser-mcp writes down the agent's scripts (`note_script`), beside the browser's `busy` file.
+/// Where bip-browser-mcp writes down the code the agent typed (`note_code`), beside the browser's `busy` file.
 pub const SCRIPTS_FILE: &str = "scripts.jsonl";
 /// Kept at about its last 200 lines past this size.
 const SCRIPTS_MAX: u64 = 64 * 1024;
@@ -8075,7 +8075,7 @@ it again."));
         }
         let pasting = tool == "press_key" && !typing && args.get("key").is_some_and(|k| ["v", "V", "Insert"].iter().any(|p| k == p));
         if pasting || typing && types_code(&typed_text(tool, args)) {
-            self.note_script(before, None, true);
+            self.note_code(before);
         }
         // the person's own e-mail, phone or address about to be typed with no page to look at: refused, to try again
         // (review #31); with one, checked against the field's page and form below
@@ -9709,14 +9709,10 @@ it again."));
         }
         // an agent's script: run only by V8 with no side effect allowed (hotfix v2 of 15/11, Alex's option A), never by
         // the real server; one that would do more than read is refused
-        let mut document = None;
         let response = if tool == "execute_script" {
             let script = args.get("script").and_then(Value::as_str).unwrap_or("");
             match self.read_only(&instance, script).await {
-                Ran::Read(answer, loader) => {
-                    document = Some(loader);
-                    script_answer(answer)
-                }
+                Ran::Read(answer, _) => script_answer(answer),
                 Ran::Writes => {
                     log("execute_script: refused (V8 says it would do more than read)");
                     return Ok(refused(SCRIPT_CHANGES_PAGE_REFUSED));
@@ -9757,9 +9753,6 @@ it again."));
             if let Some(id) = instance_in(&response) {
                 *self.last_instance.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
             }
-        }
-        if tool == "execute_script" {
-            self.note_script(before.as_ref(), document.as_deref(), false);
         }
         let mut loaded = false;
         if loads_a_page(tool) && !instance.is_empty() {
@@ -9885,10 +9878,11 @@ it again."));
         (before, own)
     }
 
-    /// A script of the agent's ran on a page: its origin and the time written down (`scripts.jsonl` beside `busy`,
-    /// the `scripts` setting), for the person's take-over (browsers.rs) and card_pay.rs `code_typed`. The page's origin unknown: written as « unknown » (any site).
-    /// `code`: not a script, but text a page could run as one (`types_code`).
-    fn note_script(&self, before: Option<&Value>, document: Option<&str>, code: bool) {
+    /// The agent typed what a page could run as code (`types_code`): the page's origin and the time written down
+    /// (`scripts.jsonl` beside `busy`, the `scripts` setting), for card_pay.rs `code_typed` and the person's take-over
+    /// (browsers.rs), which load that site's page again. Its scripts only read (`read_only`): never written down, or
+    /// « Prendre la main » would empty what it filled. The page's origin unknown: « unknown » (any site).
+    fn note_code(&self, before: Option<&Value>) {
         let origin = before.and_then(|b| b.get("origin")).and_then(Value::as_str).unwrap_or("unknown");
         let path = match self.config.get("scripts").and_then(Value::as_str).filter(|p| !p.is_empty()) {
             Some(path) => PathBuf::from(path),
@@ -9897,11 +9891,7 @@ it again."));
                 None => return,
             },
         };
-        // the document it ran on (DevTools' loader id): the person's take-over reloads that one (browsers.rs)
-        let line = match document.filter(|d| !d.is_empty()) {
-            Some(doc) => json!({"t": crate::py::time_time(), "origin": origin, "doc": doc}),
-            None => json!({"t": crate::py::time_time(), "origin": origin, "code": code}),
-        };
+        let line = json!({"t": crate::py::time_time(), "origin": origin, "code": true});
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > SCRIPTS_MAX) {
             let kept = std::fs::read_to_string(&path).unwrap_or_default();
             let lines: Vec<&str> = kept.lines().collect();

@@ -297,7 +297,8 @@ def test_nothing_of_the_agent_s_waits_in_the_page_for_the_card(shop, orders, bri
     shop.tool("type_text", selector="#note", text="Arrivée à 18 h, l'ascenseur est-il prêt ?")
     notes = shop.dir / "scripts.jsonl"
     seen = bridge.data / "browsers" / "vie" / "scripts.jsonl"
-    seen.write_text(notes.read_text() if notes.exists() else "")
+    shop.tool("execute_script", script="document.title")
+    assert not notes.exists(), "a script that only reads leaves nothing: « Prendre la main » keeps the page as filled"
     assert pay(bridge, ARGS)[0]["isError"] is False
     assert shop.page(look) == ["navigate", "", False] and shop.page("numero.value").replace(" ", "") == CARD["number"].replace(" ", "")
     tool(bridge, "cancel_payment")

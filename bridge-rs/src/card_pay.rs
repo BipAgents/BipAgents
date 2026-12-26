@@ -170,7 +170,7 @@ pub fn tools() -> Vec<Value> {
         this exact payment; on « yes » the card is typed into the page for you (you never see its numbers) and your \
         browser is paused until the payment ends: then call confirm_payment. The payment step may be the shop's own \
         page or its payment service's (CAWL, Stripe, PayZen, Monetico…) reached through the shop's own buttons. A card \
-        asked only to guarantee a booking (a hotel) is given the same way, with guarantee true. \
+        asked only to guarantee a booking (a hotel) is given the same way. \
         {CARD_RULE} {RULES}"),
             "inputSchema": {"type": "object", "properties": {
                 "card": {"type": "string", "description": "the card's name, as list_cards gives it"},
@@ -178,7 +178,6 @@ pub fn tools() -> Vec<Value> {
                 "currency": {"type": "string", "description": "e.g. EUR"},
                 "merchant": {"type": "string", "description": "what you pay for and to whom, in a few words, in the language the person writes in in this conversation (the card shows it to them as written): the train ticket, its trip, its seller"},
                 "delivery": {"type": "string", "description": "the label of the « Coordonnées » entry you filled for delivery (leave out when none)"},
-                "guarantee": {"type": "boolean", "description": "true when the page asks the card only as a guarantee and charges nothing now: the person is told so"},
             }, "required": ["card", "amount", "currency", "merchant"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": true},
         }),
@@ -1555,12 +1554,6 @@ async fn prepare_payment(
     if let Some(handed) = read_before_asking(state, agent, &entry, &mut page, attempt.in_task()).await {
         return Ok(handed);
     }
-    // a card asked as a guarantee: said to the person when the page itself says nothing is charged now
-    let merchant = if arguments.get("guarantee") == Some(&json!(true)) && only_guarantees(&config, &url, &mut page).await {
-        format!("{} {merchant}", guarantee_words(&crate::handback::language_of(&config, agent)))
-    } else {
-        merchant
-    };
     // the sites of this purchase (the paid one, a hosted payment's shop, the pages the tab came through): the person's
     // details its browser gave them are said on this card, never another site's (contact_sites.rs, Google review #15)
     let mut linked = match page.history().await {
@@ -2109,24 +2102,6 @@ async fn foreign_stop(state: &AppState, agent: &AgentConfig, entry: &Held, (cent
         entry.currency
     );
     bridge_stops(state, agent, entry, (&line, &why), entry.cents, "amount_differs").await
-}
-
-/// The page asks the card as a guarantee and is paid later: its own words, never the agent's alone.
-async fn only_guarantees(config: &Config, url: &str, page: &mut Page) -> bool {
-    let texts = page.page_texts(&card_fill::Frames::new(url).with_tests(config), None).await.unwrap_or_default();
-    [r"(?i)garanti|guarant|garant[ií]a|waarborg",
-     r"(?i)sur place|[àa] l['’](?:h[ôo]tel|[ée]tablissement)|at (?:the )?(?:property|hotel)|pay later|vor ort|in der unterkunft|en el (?:hotel|alojamiento)|ter plaatse|in (?:het hotel|de accommodatie)"]
-        .iter().all(|words| regex::Regex::new(words).is_ok_and(|w| texts.iter().any(|t| w.is_match(&t.shown))))
-}
-
-fn guarantee_words(lang: &str) -> &'static str {
-    match lang {
-        "fr" => "Garantie, rien n’est débité maintenant :",
-        "de" => "Garantie, jetzt wird nichts abgebucht:",
-        "es" => "Garantía, ahora no se cobra nada:",
-        "nl" => "Garantie, er wordt nu niets afgeschreven:",
-        _ => "Guarantee, nothing is charged now:",
-    }
 }
 
 /// The card's form on the page the agent is on, before the person is asked: a card number field in a frame the card

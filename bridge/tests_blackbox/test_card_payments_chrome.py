@@ -357,8 +357,8 @@ def test_a_yes_is_never_for_nothing_on_a_checkout_of_one_page(bridges, fakes, tr
         turn_on(bridge)
         bridge.post("/v1/vault", headers=AUTH, json={**CARD, "sites": ["127.0.0.1"]})
         assert browser.run(FILL, "one-page.html") == "Marie Test,false"
-        result, asked = pay(bridge, {**ARGS, "guarantee": True})
-        assert re.search(r'for "(Garantie, rien n’est débité maintenant :|Guarantee, nothing is charged now:) Billet', asked), asked
+        result, asked = pay(bridge, ARGS)
+        assert "12.50 EUR on 127.0.0.1" in asked, asked
         values = browser.values()["one-page.html"]
         assert (values["nom"], values["mail"]) == ("Marie Test", "marie@example.org")
         assert browser.run("compte.checked", "one-page.html") is False
@@ -371,20 +371,6 @@ def test_a_yes_is_never_for_nothing_on_a_checkout_of_one_page(bridges, fakes, tr
         assert re.search("La page n’a pas laissé entrer la carte|The page wouldn’t take the card", said), said
         assert values["numero"] == values["cvv"] == ""
         assert bridge.commands.of("podman")[-1][-1].endswith("rm -f /tmp/bipagents-hold; exit 0")
-    finally:
-        browser.stop()
-        shop.shutdown()
-
-
-def test_a_card_is_a_guarantee_only_where_the_page_says_so(bridges, fakes):
-    shop = site()
-    browser = Browser(f"http://127.0.0.1:{shop.server_port}/selects.html")
-    try:
-        bridge = pay_bridge(bridges, fakes, browser)
-        turn_on(bridge)
-        bridge.post("/v1/vault", headers=AUTH, json={**CARD, "sites": ["127.0.0.1"]})
-        _, asked = pay(bridge, {**ARGS, "guarantee": True}, app="deny", hermes="decline")
-        assert 'for "Billet Paris-Lyon"' in asked, asked
     finally:
         browser.stop()
         shop.shutdown()
