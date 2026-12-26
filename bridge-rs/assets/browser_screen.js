@@ -1,5 +1,5 @@
 // Runs in the guard's isolated world. Never include field values in a snapshot.
-(({capture, selectors = [], indexed, point, active, element, submitter, frameParent = false, fieldCache}) => {
+(({capture, selectors = [], indexed, point, active, element, submitter, fieldCache}) => {
   const visible = e => e.getClientRects().length && e.checkVisibility({opacityProperty:true, visibilityProperty:true});
   const clean = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim().toLowerCase();
   const control = 'button,[role=button],a[href],input,select,textarea,[role=option],[role=checkbox],[role=radio],[role=combobox],[role=spinbutton],label';
@@ -13,12 +13,9 @@
   const contactFields = [...document.querySelectorAll('input,textarea')];
   const contact = contactFields.some(e => isContact(e));
   const details = /(?:coordonnees|vos informations|contact details|your details|guest details|passenger details|kontaktdaten|datos de contacto|dati personali|contactgegevens)/;
-  const body = document.body?.innerText || '';
-  const text = contact || frameParent ? clean(body) : '';
+  const text = contact ? clean(document.body?.innerText) : '';
   const total = named(text, amounts(text), 'total|gesamt|totaal');
   const contactStep = contact && headings.some(h => details.test(h));
-  // A total and contact details lock order edits, but do not imply that
-  // submitting the address form confirms payment.
   const isPaymentField = e => {
     if (!fieldCache || e.matches('iframe,frame')) return paymentField(e);
     if (!fieldCache.has(e)) fieldCache.set(e, paymentField(e));
@@ -27,20 +24,6 @@
   const paymentStep = readPage(isPaymentField).step;
   const checkout = ['pay','button'].includes(paymentStep) ||
     (contact && total && (contactStep || !!document.querySelector('[aria-current=step]')));
-  // A cart can precede checkout. Only use these earlier signals to guard
-  // edits in embedded documents, never to classify payment buttons.
-  const cartHeading = /^(?:(?:mon|votre|your|my|shopping) )?(?:panier|cart|basket|caisse|checkout|recapitulatif de la commande|order summary)\b/;
-  const mainHeading = frameParent && headingNodes.findLast(e => e.matches(primary));
-  const cartStep = (h, i) => {
-    const node = headingNodes[i];
-    // A site-wide cart heading can precede the actual product heading.
-    if (node !== mainHeading && node.matches(primary) && !node.matches('[aria-current=step]')) return false;
-    return cartHeading.test(h) || details.test(h) ||
-      (node.matches('[aria-current=step]') && /\b(?:payment|paiement|livraison|shipping|delivery|billing)\b/.test(h));
-  };
-  // A single newsletter email field is common on product pages.
-  const cart = frameParent && (checkout || contactStep || total || headings.some(cartStep) ||
-    (contact && contactFields.filter(e => isContact(e)).length > 1));
   const targets = new Set();
   if (submitter) targets.add(submitter);
   if (element) targets.add(element.closest(control) || element);
@@ -62,30 +45,6 @@
     } catch {}
   }
   if (active && !targets.size && document.activeElement) targets.add(document.activeElement);
-  // Who travels and where they live, by the control's own name: what surrounds it (« Passager 1 · Adulte ») makes it
-  // no change of the order. Not when its choices name a fare or a price.
-  const personal = /^(?:(?:civilite|salutation|anrede|tratamiento|aanhef|gender|genre|sexe|geslacht|geschlecht|title|titre|pays|country|nationality|nationalite|nacionalidad|nationalitat|nationaliteit|pais|land)(?: (?:de |du |de la |of |of the )?(?:passager|passagere|voyageur|passenger|traveller|traveler|residence|naissance|birth))?(?: \d+)?|(?:pays|country) ?\/ ?region|mr|mme|mrs|ms|miss|mlle|mx|monsieur|madame|herr|frau|sra?|senora?|dhr|mevr)\.?$/;
-  const isPersonal = e => {
-    const label = e.labels?.[0] || e.closest('label');
-    const name = clean(e.getAttribute('aria-label') || (label === e ? e.innerText : label?.textContent.replace(e.textContent,'')))
-      .replace(/ ?(?:[*:]|\((?:obligatoire|required)\))$/,'');
-    // « M » alone is also a size.
-    return (personal.test(name) || (/^m\.?$/.test(name) && /civil|title|salut|gender|sexe|honorific/i.test(e.name))) &&
-      !/[€$£]|\b(?:eur|usd|gbp|chf|adulte?s?|enfants?|child(?:ren)?|seniors?|tarifs?|fares?|bag(?:age)?s?|sieges?|seats?)\b/.test(clean(e.textContent));
-  };
-  const changesOrder = e => {
-    if (isPersonal(e)) return false;
-    const words = clean([e.id,e.name,e.getAttribute('aria-label'),e.title,e.placeholder,e.innerText?.slice(0,160),
-      e.labels?.[0]?.innerText,e.closest('label')?.innerText,e.getAttribute('data-testid')].join(' ')).replace(/[_-]/g,' ');
-    if (/\bcookies?\b|carte bancaire|pay by card|payment method|mode de paiement|adress?e?\b/.test(words)) return false;
-    const row = e.closest('article,li,tr,[role=listitem],[role=row],fieldset');
-    const context = words + ' ' + clean(row?.innerText?.slice(0,220));
-    const extra = /\b(?:add|remove|upgrade|ajouter|retirer|supprimer|bagages?|bag(?:s|gage)?|luggage|gepack|equipaje|bagagli|assurance|insurance|versicherung|seguro|assicurazione|supplements?|extras?|add ons?|options?|quantity|quantite|qty|count|anzahl|cantidad|aantal|seats?|sieges?|adults?|adultes?|rooms?|chambres?|tarif|fare|offre|offer|increase|decrease|augmenter|diminuer)\b/;
-    return extra.test(words) || /^[+\-−]$/.test(e.innerText?.trim()) ||
-      (extra.test(context) && e.matches('button,select,[role=button],input[type=checkbox],input[type=radio],[role=checkbox],[role=radio]')) ||
-      e.matches('[role=spinbutton],input[type=number][step="1"]') ||
-      (/[€$£]\s*\d|\d\s*[€$£]/.test(context) && e.matches('[role=checkbox],input[type=checkbox],select,[role=option]'));
-  };
   // The key is an ordinal within this tag, as in (//button)[n]. Compare only
   // requested controls with the last read, never the whole set of siblings.
   const controls = {}, counts = new Map();
@@ -100,9 +59,5 @@
     for (let i=0; i<key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i),16777619);
     controls[tag+index] = hash;
   }
-  // The bridge reads the parent separately, including across origins.
-  const embedded = window !== top;
-  const edit = (embedded || checkout) && [...targets].some(changesOrder);
-  return {screen:[performance.timeOrigin,location.href,title],controls,checkout,contactStep,paymentStep,cart,
-    orderChange:checkout && edit, frameEdit:embedded && edit};
+  return {screen:[performance.timeOrigin,location.href,title],controls,checkout,contactStep,paymentStep};
 })

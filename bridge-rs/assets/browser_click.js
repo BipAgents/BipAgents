@@ -76,7 +76,7 @@
   const timer = setTimeout(dispose, 15000);
   // An edit or an ambiguous confirmation can become unsafe during
   // pointerup or mouseup. Decide in trusted click capture, after both.
-  const parentGuard = !main && (initial.frameEdit || finalPayment(el, 'pay') || finalPayment(sendControl(el), 'pay'));
+  const parentGuard = !main && (finalPayment(el, 'pay') || finalPayment(sendControl(el), 'pay'));
   const activation = frameActivation(receipt);
   const guard = event => {
     if (!event.isTrusted || event.button !== 0) return;

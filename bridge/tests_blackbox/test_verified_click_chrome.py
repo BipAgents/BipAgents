@@ -93,8 +93,10 @@ def test_final_booking_is_refused(shop, label):
 def test_direct_controls(shop):
     open_cart(shop, markup=CART + PAY + CHECKOUT)
     assert "pay_with_card" in shop.tool("click_element", text_match="Place order")
-    assert "read-only" in shop.tool("click_element", selector="#plus")
     assert shop.page("[presses, document.title]") == [0, ""]
+    # the quantity is the agent's to change, at checkout too (26/12): the price it makes is read again before any yes
+    shop.tool("click_element", selector="#plus")
+    assert shop.page("[presses, document.title]") == [1, "early"]
 
 
 @pytest.mark.parametrize("kind", ["relabel", "append", "rewrite", "replace", "overlay"])
@@ -226,10 +228,10 @@ def test_document_rewritten_in_click_capture_is_not_a_receipt(shop):
 
 
 @pytest.mark.parametrize("cross", [False, True])
-def test_parent_checkout_cannot_race_an_embedded_quantity_change(shop, cross):
+def test_parent_checkout_cannot_race_an_embedded_confirmation(shop, cross):
     (shop.dir / "site" / "quantity.html").write_text("""<body style="margin:0">
         <button style="width:100%;height:100%" onmouseover="top.postMessage('over','*')"
-                onclick="top.postMessage(performance.timeOrigin+performance.now(),'*')">+</button>
+                onclick="top.postMessage(performance.timeOrigin+performance.now(),'*')">Confirmer</button>
         <script>requestAnimationFrame(()=>requestAnimationFrame(()=>top.postMessage('painted','*')))</script>""")
     origin = shop.base.replace("127.0.0.1", "localhost") if cross else shop.base
     frame = f'<iframe id=host data-src="{origin}/quantity.html" width=300 height=80></iframe>'
@@ -269,13 +271,13 @@ def test_parent_checkout_cannot_race_an_embedded_quantity_change(shop, cross):
 
 @pytest.mark.parametrize("cross", [False, True])
 @pytest.mark.parametrize("checkout", [False, True])
-def test_embedded_quantity_rechecks_parent_after_release(shop, cross, checkout):
+def test_embedded_confirmation_rechecks_parent_after_release(shop, cross, checkout):
     # In a shared renderer the handler can update the parent directly.
     # Otherwise let the independent parent timer run during a slow release.
     release = "const end=performance.now()+250; while (performance.now()<end) {}" if cross else "top.change()"
     (shop.dir / "site" / "release.html").write_text(f"""<body style="margin:0">
         <button style="width:100%;height:100%" onpointerdown="top.postMessage('down','*')"
-                onpointerup="{release}" onclick="top.postMessage('clicked','*')">+</button>""")
+                onpointerup="{release}" onclick="top.postMessage('clicked','*')">Confirmer</button>""")
     origin = shop.base.replace("127.0.0.1", "localhost") if cross else shop.base
     frame = f'<iframe id=host src="{origin}/release.html" width=300 height=80></iframe>'
     change = CHECKOUT + PAY if checkout else "<p>Choose your tickets</p>"
@@ -290,7 +292,7 @@ def test_embedded_quantity_rechecks_parent_after_release(shop, cross, checkout):
     assert ("Read the page again" if checkout else "Clicked element.") in answer, answer
 
 
-def open_widget(shop, sites, label="+", handlers="", script="", change="", between=""):
+def open_widget(shop, sites, label="Confirmer", handlers="", script="", change="", between=""):
     """Build the frame chain inside out, waiting for the innermost load. `between`: what the frame
     around the innermost one shows."""
     base = {"A": shop.base, "B": shop.base.replace("127.0.0.1", "localhost")}
@@ -365,7 +367,7 @@ def test_frame_activation_after_page_handler(shop, sites, event, checkout, chang
     # Force the change during the activating event, after the last preflight.
     # A page's own debugger statement must neither authorise nor block input.
     update = "top.change()" if sites == "A" else change_parent
-    labels = ["Confirmer", "Valider", "Réserver", "→", "+"] if event == "pointerup" else ["+", "Confirmer"]
+    labels = ["Confirmer", "Valider", "Réserver", "→"] if event == "pointerup" else ["Confirmer"]
     for label in labels:
         open_widget(shop, sites, label, f'on{event}="debugger;{update}"',
                     "addEventListener('click',()=>{debugger},true)", CHECKOUT + PAY if checkout else "<p>Choose</p>")
@@ -395,10 +397,10 @@ def use_widget(shop, sites, how):
 @pytest.mark.parametrize("how", ["click", "Enter", " "])
 def test_checkout_shown_only_in_a_frame_between(shop, sites, how):
     # Neither the page nor the frame of the button shows it. A running total there is no checkout.
-    for label in ["+", "Confirmer"]:
+    for label in ["Confirmer"]:
         open_widget(shop, sites, label, between=CHECKOUT + PAY)
         answer = use_widget(shop, sites, how)
-        assert "read-only" in answer or "pay_with_card" in answer, (label, answer)
+        assert "pay_with_card" in answer, (label, answer)
         assert shop.page("hits") == 0, (label, answer)
         open_widget(shop, sites, label, between="<h1>Choose tickets</h1><p>Total 14,76 €</p>")
         answer = use_widget(shop, sites, how)
@@ -426,7 +428,7 @@ def test_checkout_appearing_in_a_frame_between(shop, sites, how, event, checkout
 def test_button_that_acts_on_the_press(shop, sites, event, checkout, change_parent):
     # The page becomes a checkout just before the button gets the press it acts on, after the last check of the page.
     update = "top.change()" if sites.endswith("A") else change_parent
-    for label in ["Confirmer", "+"]:
+    for label in ["Confirmer"]:
         open_widget(shop, sites, label, f"""on{event}="top.postMessage('clicked','*')" """,
                     f"addEventListener('pointerdown',()=>{{{update}}},true)", CHECKOUT + PAY if checkout else "<p>Choose</p>")
         answer = shop.tool("click_element", selector="#host")

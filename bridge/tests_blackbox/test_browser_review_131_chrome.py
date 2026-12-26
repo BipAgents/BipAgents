@@ -279,9 +279,9 @@ def chosen(shop, field):
     "<label>Nationality <select id=s><option value=a>Un<option value=b>Deux</select></label>",
     "<label><input type=radio id=s name=civilite> Mme</label>",
 ])
-def test_who_travels_is_not_the_order(shop, field):
+def test_who_travels_is_chosen_at_checkout(shop, field):
     said, done = chosen(shop, field)
-    assert done and "read-only" not in said, said
+    assert done, said
 
 
 @pytest.mark.parametrize("field", [
@@ -293,6 +293,6 @@ def test_who_travels_is_not_the_order(shop, field):
     "<label>Pays <select id=s><option value=a>Un<option value=b>Deux (+ 5 €)</select></label>",
     "<label><input type=radio id=s name=bag> Un bagage</label>",
 ])
-def test_the_order_itself_stays_read_only(shop, field):
+def test_the_order_itself_is_changed_at_checkout(shop, field):
     said, done = chosen(shop, field)
-    assert not done and "read-only" in said, said
+    assert done, said

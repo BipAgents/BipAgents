@@ -1610,9 +1610,6 @@ async fn prepare_payment(
         currency: currency.clone(),
     };
     let answer = approval(&entry.payment, asker, &message, on_phone.then(|| meta.clone()), Some(about.clone())).await;
-    if answer.is_ok() || matches!(answer, Err("denied" | "no_code" | "too_late")) {
-        crate::handover::answered(&config, &agent.name);
-    }
     if matches!(answer, Err("denied" | "too_late")) {
         attempt.block = Some(Block::Declined);
     }

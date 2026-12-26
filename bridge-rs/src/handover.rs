@@ -208,17 +208,6 @@ fn arg(arguments: &Dict, key: &str) -> String {
     arguments.get(key).filter(|v| !v.is_null()).map(py::py_str).unwrap_or_default().trim().to_string()
 }
 
-/// A fresh opaque generation lets the browser proxy retire a checkout lock
-/// after an answer. It grants no right to pay or to click a final control.
-pub(crate) const ANSWER_FILE: &str = "checkout.answered";
-
-pub(crate) fn answered(config: &Config, agent: &str) {
-    let path = crate::browsers::task_of_call(config, agent)
-        .map(|p| p.with_file_name(ANSWER_FILE))
-        .unwrap_or_else(|| crate::browsers::folder(config, agent).join(ANSWER_FILE));
-    let _ = std::fs::write(path, py::uuid4_hex());
-}
-
 // Put the warning first in the existing items field. Both apps parse the
 // numeric prefix of the hand-over and truncate long item descriptions.
 pub(crate) fn to_verify(lang: &str, items: &str) -> String {
@@ -294,7 +283,6 @@ async fn hand_over(state: &AppState, agent: &AgentConfig, arguments: &Dict, aske
     tracing::info!(agent = %agent.name, site = %host, "payment handed over to the person");
     let accepted = asker.ask(&approval_message(&id, cents, &currency, &host, &items, &url)).await;
     asked().remove(&id);
-    answered(&state.config(), &agent.name);
     let way = ways().remove(&id).filter(|(owner, _, _)| owner == &agent.name).map(|(_, way, _)| way);
     let chosen = outcome(accepted, way.as_deref());
     if chosen != "cancel" {

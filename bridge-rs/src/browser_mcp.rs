@@ -603,12 +603,9 @@ fn payment_js() -> String {
 }
 
 const SCREEN_JS: &str = include_str!("../assets/browser_screen.js");
-const CHECKOUT_LOCKED: &str = "Not done: the order is read-only at checkout. Do not change the offer, quantity or extras. Read the page again and ask the person before changing the order.";
-const FRAME_EDIT_REFUSED: &str = "Not done: the embedded offer, quantity and extras are read-only on this page. Read the page again and ask the person before changing the order.";
 const KEY_CHANGED: &str = "Key interrupted: the page, focus or form changed. Do not retry automatically. Read the page again with get_page_content.";
 const CLICK_CHANGED: &str = "Click interrupted: the page changed during the gesture and may have acted already. Read the page again with get_page_content before deciding what to do.";
 const STALE_SCREEN: &str = "Not done: the page or its controls changed. Read the page again with get_page_content and choose a current target.";
-const CHECKOUT_TTL: Duration = Duration::from_secs(10 * 60);
 
 fn screen_script(probe: Value) -> String {
     let (fields, payment) = (field_checks_js(), payment_js());
@@ -1126,7 +1123,7 @@ pub(crate) fn browser_guidance(text: &str) -> bool {
 
 fn own_refusal_text(text: &str) -> bool {
     [PASSWORD_REFUSED, PASSWORD_SHOWN, RESCUE_REFUSED,
-     CARD_REFUSED, PAYMENT_REFUSED, CHECKOUT_LOCKED, STALE_SCREEN, CLICK_CHANGED, KEY_CHANGED, FOCUS_UNAVAILABLE,
+     CARD_REFUSED, PAYMENT_REFUSED, STALE_SCREEN, CLICK_CHANGED, KEY_CHANGED, FOCUS_UNAVAILABLE,
      // the hotfix's (15/11): what a script may do, said to the agent, not a step the page failed
      SCRIPT_CHANGES_PAGE_REFUSED, SCRIPT_UNCHECKED_REFUSED, SCRIPT_ON_CARDS_REFUSED,
      // vault-no-readback (16/11)
@@ -1206,7 +1203,7 @@ async fn frames_between(cdp: &mut crate::card_fill::Cdp, sessions: &[&str], leaf
 /// Whether one of these frames shows a checkout, or can't be read.
 async fn checkout_in(cdp: &mut crate::card_fill::Cdp, frames: &[FrameWorld]) -> bool {
     for (session, ctx) in frames {
-        let state = cdp.evaluate(session, *ctx, &screen_script(json!({"frameParent":true}))).await;
+        let state = cdp.evaluate(session, *ctx, &screen_script(json!({}))).await;
         if state.map_or(true, |s| s["checkout"] != false) {
             return true;
         }
@@ -3682,17 +3679,9 @@ impl Server {
 type Pending = HashMap<i64, oneshot::Sender<Result<Dict, String>>>;
 type Starting = Shared<BoxFuture<'static, Result<(), String>>>;
 
-struct Checkout {
-    document: Value,
-    answer: String,
-    since: std::time::Instant,
-    released: bool,
-}
-
 #[derive(Default)]
 struct BrowserTab {
     screen: Mutex<Option<Value>>,
-    checkout: Mutex<Option<Checkout>>,
     order: Arc<tokio::sync::RwLock<()>>,
     target: Mutex<Option<String>>,
     url: Mutex<String>,
@@ -4951,20 +4940,14 @@ impl Proxy {
                     info["booking"] = info["enterBooking"].take();
                 }
                 self.check_click(&info)?;
-                if info["orderChange"] == true {
-                    return Err(CHECKOUT_LOCKED.into());
-                }
                 if info["moved"] == true {
                     return Err(KEY_CHANGED.into());
                 }
                 let embedded = frame != session || world != ctx;
-                let parent = screen_script(json!({"frameParent":true}));
+                let parent = screen_script(json!({}));
                 if embedded {
                     let state = cdp.evaluate(session, ctx, &parent).await.map_err(|_| KEY_CHANGED.to_string())?;
                     let checkout = checkout_in(cdp, &between).await;
-                    if info["frameEdit"] == true && (checkout || state["cart"] == true) {
-                        return Err(FRAME_EDIT_REFUSED.into());
-                    }
                     if checkout || state["checkout"] != false || state["contactStep"] != false {
                         return Err(PAYMENT_REFUSED.into());
                     }
@@ -4979,9 +4962,8 @@ impl Proxy {
                     return Err(KEY_CHANGED.into());
                 }
                 let guarded = embedded && info["parentGuard"] == true;
-                let edit = info["frameEdit"] == true;
                 let parent_safe = format!("(() => {{ const now = {parent}; return now.checkout === false && \
-                    now.contactStep === false && (!{edit} || now.cart === false); }})()");
+                    now.contactStep === false; }})()");
                 let guard = FrameActivation {
                     frame: &frame, world, between: &between, token: &token, parent_safe: &parent_safe, keyboard: true,
                 };
@@ -5000,8 +4982,7 @@ impl Proxy {
                     }
                     if embedded {
                         let state = cdp.evaluate(session, ctx, &parent).await.map_err(|_| KEY_CHANGED.to_string())?;
-                        if state["checkout"] != false || state["contactStep"] != false
-                            || (info["frameEdit"] == true && state["cart"] != false) {
+                        if state["checkout"] != false || state["contactStep"] != false {
                             return Err(KEY_CHANGED.into());
                         }
                     }
@@ -5276,8 +5257,7 @@ it again."));
             if Box::pin(ax_payment(cdp, &control.session, control.ctx, "globalThis.__bipHit?.button")).await? {
                 return Err(PAYMENT_REFUSED.into());
             }
-            let embedded = control.session != session || control.ctx != ctx;
-            let probe = screen_script(json!({"indexed":indexed, "point":[x,y], "frameParent":embedded}));
+            let probe = screen_script(json!({"indexed":indexed, "point":[x,y]}));
             let state = cdp.evaluate(session, ctx, &probe).await.map_err(|_| CLICK_CHANGED.to_string())?;
             if let Some(reason) = self.check_screen(&state, indexed) {
                 return Err(reason.into());
@@ -5438,18 +5418,12 @@ it again."));
             let parent_check = if main {
                 None
             } else {
-                if armed["orderChange"] == true {
-                    return Err(CHECKOUT_LOCKED.into());
-                }
-                if armed["frameEdit"] == true && (checkout_between || state["cart"] == true) {
-                    return Err(FRAME_EDIT_REFUSED.into());
-                }
                 // Armed, then checked: what covers the frame before is seen by the check, after gets nothing of the press.
                 let arm = format!("globalThis.__bipClick?.dispose(); ({on_navigation})({x},{y},15000)");
                 for (around, world) in control.between.iter().map(|(s, w)| (s.as_str(), *w)).chain([(session, ctx)]) {
                     cdp.evaluate(around, world, &arm).await.map_err(|_| CLICK_CHANGED.to_string())?;
                 }
-                let probe = screen_script(json!({"indexed":indexed, "point":[x,y], "frameParent":true}));
+                let probe = screen_script(json!({"indexed":indexed, "point":[x,y]}));
                 let check = format!("(() => {{ const now = {probe}; return globalThis.__bipTargetValid?.(now) && \
                     document.elementFromPoint({x},{y}) === globalThis.__bipTopHit?.deref() && now; }})()");
                 if cdp.evaluate(session, ctx, &check).await.ok().as_ref() != Some(state) {
@@ -7776,29 +7750,6 @@ it again."));
         format!("(() => {{ const state = {ACTION_STATE}({report}, {FRAMES_JS}); return {{...state, ...{screen}, page: location.href}}; }})()")
     }
 
-    // A decision (including a new instruction), or expiry, retires this
-    // checkout until it is left. Reads must never restart the timeout.
-    fn checkout_locked(&self, state: &Value) -> bool {
-        let mut slot = self.current_tab.checkout.lock().unwrap_or_else(|e| e.into_inner());
-        if state["checkout"] != true {
-            *slot = None;
-            return false;
-        }
-        let answer = self.config.get("busy").and_then(Value::as_str)
-            .and_then(|b| std::fs::read_to_string(Path::new(b).with_file_name(crate::handover::ANSWER_FILE)).ok())
-            .filter(|s| s.len() == 32).unwrap_or_default();
-        let document = &state["screen"][0];
-        let lock = slot.get_or_insert_with(|| Checkout {
-            document: document.clone(), answer: answer.clone(), since: std::time::Instant::now(), released: false,
-        });
-        if lock.document != *document {
-            *lock = Checkout { document: document.clone(), answer, since: std::time::Instant::now(), released: false };
-        } else if lock.answer != answer || lock.since.elapsed() >= CHECKOUT_TTL {
-            lock.released = true;
-        }
-        !lock.released
-    }
-
     fn remember_screen(&self, state: &Value, report: bool, answer: &mut Dict) {
         let mut previous = self.current_tab.screen.lock().unwrap_or_else(|e| e.into_inner());
         if state["screen"].is_array() && (report || previous.is_none()) {
@@ -7811,13 +7762,12 @@ it again."));
                 meta["page"] = state["page"].clone();
             }
         }
-        if self.checkout_locked(state) {
-            add_line(answer, "Checkout: keep the offer, extras and quantity unchanged. Report the exact total including cents. Do not add fees again.");
+        if state["checkout"] == true {
+            add_line(answer, "Checkout: change the offer, extras or quantity only if your person asked. Report the exact total including cents. Do not add fees again.");
         }
     }
 
     fn check_screen(&self, state: &Value, indexed: bool) -> Option<&'static str> {
-        if self.checkout_locked(state) && state["orderChange"] == true { return Some(CHECKOUT_LOCKED); }
         let previous = self.current_tab.screen.lock().unwrap_or_else(|e| e.into_inner());
         screen_refusal(previous.as_ref(), state, indexed)
     }
@@ -11988,26 +11938,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
     }
 
     #[test]
-    fn checkout_is_local_and_released_by_a_new_instruction_or_timeout() {
-        let dir = tempfile::tempdir().unwrap();
-        let proxy = contact_proxy(dir.path(), &[]);
-        let checkout = json!({"checkout":true,"orderChange":true,"screen":[1,"https://shop.test/","pay"]});
-        let shop = json!({"checkout":false,"screen":[2,"https://other.test/","cart"]});
-        assert_eq!(proxy.check_screen(&checkout, false), Some(CHECKOUT_LOCKED));
-        assert_eq!(proxy.check_screen(&shop, false), None);
-        assert!(proxy.checkout_locked(&checkout));
-        std::fs::write(dir.path().join(crate::handover::ANSWER_FILE), crate::py::uuid4_hex()).unwrap();
-        assert!(!proxy.checkout_locked(&checkout));
-        assert!(!proxy.checkout_locked(&checkout));
-        assert!(!proxy.checkout_locked(&shop));
-        assert!(proxy.checkout_locked(&checkout));
-        proxy.current_tab.checkout.lock().unwrap().as_mut().unwrap().since -= CHECKOUT_TTL;
-        assert!(!proxy.checkout_locked(&checkout));
-        assert!(!proxy.checkout_locked(&checkout));
-    }
-
-    #[test]
-    fn checkout_screen_rejects_replaced_targets_and_locks_orders() {
+    fn checkout_screen_rejects_replaced_targets() {
         let seen = json!({"screen":[1,"/shop","offers"],"controls":{"button0":7, "button1":9}});
         for changed in [json!([2,"/shop","offers"]), json!([1,"/cart","offers"]), json!([1,"/shop","cart"])] {
             assert_eq!(screen_refusal(Some(&seen), &json!({"screen":changed}), false), Some(STALE_SCREEN));

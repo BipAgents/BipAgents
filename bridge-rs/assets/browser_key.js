@@ -15,14 +15,12 @@
   const screen = () => readScreen({element:el, submitter});
   const initial = textSpace ? null : screen();
   if (initial && (finalPayment(button, initial.paymentStep) || (initial.paymentStep === 'pay' && enter && form && !button))) target.payment = true;
-  if (initial?.frameEdit) target.frameEdit = true;
-  if (initial?.orderChange) target.orderChange = true;
   if (typed && el !== globalThis.__bipTyped?.deref()) target.moved = true;
-  if (target.moved || target.orderChange || target.payment || (enter && target.enterPayment)) return target;
+  if (target.moved || target.payment || (enter && target.enterPayment)) return target;
 
   // Enter can activate an implicit submitter. Space in an editor is
   // text, and a key handler may suppress native activation altogether.
-  if (window !== top && !textSpace && (initial.frameEdit || finalPayment(button, 'pay') || (enter && form && !button))) {
+  if (window !== top && !textSpace && (finalPayment(button, 'pay') || (enter && form && !button))) {
     target.parentGuard = true;
   }
   const activation = frameActivation(receipt);
