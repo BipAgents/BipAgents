@@ -40,13 +40,13 @@ pub(super) fn on_page(name: &str) -> bool {
 pub(super) const APART: &str = "Your browser works in background tasks only. To open a website, look something up on it, \
 fill in, book, log in or buy there, call start_task with browser true; but when they named no day for a stay, a trip, a table, \
 a visit, a show or an appointment (or no time for a table), ask them for it first, in one short question: no task yet, never \
-choose it for them (« ce week-end » or « mardi prochain » is a day: start). The task has your browser and \
+choose it for them (this weekend or next Tuesday is a day: start). The task has your browser and \
 everything needed, your person watches the page live, and its result comes back here as your message. Never say you can't browse, and never go \
 round it (terminal, code, delegate_task). What a site sells or books on given dates (a stay, a train, a flight, a table, a ticket, a slot) is \
 only true there, price and places left: start that task at once, without a web search first, and never answer it from search results. \
 Any other web search, or a link read with web_extract, stays here; when they fail or don't hold the answer, start that task: \
 never answer that you couldn't check. What follows on a \
-browsing task under way or just over (« et le retour ? », « take that one ») goes to it with tell_task.";
+browsing task under way or just over (the way back, take that one) goes to it with tell_task.";
 
 /// The answer to a browser's tool called in a conversation (an earlier version's history shows some).
 pub(super) const CLOSED: &str = "Not done: your browser works in background tasks only. Call start_task with browser \

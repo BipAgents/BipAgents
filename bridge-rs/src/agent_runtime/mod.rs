@@ -2070,7 +2070,10 @@ impl RustAgentRuntime {
         }
         let mut input = input;
         let anchor = self.time_line(&profile);
-        local_time::stamp(&mut input, &anchor);
+        // (a task's words are its agent's: not the person's language)
+        let words = if task { String::new() } else { format_user_input(&input, &[]).0 };
+        let stamped = local_time::written_in(&anchor, &words);
+        local_time::stamp(&mut input, &stamped);
         let external_hermes_session = profile.coexist_hermes && db.has_external_hermes_rows(&session_id);
         let scope = reading.then(|| HashSet::from(["web_search".to_owned(), "web_extract".to_owned()]));
         if reading {
@@ -2521,9 +2524,10 @@ impl RustAgentRuntime {
                     Some((dump_dir.as_path(), session_id.as_str())),
                     Some(stream_interrupt),
                     || {
-                        let clock = self.clock_update(&profile, &anchor);
+                        // (the last line of the request says the language too: what comes last weighs the most)
+                        let clock = self.clock_update(&profile, &anchor).map(|line| local_time::written_in(&line, &words));
                         match &source_hint {
-                            Some(hint) => Some(format!("{}\n{hint}", clock.as_deref().unwrap_or(&anchor))),
+                            Some(hint) => Some(format!("{}\n{hint}", clock.as_deref().unwrap_or(&stamped))),
                             None => reply_hint(clock, !routine && !guest_turn && blocked_last_batch),
                         }
                     },
@@ -2609,6 +2613,7 @@ impl RustAgentRuntime {
                 return;
             }
 
+            toolset.complete_names(&mut resp.tool_calls);
             // Some models emit tool calls even with no schemas. Fall back to the hub's plain line
             // before storing or dispatching any part of the batch.
             if (rescue || example_only) && !resp.tool_calls.is_empty() {
@@ -3185,6 +3190,8 @@ impl RustAgentRuntime {
         let Some(def) = toolset.by_name.get(&effective_name) else {
             return refused(if navigation::on_page(&effective_name) && toolset.by_name.contains_key(navigation::START) {
                 navigation::CLOSED.into()
+            } else if let several @ [_, _, ..] = &toolset.bearers(&effective_name)[..] {
+                format!("Several tools are called `{effective_name}`: call the one you began with by its full name ({}).", several.join(", "))
             } else {
                 format!("Tool `{effective_name}` is not available for this turn.")
             });
@@ -3593,7 +3600,7 @@ impl RustAgentRuntime {
                     tr_sub.record(&sub_model, u);
                 },
             );
-            let resp = tokio::select! {
+            let mut resp = tokio::select! {
                 biased;
                 _ = handle.wait_for_stop() => return Ok("Sub-agent cancelled by parent.".into()),
                 result = request => match result {
@@ -3602,6 +3609,7 @@ impl RustAgentRuntime {
                 },
             };
 
+            parent_toolset.complete_names(&mut resp.tool_calls);
             if resp.tool_calls.is_empty() {
                 let live_cfg = self.config.get();
                 let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, profile);

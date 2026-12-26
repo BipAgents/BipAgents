@@ -123,6 +123,11 @@ impl MadeFiles {
             .unwrap_or_default()
     }
 
+    /// Whether `path` was really made since `at`: a reply may name a file nobody made.
+    pub fn made_since(&self, agent: &str, path: &str, at: f64) -> bool {
+        let all = self.by_agent.lock().unwrap_or_else(|e| e.into_inner());
+        all.get(agent).is_some_and(|files| files.iter().any(|m| m.path == path && m.at >= at))
+    }
 }
 
 /// An audio file's title as its name says it (`/bipagents/audio/<agent>/20261030-101503-mars.m4a` → `mars`): the

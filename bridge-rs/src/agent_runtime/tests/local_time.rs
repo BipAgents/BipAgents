@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent_runtime::local_time::stamp;
+use crate::agent_runtime::local_time::{stamp, written_in};
 use crate::dates;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -29,6 +29,30 @@ fn refresh_only_the_reserved_line_and_keep_every_part() {
         let mut text = json!(raw);
         stamp(&mut text, line);
         assert_eq!(text, format!("{line}\n{raw}"));
+    }
+}
+
+#[test]
+fn the_line_says_the_language_the_words_are_in() {
+    let line = "<!--bip:now Thursday, October 29, 2026, 08:40, Europe/Paris (UTC+01:00)-->";
+    let said = |words: &str| written_in(line, &format!("<!--bip:listen Une note pour toi, avec des mots-->\n{words}"));
+    assert!(said("Look up flights from Bordeaux to Da Nang").ends_with("(UTC+01:00), written in English: answer in it unless asked otherwise-->"));
+    assert!(said("Trouve les vols pour Da Nang, merci").contains(", written in French: "));
+    for english in ["Show me how to get to the Place des Vosges, I can't find it", "Is next Friday a public holiday here?"] {
+        assert!(said(english).contains(", written in English: "), "{english}");
+    }
+    // their own words only, and nothing when in doubt (review of 26/12: a pasted English mail got a Frenchman English)
+    for french in ["Que faire à New York ce week-end avec les enfants ?", "Résume ce mail : Hi there, thank you for the photos, how are you?",
+        "« Thank you for the photos, how are you? » ça veut dire quoi", "Corrige mon anglais : I have to find you"] {
+        assert!(said(french).contains(", written in French: "), "{french}");
+    }
+    let long = "Thank you for the photos, what are you up to? ".repeat(9);
+    for unclear in ["", "OK", "Bordeaux – Da Nang ?",
+        "Résume ce mail Hi there, thank you, how are you?",
+        "Résume\n\nHi there, thank you for the photos, how are you?",
+        "regarde https://example.com/how-to-find-your-place", "Find my iPhone marche pas",
+        "Você pode procurar voos para Lisboa amanhã com uma mala?", "Mi puoi cercare una pizzeria con tavoli fuori, grazie", &long] {
+        assert_eq!(said(unclear), line, "{unclear}");
     }
 }
 

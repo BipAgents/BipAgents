@@ -645,9 +645,10 @@ fn purchase_rule(purchase: &connectors::Purchase) -> String {
     format!(
         "Your person approved this watcher to BUY « {} » on {}{price}. If what it saw means it can be bought now and \
 this conversation shows you have not bought it yet, buy it now, in your own browser, on {} only, without asking first: \
-put it in the cart, fill the delivery from their « Coordonnées », go to the payment page and call pay_with_card at \
-once (they approve it within minutes from an urgent notification; never press the final pay button before their \
-« Oui, payer »). A payment they did not answer in time, or its « Panier prêt » card, is not a purchase: ask again with \
+put it in the cart, fill the delivery from their contact details (vault_contact_details), go to the payment page and \
+call pay_with_card at \
+once (they approve it within minutes from an urgent notification; never press the final pay button before their yes \
+there). A payment they did not answer in time, or a cart handed over, is not a purchase: ask again with \
 pay_with_card; if they said no, don't. If you may not pay here, prepare the cart up to the payment page and \
 hand_over_payment. Then your message says what you did.\n",
         tk::in_note_line(&purchase.what),
@@ -1498,7 +1499,7 @@ mod tests {
         assert!(note.contains("you have not bought it yet") && note.contains("on shop.example only"));
         assert!(note.contains("call pay_with_card at once") && note.contains("hand_over_payment"));
         // 22/12, the cards lab: told « your cart is ready » once, it left the next restock to the person
-        assert!(note.contains("did not answer in time, or its « Panier prêt » card, is not a purchase: ask again"));
+        assert!(note.contains("did not answer in time, or a cart handed over, is not a purchase: ask again"));
         assert!(note.starts_with("<!--bip:watch\n") && note.ends_with("\n-->"));
         // a watcher for no purchase: no word of buying
         let plain = Watch { purchase: None, ..watch };

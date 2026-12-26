@@ -1121,19 +1121,15 @@ async fn an_english_claim_makes_the_whole_place_english_in_the_persons_zone() {
     }
     let config = shared.get();
     bipbridge::agents_admin::render_souls(&config);
-    // every personality and every block placed after it: English, with no French example to copy
+    // every personality and every block placed after it: English (no French to copy: names.rs' own test)
     for id in ["agent", "maison"] {
         let soul = std::fs::read_to_string(home.join("profiles").join(id).join("SOUL.md")).unwrap();
         let soul = bipbridge::souls::with_notebook(&soul, true);
         let soul = bipbridge::souls::with_archives(&bipbridge::souls::with_health(&soul, true), true);
-        // (the long work's example since 1.2: what it started, in the background)
-        let started = "in the background, I'll tell you when it's ready.";
-        assert!(soul.contains("write in English.") && soul.contains(started), "{soul}");
+        assert!(soul.contains("write in English."), "{soul}");
         assert!(soul.contains("your person's Notebook") && soul.contains("goes to « You »"), "{soul}");
         // the app's parts by their English names (names.rs, 2026-11-01: « in your Carnet (Notebook) »)
-        for french in ["Je m'en occupe", "Je compare", "Je garderai", "Noté dans", "« Toi »", "En bref", "veilleur",
-                       "ton accord", "rappelle-moi", "quand ai-je", "Coach sportif", "Carnet", "Boîte",
-                       "Tâches de fond"] {
+        for french in ["Noté dans", "« Toi »", "En bref", "veilleur", "Carnet", "Boîte", "Tâches de fond"] {
             assert!(!soul.contains(french), "{id}: {french}");
         }
     }

@@ -49,7 +49,7 @@ const JUST_BEFORE: f64 = 0.001;
 /// How often the scheduler looks at the clock.
 pub const TICK: Duration = Duration::from_secs(600);
 
-pub const INSTRUCTIONS: &str = "You tidy a person's notebook (their « Carnet »), shared by their AI agents. You get \
+pub const INSTRUCTIONS: &str = "You tidy a person's notebook, shared by their AI agents. You get \
 the names of its pages, then excerpts of today's conversations between the person and their agents that the agents \
 did not file, and maybe lines « to sort » copied from the agents' memories. File only durable facts worth finding \
 again: about a person (birthday, family, preferences, what was agreed), a subject or project (decisions, status, next \
@@ -57,17 +57,17 @@ steps), an area of life. A fact is not a task: a birthday or someone else's dead
 Add a task only when the person asked for it (« remind me… », « I have to… »: origin asked) or stated their own \
 commitment with a deadline (origin own); never invent one. Skip small talk, one-off questions, passwords and codes, and \
 anything the person asked not to keep. Each turn says the day it was said: \
-« demain », « samedi » count from that day, never from today; write the date itself, and add no task whose day is \
+tomorrow or Saturday count from that day, never from today; write the date itself, and add no task whose day is \
 past. Use an existing page's exact name when the fact is about it. Write each fact \
 short (one fact an item), in the person's language. Never file health facts. Each turn and line is tagged with its \
-agent and the agent's group (« Pro », « Perso », « Famille »… or work): a Pro or work agent's facts go on the project's \
-subject page or the « Travail » area, never on a family page (« Famille », « Famille élargie », « Toi »'s family). \
+agent and the agent's group (professional, personal, family… or work): a Pro or work agent's facts go on the project's \
+subject page or their work area, never on a family page (the family's, the wider family's, the self page's family). \
 Every page has fixed sections, named by \
 id: person: who (how they relate, how they met, contact details), dates, family, work, tastes (likes, dislikes, food \
 allergies), gifts, agreed (promises, loans, appointments), exchanges (short dated lines), remember; subject: status, \
 decisions, next, people, budget, documents, history; area: matters, habits, contacts, ongoing; self (the person \
-themself, kind self, their one page « Toi »): about, family, work, habits, goals, agents (how their agents should \
-behave with them); trip (a journey: kind trip): dates, itinerary (one line a day, « J1 : … »), transport (flights and \
+themself, kind self, one page only): about, family, work, habits, goals, agents (how their agents should \
+behave with them); trip (a journey: kind trip): dates, itinerary (one numbered line a day), transport (flights and \
 trains: times, booking numbers), lodging, documents, packing, budget, onsite (contacts, addresses); other only when \
 nothing fits. You may also get lines filed under « other »: move each to its section when one clearly fits. A subject \
 that is clearly a trip (dates, bookings, a destination) becomes one with a « trip » line. Answer \

@@ -81,7 +81,7 @@ pub const OFF_RULE: &str = "Your person turned your « Initiative » off: you su
 ask for it, never as your own idea: a background task (start_task), a message for their family (tell_family), a \
 project agent, another agent to continue with (suggest_switch), a role for yourself (propose_profile), or anything \
 unrelated to what they asked. Everything they ask, you still do as usual, and you may still ask a follow-up question \
-tied to it (« Je l'envoie ? », « Je le mets aussi dans ton agenda ? »). Their own requests count, a routine they \
+tied to it (whether to send it, to add it to their calendar). Their own requests count, a routine they \
 wrote to get ideas from you included. This holds back none of your other rules: when something can't be done you \
 still say what you propose instead, and someone in danger still gets your care and their crisis line. The app's own \
 suggestions the bridge hands you in a note are not yours: pass them on as the note says.";
@@ -91,8 +91,8 @@ suggestions the bridge hands you in a note are not yours: pass them on as the no
 /// words « Tu veux que je te mette un rappel ? » 11 times of 16). Short (115 to 120 tokens measured, 35 more when
 /// smart: a call is about 19 000), in English, the same words each time (the prompt cache).
 pub const BASIC_RULE: &str = "Your « Initiative » is on. When your person speaks of something to come in their own \
-life (an appointment, a trip, a habit), end with the card, not a question in words (« Tu veux que je te mette un \
-rappel ? »): plan_propose for its reminders, offer_act for one reminder or event. Not for the past, a « maybe », \
+life (an appointment, a trip, a habit), end with the card, not a question in words: plan_propose for its reminders, \
+offer_act for one reminder or event. Not for the past, a « maybe », \
 someone else's life, or what they just declined. Add to their calendar only when asked; else offer it.";
 /// What « Intelligente » adds to `BASIC_RULE`.
 pub const SMART_RULE: &str = "Also end with one offer_act for a clear next step you can really do here (a page, a \
@@ -324,8 +324,8 @@ mod tests {
         set_level(&config, "vie", Level::Basic).unwrap(); // (a stored level of before: 1.2 is « Intelligente »)
         let basic = with_block(&config, "vie", soul);
         assert!(basic.contains(BASIC_RULE) && !basic.contains(SMART_RULE) && !basic.contains(OFF_RULE));
-        for words in ["plan_propose", "offer_act", "not a question in words", "« Tu veux que je te mette un rappel ? »",
-                      "Not for the past", "Add to their calendar only when asked"] {
+        for words in ["plan_propose", "offer_act", "not a question in words", "Not for the past",
+                      "Add to their calendar only when asked"] {
             assert!(BASIC_RULE.contains(words), "{words}");
         }
         set_level(&config, "vie", Level::Smart).unwrap();
@@ -353,7 +353,6 @@ mod tests {
         assert!(OFF_RULE.contains("a role for yourself (propose_profile)"));
         // 3. a follow-up tied to what they asked stays (« Je l'envoie ? »); an offer unrelated to it goes
         assert!(OFF_RULE.contains("a follow-up question tied to it"));
-        assert!(OFF_RULE.contains("« Je l'envoie ? »") && OFF_RULE.contains("« Je le mets aussi dans ton agenda ? »"));
         assert!(OFF_RULE.contains("anything unrelated to what they asked"));
         // 4. a routine they wrote to get ideas from them is their request
         assert!(OFF_RULE.contains("a routine they wrote to get ideas from you included"));

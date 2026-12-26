@@ -176,8 +176,8 @@ pub fn tools() -> Vec<Value> {
                 "card": {"type": "string", "description": "the card's name, as list_cards gives it"},
                 "amount": {"type": "string", "description": "the total to pay as the page shows it, e.g. 12.50"},
                 "currency": {"type": "string", "description": "e.g. EUR"},
-                "merchant": {"type": "string", "description": "what you pay for and to whom, in a few words, in the language the person writes in in this conversation (the card shows it to them as written), e.g. « Train ticket Paris-Lyon, SNCF » in English, « Billet Paris-Lyon, SNCF » in French"},
-                "delivery": {"type": "string", "description": "the label of the « Coordonnées » entry you filled for delivery, e.g. « Perso » (leave out when none)"},
+                "merchant": {"type": "string", "description": "what you pay for and to whom, in a few words, in the language the person writes in in this conversation (the card shows it to them as written): the train ticket, its trip, its seller"},
+                "delivery": {"type": "string", "description": "the label of the « Coordonnées » entry you filled for delivery (leave out when none)"},
                 "guarantee": {"type": "boolean", "description": "true when the page asks the card only as a guarantee and charges nothing now: the person is told so"},
             }, "required": ["card", "amount", "currency", "merchant"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": true},
@@ -185,8 +185,7 @@ pub fn tools() -> Vec<Value> {
         json!({
             "name": CONFIRM,
             "description": format!("After pay_with_card: press the page's pay button (you can't use your browser \
-        meanwhile), once: it is never pressed twice for a payment. Give the button's text as you read it before, e.g. \
-        « Payer », and {CONFIRM_TOTAL}"),
+        meanwhile), once: it is never pressed twice for a payment. Give the button's text as you read it before, and {CONFIRM_TOTAL}"),
             "inputSchema": confirm_schema(),
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": true},
         }),
@@ -584,8 +583,7 @@ done: nothing of the card stays in the page, and your browser shows an empty pag
 const ALREADY_PRESSED: &str = "The pay button of this payment was already pressed: it is never pressed twice. Don't \
 call confirm_payment again. Wait: your browser stays paused until the page moves on (5 minutes at most, then the card \
 is erased from the page); then look at it to check whether the payment went through, and tell the person. If the bank \
-asks them to confirm in their banking app, tell them « Confirme le paiement dans ton app bancaire » (in their \
-language).";
+asks them to confirm in their banking app, tell them to confirm the payment there.";
 
 /// The pay button shows `shown` cents, not the amount the person approved (audit 17/11, 2.2): not pressed. The payment
 /// is given up (the card's fields emptied, the typed-into document left and forgotten, the tab sent to the checkout
@@ -1221,8 +1219,7 @@ const OFF: &str =
 /// or after the person's approval, whatever step the payment was at.
 pub const SUSPENDED: &str = "Card payments are suspended for the moment on this service, for every agent (not the \
 person's choice): nothing of the card was typed, or it was erased from the page. Don't pay and don't try again now; \
-tell the person « Les paiements par carte sont suspendus pour le moment » (in their language): they can buy it \
-themselves on the site.";
+tell the person that card payments are paused for now: they can buy it themselves on the site.";
 
 /// Kerfy Studio's cut, before anything is asked or typed (Link's `pay_with_link`, `pay_with_values`): the refusal.
 pub(crate) fn refused_while_cut() -> Option<Dict> {
@@ -2563,8 +2560,8 @@ async fn confirm(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> any
                     true
                 } else if page.bank_asks().await {
                     return Ok(text(&format!(
-                        "Clicked « {clicked} ». The bank asks the person to confirm the payment: tell them « Confirme le \
-                         paiement dans ton app bancaire » (in their language) and wait. Don't type any code yourself: \
+                        "Clicked « {clicked} ». The bank asks the person to confirm the payment: tell them to do it \
+in their banking app, and wait. Don't type any code yourself: \
                          if the page asks for a code (sent by SMS), tell them to open your browser in the BipAgents \
                          app, take it over (« Prendre la main ») and type it there. Your browser stays paused until \
                          the page moves on (5 minutes at most); then check that the payment went through."
@@ -2583,20 +2580,19 @@ async fn confirm(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> any
                     "Clicked « {clicked} »; the page moved on and your browser is yours again, on an empty page (the \
                      page the card was typed into is closed). Open the site's orders page or check the confirmation \
                      e-mail to see whether the payment went through, then tell the person. If the bank asks for a \
-                     confirmation, tell them « Confirme le paiement dans ton app bancaire » (in their language)."
+                     confirmation, tell them to confirm the payment in their banking app."
                 )));
             }
             return Ok(text(&format!(
                 "Clicked « {clicked} »; the page moved on and your browser is yours again. Look at it to check the \
-                 payment went through, then tell the person. If the bank asks for a confirmation, tell them « Confirme \
-                 le paiement dans ton app bancaire » (in their language)."
+                 payment went through, then tell the person. If the bank asks for a confirmation, tell them to confirm the payment in their banking app."
             )));
         }
     }
     Ok(text(&format!(
         "Clicked « {clicked} »; the page has not moved on yet. Your browser stays paused until it does (5 minutes at \
          most, then the card is erased from the page). If the bank asks the person to confirm in their banking app, \
-         tell them « Confirme le paiement dans ton app bancaire » (in their language)."
+         tell them to confirm the payment there."
     )))
 }
 
@@ -3183,7 +3179,7 @@ mod tests {
         assert_eq!(stopped_text(STOPPED), STOPPED);
         cards::TEST_CUT.with(|c| c.set(true));
         let refused = refused_while_cut().expect("refused while cut");
-        assert!(py::dumps(&Value::Object(refused)).contains("Les paiements par carte sont suspendus pour le moment"));
+        assert!(py::dumps(&Value::Object(refused)).contains("card payments are paused for now"));
         assert_eq!(stopped_text(STOPPED), SUSPENDED);
         assert_eq!(off_text(), SUSPENDED);
         cards::TEST_CUT.with(|c| c.set(false));

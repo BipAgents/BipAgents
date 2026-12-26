@@ -48,7 +48,8 @@ use crate::web::{self, ApiResult, HttpError};
 use crate::{py, Dict};
 
 /// The bridge's MCP tools a project agent may use, in every turn.
-pub const TOOLS: [&str; 10] = [
+pub const TOOLS: [&str; 11] = [
+    crate::live_calls::AFTER_CALL, // as the family's agent
     crate::agent_tools::KNOWLEDGE_READ,
     crate::agent_tools::KNOWLEDGE_SEARCH,
     crate::weather::TOOL_NAME,
@@ -175,7 +176,7 @@ pub fn listing_mark(config: &Config, agent: &str) -> Value {
 }
 
 /// Its creation starts: marked before the profile is made (its tools are set up closed from the start).
-fn mark(config: &Config, agent: &str, ends: f64, lang: &str, from: Option<&str>) -> anyhow::Result<()> {
+pub(crate) fn mark(config: &Config, agent: &str, ends: f64, lang: &str, from: Option<&str>) -> anyhow::Result<()> {
     update(config, agent, |_| {
         Some(json!({"created": now(), "ends": ends, "archived": null, "lang": lang, "from": from}))
     })?;

@@ -101,13 +101,13 @@ fn ed25519_key(pem: &str) -> Option<[u8; 32]> {
     der[12..].try_into().ok()
 }
 
-/// The guichet's signature over the bell's words, with its key at `public_key`.
-fn signed_by_the_guichet(public_key: &Path, nudge: &Nudge) -> bool {
+/// The guichet's signature over `words`, with its key at `public_key`.
+pub(crate) fn signed_by_the_guichet(public_key: &Path, words: &str, signature: &str) -> bool {
     use base64::Engine as _;
     let Some(key) = std::fs::read_to_string(public_key).ok().as_deref().and_then(ed25519_key) else { return false };
-    let Ok(signature) = base64::engine::general_purpose::STANDARD.decode(nudge.signature.trim()) else { return false };
+    let Ok(signature) = base64::engine::general_purpose::STANDARD.decode(signature.trim()) else { return false };
     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
-        .verify(message(&nudge.server, nudge.seat, nudge.at).as_bytes(), &signature)
+        .verify(words.as_bytes(), &signature)
         .is_ok()
 }
 
@@ -118,7 +118,7 @@ pub fn ring_at(dir: &Path, public_key: &Path, nudge: &Nudge, now: f64, bell: &Be
     let Some((server, seat)) = own_doorbell(dir) else {
         return Err(HttpError::new(404, "no doorbell on this place"));
     };
-    if !signed_by_the_guichet(public_key, nudge) {
+    if !signed_by_the_guichet(public_key, &message(&nudge.server, nudge.seat, nudge.at), &nudge.signature) {
         return Err(HttpError::new(403, "not the guichet's bell"));
     }
     if nudge.server != server || nudge.seat != seat {
@@ -156,9 +156,9 @@ async fn nudged(State(state): State<AppState>, Json(nudge): Json<Nudge>) -> ApiR
     Ok(web::ok(json!({"ok": true, "seat": seat})))
 }
 
-/// `/seat/nudge`, under /v1 without the bridge key (app.rs, beside `/v1/setup`).
+/// `/seat/nudge` and `/seat/start-over`, under /v1 without the bridge key (app.rs, beside `/v1/setup`).
 pub fn router() -> Router<AppState> {
-    Router::new().route("/seat/nudge", post(nudged))
+    Router::new().route("/seat/nudge", post(nudged)).route("/seat/start-over", post(crate::start_over::asked))
 }
 
 #[cfg(test)]

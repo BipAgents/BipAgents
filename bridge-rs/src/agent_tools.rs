@@ -147,7 +147,7 @@ fn list_voices_tool() -> Value {
 /// create_page's description: what a page is for, the three rules its look keeps (Alex 30/11: light and dark, a 390 px
 /// phone, no network; everything else is the model's own), and the page kit as a help, with short examples of its API.
 /// What a page gets wrong is caught after, by the bridge's check (page_check.rs), not forbidden here.
-pub const CREATE_PAGE_DESCRIPTION: &str = r##"Make a small live web page for the person, shown INSIDE your reply where you put its MEDIA: line (and kept in their Carnet): a plan, a trip, a comparison, a dashboard, a budget, a checklist, a calculator, a quiz. Always use this for a page (never an .html file of your own: it would not open). Write <html lang="en"> (or fr, de, es, nl: the kit formats numbers and dates in it) then the page's body, no <head>; its data once, in a JS constant in a <script>, and every total, average or count worked out there from it, never typed by you. A clear title and the date or source of the data; its first 260 px are all the conversation shows until it's opened (some phones before its script runs): put the answer there, in the HTML itself. Write all its words (title, labels, days, months, dates, buttons) in the language of the conversation it is for (the one the person writes in), never the examples' language (they are French). To change it later, call again with its page id. Link it to the Carnet page of its subject (notebook; search the Carnet first).
+pub const CREATE_PAGE_DESCRIPTION: &str = r##"Make a small live web page for the person, shown INSIDE your reply where you put its MEDIA: line (and kept in their Carnet): a plan, a trip, a comparison, a dashboard, a budget, a checklist, a calculator, a quiz. Always use this for a page (never an .html file of your own: it would not open). Write <html lang="en"> (or fr, de, es, nl: the kit formats numbers and dates in it) then the page's body, no <head>; its data once, in a JS constant in a <script>, and every total, average or count worked out there from it, never typed by you. A clear title and the date or source of the data; its first 260 px are all the conversation shows until it's opened (some phones before its script runs): put the answer there, in the HTML itself. Write all its words (title, labels, days, months, dates, buttons) in the language of the conversation it is for (the one the person writes in), never the examples' language. To change it later, call again with its page id. Link it to the Carnet page of its subject (notebook; search the Carnet first).
 THE LOOK IS YOURS: design each page for its content, not from a template (fonts, background, colours, layout, in your own <style>; what the person needs first is the biggest thing; in one go, small). Three rules only:
 1. It reads in light AND in dark mode (the phone picks): set your colours for both (@media (prefers-color-scheme:dark)), or use the kit's variables, which follow by themselves.
 2. It reads on a 390 px phone with nothing cut or past the edge: text wraps, boxes stack when they don't fit side by side, a wide table scrolls in <div class="table-wrap">, amounts are never cut.
@@ -159,15 +159,15 @@ THE KIT, a help to use or not (always there, no link needed; your CSS wins): pla
 - <table class="sort"> (a tap on a header sorts; td.n right-aligned), wrapped in <div class="table-wrap">; <ol class="timeline"><li class="done"><b>Step</b> text<span class="when">date</span></li> (li.now); <ul class="check"><li class="done">
 - diagrams: <pre class="diagram">A -> B
 B -> C: label</pre> (boxes and arrows, steps one under the other when too wide), or <div class="flow"><div>A</div><div>B</div></div>
-- charts in SVG: <div id="c"></div><script>Bip.bars("#c",{labels:["L","M"],values:[5,8],unit:"km",goal:6})</script>; Bip.line(el,{labels,values|series:[{name,values}],unit,goal}); Bip.donut(el,{labels,values,unit,center:"1 748 €"}); Bip.spark(el,[3,5,4]); colours var(--c1)…var(--c6)
+- charts in SVG: <div id="c"></div><script>Bip.bars("#c",{labels:["L","M"],values:[5,8],unit:"km",goal:6})</script>; Bip.line(el,{labels,values|series:[{name,values}],unit,goal}); Bip.donut(el,{labels,values,unit,center:"€1,748"}); Bip.spark(el,[3,5,4]); colours var(--c1)…var(--c6)
 - what-ifs: <label class="field">Budget <output for="b" data-unit="€"></output></label><input type="range" id="b" min="0" max="500" value="200">, <label class="toggle">Bio <input type="checkbox" id="bio"></label>, then Bip.whatIf(v => Bip.set("#total", Bip.fmt(v.b*12,0,"€"))); .tabs: <div class="tabs"><button>Week</button><button>Month</button></div><section class="tab">…</section><section class="tab">…</section>
 - maps: never draw one yourself (no coordinates, no SVG map, no map library): call map_image with the places' names or addresses (and area: the town), then paste the short <figure class="map-card"> it gives as it is; the bridge fills in the places (a live map in the app, « Open in Maps » on each place, its picture elsewhere)
 - Bip.fmt(n, digits, unit) formats in the person's language. Chart.js 4 too if you need more: <script src="chart.js"></script> (already in the app's colours).
 - PAGES YOU KEEP UP TO DATE (a dashboard, prices, scores): their data in localStorage keys (JSON); any later turn, a routine or a task writes it with page_data {page, ops:[{op:"set", key, value}]}, never by making the page again.
 - PAGES THAT REMEMBER: what the page keeps (localStorage, its fields) is saved and shared by itself, everyone who sees the page sees it (addEventListener("storage", draw) shows the others' changes live). innerHTML, insertAdjacentHTML and Bip.set(el, html) are fine, what people typed included: HTML a script inserts is cleaned as it goes in (scripts in it never run; class, id, data-*, safe inline styles, SVG, fields and buttons stay; an inline handler stays only as a call to one of your own functions, onclick="del(3)", else use addEventListener). el.textContent shows tags as raw text. Never passwords or card numbers in a page.
 EXAMPLES (the kit's API, not a layout to copy):
-1 comparison: <h1>Mutuelles</h1><p class="sub">Devis du 12/10</p><div class="table-wrap"><table class="sort"><thead><tr><th>Offre</th><th class="n">€/mois</th><th class="n">Optique</th></tr></thead><tbody><tr class="best"><td>Alan</td><td class="n">42</td><td class="n">200 €</td></tr><tr><td>MGEN</td><td class="n">48</td><td class="n">150 €</td></tr></tbody></table></div><p class="note">Alan : le moins cher et le mieux remboursé.</p>
-2 remembers: <h1>🧾 Dépenses du week-end</h1><p class="sub">Tapez une dépense, tout le monde la voit</p><div class="card"><input id="w" placeholder="Quoi"> <input id="e" inputmode="decimal" placeholder="€"> <button id="go">Ajouter</button></div><div class="table-wrap"><table id="t"></table></div><p class="big" id="sum"></p><script>var START=[{value:{what:"Gîte",cents:48000},by:"moi"}];function draw(){var rows=START.concat(Bip.store.items("depenses"));Bip.rows("#t",rows,function(r){return [r.value.what,Bip.fmt(r.value.cents/100,2,"€"),r.by]});Bip.set("#sum",Bip.fmt(rows.reduce(function(s,r){return s+(r.value.cents|0)},0)/100,2,"€"))}Bip.store.onChange(draw);go.onclick=function(){var c=Bip.cents(e.value);if(w.value&&c>0){Bip.store.add("depenses",{what:w.value,cents:c});w.value=e.value=""}}</script>
+1 comparison: <h1>Health insurance</h1><p class="sub">Quotes of 12 Oct</p><div class="table-wrap"><table class="sort"><thead><tr><th>Offer</th><th class="n">€/month</th><th class="n">Glasses</th></tr></thead><tbody><tr class="best"><td>Alan</td><td class="n">42</td><td class="n">200 €</td></tr><tr><td>MGEN</td><td class="n">48</td><td class="n">150 €</td></tr></tbody></table></div><p class="note">Alan: the cheapest, and pays back the most.</p>
+2 remembers: <h1>🧾 Weekend expenses</h1><p class="sub">Type an expense, everyone sees it</p><div class="card"><input id="w" placeholder="What"> <input id="e" inputmode="decimal" placeholder="€"> <button id="go">Add</button></div><div class="table-wrap"><table id="t"></table></div><p class="big" id="sum"></p><script>var START=[{value:{what:"Cottage",cents:48000},by:"me"}];function draw(){var rows=START.concat(Bip.store.items("expenses"));Bip.rows("#t",rows,function(r){return [r.value.what,Bip.fmt(r.value.cents/100,2,"€"),r.by]});Bip.set("#sum",Bip.fmt(rows.reduce(function(s,r){return s+(r.value.cents|0)},0)/100,2,"€"))}Bip.store.onChange(draw);go.onclick=function(){var c=Bip.cents(e.value);if(w.value&&c>0){Bip.store.add("expenses",{what:w.value,cents:c});w.value=e.value=""}}</script>
 The result gives a MEDIA: line: put it alone on its own line where the page belongs in your reply."##;
 
 fn create_page_tool() -> Value {
@@ -180,7 +180,7 @@ fn create_page_tool() -> Value {
                 "html": {"type": "string", "description": "The whole page: one HTML file with everything inline."},
                 "title": {"type": "string", "description": "A short title, shown on the page's card.", "maxLength": 80},
                 "page": {"type": "string", "description": "To update a page: its id (from a previous result or list_pages)."},
-                "notebook": {"type": "string", "description": "The Carnet page it is about: its name, its path (« Domaines/Santé ») or its id. Kept when you update the page without it."},
+                "notebook": {"type": "string", "description": "The Carnet page it is about: its name, its path or its id. Kept when you update the page without it."},
                 "keep": {"type": "boolean", "description": "true for a page worth keeping (a reference the person will come back to); say so in your reply. Otherwise a page goes by itself 7 days after its last change, unless the person marks it, it is linked to the Carnet, shared, or people typed in it."},
             },
             "required": ["html", "title"],
@@ -3206,7 +3206,6 @@ mod tests {
         let mut config = Config::with_key("k".repeat(40));
         config.hermes.home = dir.path().join("hermes").to_string_lossy().into_owned();
         config.outbox.db_path = dir.path().join("data/outbox.db").to_string_lossy().into_owned();
-        let french = regex::Regex::new(r"« [^»]*(?:[êèçàùœ]|\b(?:je|mon|mes|ton|ta|les|une|des|du|pour|dans|sur|qui|sont|tous|lundi|la première|cuisine)\b)[^»]* »").unwrap();
         for lang in ["en", "de", "es", "fr"] {
             let agent = AgentConfig { name: format!("coach-{lang}"), display_name: "Coach".into(), ..Default::default() };
             let mut soul = crate::souls::with_language("You are Coach.\n", Some(lang));
@@ -3222,11 +3221,9 @@ mod tests {
             std::fs::write(folder.join("SOUL.md"), &soul).unwrap();
             config.agents.insert(agent.name.clone(), agent.clone());
 
-            let tools = tools_for_at(&config, &agent, true);
             let family = crate::souls::split_language(&soul).1;
             let mut texts = vec![
                 ("soul", soul.clone()),
-                ("tools", serde_json::to_string(&tools).unwrap()),
                 ("task", crate::names::localize(crate::jobs::INSTRUCTIONS, lang)),
                 ("fill", crate::names::localize(crate::notebook::fill::PROMPT, lang)),
                 ("family", crate::family_agent::with_family(&soul, true)),
@@ -3244,19 +3241,9 @@ mod tests {
                 crate::names::localize_result(&mut result, &crate::names::agent_language(&config, &agent.name));
                 texts.push((name, result["content"][0]["text"].as_str().unwrap().to_string()));
             }
-            // no example in French either: Bip, asked in English, wrote the new agent's role in French (Alex 24/12)
-            let mut all = [tools, crate::guide::every_tool(&config)].concat();
-            crate::names::localize_tools(&mut all, lang);
-            let quotes = serde_json::to_string(&all).unwrap();
-            let left: Vec<&str> = french.find_iter(&quotes).map(|m| m.as_str()).filter(|q| !q.contains("Domaines/")).collect();
-            assert!(lang == "fr" || left.is_empty(), "{lang}: {left:?}");
             for (what, text) in texts {
-                let found = crate::names::french_in(&text);
-                if lang == "fr" {
-                    assert!(what != "soul" || found.contains(&"Carnet"), "French as it was: {text}");
-                } else {
-                    assert_eq!(found, Vec::<&str>::new(), "{lang} {what}: {text}");
-                }
+                let found = crate::names::french_said(&text, lang);
+                assert!(if lang == "fr" { what != "soul" || text.contains("Carnet") } else { found.is_none() }, "{lang} {what}: {found:?} {text}");
             }
             if lang != "fr" {
                 let notebook = crate::names::names(lang).notebook;
@@ -3267,8 +3254,8 @@ mod tests {
 
     /// Every tool the bridge can give an agent, whatever its settings: each MCP server's list (`bipagents`, the
     /// Carnet's, the guide's, the family's and project agents', `bipagents_files`, `_pay`, `_link`, `_vault`,
-    /// `_checkout`, `_connectors`), by name.
-    fn every_served_tool() -> Vec<String> {
+    /// `_checkout`, `_connectors`).
+    fn every_served_tool() -> Vec<Value> {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::with_key("k".repeat(40));
         config.hermes.home = dir.path().join("hermes").to_string_lossy().into_owned();
@@ -3303,10 +3290,111 @@ mod tests {
         tools.extend(crate::vault_logins::tools());
         tools.extend(crate::handover::tools());
         tools.extend(crate::connectors::tools());
-        let mut names: Vec<String> = tools.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-        names.sort();
-        names.dedup();
-        names
+        tools
+    }
+
+    /// Alex 26/12: an agent of an English person said « Je relance un comparatif… », as its tools' examples did. No tool
+    /// it can be given holds French (the words `tool_search` finds it by apart), the app's labels in its language.
+    #[test]
+    fn no_tool_speaks_french_to_an_agent_in_another_language() {
+        fn descriptions(value: &Value, out: &mut Vec<String>) {
+            match value {
+                Value::Object(map) => map.iter().for_each(|(key, v)| match v {
+                    Value::String(text) if key == "description" => out.push(text.split("eywords:").next().unwrap().into()),
+                    _ => descriptions(v, out),
+                }),
+                Value::Array(items) => items.iter().for_each(|v| descriptions(v, out)),
+                _ => {}
+            }
+        }
+        for lang in ["en", "de", "es"] {
+            let (mut tools, mut texts) = (every_served_tool(), Vec::new());
+            crate::names::localize_tools(&mut tools, lang);
+            descriptions(&json!(tools), &mut texts);
+            let left: Vec<String> = texts.iter().filter_map(|t| Some(format!("{}: {t}", crate::names::french_said(t, lang)?))).collect();
+            assert!(texts.len() > 300 && left.is_empty(), "{lang}: {}", left.join("\n"));
+        }
+    }
+
+    /// Review of 26/12: our rules say `start_task`, the engine only knew `mcp__bipagents__start_task` and answered « not
+    /// available for this turn »: « the browser isn't available, I can't ». Every tool our texts name is found by it.
+    #[test]
+    fn the_engine_finds_every_tool_our_texts_name() {
+        use crate::agent_runtime::{builtin_tools::builtin_tool_defs, profile::load_profile, tools::{ResolvedToolset, ToolDef, ToolSource}};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(40));
+        config.hermes.home = dir.path().to_string_lossy().into_owned();
+        let mut profile = load_profile(&config, &AgentConfig { name: "vie".into(), ..Default::default() });
+        profile.sandboxed = true;
+        let servers = [
+            (crate::sandbox::SERVER_NAME, json!(crate::sandbox::tools())),
+            (crate::card_pay::SERVER_NAME, json!(crate::card_pay::tools())),
+            (crate::link_wallet::SERVER_NAME, json!(crate::link_wallet::tools())),
+            (crate::vault_logins::SERVER_NAME, json!(crate::vault_logins::tools())),
+            (crate::handover::SERVER_NAME, json!(crate::handover::tools())),
+            (crate::connectors::SERVER_NAME, json!(crate::connectors::tools())),
+        ];
+        let names = |list: &Value| -> Vec<String> {
+            list.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+        };
+        let mut full: Vec<String> = servers.iter().flat_map(|(s, list)| names(list).into_iter().map(move |n| format!("mcp__{s}__{n}"))).collect();
+        let apart: Vec<String> = servers.iter().flat_map(|(_, list)| names(list)).collect();
+        let served = names(&json!(every_served_tool()));
+        full.extend(served.iter().filter(|n| !apart.contains(n)).map(|n| format!("mcp__{SERVER_NAME}__{n}")));
+        full.extend(builtin_tool_defs(&profile).into_iter().map(|t| t.name));
+        full.extend(["tool_search", "tool_describe", "tool_call"].map(String::from));
+        let tool = |name: &String| (name.clone(), ToolDef { name: name.clone(), description: String::new(), input_schema: json!({}),
+            source: ToolSource::Builtin, untrusted: false, read_only_hint: false });
+        let engine = ResolvedToolset { direct_schemas: vec![], expanded_schemas: vec![], by_name: full.iter().map(tool).collect(),
+            deferred_names: Default::default(), all_names: Default::default() };
+        let known: std::collections::HashSet<&str> =
+            served.iter().map(String::as_str).chain(crate::tool_kinds::HERMES_TOOLS.iter().copied()).collect();
+        let word = regex::Regex::new(r"\b[a-z]+(?:_[a-z]+)+\b").unwrap();
+        let (mut named, mut lost) = (0, std::collections::BTreeSet::new());
+        for (file, line) in crate::names::english_lines() {
+            for name in word.find_iter(&line).map(|m| m.as_str()).filter(|w| known.contains(w)) {
+                named += 1;
+                if !engine.by_name.contains_key(engine.full_name(name)) && engine.bearers(name).is_empty() {
+                    lost.insert(format!("{file}: {name}"));
+                }
+            }
+        }
+        assert!(named > 300 && lost.is_empty(), "{named}: {lost:#?}");
+    }
+
+    /// Alex 26/12, a call with the family's agent: « I'll prepare the list for after the call », then « I can't »: the
+    /// call's rules name `after_call`, which it did not have. What a call's texts name, each kind of agent has.
+    #[test]
+    fn a_call_names_only_tools_its_agent_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(40));
+        config.outbox.db_path = dir.path().join("outbox.db").to_string_lossy().into_owned();
+        for name in ["vie", "famille", "lisbonne", "muet"] {
+            config.agents.insert(name.into(), AgentConfig { name: name.into(), ..Default::default() });
+        }
+        std::fs::write(dir.path().join("family-agent.json"), r#"{"agent": "famille", "agents": ["famille"]}"#).unwrap();
+        crate::project_agent::mark(&config, "lisbonne", 2.0e9, "fr", Some("vie")).unwrap();
+        crate::notebook::set_enabled(&config, "muet", false).unwrap();
+        // the apps' own rule of a call, on both phones
+        let apps = ["App/Features/Call/LiveLines.swift", "android/app/src/main/java/io/github/bipagents/voice/LiveLines.kt"].map(|file| {
+            let source = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(file)).unwrap();
+            source.lines().find(|l| l.contains("In this call, say things instead of making them")).unwrap().to_string()
+        });
+        let known: std::collections::HashSet<String> =
+            every_served_tool().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        let word = regex::Regex::new(r"[a-z]+(?:_[a-z]+)+").unwrap();
+        for (name, agent) in &config.agents {
+            let has: Vec<String> = tools_for(&config, agent).iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+            let mut texts = apps.to_vec();
+            texts.push(crate::live_turns::with_note("<!--bip:note x-->", crate::live_brief::files_with(&config, name)).into_owned());
+            texts.extend(crate::live_brief::carnet_line(&config, name));
+            texts.extend([Ok(1), Err("nothing said"), Err("full"), Err("no call under way"), Err("not saved")]
+                .map(|noted| Value::Object(crate::live_calls::after_call_answer(noted)).to_string()));
+            let named: Vec<&str> = texts.iter().flat_map(|t| word.find_iter(t)).map(|m| m.as_str()).filter(|w| known.contains(*w)).collect();
+            assert!(named.contains(&crate::live_calls::AFTER_CALL));
+            let missing: Vec<&&str> = named.iter().filter(|w| !has.iter().any(|h| h == **w)).collect();
+            assert!(missing.is_empty(), "{name}: {missing:?}");
+        }
     }
 
     /// Alex, 2026-11-07: « J'utilise « Routine schedule » », « J'utilise « Give file » » in the working line, « Utiliser
@@ -3317,7 +3405,9 @@ mod tests {
     #[test]
     fn every_tool_an_agent_can_call_has_its_words() {
         use crate::tool_kinds::{HERMES_TOOLS, KINDS, STEPS};
-        let served = every_served_tool();
+        let mut served: Vec<String> = every_served_tool().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        served.sort();
+        served.dedup();
         assert!(served.len() > 90 && served.contains(&crate::routines::TOOL_NAME.to_string()), "{served:?}");
         let hermes = HERMES_TOOLS.iter().map(|t| t.to_string());
         let unworded: Vec<String> = served

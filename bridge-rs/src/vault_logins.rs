@@ -95,7 +95,7 @@ pub fn tools() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {
                 "site": {"type": "string", "description": "the site's address, as your browser shows it, e.g. https://www.example.com"},
                 "username": {"type": "string", "description": "the identifier of the account: the e-mail address or user name you sign up with"},
-                "reason": {"type": "string", "description": "why this account, in a few words the person understands, e.g. « Pour réserver le restaurant de samedi »"},
+                "reason": {"type": "string", "description": "why this account, in a few words the person understands"},
                 "rules": {"type": "object", "description": "the site's password rules as the page states them; leave out what it does not say", "properties": {
                     "min_length": {"type": "integer"},
                     "max_length": {"type": "integer"},

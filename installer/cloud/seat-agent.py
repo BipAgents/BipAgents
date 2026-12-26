@@ -4824,6 +4824,18 @@ def _other_order(body, order):
     return True
 
 
+def still_ordered(conf, order):
+    """Whether the guichet still gives this order: asked right before a reset, the orders of a round being read once
+    and done one after the other. A place that emptied itself meanwhile (bridge-rs/src/start_over.rs) is ready, or its
+    person's again: never wiped a second time. No answer: not now, the next round asks."""
+    try:
+        given = call(conf, "GET", "/v1/server/orders").get("orders") or []
+    except (OSError, ValueError) as exc:
+        log("reset %s waits: the guichet doesn't answer (%s)" % (order.get("id"), exc))
+        return False
+    return any(str(o.get("id")) == str(order.get("id")) for o in given)
+
+
 def main(argv=()):
     global MIGRATION_SEATS
     if "--sample" in argv:
@@ -4937,7 +4949,9 @@ def main(argv=()):
                         continue   # held: neither noted nor told done
                 else:
                     with ordinary_seat(int(body["seat"])) as allowed:
-                        if not allowed or not _other_order(body, order):
+                        if not allowed or body["action"] == "reset" and not still_ordered(conf, order):
+                            continue
+                        if not _other_order(body, order):
                             continue
                 restored |= body["action"] == "move_restore"
                 os.makedirs(os.path.dirname(DONE), exist_ok=True)

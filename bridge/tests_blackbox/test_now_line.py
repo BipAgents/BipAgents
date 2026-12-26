@@ -12,7 +12,7 @@ from conftest import managed_install, profile
 from test_message_search import store
 from test_watchers import check, setup, turns
 
-LINE = re.compile(r"^(?P<day>[^,]+(?:, [^,]+)*), (?P<hm>\d\d:\d\d), (?P<zone>[A-Za-z_/]+) \(UTC(?P<off>[+-]\d\d:\d\d)\)$")
+LINE = re.compile(r"^(?P<day>[^,]+(?:, [^,]+)*), (?P<hm>\d\d:\d\d), (?P<zone>[A-Za-z_/]+) \(UTC(?P<off>[+-]\d\d:\d\d)\)(?:, written in \w+: .*)?$")
 
 
 def assert_now_in(line, zone):

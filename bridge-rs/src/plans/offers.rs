@@ -1590,7 +1590,7 @@ pub fn tool(kinds: &[&str], learning: Option<&str>) -> Value {
         "Offer your person to do something for them, on ONE card they answer « Oui » or « Non merci »: when they speak \
 of something to come in their own life and a clear next step would help, or to end a routine's, a watcher's or a \
 trigger's turn when what you found calls for an action, rather than with a question. label: the question, short, in \
-their language (« Je te fais la liste de bagages ? »); about: what it is about, a few words (« Lisbonne »). Nothing is \
+their language (whether to make their packing list); about: what it is about, a few words. Nothing is \
 done before their yes; then the app does it itself, or you get your prompt to do, exactly as written: drafts only, never \
 book, pay or send (each of those keeps its own card later). What only informs (the weather, a travel time, a simple \
 search) is never an offer: do it now and say it in a line (« <the day>, for <their plan>: <the weather>, <n> °C. »). \
@@ -1610,7 +1610,7 @@ don't ask them again in words. What you can offer here, now:\n{}",
             "properties": {
                 "kind": {"type": "string", "enum": kinds},
                 "label": {"type": "string", "maxLength": LABEL_MAX, "description": "the question on the card"},
-                "about": {"type": "string", "maxLength": ABOUT_MAX, "description": "what it is about (« Mariage samedi »)"},
+                "about": {"type": "string", "maxLength": ABOUT_MAX, "description": "what it is about, in their language"},
                 "prompt": {"type": "string", "maxLength": PROMPT_MAX, "description": "what you'll do at their yes, \
 exactly, plain text (shown to them under « i »): for the kinds you do"},
                 "params": {"type": "object", "description": "for the kinds the app does itself (shown to them \
@@ -2537,7 +2537,7 @@ pub fn yes_note(offer: &Offer) -> String {
         ""
     };
     format!(
-        "<!--bip:offer\nNot from the person's words: they answered « Oui » in the app to your offer « {} ».\nYour person \
+        "<!--bip:offer\nNot from the person's words: they said yes in the app to your offer « {} ».\nYour person \
          said yes to your offer: « {} ». Do exactly that now. Drafts only: never book, pay or send; anything like that \
          goes through its own card. It was offered as a {}: {}. Do that, and nothing else.{outside}\n-->",
         offer.label,

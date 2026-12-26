@@ -224,7 +224,7 @@ async fn a_task_runs_in_its_own_conversation_and_ends_with_its_report() {
     let input = common::without_now(posted[1]["input"].as_str().unwrap());
     assert!(input.starts_with("Écoles du quartier\n\nCompare"));
     // its few key comments' rule after its own (key_comments.rs)
-    let rules = format!("{}\n{}", jobs::INSTRUCTIONS, bipbridge::key_comments::RULE);
+    let rules = format!("{}\n{}", bipbridge::names::in_theirs(jobs::INSTRUCTIONS, "fr"), bipbridge::key_comments::RULE);
     assert!(input.ends_with(&format!("<!--bip:task-rules\n{rules}\n-->")), "{input}");
     // no push of a task's own (1.2): its result is the agent's message in its conversation (handback.rs), and this
     // board has none to hand it back to
@@ -377,7 +377,7 @@ async fn a_finished_task_is_handed_back_to_the_conversation_it_came_from() {
     assert!(turn.get("instructions").is_none(), "{turn}");
     let note = &common::without_now(turn["input"].as_str().unwrap());
     // the message is the result itself (04/12, Alex: no report to open): no page in it, the report's words to write
-    assert!(note.contains(bipbridge::handback::INSTRUCTIONS));
+    assert!(note.contains(&bipbridge::names::in_theirs(bipbridge::handback::INSTRUCTIONS, "fr")));
     let page = format!("/bipagents/pages/coach/rapport-{id}.html");
     assert!(note.starts_with("<!--bip:task\nYour background work « Écoles » is finished."), "{note}");
     assert!(note.contains("- Pasteur : cantine bio") && !note.contains("MEDIA:") && note.ends_with("-->"), "{note}");
@@ -418,7 +418,7 @@ MEDIA:/bipagents/pages/coach/tables-etoilees.html"
     board.wait(&id).await;
     let runs = posted_runs(&fake);
     let note = &common::without_now(runs[1]["input"].as_str().unwrap());
-    assert!(note.contains(bipbridge::handback::PAGE_INSTRUCTIONS), "{note}");
+    assert!(note.contains(&bipbridge::names::in_theirs(bipbridge::handback::PAGE_INSTRUCTIONS, "fr")), "{note}");
     assert!(note.contains("End your message with these lines:\nMEDIA:/bipagents/pages/coach/tables-etoilees.html\n-->"));
     assert!(!note.contains("rapport-"), "{note}");
     assert!(!dir.path().join(format!("data/agent-pages/coach/rapport-{id}.html")).exists());
@@ -869,6 +869,14 @@ async fn short_of_memory_a_browsing_task_shares_its_agents_browser_and_waits_onl
     assert_eq!((third["memory_free_mb"].as_u64(), third["memory_floor_mb"].as_u64()), (Some(300), Some(512)));
     assert_eq!(board.resume_after_memory().await, 0, "still under the floor: it keeps waiting");
     assert!(!own(&id));
+    // what a person asked for in a conversation never waits for memory, its page in the browser or not (Alex 26/12)
+    for (browse, prompt) in [(true, "Compare les hôtels de Da Nang."), (false, "Cherche l'histoire de Da Nang.")] {
+        let launch = jobs::Launch { browse: Some(browse), ..Default::default() };
+        let asked = board.create_launched(&agent, "Da Nang", prompt, None, "asked", Some("api_1"), launch).await.unwrap();
+        assert_eq!(asked["state"], "running", "browser {browse}: {asked:?}");
+        let _ = board.pause_for_move(&id_of(&asked)).await;
+        forget(&config, &agent, &id_of(&asked)).await;
+    }
     // stopped before they are forgotten: a run still going (its rounds, slower on a loaded server) saved its task back
     // after its file was removed, so the agent's browser read as taken below (red once under load, 1/12)
     for job in [&first, &second, &third] {

@@ -46,7 +46,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::app::AppState;
-use crate::config::{AgentConfig, SharedConfig};
+use crate::config::{AgentConfig, Config, SharedConfig};
 use crate::cronwatch::is_cron_session;
 use crate::hermes::{HermesClient, HermesError};
 use crate::py;
@@ -105,7 +105,20 @@ pub const LIVE_TITLE: &str = "Live";
 /// waits on the line, one notebook_write without a search first (10/11: the agents' rule says search first, a second
 /// model call before « noté »). A turn the phone sent to be filed has its own note (live_turns.rs `NOTE`).
 pub const CARNET: &str = "Something to keep (a fact, a date, a size): file it at once with notebook_write, one call \
-a page, no notebook_search before, then only « OK, noté » or the like, nothing added.";
+a page, without searching first, then only that it is noted, nothing added.";
+/// The tool `agent` files with (the family's agent has its own); None: it keeps no Carnet.
+pub fn files_with(config: &Config, agent: &str) -> Option<&'static str> {
+    if crate::family_agent::is_family(config, agent) {
+        return Some(crate::family_agent::NOTEBOOK_WRITE);
+    }
+    (crate::notebook::enabled(config, agent) && !crate::project_agent::is_project(config, agent)).then_some(crate::notebook::tools::WRITE)
+}
+
+/// `CARNET` for `agent`, with its own tool.
+pub fn carnet_line(config: &Config, agent: &str) -> Option<String> {
+    files_with(config, agent).map(|tool| CARNET.replace(crate::notebook::tools::WRITE, tool))
+}
+
 /// What the apps put in a message for the agent only (a call's opening, a call's recap): never shown to the person.
 static HIDDEN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?s)<!--\s*bip:.*?-->").unwrap());
 
@@ -515,8 +528,8 @@ impl Briefs {
              conversation, briefly, as one does on the phone: short spoken sentences, no lists."
                 .to_string(),
         ];
-        if crate::notebook::enabled(&self.config.get(), &agent.name) {
-            parts[0] = format!("{} {CARNET}", parts[0]);
+        if let Some(line) = carnet_line(&self.config.get(), &agent.name) {
+            parts[0] = format!("{} {line}", parts[0]);
         }
         if let Some(points) = state.get("points").filter(|v| py::truthy(v)) {
             parts.push(format!(
@@ -1022,7 +1035,7 @@ async fn live_brief(State(state): State<AppState>, q: QueryMap) -> ApiResult<Res
         None => state.briefs.latest(&config).await.map_err(hermes_error)?,
     };
     let Some(chosen) = chosen else {
-        let text = if crate::notebook::enabled(&state.config(), &config.name) { format!("{CARNET}\n\n{now}") } else { now };
+        let text = carnet_line(&state.config(), &config.name).map_or(now.clone(), |line| format!("{line}\n\n{now}"));
         return Ok(web::ok(json!({"session": null, "text": text, "points_at": null, "model_options": options})));
     };
     let mut brief = state.briefs.brief(&config, &chosen).await.map_err(hermes_error)?;

@@ -223,7 +223,7 @@ def test_one_review_in_the_original_conversation(bridge, fakes, monkeypatch, rep
     assert len(keys) == 1 + int(noted) and len(set(keys)) == 1 and keys[0].startswith("bip-live-")
     prompt = turn["input"]
     assert reply in prompt and ASKED in prompt and prompt.count(WHAT) == int(noted)
-    assert "[SILENT]" in prompt and "private tool payload" not in prompt
+    assert ("[SILENT]" in prompt) != noted and "private tool payload" not in prompt
     assert "mcp__bipagents__after_call" in turn["model_options"]["closed_tools"]
     after = timeline()
     assert after["thread"]["id"] == before["thread"]["id"]

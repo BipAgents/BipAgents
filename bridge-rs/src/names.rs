@@ -237,7 +237,7 @@ static FRENCH: LazyLock<Regex> = LazyLock::new(|| {
 /// shows them (Localizable.xcstrings, values*/strings.xml), in `NAMES`' order: fr, en, de, es (Alex, 2026-11-01: an
 /// English agent told of the card « Essayer / Plus tard / Pas pour moi » said it so). Only a whole quote changes:
 /// « Santé » the switch, not « Domaines/Santé » a Carnet page.
-pub const LABELS: [[&str; 4]; 24] = [
+pub const LABELS: [[&str; 4]; 29] = [
     ["Essayer / Plus tard / Pas pour moi", "Try it / Later / Not for me", "Ausprobieren / Später / Nichts für mich",
         "Probar / Más tarde / No es para mí"],
     ["Essayer", "Try it", "Ausprobieren", "Probar"],
@@ -267,6 +267,13 @@ pub const LABELS: [[&str; 4]; 24] = [
     ["Prévoir", "Set it up", "Einplanen", "Programarlo"],
     ["Panier prêt", "Cart ready", "Warenkorb fertig", "Carrito listo"],
     ["Prendre la main", "Take over", "Übernehmen", "Tomar el control"],
+    ["Créer un agent", "Create an agent", "Agent erstellen", "Crear un agente"],
+    ["Venir d’un autre assistant", "Coming from another assistant", "Von einem anderen Assistenten kommen",
+        "Venir de otro asistente"],
+    // the Carnet's own page and its summary (notebook/mod.rs `WORDS`), and what a watcher is to the person
+    ["Toi", "You", "Du", "Tú"],
+    ["En bref", "In brief", "Kurz gesagt", "En resumen"],
+    ["un veilleur", "a watcher", "ein Wächter", "un vigilante"],
 ];
 
 /// A quoted label of `LABELS` (its spaces kept).
@@ -293,13 +300,21 @@ pub fn localize(text: &str, lang: &str) -> String {
     if text.contains(OWN) { text.replace(OWN, "") } else { text }
 }
 
+/// `text` with « in the language of their message » named. Left to guess, GLM wrote French to an English person who asked
+/// about Lille or Bordeaux (26/12, two answers of five with no French word left in what it reads).
+pub fn in_theirs(text: &str, lang: &str) -> String {
+    let named = crate::souls::language_name(&crate::souls::agent_language(Some(lang)));
+    let named = format!("in {named} (or the language of their message, if it is another)");
+    text.replace("in the language of their message", &named)
+}
+
 fn translated(text: &str, lang: &str) -> String {
-    let n = names(lang);
-    if n.lang == "fr" || !(FRENCH.is_match(text) || QUOTED.is_match(text)) {
-        return text.to_string();
+    let (n, text) = (names(lang), in_theirs(text, lang));
+    if n.lang == "fr" || !(FRENCH.is_match(&text) || QUOTED.is_match(&text)) {
+        return text;
     }
     let column = NAMES.iter().position(|x| x.lang == n.lang).unwrap_or(1);
-    let text = QUOTED.replace_all(text, |c: &Captures| {
+    let text = QUOTED.replace_all(&text, |c: &Captures| {
         let label = LABELS.iter().find(|l| l[0] == &c[2]).map_or(&c[2], |l| l[column]);
         format!("«{}{label}{}»", &c[1], &c[3])
     });
@@ -330,8 +345,7 @@ pub fn localize_tools(tools: &mut [serde_json::Value], lang: &str) {
                 for (key, v) in map.iter_mut() {
                     match v {
                         serde_json::Value::String(s) if key == "description" => {
-                            // its examples too (once: `localize` takes `own`'s marks out)
-                            *s = if names(lang).lang == "fr" { localize(s, lang) } else { crate::souls::for_language(s, Some(lang)) };
+                            *s = localize(s, lang);
                         }
                         _ => walk(v, lang),
                     }
@@ -382,44 +396,76 @@ pub fn agent_language(config: &crate::config::Config, agent: &str) -> String {
     }
 }
 
-/// What must never reach a person who doesn't read French: the French product names (whole words, case kept:
-/// « Agenda », « Salon » or « Archives » are English too, « carnet » Spanish). The apps' strings have their own check
-/// (scripts/french-names-check.py).
 #[cfg(test)]
-pub const FRENCH_NAMES: [&str; 18] = [
-    "Carnet",
-    "Boîte",
-    "Tâches de fond",
-    "Tâche de fond",
-    "Rappels",
-    "Réglages",
-    "Coffre",
-    "Coordonnées",
-    "veilleur",
-    "Fiches",
-    "Noté dans",
-    "voir le document",
-    "Google Agenda",
-    "Paiements par",
-    "Oui",
-    "Non merci",
-    "Prévoir",
-    "Panier prêt",
-];
+pub(crate) use tests::english_lines;
 
-/// The `FRENCH_NAMES` found in `text`.
+/// A French word in `text`, the app's French names among them, for a person who reads `lang` (« la », « un »… are Spanish
+/// too, « des » German). The apps' strings have their own check (scripts/french-names-check.py).
 #[cfg(test)]
-pub fn french_in(text: &str) -> Vec<&'static str> {
-    FRENCH_NAMES
-        .iter()
-        .filter(|w| Regex::new(&format!(r"(?:^|[^\w-]){}(?:[^\w-]|$)", regex::escape(w))).unwrap().is_match(text))
-        .copied()
-        .collect()
+pub fn french_said(text: &str, lang: &str) -> Option<String> {
+    static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:je|j'|c'est|d'|mes|ton|ta|tes|toi|les|une|des|du|pour|dans|sur|qui|sont|tous|lundi|quand|avec|oui|payer|cuisine|agenda|maison|le|la|et|un|au|moi|dis|rappelle|ce|cet|cette|prochain|mardi|samedi|demain|noté|perso|courses?|billets?|heure|cartes?|livraison|pointure|taille|carnet|boîte|tâches?|rappels|réglages|coffre|coordonnées|veilleur|fiches|prévoir|panier)\b|[êèçàùœ]").unwrap());
+    let theirs: &[&str] = match lang {
+        "de" => &["des", "du", "es"],
+        "es" => &["la", "un", "carnet", "perso", "agenda", "tu", "les", "des", "es", "au", "sur"],
+        _ => &[],
+    };
+    WORDS.find_iter(text).map(|m| m.as_str().to_string()).find(|w| !theirs.contains(&w.to_lowercase().as_str()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Alex 26/12, his phone in English: « Je relance un comparatif… », « take over (« Prendre la main ») ». A model says
+    /// what its texts quote: no English text of the bridge (a tool, a rule, a result, a note) quotes French but the app's
+    /// labels, which `localize` puts in the agent's language; and the engine's, the browser helper's and the proxy's,
+    /// which don't go through it, quote none.
+    /// The lines of the product's source that hold English prose, each with its file.
+    pub(crate) fn english_lines() -> Vec<(String, String)> {
+        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+                if name.contains("test") || name.contains("bench") { continue; }
+                if path.is_dir() { sources(&path, out) } else if name.ends_with(".rs") { out.push(path) }
+            }
+        }
+        let re = |r: &str| Regex::new(r).unwrap();
+        let english = re(r"\b(?:the|your|you|and|with|never|person|their|for|not|this|when|it)\b");
+        // the comments out, a text written on several lines on one
+        let joins = [(re(r"(?m)^\s*//.*$"), ""), (re(r"(?m)\s// .*$"), ""), (re(r"\\\n\s*"), ""), (re("\",\\n\\s*\""), "")];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        sources(&root.join("src"), &mut files);
+        assert!(files.len() > 300, "{}", files.len());
+        sources(&root.join("egress/src"), &mut files);
+        let mut lines = Vec::new();
+        for path in files {
+            let source = std::fs::read_to_string(&path).unwrap();
+            let mut text = source.split("\n#[cfg(test)]\nmod ").next().unwrap().to_string();
+            for (what, by) in &joins {
+                text = what.replace_all(&text, *by).into_owned();
+            }
+            let shown = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            lines.extend(text.lines().filter(|l| english.find_iter(l).count() > 2).map(|l| (shown.clone(), l.to_string())));
+        }
+        lines
+    }
+
+    #[test]
+    fn no_text_for_a_model_quotes_french_to_say() {
+        let quote = Regex::new(r"«[^»\n]*»").unwrap();
+        let mut left = Vec::new();
+        for (shown, line) in english_lines() {
+            let as_written = ["src/agent_runtime", "src/browser_mcp.rs", "egress"].iter().any(|p| shown.starts_with(p));
+            for said in quote.find_iter(&line).map(|q| q.as_str()).filter(|q| french_said(q, "en").is_some()) {
+                let stays = |lang: &str| localize(said, lang) == said;
+                if as_written || french_said(&localize(said, "en"), "en").is_some() || ["de", "es"].into_iter().any(stays) {
+                    left.push(format!("{shown}: {said}"));
+                }
+            }
+        }
+        assert!(left.is_empty(), "{}", left.join("\n"));
+    }
 
     #[test]
     fn a_persons_own_name_stays_as_written() {
@@ -465,7 +511,7 @@ mod tests {
         assert_eq!(localize("ton coffre Obsidian, un Coffret", "en"), "ton coffre Obsidian, un Coffret", "whole words, case kept");
         assert_eq!(localize(text, "fr"), text);
         for lang in ["en", "de", "es"] {
-            assert_eq!(french_in(&localize(text, lang)), Vec::<&str>::new(), "{lang}");
+            assert_eq!(french_said(&localize(text, lang), lang), None, "{lang}");
         }
     }
 
@@ -535,7 +581,7 @@ mod tests {
         assert_eq!(rule("fr"), None);
         for lang in ["en", "de", "es", "nl"] {
             let text = rule(lang).unwrap();
-            assert_eq!(french_in(&text), Vec::<&str>::new(), "{text}");
+            assert_eq!(french_said(&text, lang), None, "{text}");
             assert!(text.contains(names(lang).notebook), "{text}");
         }
     }

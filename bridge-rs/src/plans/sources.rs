@@ -1747,7 +1747,7 @@ pub fn use_grant(config: &Config, agent: &str) {
 /// What the agent reads at a trip's or a replies card's « Oui » (plans/offers.rs `yes_note`; None: the offers' own).
 pub fn yes_note(_config: &Config, offer: &Offer) -> Option<String> {
     let head = format!(
-        "<!--bip:offer\nNot from the person's words: they answered « Oui » in the app to your offer « {} ».\n",
+        "<!--bip:offer\nNot from the person's words: they said yes in the app to your offer « {} ».\n",
         tk::in_note_line(&offer.label)
     );
     match (offer.source.as_str(), offer.kind.as_str()) {
@@ -1756,8 +1756,7 @@ pub fn yes_note(_config: &Config, offer: &Offer) -> Option<String> {
             let s = |k: &str| tk::in_note_line(p.get(k).and_then(Value::as_str).unwrap_or(""));
             Some(format!(
                 "{head}Your person said yes to your offer: « {} ». Do exactly that now: read their trip in the Carnet \
-(its page « {} », {} to {}) and propose ONE plan for it with plan_propose (its card asks them « Prévoir »: nothing runs \
-before). Never book, pay or send anything. Then say in one short sentence that the plan waits for their answer.\n-->",
+(its page « {} », {} to {}) and propose ONE plan for it with plan_propose (its card asks them: nothing runs before). Never book, pay or send anything. Then say in one short sentence that the plan waits for their answer.\n-->",
                 tk::in_note_line(&offer.prompt),
                 s("page"),
                 s("start"),

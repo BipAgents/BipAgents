@@ -679,7 +679,7 @@ fn asked_add(due: Option<Moment>, phone: Phone, place: &str, leaving: bool) -> S
             };
             format!(
                 "Asked: their Android phone puts it in their calendar{when}, {next}. Tell them it is in their \
-                 calendar (« dans ton agenda »), with an alert."
+calendar, with an alert."
             )
         }
         Phone::AndroidWaiting => format!(

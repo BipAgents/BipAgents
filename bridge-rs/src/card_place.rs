@@ -1181,7 +1181,7 @@ async fn settle(state: &AppState) {
             Some(crate::secrets::Hand::Wait) => continue,
             Some(crate::secrets::Hand::Closed) => {
                 // never taken while the agent waited, or kept too long: nothing told (review of 17/11)
-                tracing::info!(agent = %place.agent, card = %card, "« Je le taperai moi-même »: closed, the hand never came back");
+                tracing::info!(agent = %place.agent, card = %card, "typed by the person: closed, the hand never came back");
                 forget(&config, &card);
                 continue;
             }

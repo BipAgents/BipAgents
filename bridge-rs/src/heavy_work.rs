@@ -20,8 +20,9 @@
 //!
 //! The backstop needs no model: on the offer, a place held at its slice's `memory.high` for three minutes, or whose
 //! disk passes 90 % (its reserve left out: seat-agent.py) or that the seat agent says is full, gets its running
-//! background tasks paused (jobs.rs, reason « space »; nothing is killed) and a note to its agents; they go on by
-//! themselves once there is room again. « Held at » is what the kernel does: it keeps the slice just under its
+//! background tasks paused (jobs.rs, reason « space »; nothing is killed); they go on by themselves once there is room
+//! again. Its agents are told nothing: from a note, they refused to browse, « your storage is full » (Alex 14 and
+//! 26/12). « Held at » is what the kernel does: it keeps the slice just under its
 //! `memory.high` (1 547 of 1 549 MB for seven minutes on the real server, 2026-10-31: waiting to be over it never
 //! fired), so it counts as held when `memory.current` is within 3 % of it or the kernel's `high` count in
 //! `memory.events` (each time it had to hold the slice back) grew since the last sample, with mostly programs' memory
@@ -81,22 +82,18 @@ pub const CGROUP_USERS: &str = "/sys/fs/cgroup/user.slice";
 const GB: f64 = 1_000_000_000.0;
 
 pub const GO_TEXT: &str = "go. When it's finished, call heavy_work_done with this lease; past 30 minutes, ask again.";
-pub const WAIT_BUSY: &str = "later: another big job is running in this space. Don't wait for it in this turn (no \
+pub const WAIT_BUSY: &str = "later: another big job is running. Don't wait for it in this turn (no \
 sleep, no retry loop).";
-pub const WAIT_PRESSED_TEXT: &str = "later: this space is busy right now. Don't wait for it in this turn (no sleep, no \
+pub const WAIT_PRESSED_TEXT: &str = "later: too much is running right now. Don't wait for it in this turn (no sleep, no \
 retry loop).";
 /// After `later`, in a person's turn.
 pub const LATER_TURN: &str = " Tell your person in one plain sentence that it will be done a bit later, and hand it \
-to a background task (start_task): it starts by itself once there is room.";
+to a background task (start_task): it starts by itself as soon as it can.";
 /// After `later`, asked from the agent's own background task (paused by `call_with`).
-pub const LATER_TASK: &str = " This background task is paused now and goes on by itself once there is room: end \
+pub const LATER_TASK: &str = " This background task is paused now and goes on by itself as soon as it can: end \
 this step with one line saying where you stopped.";
 pub const TOO_BIG_TEXT: &str = "too_big: this doesn't fit in this space. Don't start it. Tell your person so simply \
 and suggest another way: a free online service, or GitHub Actions for builds; a bigger plan is coming.";
-/// The backstop's note (storage_watch.rs notes, read on the agents' next turn).
-pub const BACKSTOP_NOTE: &str = "Your person's space is short of memory right now: your background tasks are paused \
-and go on by themselves once there is room; nothing was deleted. Until then start no install, build or big download. \
-Everything else goes on as usual: answer your person and open your browser whenever they ask.";
 
 /// The tools' schemas (behind Hermes' tool search: found by their keywords).
 pub fn tools() -> Vec<Value> {
@@ -599,7 +596,6 @@ pub async fn backstop(state: &crate::app::AppState) {
     match step {
         Some(Step::Pause) => {
             let paused = jobs.pause_for_space().await;
-            crate::storage_watch::note_all(&state.config(), BACKSTOP_NOTE);
             tracing::warn!(target: "bipbridge::heavy", paused, current = ?room.memory.current, high = ?room.memory.high,
                 stalled = ?room.memory.stalled, disk = ?room.disk_used_ratio(), "place too full: background tasks paused");
         }
@@ -615,15 +611,6 @@ pub async fn backstop(state: &crate::app::AppState) {
 
 #[cfg(test)]
 mod tests {
-    /// Alex 14/12: his agent refused to open the browser after this note (« espace saturé »). Only heavy work waits;
-    /// the person's own request, the browser included, never does (no-blocking-capacity).
-    #[test]
-    fn the_backstop_note_never_holds_back_the_persons_request() {
-        assert!(BACKSTOP_NOTE.contains("open your browser whenever they ask"));
-        assert!(BACKSTOP_NOTE.contains("answer your person"));
-        assert!(!BACKSTOP_NOTE.contains("Start nothing big"));
-    }
-
     use super::*;
 
     fn setup() -> (tempfile::TempDir, Config) {

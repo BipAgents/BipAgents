@@ -676,10 +676,10 @@ BODIES = {
                   "way.",
     TOO_MANY_OPEN: "Your programs hold too many connections to the proxy open at once: close some, then retry.",
     BOT_CHECK: "This host serves bot checks (a captcha, « verify you are human »). Your programs never reach it: a check "
-               "is your person's to pass, in your browser (« Prendre la main »). Don't try again and don't go round it "
+               "is your person's to pass, in your browser. Don't try again and don't go round it "
                "(no other proxy, identity, headless browser or captcha service): tell them in one short sentence.",
     SOLVER: "Captcha-solving services are never used on BipAgents. If a captcha blocks you, tell your person: they can "
-            "take over your browser (« Prendre la main »).",
+            "take over your browser.",
     UNKNOWN_SANDBOX: "Your sandbox has just started and is not recognised yet: only the package registries are "
                      "reachable until it is. Retry in a moment; no proxy settings or credentials are needed.",
     NOT_CONNECTOR: "This connector may only reach the sites your person approved with it.",

@@ -1448,8 +1448,8 @@ pub fn tool_with(kinds: &[&str]) -> Value {
         return tool;
     }
     let line = format!(
-        " You can also offer to do things, of these kinds only: {} (as offer_act's): up to 2 `offers` shown at once on \
-the card (« Je te fais la liste de bagages ? »), or a moment that offers at its time instead of saying (`offer`, no \
+        " You can also offer to do things, of these kinds only: {} (as offer_act's): up to 2 `offers` shown at once \
+on the card, or a moment that offers at its time instead of saying (`offer`, no \
 `say`). What only informs (the weather, a travel time, a search) is no offer: look it up now and say it.",
         kinds.join(", ")
     );
@@ -1476,9 +1476,9 @@ per reply. Say it in one sentence in your reply; the card shows the rest.",
             "type": "object",
             "properties": {
                 "kind": {"type": "string", "enum": KINDS},
-                "title": {"type": "string", "description": "a few words: « Lisbonne », « Dentiste », « Boire plus d'eau »"},
+                "title": {"type": "string", "description": "a few words, in their language"},
                 "zone": {"type": "string", "description": "the plan's IANA zone (Europe/Lisbon); default your person's"},
-                "city": {"type": "string", "description": "the place's name in your person's language, for « heure de Lisbonne »"},
+                "city": {"type": "string", "description": "the place's name in your person's language, to say whose time it is"},
                 "moments": {"type": "array", "maxItems": MAX_MOMENTS, "description": "1 to 6 (a habit: 1, with repeat)",
                     "items": {"type": "object", "properties": {
                         "at": {"type": "string", "description": "YYYY-MM-DDTHH:MM in the moment's zone"},
@@ -1628,7 +1628,7 @@ fn resolve_routes(state: &AppState, config: &Config, draft: &mut Draft, lang: &s
     for r in routes {
         if r.from.is_none() && home_address(state, config, &draft.plan.agent).is_none() {
             return Err("route: no start address: none of your person's contact details you may read is labelled as \
-                        their home (« Domicile », « Perso », « Home »…): give route.from (like the rest of the route, \
+                        their home (home, personal…): give route.from (like the rest of the route, \
                         looked up only once your person says « Prévoir »), or leave the route out"
                 .into());
         }

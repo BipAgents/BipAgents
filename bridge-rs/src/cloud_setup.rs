@@ -893,8 +893,8 @@ pub async fn prepare_place(
 async fn warm_browser(config: &Config, agent: &str, run: &Run) -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let settings = crate::browsers::folder(config, agent).join("mcp.json");
-    if !config.browser.enabled || !settings.is_file() {
-        return Ok(());
+    if !config.browser.enabled || !settings.is_file() || setup_folder(config).join("start-over.json").exists() {
+        return Ok(()); // (started over: someone waits, and the account's containers ran before)
     }
     let started = crate::py::monotonic();
     let mut child = tokio::process::Command::new(crate::browsers::proxy_binary())

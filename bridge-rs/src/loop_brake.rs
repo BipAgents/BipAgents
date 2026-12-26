@@ -1947,16 +1947,14 @@ a turn, a tool's name or anything technical";
         format!(
             "Not done: this run has made {writes} changes, the most it makes at once ({why}). Make no more changes \
 now. End with your report to the person: that you stopped at {writes} changes because of this cap and why, what is \
-still left (how many, if you know: « {writes} sur N »), and that the rest is done at the next run if this task runs \
-again, else that they can ask you to go on. {words}, e.g. « J'ai une limite sur le nombre de changements d'un coup, pour éviter de tout casser : \
-j'ai corrigé {writes} notes sur N, je reprends au prochain passage. »"
+still left (how many, if you know), and that the rest is done at the next run if this task runs \
+again, else that they can ask you to go on. {words}."
         )
     } else {
         format!(
             "Not done: you have made {writes} changes, the most you make at once ({why}). Stop here: tell the person \
 that you stopped because of this cap and why, what you changed and what is left, and ask whether you should go on. \
-{words}, e.g. « J'ai une limite sur le nombre de changements d'un coup, pour éviter de tout casser : j'ai corrigé \
-{writes} notes sur N. Dis-moi si je continue. »"
+{words}."
         )
     }
 }
@@ -2498,16 +2496,11 @@ mod tests {
     fn a_refused_write_says_why_how_many_and_what_next_in_plain_words() {
         // 2026-10-31, Alex: « Bloqué par la limite du Carnet : 10 modifications par tour maximum — le bridge a refusé
         // la suite ». The model words its message from this text: the reason, the count, what is left, what next.
-        for (scheduled, next) in [(true, "je reprends au prochain passage"), (false, "Dis-moi si je continue")] {
+        for (scheduled, next) in [(true, "done at the next run"), (false, "ask whether you should go on")] {
             let text = writes_refused(40, scheduled);
             assert!(text.contains("40 changes") && text.contains("a mistake can never spread to everything"), "{text}");
-            assert!(text.contains("pour éviter de tout casser") && text.contains("40 notes sur N") && text.contains(next));
+            assert!(text.contains(next), "{text}");
             assert!(text.contains("what is") && text.contains("left"), "{text}");
-            // nothing for the person to repeat that only the app's people understand
-            let example = text.rsplit('«').next().unwrap();
-            for jargon in ["bridge", "tour", "turn", "notebook_", "limite du Carnet"] {
-                assert!(!example.contains(jargon), "{jargon} in the example: {example}");
-            }
             assert!(!text.contains("Refused") && !text.contains("this turn"), "{text}");
         }
     }

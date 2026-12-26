@@ -240,7 +240,7 @@ pub const REGISTRY: &[Entry] = &[
 pub const NOT_ASKABLE: [(&str, &str); 4] = [
     ("apple_notes", "nothing to grant: the agent already offers « Enregistrer dans Notes » (share sheet)"),
     ("notes", "Android's Notes: nothing to grant, the share sheet"),
-    ("custom", "the agent can't name a service it doesn't know: « Crée-moi un connecteur » has its own cards"),
+    ("custom", "the agent can't name a service it doesn't know: a connector has its own cards"),
     ("clarify", "always on, never a choice"),
 ];
 

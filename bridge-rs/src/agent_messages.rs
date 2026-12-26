@@ -651,7 +651,7 @@ async fn to_household(
     if !crate::rules::allows(config, &agent.name, remote) {
         return tool_failure(
             &format!("The person hasn't let you write to {shown}."),
-            &format!("I can't write to {shown}: you can allow it in the app, under « Entre tes agents »."),
+            &format!("I can't write to {shown}: you can allow it in the app."),
         );
     }
     if let Some(path) = own_folder_path(message) {

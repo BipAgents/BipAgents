@@ -541,7 +541,7 @@ pub async fn sync(config: &Config, run: &Run) -> Vec<String> {
         match set_agents(config, &tool.key, &wanted, run).await {
             Ok(()) => done.push(tool.key.clone()),
             Err(exc) => tracing::warn!(tool = %tool.key, error = %crate::agents_admin::tail(&exc.to_string(), 200),
-                "access: « pour tous » not applied (again at the next look)"),
+                "access: a tool for every agent not applied (again at the next look)"),
         }
     }
     // Link Agent Wallet is opt-in per agent (not « pour tous »), yet still strips faces_others / outside-restricted

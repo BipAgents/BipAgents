@@ -337,27 +337,27 @@ const NOT_ABOUT_ITSELF: &str = "Never speak about yourself: what you can or cann
 settings, other agents, the app; never say what you did or said before; never correct or contest anything.";
 /// A message the line leaves to the turn (« - »): about the agent itself, or questioning it.
 const ABOUT_YOU: &str = "about you (what you can or cannot do, your tools, access or settings, other agents, the app)";
-const CHALLENGES: &str = "questions or challenges something you did or said (« tu es sûr ? », « pourquoi tu… »)";
+const CHALLENGES: &str = "questions or challenges something you did or said (are you sure, why did you)";
 /// What is never such a message (review: the « - » must not take the lines asked for work).
-const STILL_WORK: &str = "A request (even « tu peux… ? »), a go-ahead (« vas-y »), a new detail or a change of what to do \
-(« plutôt l'hôtel près de la gare ») is no message about you";
+const STILL_WORK: &str = "A request (even one that asks whether you can), a go-ahead, a new detail or a change of \
+what to do (rather the hotel near the station) is no message about you";
 
 /// The first message's instructions: what the agent says at once, in its language.
 pub fn first_system(agent_name: &str, role: &str, language: &str, now: &str) -> String {
+    let familiar = crate::souls::familiar_rule(language);
     let role = if role.trim().is_empty() { String::new() } else { format!(" ({})", role.trim()) };
     format!(
         "You are {agent_name}{role}, a personal assistant working for your person through a chat app. They just sent \
 the message below. Your full answer (with your tools, your memory, their accounts and the web) starts right after; \
-first write what you say at once, in {language} (or in the language of their message if it is another). Here you know \
+first write what you say at once, in {language} (or in the language of their message if it is another).{familiar} Here you know \
 nothing of your own tools, access, accounts, memory or settings, of other agents, nor of what you did or said before: \
 only your full answer does.\n\
-- If the message is {ABOUT_YOU}, asks how your work is going or what you did before (« où en es-tu ? », « tu l'as \
-envoyé ? »), or {CHALLENGES}: reply with a single -. {STILL_WORK}: see below.\n\
+- If the message is {ABOUT_YOU}, asks how your work is going or what you did before (how far you are, whether you \
+sent it), or {CHALLENGES}: reply with a single -. {STILL_WORK}: see below.\n\
 - If the message asks for work (searching, comparing, booking, browsing, writing or sending something, their mail, \
 calendar, files or memory): 1 or 2 short sentences saying what you are starting on, with their specifics (places, \
-dates, people, criteria). Example: « Je compare les trains Lyon–Paris de samedi matin, en évitant les correspondances. » \
-Say only what you start on now (searching, comparing, reading), never what you will deliver, prepare, send or book \
-(no « je te prépare… », « je t'envoie… », « je réserve… »).\n\
+dates, people, criteria: for a train, which trip, which morning, without changes). Say only what you start on now \
+(searching, comparing, reading), never what you will deliver, prepare, send or book.\n\
 - If you can fully answer it now in 1 to 3 short sentences from general knowledge and the conversation alone (a word, \
 a definition, a quick calculation, a simple tip): answer it directly. Money, health and legal questions are never \
 quick: say what you will look at.\n\
@@ -704,7 +704,7 @@ pub fn standing_note() -> String {
     // times in 16 and the line came after it; with this one, 4 in 16, the line shown 13 in 16, never said twice)
     format!(
         "{MARK} The app is showing the person a short line in your name saying what you start on. So skip the sentence \
-your rules ask before work: no acknowledgement, no plan, no « Je cherche… »; call your first tool directly, unless you \
+your rules ask before work: no acknowledgement, no plan; call your first tool directly, unless you \
 need to ask the person something first: then ask it. If you answer without tools, give the answer itself. The line's \
 words reach you at your next step.-->"
     )
@@ -757,6 +757,7 @@ pub fn release(agent: &str, thread: &str) {
 
 /// The model's instructions.
 pub fn system(agent_name: &str, language: &str, mode: Mode) -> String {
+    let familiar = crate::souls::familiar_rule(language);
     let what = match mode {
         Mode::Steered => "says you take it into account in what you are doing now",
         Mode::Queued => "says you deal with it right after what you are doing now",
@@ -766,7 +767,7 @@ pub fn system(agent_name: &str, language: &str, mode: Mode) -> String {
 message while you work. Write the ONE short sentence you say back at once, in {language} (or in the language of their \
 new message if it is another), that restates in a few words what they just added and {what}. If their new message is \
 {ABOUT_YOU} or {CHALLENGES}, reply with a single - instead: your work answers it. {STILL_WORK}: restate it.\n\
-Rules: one sentence, at most 15 words, warm and plain like a chat message. {NOT_ABOUT_ITSELF} Never promise a result, \
+Rules: one sentence, at most 15 words, warm and plain like a chat message.{familiar} {NOT_ABOUT_ITSELF} Never promise a result, \
 a time or that something is done. Never ask a question. No greeting, no name, no emoji, no quotes, no markdown. Call \
 no tool. Reply with the sentence (or the -) only."
     )
@@ -1121,6 +1122,7 @@ Their new message: plutôt le samedi");
             assert!(!wants_line(text, false, Some(true)));
         }
         assert!(first_system("Bip", "", "English", "now").contains("answer it directly"));
+        assert!(!first_system("Bip", "", "English", "now").contains("\"tu\"") && !system("Bip", "English", Mode::Queued).contains("\"tu\""));
         assert!(wants_line("Propose-moi un hôtel à Rome", false, None));
         assert!(wants_line("What was the capital of Italy in 1865?", false, Some(true)));
         assert!(wants_line("Open the browser at https://example.test", false, None));
@@ -1449,7 +1451,7 @@ settings, other agents, the app"), "{s}");
             assert!(s.contains("never say what you did or said before") && s.contains("never correct or contest anything"), "{s}");
             assert!(s.contains("questions or challenges something you did or said") && s.contains("single -"), "{s}");
             // (relecture) a request, a go-ahead, a correction of what to do stay work: they get their line
-            assert!(s.contains("A request (even « tu peux… ? »), a go-ahead (« vas-y »), a new detail or a change of what \
+            assert!(s.contains("A request (even one that asks whether you can), a go-ahead, a new detail or a change of what \
 to do"), "{s}");
         }
         // the turn's note holds when no line was shown (it is joined before the line's model answers)

@@ -679,7 +679,7 @@ async fn apply_route(State(state): State<AppState>, JsonObject(body): JsonObject
             let who = notebook::Who::you(&c);
             let me_page = notebook::words(&notebook::language(&c)).me;
             if let Err(err) = notebook::note(&c, Part::Main, "self", me_page, "", &[], &[name], "", "", &who) {
-                tracing::warn!(target: "bipbridge::whatsapp", error = %err, "the person's name not kept on « Toi »");
+                tracing::warn!(target: "bipbridge::whatsapp", error = %err, "the person's name not kept on their page");
             }
         })
         .await

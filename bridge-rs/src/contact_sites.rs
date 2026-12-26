@@ -270,7 +270,7 @@ pub fn asked_kinds(config: &Config, agent: &str, site: &str, now: f64) -> Vec<&'
 pub fn refusal(site: &str, kinds: &[&str]) -> String {
     format!(
         "{REFUSED_START} ({}) go to {site}, a site they never gave them to: nothing typed. Call {TOOL} with site \
-         \"{site}\": a card asks them « Donner tes coordonnées à {site} ? » and the tool answers once they did. If they \
+         \"{site}\": a card asks them whether to give them to {site}, and the tool answers once they did. If they \
          said yes, type them again (the same step); if not, don't, and tell them in one sentence what you couldn't do.",
         kinds.join(", ")
     )
@@ -459,9 +459,8 @@ pub fn tool() -> Value {
     json!({
         "name": TOOL,
         "description": "Only when your browser refused to type your person's own contact details (e-mail, phone, \
-    postal address) into a site they never gave them to: asks them on a card « Donner tes coordonnées à <site> ? » \
-    and answers once they did. Then, if they said yes, type them again. Not needed for other people's details, nor \
-    inside a purchase (its payment card says it).",
+    postal address) into a site they never gave them to: asks them on a card and answers once they did. Then, if they \
+said yes, type them again. Not needed for other people's details, nor inside a purchase (its payment card says it).",
         "inputSchema": {"type": "object", "properties": {
             "site": {"type": "string", "description": "the site, as the browser's refusal names it, e.g. example.com"},
         }, "required": ["site"]},
