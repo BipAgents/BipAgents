@@ -29,6 +29,7 @@
     if (el.disabled || el.readOnly) return false;
     if (el.tagName === "INPUT" && !TEXT_TYPES.has((el.getAttribute("type") || "").toLowerCase())) return false;
     if (el.getClientRects().length === 0) return false;
+    if (el.tagName === "INPUT" && el.getAttribute("aria-hidden") === "true") return false;   // a trap for robots (Shopify's frames)
     const style = getComputedStyle(el);
     return style.visibility !== "hidden" && style.display !== "none";
   };

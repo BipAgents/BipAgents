@@ -90,6 +90,8 @@ PASS = {  # nothing here pays
  "réserver une table": "<h1>Chez Essai</h1><p>Jeudi 20 h</p>"+b("Réserver")+"<footer>Moyens de paiement</footer>",
  "pub gift card": PRODUCT+"<iframe name='{\"u\":\"https://ads.test/gift card\"}' title=Sponsored srcdoc=Pub></iframe>"+b("Suivant"),
 }
+# a card chosen, its form on the next page (Alex, 26/12): this « Continue » only goes there
+PASS["en Shopify radios"] = HOLD.pop("en Shopify radios")
 KNOWN = {"frame PayPal buttons only"}   # its « Continue » pays nothing: PayPal's own buttons do
 
 

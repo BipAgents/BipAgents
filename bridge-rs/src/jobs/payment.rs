@@ -18,10 +18,14 @@ pub(crate) enum Block {
     Approval,
     Declined,
     Unconfirmed,
+    /// After the yes: the browser wasn't free, the page changed, it would not take the card.
+    Browser,
+    Page,
+    Field,
 }
 
 impl Block {
-    pub(super) fn line(self, lang: &str) -> &'static str {
+    pub(crate) fn line(self, lang: &str) -> &'static str {
         match (lang, self) {
             ("fr", Self::Checkout) => "Je n’ai pas pu préparer le paiement. Je n’ai pas accès à la page de paiement de cette commande.",
             ("fr", Self::Card) => "Je n’ai pas pu préparer le paiement. Il me faut une carte utilisable pour cet achat.",
@@ -30,6 +34,9 @@ impl Block {
             ("fr", Self::Approval) => "Je n’ai pas pu préparer le paiement. La demande de validation n’a pas pu aboutir.",
             ("fr", Self::Declined) => "Le paiement n’a pas été validé. Je n’ai rien payé.",
             ("fr", Self::Unconfirmed) => "Je n’ai pas pu confirmer le paiement. Vérifie la commande chez le marchand avant de réessayer.",
+            ("fr", Self::Browser) => "Le navigateur était occupé au moment de payer. Rien n’est payé. Dis-moi quand réessayer.",
+            ("fr", Self::Page) => "La page de paiement a changé entre-temps. Rien n’est payé. Prends la main pour finir, ou dis-moi de réessayer.",
+            ("fr", Self::Field) => "La page n’a pas laissé entrer la carte. Rien n’est payé. Prends la main pour finir.",
             ("de", Self::Checkout) => "Ich konnte die Zahlung nicht vorbereiten. Mir fehlt die Zahlungsseite im Hauptbrowser.",
             ("de", Self::Card) => "Ich konnte die Zahlung nicht vorbereiten. Ich brauche eine gültige Karte für diesen Einkauf.",
             ("de", Self::Total) => "Ich konnte die Zahlung nicht vorbereiten. Ich brauche einen überprüfbaren Gesamtbetrag.",
@@ -37,6 +44,9 @@ impl Block {
             ("de", Self::Approval) => "Ich konnte die Zahlung nicht vorbereiten. Die Freigabe ist nicht verfügbar.",
             ("de", Self::Declined) => "Die Zahlung wurde nicht genehmigt. Ich habe nichts bezahlt.",
             ("de", Self::Unconfirmed) => "Ich konnte die Zahlung nicht bestätigen. Prüfe zuerst die Bestellung beim Händler.",
+            ("de", Self::Browser) => "Der Browser war beim Bezahlen beschäftigt. Nichts ist bezahlt. Sag mir, wann ich es wieder versuchen soll.",
+            ("de", Self::Page) => "Die Zahlungsseite hat sich inzwischen geändert. Nichts ist bezahlt. Übernimm den Browser, oder sag mir, ich soll es wieder versuchen.",
+            ("de", Self::Field) => "Die Seite hat die Karte nicht angenommen. Nichts ist bezahlt. Übernimm den Browser zum Abschließen.",
             ("es", Self::Checkout) => "No pude preparar el pago. Necesito la página de pago en mi navegador principal.",
             ("es", Self::Card) => "No pude preparar el pago. Necesito una tarjeta válida para esta compra.",
             ("es", Self::Total) => "No pude preparar el pago. Necesito un total verificable en la página de la tienda.",
@@ -44,6 +54,9 @@ impl Block {
             ("es", Self::Approval) => "No pude preparar el pago. No se pudo obtener la autorización.",
             ("es", Self::Declined) => "No se aprobó el pago. No he pagado nada.",
             ("es", Self::Unconfirmed) => "No pude confirmar el pago. Comprueba primero el pedido en la tienda.",
+            ("es", Self::Browser) => "El navegador estaba ocupado al pagar. No se ha pagado nada. Dime cuándo lo intento de nuevo.",
+            ("es", Self::Page) => "La página de pago ha cambiado entretanto. No se ha pagado nada. Toma el control para terminar, o dime que lo intente de nuevo.",
+            ("es", Self::Field) => "La página no dejó escribir la tarjeta. No se ha pagado nada. Toma el control para terminar.",
             ("nl", Self::Checkout) => "Ik kon de betaling niet voorbereiden. De betaalpagina ontbreekt in mijn hoofdbrowser.",
             ("nl", Self::Card) => "Ik kon de betaling niet voorbereiden. Ik heb een geldige kaart nodig voor deze aankoop.",
             ("nl", Self::Total) => "Ik kon de betaling niet voorbereiden. Ik heb een controleerbaar totaalbedrag nodig.",
@@ -51,6 +64,9 @@ impl Block {
             ("nl", Self::Approval) => "Ik kon de betaling niet voorbereiden. Goedkeuring is niet beschikbaar.",
             ("nl", Self::Declined) => "De betaling is niet goedgekeurd. Ik heb niets betaald.",
             ("nl", Self::Unconfirmed) => "Ik kon de betaling niet bevestigen. Controleer eerst de bestelling bij de winkel.",
+            ("nl", Self::Browser) => "De browser was bezet bij het betalen. Er is niets betaald. Zeg me wanneer ik het opnieuw probeer.",
+            ("nl", Self::Page) => "De betaalpagina is intussen veranderd. Er is niets betaald. Neem het over om af te ronden, of zeg dat ik het opnieuw probeer.",
+            ("nl", Self::Field) => "De pagina nam de kaart niet aan. Er is niets betaald. Neem het over om af te ronden.",
             (_, Self::Checkout) => "I couldn’t prepare the payment. I need the checkout page in my main browser.",
             (_, Self::Card) => "I couldn’t prepare the payment. I need a card that can be used for this purchase.",
             (_, Self::Total) => "I couldn’t prepare the payment. I need a verifiable total on the shop’s page.",
@@ -58,6 +74,9 @@ impl Block {
             (_, Self::Approval) => "I couldn’t prepare the payment. I couldn’t get approval in the app.",
             (_, Self::Declined) => "The payment wasn’t approved. I haven’t paid anything.",
             (_, Self::Unconfirmed) => "I couldn’t confirm the payment. Check the order with the shop before trying again.",
+            (_, Self::Browser) => "The browser was busy when it was time to pay. Nothing is paid. Tell me when to try again.",
+            (_, Self::Page) => "The payment page changed meanwhile. Nothing is paid. Take over to finish, or tell me to try again.",
+            (_, Self::Field) => "The page wouldn’t take the card. Nothing is paid. Take over to finish.",
         }
     }
 }

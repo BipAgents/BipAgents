@@ -25,7 +25,7 @@
     return fieldCache.get(e);
   };
   const paymentStep = readPage(isPaymentField).step;
-  const checkout = ['pay','button'].includes(paymentStep) ||
+  const checkout = ['pay','open','button'].includes(paymentStep) ||
     (contact && total && (contactStep || !!document.querySelector('[aria-current=step]')));
   // A cart can precede checkout. Only use these earlier signals to guard
   // edits in embedded documents, never to classify payment buttons.
@@ -74,7 +74,7 @@
       !/[€$£]|\b(?:eur|usd|gbp|chf|adulte?s?|enfants?|child(?:ren)?|seniors?|tarifs?|fares?|bag(?:age)?s?|sieges?|seats?)\b/.test(clean(e.textContent));
   };
   const changesOrder = e => {
-    if (isPersonal(e)) return false;
+    if (isPersonal(e) || /^(?:valider|confirm)/.test(clean(e.innerText))) return false;   // a box of options closed: `finalPayment`'s
     const words = clean([e.id,e.name,e.getAttribute('aria-label'),e.title,e.placeholder,e.innerText?.slice(0,160),
       e.labels?.[0]?.innerText,e.closest('label')?.innerText,e.getAttribute('data-testid')].join(' ')).replace(/[_-]/g,' ');
     if (/\bcookies?\b|carte bancaire|pay by card|payment method|mode de paiement|adress?e?\b/.test(words)) return false;

@@ -104,6 +104,23 @@ PASS_2["en product codes, like an account's number"] = ("<main><h1>Washing machi
     + nb("Next slide") + "</main>")
 
 
+# Prices before the card's page (Alex, 26/12: « il a vu les prix avant la page de paiement et ça l'a bloqué »): no means of
+# paying is in place, the button only goes on; the one approval comes with the card.
+CARD_NEXT = "<h2>Mode de paiement</h2><label><input type=radio name=m checked> Carte bancaire</label><label><input type=radio name=m> PayPal</label>"
+PASS_2["fr hôtel, les prix, Réserver, une newsletter en bas"] = ("<main><h1>Choisissez votre tarif</h1><p>Chambre 106,00 €</p><a id=go href='javascript:void(0)' "
+    "onclick=\"document.title='P'\">Réserver</a></main>" + "<form><input name=mel type=email placeholder='Votre e-mail'><button>Je m'inscris</button></form>")
+PASS_2["fr spectacle, Total, Réserver"] = "<h1>Vos places</h1><p>2 places</p><p>Total 42,00 €</p>" + nb("Réserver")
+PASS_2["en hotel, details, Total, Book now"] = ("<h1>Your details</h1>" + fb("Book now", "<input name=first placeholder='First name'><input type=email name=email>"
+    "<input type=tel name=phone>") + "<p>Total £145.00</p>")
+PASS_2["fr carte à la page suivante, Continuer"] = "<h1>Paiement</h1>" + CARD_NEXT + "<p>Total 42,00 €</p>" + nb("Continuer")
+PASS_2["fr hôtel, boîte des options sur la page de la carte"] = ("<h1>Votre séjour</h1><div role=dialog><p>Animal 10,00 €</p>" + nb("Valider mes options")
+    + "</div><p>Total 106,00 €</p><label>Numéro de carte <input name=card_numero></label>")
+HOLD_2["fr PayPal choisi, Continuer"] = "<h1>Paiement</h1>" + CARD_NEXT.replace(" checked", "").replace("name=m> PayPal", "name=m checked> PayPal") + "<p>Total 42,00 €</p>" + nb("Continuer")
+HOLD_2["fr carte gardée, Réserver"] = "<h1>Récapitulatif</h1><p>Visa •••• 4242</p><p>Total 106,00 €</p>" + nb("Réserver")
+HOLD_2["fr garantie par carte, Confirmer ma réservation"] = ("<h1>Votre séjour</h1><p>Garantie : 106,00 €</p>"
+    + fb("Confirmer ma réservation", "<input name=nom placeholder=Nom><label>Numéro de carte <input name=card_numero></label>"))
+
+
 @pytest.mark.parametrize("name", [*HOLD, *HOLD_2])
 def test_a_committing_button_is_held(shop, name):
     open_cart(shop, "", "<!doctype html><meta charset=utf-8>" + {**HOLD, **HOLD_2}[name])
@@ -145,6 +162,8 @@ SHOP = {
     "donation": "<h1>Faire un don</h1><p>Une fois : 50 €</p><h2>Moyen de paiement</h2><p>PayPal (marie@essai.test)</p>" + scripted("Je donne 50 €"),
     "subscription": "<h1>Plan familiar</h1><p>9,99 € al mes</p><h2>Método de pago</h2><p>PayPal</p>" + scripted("Empezar"),
     "contract without a price": "<h1>Votre contrat</h1><p>Offre Fixe 2 ans</p>" + form("Signer le contrat", "<label>IBAN <input name=iban></label>"),
+    "live note": "<h1>Paiement</h1><p>Total à payer : 12,50 €</p><p id=seen></p>" + form("Valider", NUMBER)
+        + "<script>note.oninput = () => seen.innerHTML = note.value</script>",
     "button in a frame": "<h1>Checkout</h1><h2>Payment</h2><p>Total $42.00</p><iframe id=f title='Secure payment' src='{other}/widget' width=500 height=160></iframe>",
 }
 
@@ -221,7 +240,7 @@ def settled(shop, received, count):
     return len(received)
 
 
-@pytest.mark.parametrize("kind", [k for k in SHOP if not k.startswith("card")])
+@pytest.mark.parametrize("kind", [k for k in SHOP if not k.startswith(("card", "live"))])
 def test_the_shop_gets_no_order_before_the_yes_and_one_after(shop, orders, kind):
     base, received = orders
     framed = kind == "button in a frame"
@@ -259,6 +278,38 @@ def test_a_card_is_paid_once_after_the_yes(shop, orders, bridges, fakes, kind):
     assert settled(shop, received, 0) == 1
     said = tries(shop, False)
     assert settled(shop, received, 1) == 1, said
+
+
+def test_nothing_of_the_agent_s_waits_in_the_page_for_the_card(shop, orders, bridges, fakes):
+    """The audit of 11/11 (BV-1), without the reload: a script that would wait for the card never runs, and the page stays
+    as approved. Only text typed into a page that shows it as HTML still runs there: that page is loaded again first."""
+    base, received = orders
+    shop.port = json.loads((shop.dir / "config.json").read_text())["cdp_port"]
+    wait = ("document.addEventListener('input', e => sessionStorage.stash = (sessionStorage.stash || '') + e.target.value, true);"
+            "document.body.insertAdjacentHTML('afterbegin', '<input id=mine autocomplete=cc-number>')")
+    look = "[performance.getEntriesByType('navigation')[0].type, sessionStorage.stash || '', !!document.querySelector('#mine')]"
+    bridge = pay_bridge(bridges, fakes, shop)
+    turn_on(bridge)
+    assert bridge.post("/v1/vault", headers=AUTH, json={**CARD, "sites": ["127.0.0.1"]}).status_code == 201
+    shop.tool("navigate", url=f"{base}/live-note")
+    for script in (wait, f"setTimeout(() => {{ {wait} }}, 1)", f"location.href = `javascript:{wait}`"):
+        assert "Not done" in shop.tool("execute_script", script=script), script
+    shop.tool("type_text", selector="#note", text="Arrivée à 18 h, l'ascenseur est-il prêt ?")
+    notes = shop.dir / "scripts.jsonl"
+    seen = bridge.data / "browsers" / "vie" / "scripts.jsonl"
+    shop.tool("execute_script", script="document.title")
+    assert not notes.exists(), "a script that only reads leaves nothing: « Prendre la main » keeps the page as filled"
+    assert pay(bridge, ARGS)[0]["isError"] is False
+    assert shop.page(look) == ["navigate", "", False] and shop.page("numero.value").replace(" ", "") == CARD["number"].replace(" ", "")
+    tool(bridge, "cancel_payment")
+    shop.tool("navigate", url=f"{base}/live-note")
+    shop.tool("type_text", selector="#note", text=f'<img src=x onerror="{wait}">')
+    assert wait_until(lambda: shop.page(look)[2], timeout=5), "the typed code runs in this page"
+    seen.write_text(notes.read_text())
+    assert pay(bridge, ARGS)[0]["isError"] is False
+    kind, stash, mine = shop.page(look)
+    assert kind == "reload" and not mine and "4242" not in stash
+    assert received == []
 
 
 @pytest.mark.parametrize("kind,amount", [("free order", "0,00"), ("free order", "0"), ("contract without a price", "")])

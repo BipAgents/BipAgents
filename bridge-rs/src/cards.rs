@@ -1053,6 +1053,25 @@ pub fn approval_message(
     )
 }
 
+/// The line of an answered card payment (« Accordé · 176 € sur logishotels.com, carte Test »): never its id nor the
+/// question's own words. None: another card.
+pub fn answered_line(lang: &str, command: &str) -> Option<String> {
+    static ASKED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^Card payment pay_[0-9a-f]{12}: (\d+)\.(\d\d) ([A-Z]{3}) on (?:www\.)?(\S+) with card "([^"]*)""#).expect("asked")
+    });
+    let c = ASKED.captures(command)?;
+    let cents = format!("{}{}", &c[1], &c[2]).parse().ok()?;
+    let money = crate::urgent_pay::money(lang, cents, &c[3]).replace(",00", "").replace(".00", "");
+    let (on, card) = match lang {
+        "fr" => ("sur", "carte"),
+        "de" => ("auf", "Karte"),
+        "es" => ("en", "tarjeta"),
+        "nl" => ("op", "kaart"),
+        _ => ("on", "card"),
+    };
+    Some(format!("{money} {on} {}, {card} {}", &c[4], &c[5]))
+}
+
 /// `approval_message` with `note` (« Card ref item_…. », « Delivery "Perso". ») put right before its « Approve in the
 /// BipAgents app »: the apps read each note on its own, older apps skip what they don't know.
 pub fn with_note(message: &str, note: &str) -> String {
@@ -1383,6 +1402,13 @@ mod tests {
             "Card payment pay_0123456789ab: 12.50 EUR on sncf-connect.com with card \"Petits 'achats'\" ending 4242, for \
              \"Billet Paris-Lyon\". Approve in the BipAgents app with the card's security code."
         );
+        // answered: what, where, which card, in the person's language (Alex, 26/12)
+        for (lang, said) in [("fr", "12,50 € sur sncf-connect.com, carte Petits 'achats'"), ("en", "€12.50 on sncf-connect.com, card Petits 'achats'")] {
+            assert_eq!(answered_line(lang, &line).as_deref(), Some(said));
+        }
+        let hotel = line.replace("12.50 EUR on sncf", "1176.00 EUR on www.sncf") + " Details given to logishotels.com: phone.";
+        assert_eq!(answered_line("fr", &hotel).as_deref(), Some("1176 € sur sncf-connect.com, carte Petits 'achats'"));
+        assert_eq!(answered_line("fr", "echo Card payment pay_0123456789ab: 1.00 EUR on x.fr with card \"A\""), None);
         let noted = with_note(&with_note(&line, "Card ref item_0123456789ab."), "Delivery \"Perso\".");
         assert!(noted.ends_with(
             "for \"Billet Paris-Lyon\". Card ref item_0123456789ab. Delivery \"Perso\". Approve in the BipAgents app with \

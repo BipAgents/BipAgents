@@ -74,7 +74,7 @@ class FakeChrome:
         self.slowed = False     # that step was reached
         self.button = "payer 12,50 €"   # the pay button found (None: none)
         self.page_text = ""      # the main frame's text (« »: the approved amount as the total; None: none read)
-        self.split = False      # after a reload, the provider's expiry and code appear one look after its number
+        self.split = False      # the provider's expiry and code appear one look after its number
         self.looks = 0          # the provider frame's card fields looked for since the last reload
         self.others = []        # other tabs (their target ids)
         self.closed = []
@@ -262,7 +262,7 @@ class FakeChrome:
             first = int(args.split(",")[0]) if args and args.split(",")[0].strip().isdigit() else None
             if name == "detect":
                 value = self.fields[frame]
-                if frame == "F-psp" and self.reloads:
+                if frame == "F-psp" and (self.reloads or self.split):
                     self.looks += 1
                     if self.split and self.looks == 1:
                         value = [f for f in value if f["kind"] == "number"]
@@ -340,6 +340,13 @@ def snapshot_of(frame, url, text):
 # The amount of the last pay_with_card asked (`pay`): what an agent reading the page right gives confirm_payment's
 # `total` when a test doesn't say (fix-pay-total-check, Correction 2: `total` is required, the bridge compares it).
 LAST_ASKED = {}
+
+
+def code_typed(bridge):
+    """What bip-browser-mcp writes when the agent types what a page could run as code: the page is loaded again."""
+    path = bridge.data / "browsers" / "vie" / "scripts.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"t": time.time(), "origin": "unknown", "code": True}) + "\n")
 
 
 def tool(bridge, name, arguments=None):
@@ -442,7 +449,7 @@ def test_a_payment_approved_is_typed_on_the_real_site_then_the_bridge_clicks(bri
         turn_on(bridge)
         item = bridge.post("/v1/vault", headers=AUTH, json=CARD).json()
         listed = tool(bridge, "list_cards")["content"][0]["text"]
-        assert "« Petits achats » (ending 4242): shop.example; ready" in listed and NUMBER not in listed
+        assert "« Petits achats » (visa ending 4242): shop.example; ready" in listed and NUMBER not in listed
         chrome.others = ["T2"]   # another tab of the agent's
         # The image looked at before asking (N5); under the hold, the agent's browser tool calls still running are
         # waited for (busy twice, then none).
@@ -450,9 +457,8 @@ def test_a_payment_approved_is_typed_on_the_real_site_then_the_bridge_clicks(bri
         bridge.commands.rule("podman", ["exec", "bipagents-browser-vie", "sh", "-c", CALLS_CHECK], exit=4, times=2)
         result, asked = pay(bridge, ARGS)
         assert result["isError"] is False, result
-        # Typed into a fresh document: the other tab closed, the site's service workers removed, the page reloaded.
-        assert chrome.closed == ["T2"] and chrome.reloads == 1
-        assert chrome.cleared == [{"origin": "https://shop.example", "storageTypes": "service_workers"}]
+        # Typed into the page as the person approved it, the other tab closed (never loaded again: Logis, 26/12).
+        assert chrome.closed == ["T2"] and chrome.reloads == 0 and chrome.cleared == []
         commands = bridge.commands.of("podman")
         podman = [c[4] if len(c) > 4 else c[-1] for c in commands]   # the script (its token, if any, comes after)
         assert [c for c in podman if c == CALLS_CHECK] == [CALLS_CHECK] * 4
@@ -693,7 +699,7 @@ def test_nothing_is_typed_where_the_keyboard_s_focus_is_not_the_field(bridges, f
         assert "would not take the keyboard" in result["content"][0]["text"]
         assert "hand_over_payment" in result["content"][0]["text"]
         assert chrome.typed == [] and all(v == "" for v in chrome.values.values())
-        assert chrome.navigated == ["about:blank"] and lifted(podman_last(bridge))
+        assert chrome.navigated == [] and lifted(podman_last(bridge))   # the page stays, filled, for the person
         outcomes = [e["outcome"] for e in bridge.get("/v1/vault/payments", headers=AUTH).json()["journal"]]
         assert outcomes[0] == "failed" and "typed" not in outcomes
     finally:
@@ -747,13 +753,13 @@ def test_a_browser_image_that_counts_no_calls_is_never_typed_into(bridges, fakes
 def test_a_payment_stopped_while_the_page_reloads_types_nothing(bridges, fakes, how):
     # Fix review 11/11, B1: cancel_payment (another run of the agent) or « Suspendre tous les paiements » arriving while
     # the bridge reloads the payment page used to lift the hold while the bridge went on and typed the card into a page
-    # nobody held any more. Now the payment is asked to stop first, types nothing, leaves the tab on an empty page,
-    # and the hold is lifted once, after that.
+    # nobody held any more. Now the payment is asked to stop first, types nothing, and the hold is lifted once.
     chrome = FakeChrome()
     try:
         bridge = pay_bridge(bridges, fakes, chrome)
         turn_on(bridge)
         bridge.post("/v1/vault", headers=AUTH, json=CARD)
+        code_typed(bridge)
         chrome.reload_delay = 2
         paid = {}
         paying = threading.Thread(target=lambda: paid.update(result=pay(bridge, ARGS)[0]))
@@ -771,7 +777,8 @@ def test_a_payment_stopped_while_the_page_reloads_types_nothing(bridges, fakes, 
         result = paid["result"]
         assert not_done(result) and "stopped" in result["content"][0]["text"], result
         assert chrome.typed == [] and chrome.values == {}
-        assert chrome.navigated == ["about:blank"] and chrome.resets == ["about:blank"]
+        assert chrome.cleared == [{"origin": "https://shop.example", "storageTypes": "service_workers"}]
+        assert chrome.navigated == [] and chrome.resets == []   # nothing typed: the page stays
         podman = [c[-1] for c in bridge.commands.of("podman")]
         assert sum(map(lifted, podman)) == 1 and lifted(podman[-1])   # once, after the empty page
         outcome = "cancelled" if how == "cancel_payment" else "suspended"
@@ -789,6 +796,7 @@ def test_a_page_that_comes_back_without_its_form_or_elsewhere_is_handed_over(bri
         turn_on(bridge)
         bridge.post("/v1/vault", headers=AUTH, json=CARD)
         form = dict(chrome.fields)
+        code_typed(bridge)
         # A one-page checkout that loses its state when reloaded: nothing typed, the person pays.
         chrome.lose_form = True
         lost, asked = pay(bridge, ARGS)
@@ -1119,6 +1127,7 @@ def test_a_payment_left_at_any_step_after_its_hold_is_given_back_once(bridges, f
         turn_on(bridge)
         bridge.post("/v1/vault", headers=AUTH, json=CARD)
         chrome.slow = step
+        code_typed(bridge)
         pay_and_leave(bridge, chrome)
         assert wait_until(lambda: any(lifted(c[-1]) for c in bridge.commands.of("podman")), timeout=40)
         time.sleep(10)   # the step held up has answered meanwhile: nothing more happens
@@ -1129,9 +1138,10 @@ def test_a_payment_left_at_any_step_after_its_hold_is_given_back_once(bridges, f
         assert outcomes.count("failed") == 1 and "typed" not in outcomes, outcomes
         assert "ended before its answer" in bridge.log_path.read_text()
         if step == "type":
-            # Typing began: the document the card went into is gone (empty page), and out of the tab's history.
+            # Typing began: the document the card went into is gone (empty page), and out of the tab's history; the
+            # payment page is opened again for the person.
             assert ("F-psp", "number", NUMBER) in chrome.typed and len(chrome.typed) <= 3
-            assert chrome.navigated == ["about:blank"] and chrome.resets == ["about:blank"]
+            assert chrome.navigated == ["about:blank", "https://shop.example/checkout"] and chrome.resets == ["about:blank"]
         else:
             assert chrome.typed == [] and chrome.navigated == []
         assert bridge.get("/v1/vault", headers=AUTH).json()["items"][0]["card"]["spent"] == {}

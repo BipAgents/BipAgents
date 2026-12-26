@@ -83,7 +83,7 @@ def test_group_stops_at_changed_control(shop):
     assert "Read the page again" in answer, answer
 
 
-@pytest.mark.parametrize("label", ["Confirm booking", "Book and pay", "Confirmer la réservation"])
+@pytest.mark.parametrize("label", ["Book and pay", "Réserver et payer"])
 def test_final_booking_is_refused(shop, label):
     open_cart(shop, markup=CART.replace(">+</button>", f">{label}</button>"))
     assert "pay_with_card" in shop.tool("click_element", selector="#plus")

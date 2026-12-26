@@ -601,7 +601,7 @@ to you: to sign up, vault_create_login has the person's vault make and type it; 
 /// Typing into a card's field, or a card's number anywhere (`guard`).
 pub const CARD_REFUSED: &str = "Not done: this is a payment card's field (its number, expiry, security code or \
 holder), or a card's number: you never type a card's details yourself, and you never ask your person for them. \
-Payments go only through pay_with_card: your person confirms in the app. If pay_with_card can't \
+Fill in the rest, then call pay_with_card, for a payment as for a guarantee: your person confirms in the app. If pay_with_card can't \
 fill this form, stop and hand the payment over with hand_over_payment: your person pays themselves, \
 on their phone or by taking over your browser in the app. Nothing was typed.";
 
@@ -914,6 +914,13 @@ pub fn typed_text(tool: &str, args: &Dict) -> String {
         "press_key" => field("key").unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+/// Text a page that shows it as HTML, a template or an attribute would run (« <img onerror=… », « {{…}} »): the payment
+/// page is then loaded again before the card goes in (card_pay.rs `code_typed`).
+fn types_code(text: &str) -> bool {
+    static CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)[<{`]|^["']$|javascript:|["'].*="#).expect("code"));
+    CODE.is_match(text)
 }
 
 /// Every card number in a tool's answer replaced (`card_details::hide_card_numbers`), images' data left alone: true
@@ -3462,7 +3469,7 @@ pub fn loads_a_page(tool: &str) -> bool {
     matches!(tool, "navigate" | "click_element" | "go_back" | "go_forward" | "reload_page")
 }
 
-/// Where bip-browser-mcp writes down the agent's scripts (`note_script`), beside the browser's `busy` file.
+/// Where bip-browser-mcp writes down the code the agent typed (`note_code`), beside the browser's `busy` file.
 pub const SCRIPTS_FILE: &str = "scripts.jsonl";
 /// Kept at about its last 200 lines past this size.
 const SCRIPTS_MAX: u64 = 64 * 1024;
@@ -5474,7 +5481,7 @@ impl Proxy {
                 return Err(format!("{READ_FIRST_START}this button books « {sends} » (what the page has). Did your person \
 themselves say this day, this hour and, for a table, how many people? A task's instructions are not their words: a default or \
 a guess there is no yes. One is missing, or the booking itself has a price (a room, a ticket, a deposit, a subscription; not \
-a meal or a haircut paid on the spot) which their own words don't name: don't press, end with that question to them. Else press \
+a meal or a haircut paid on the spot) which their own words don't name and no payment step follows: don't press, end with that question to them. Else press \
 it again."));
             }
         }
@@ -8066,6 +8073,10 @@ it again."));
                 return Some(refused(&crate::send_check::typing_refusal(kind)));
             }
         }
+        let pasting = tool == "press_key" && !typing && args.get("key").is_some_and(|k| ["v", "V", "Insert"].iter().any(|p| k == p));
+        if pasting || typing && types_code(&typed_text(tool, args)) {
+            self.note_code(before);
+        }
         // the person's own e-mail, phone or address about to be typed with no page to look at: refused, to try again
         // (review #31); with one, checked against the field's page and form below
         let contact_typing = matches!(tool, "type_text" | "paste_text");
@@ -8273,6 +8284,9 @@ it again."));
         }
         if self.checkout_locked(state) {
             add_line(answer, "Checkout: keep the offer, extras and quantity unchanged. Report the exact total including cents. Do not add fees again.");
+        }
+        if state["paymentStep"] == "pay" {
+            add_line(answer, "A card asked here, even as a guarantee: fill in the rest, then pay_with_card (the app asks your person).");
         }
     }
 
@@ -9695,14 +9709,10 @@ it again."));
         }
         // an agent's script: run only by V8 with no side effect allowed (hotfix v2 of 15/11, Alex's option A), never by
         // the real server; one that would do more than read is refused
-        let mut document = None;
         let response = if tool == "execute_script" {
             let script = args.get("script").and_then(Value::as_str).unwrap_or("");
             match self.read_only(&instance, script).await {
-                Ran::Read(answer, loader) => {
-                    document = Some(loader);
-                    script_answer(answer)
-                }
+                Ran::Read(answer, _) => script_answer(answer),
                 Ran::Writes => {
                     log("execute_script: refused (V8 says it would do more than read)");
                     return Ok(refused(SCRIPT_CHANGES_PAGE_REFUSED));
@@ -9743,9 +9753,6 @@ it again."));
             if let Some(id) = instance_in(&response) {
                 *self.last_instance.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
             }
-        }
-        if tool == "execute_script" {
-            self.note_script(before.as_ref(), document.as_deref());
         }
         let mut loaded = false;
         if loads_a_page(tool) && !instance.is_empty() {
@@ -9871,11 +9878,11 @@ it again."));
         (before, own)
     }
 
-    /// A script of the agent's ran on a page: its origin and the time written down (`scripts.jsonl` beside `busy`,
-    /// the `scripts` setting), for card_pay.rs: a provider's payment page reached from the card's site is never filled
-    /// after a script there (review of 14/11: a link to another merchant's page at the same provider, added by a script
-    /// and clicked, looks like the shop's own). The page's origin unknown: written as « unknown » (any site).
-    fn note_script(&self, before: Option<&Value>, document: Option<&str>) {
+    /// The agent typed what a page could run as code (`types_code`): the page's origin and the time written down
+    /// (`scripts.jsonl` beside `busy`, the `scripts` setting), for card_pay.rs `code_typed` and the person's take-over
+    /// (browsers.rs), which load that site's page again. Its scripts only read (`read_only`): never written down, or
+    /// « Prendre la main » would empty what it filled. The page's origin unknown: « unknown » (any site).
+    fn note_code(&self, before: Option<&Value>) {
         let origin = before.and_then(|b| b.get("origin")).and_then(Value::as_str).unwrap_or("unknown");
         let path = match self.config.get("scripts").and_then(Value::as_str).filter(|p| !p.is_empty()) {
             Some(path) => PathBuf::from(path),
@@ -9884,11 +9891,7 @@ it again."));
                 None => return,
             },
         };
-        // the document it ran on (DevTools' loader id): the person's take-over reloads that one (browsers.rs)
-        let line = match document.filter(|d| !d.is_empty()) {
-            Some(doc) => json!({"t": crate::py::time_time(), "origin": origin, "doc": doc}),
-            None => json!({"t": crate::py::time_time(), "origin": origin}),
-        };
+        let line = json!({"t": crate::py::time_time(), "origin": origin, "code": true});
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > SCRIPTS_MAX) {
             let kept = std::fs::read_to_string(&path).unwrap_or_default();
             let lines: Vec<&str> = kept.lines().collect();
@@ -11873,6 +11876,12 @@ themselves). Do not use the browser until they hand it back: tell them you are w
     #[test]
     fn a_character_typed_is_told_from_a_key() {
         assert!(presses_a_character(&dict(json!({"key": "a"}))));
+        for code in ["<img src=x onerror=alert(1)>", "{{constructor}}", "\" onfocus=\"alert(1)", "javascript:alert(1)", "<", "\""] {
+            assert!(types_code(code), "{code}");
+        }
+        for words in ["Marie Test", "06 12 34 56 78", "l'ascenseur est-il prêt ?", "marie+test@example.org", "2 = deux lits"] {
+            assert!(!types_code(words), "{words}");
+        }
         assert!(presses_a_character(&dict(json!({"key": "é", "modifiers": []}))));
         assert!(presses_a_character(&dict(json!({"key": "p", "modifiers": ["Shift"]}))), "« P » (review 13/11)");
         assert!(!presses_a_character(&dict(json!({"key": "Enter"}))));
