@@ -76,7 +76,7 @@ def test_the_words_in_another_agents_conversation_give_continue_with_bip(bridges
     bridge, _ = place(bridges, fakes, agents=("coach",))
     # no guide yet: the card is there all the same, its tap makes Bip
     sent = send(bridge, fakes, "coach", "crée-moi un agent de cuisine")
-    assert "Continuer avec Bip" in sent and "don't propose an agent yourself" in sent
+    assert "A card to go on with Bip" in sent and "don't propose an agent yourself" in sent
     card = bridge.get("/v1/guide", headers=AUTH).json()["proposals"][0]
     assert (card["type"], card["agent"], card["target"], card["target_name"], card["create"]) == \
         ("switch", "coach", None, "Bip", True)

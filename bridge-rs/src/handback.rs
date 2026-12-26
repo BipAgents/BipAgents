@@ -146,17 +146,17 @@ static TELLING: [(&str, &str); 6] = [
         quoi quand comment rappelle rappel écris ecris envoie cherche fais ajoute demain chaque semaine \
         matin soir moi toi tu vous je nous peux préparer donne température première premiere vendredi chat \
         forfait aussi sans mais très tres tout tous cette cet aux du au être avoir ce ça et le la il elle \
-        non oui résume regarde traduis corrige aujourd'hui week"),
+        non oui résume regarde traduis corrige aujourd'hui week me"),
     ("en", "the and for with from this that what when where please thanks thank remind write send search check \
         tomorrow today every week morning my your our can could would should about into just hello need have \
         will also without only first friday evening to you are how which why there find show look tell give \
-        chat plus"),
+        chat plus is it of me here next"),
     ("de", "hallo danke bitte ich du wir sie und oder nicht mein dein für mit auf aus ein eine der die das ist \
         sind kannst erinnere schreib morgen heute jeden woche auch ohne aber sehr will also des"),
     ("es", "hola gracias para con sin pero porque qué cómo cuándo dónde recuérdame escribe envía busca mañana \
-        hoy cada semana tengo puedes quiero mi tu los las una del también por favor todo esta este que la le"),
+        hoy cada semana tengo puedes quiero mi tu los las una del también por favor todo esta este que la le me"),
     ("nl", "bedankt alsjeblieft ik jij wij het een van voor met niet mijn jouw vandaag elke herinner schrijf \
-        stuur zoek graag ook naar maar zonder week morgen die der"),
+        stuur zoek graag ook naar maar zonder week morgen die der is of me"),
     ("", "não você vocês obrigado obrigada uma meu minha isso preciso amanhã pode hoje fazer estou che sono \
         grazie di della gli ciao vorrei domani puoi voglio è dove oggi posso perché anche questo"),
 ];
