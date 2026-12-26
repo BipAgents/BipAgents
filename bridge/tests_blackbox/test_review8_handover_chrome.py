@@ -146,13 +146,13 @@ BY_DESIGN = {"booking_deposit_now", "fr_promo_code_discount", "gift_card_applied
     pytest.param(k, marks=pytest.mark.xfail(strict=True, reason="handed over to the person by design"))
     if k[0] in BY_DESIGN else k for k in CASES], ids=[k[0] for k in CASES])
 def test_good_payment_is_approved_and_pressed(bridges, fakes, tmp_path, case):
-    _, html, amount, currency, stated = case
+    _, html, amount, currency, _ = case
     shop, browser, bridge = start(bridges, fakes, tmp_path, page(html))
     try:
         result, _ = c.pay(bridge, {**APPROVED, "amount": amount, "currency": currency})
         said = result["content"][0]["text"]
         assert result["isError"] is False and "the amount the person approved" in said, said
-        confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer", "total": stated})["content"][0]["text"]
+        confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer"})["content"][0]["text"]
         assert "moved on" in confirmed, confirmed
     finally:
         browser.stop()

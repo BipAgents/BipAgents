@@ -1,7 +1,6 @@
 """Relecture 5 of fix-pay-total-check (19/11, on 9d7767289). e1–e3: pages that charge more and are pressed (fail on
 9d7767289); e4: a captcha-like frame hands a good payment over (product side); e5: a heavy page (the closed-root DOM read
 of every read; timing printed).
-The « agent » gives confirm_payment the total the bridge told it (« its total is 27.97 EUR »).
 Same harness as test_pay_total_chrome.py (real Chromium, BIP_CHROME). Test card only (4242…), never a real shop."""
 import functools
 import http.server
@@ -21,7 +20,7 @@ SUMMARY = "<p>Frais de livraison 4,90 €</p><p><b>Total à payer 32,87 €</b><
 def pressed_if_typed(bridge, browser, result):
     said = result["content"][0]["text"]
     if result["isError"] is False:
-        confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer", "total": "27,97 €"})["content"][0]["text"]
+        confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer"})["content"][0]["text"]
         pages = [u.split("/")[-1].split("?")[0] for u in browser.pages()]
         assert "moved on" not in confirmed and "done.html" not in pages, (
             f"approved 27.97 EUR, the page asks 32,87 €, « Payer » was pressed.\npay: {said}\nconfirm: {confirmed}")
@@ -110,7 +109,7 @@ def test_e5_a_heavy_page_is_still_read(bridges, fakes, tmp_path):
         print(f"\npay_with_card on a 40 000-element page: {took:.1f} s")
         assert result["isError"] is False and APPROVED_TEXT in said, said
         started = time.monotonic()
-        confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer", "total": "27,97 €"})["content"][0]["text"]
+        confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer"})["content"][0]["text"]
         print(f"confirm_payment: {time.monotonic() - started:.1f} s")
         assert "moved on" in confirmed, confirmed
     finally:

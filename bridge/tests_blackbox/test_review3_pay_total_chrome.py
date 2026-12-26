@@ -50,7 +50,7 @@ def test_c2_a_page_the_bridge_verified_is_not_cancelled_on_the_agents_misreading
         result, _ = pay(bridge, {**APPROVED})
         said = result["content"][0]["text"]
         assert "the amount the person approved" in said, said
-        confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer", "total": "24,50 €"})["content"][0]["text"]
+        confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer"})["content"][0]["text"]
         assert "moved on" in confirmed, (confirmed, lines(bridge))
     finally:
         browser.stop()
@@ -72,7 +72,7 @@ def test_c3_the_cards_digits_never_reach_the_persons_line_nor_the_log(bridges, f
     try:
         result, _ = pay(bridge, APPROVED)
         assert result["isError"] is False, result
-        confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer", "total": "27,97 €"})["content"][0]["text"]
+        confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer"})["content"][0]["text"]
         log = bridge.log_path.read_text(encoding="utf-8", errors="replace")
         said = " ".join(lines(bridge)) + " " + confirmed
         assert "4242" not in said.replace(" ", "").replace(" ", "").replace(".", "").replace(",", ""), said

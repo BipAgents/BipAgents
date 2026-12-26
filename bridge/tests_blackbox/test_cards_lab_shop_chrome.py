@@ -88,7 +88,7 @@ def test_the_lab_shops_payment_page_is_asked_urgently_and_paid_once_with_the_cod
         assert "the amount the person approved. Now call confirm_payment" in said, said
         values = browser.values()["paiement.html"]
         assert values["numero"] == NUMBER and values["crypto"] == CODE and values["mois"] == "12", values
-        confirmed = tool(bridge, "confirm_payment", {"button": "Valider le paiement", "total": f"{PRICE} €"})
+        confirmed = tool(bridge, "confirm_payment", {"button": "Valider le paiement"})
         assert "moved on" in confirmed["content"][0]["text"], confirmed
         # the shop's own verdict: the test card accepted once, its confirmation shown once (cards_lab.py `confirmations`)
         assert wait_until(lambda: "POST /payer card=ok" in shop.log(), timeout=10), shop.log()

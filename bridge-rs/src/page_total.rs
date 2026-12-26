@@ -1038,39 +1038,6 @@ pub fn page_total_of(texts: &[PageText], cents: i64, currency: &str) -> PageTota
     PageTotal::Unread(seen())
 }
 
-/// The total the agent gives `confirm_payment` (« 27,97 € », « EUR 27.97 », « 27.97 »), read with the same parser.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Stated {
-    /// In the payment's currency (or written without a currency mark), cents.
-    Amount(i64),
-    /// In another currency (cents, code).
-    Foreign(i64, &'static str),
-    /// Not one clear amount.
-    Unreadable,
-}
-
-/// The agent's `total` for a payment in `currency`: the bridge compares the number itself (Relecture 2: the model never
-/// compares amounts).
-pub fn stated_total(text: &str, currency: &str) -> Stated {
-    let marked: Vec<Amount> = amounts(text).into_iter().filter(|a| a.codes != BARE && a.codes != ORPHAN).collect();
-    let mut values: Vec<(i64, bool)> = marked.iter().map(|a| (a.cents, a.codes.contains(&currency))).collect();
-    values.sort_unstable();
-    values.dedup();
-    match (values.as_slice(), marked.first()) {
-        ([(cents, true)], _) => Stated::Amount(*cents),
-        ([(cents, false)], Some(a)) => Stated::Foreign(*cents, a.codes[0]),
-        ([], _) => {
-            let plain = text.trim();
-            let only_number = !plain.is_empty() && plain.chars().all(|c| c.is_ascii_digit() || " .,'\u{a0}\u{202f}".contains(c));
-            match amount_of(&plain.replace(['\u{a0}', '\u{202f}'], " ")).filter(|_| only_number) {
-                Some(cents) => Stated::Amount(cents),
-                None => Stated::Unreadable,
-            }
-        }
-        _ => Stated::Unreadable,
-    }
-}
-
 /// What the press does once the page's total is read again right before it (card_pay.rs `confirm`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recheck {
@@ -1204,17 +1171,6 @@ mod correction_1 {
         assert_eq!(total(&["Total à payer 27,97 €\n4242\n4242\n4242\n4242"], 2797, "EUR"), PageTotal::Approved);
         // before tax stays a part
         assert_eq!(total(&["Montant total HT 23,31 €\nTVA 4,66 €\nMontant total TTC 27,97 €"], 2797, "EUR"), PageTotal::Approved);
-    }
-
-    #[test]
-    fn the_agents_total_is_compared_by_the_bridge() {
-        for written in ["27,97 €", "EUR 27.97", "27.97 EUR", "€27.97", "27,97", "27.97", " 27,97\u{a0}€ "] {
-            assert_eq!(stated_total(written, "EUR"), Stated::Amount(2797), "{written:?}");
-        }
-        assert_eq!(stated_total("32,10 USD", "EUR"), Stated::Foreign(3210, "USD"));
-        for written in ["", "le total", "27,97 € ou 32,87 €", "27 97"] {
-            assert_eq!(stated_total(written, "EUR"), Stated::Unreadable, "{written:?}");
-        }
     }
 
     #[test]

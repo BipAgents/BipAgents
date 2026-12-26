@@ -97,7 +97,7 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
         if last["role"] == "tool" and "Now call confirm_payment" in last["content"]:
             typed.set()
             checked.wait(20)
-            return tool("confirm_payment", {"button": "Valider le paiement", "total": "45,00 €"}, 2)
+            return tool("confirm_payment", {"button": "Valider le paiement"}, 2)
         if last.get("tool_call_id") == "tc_2" or (scenario in ("declined", "expired") and last.get("tool_call_id") == "tc_1"):
             retry.set()
             return tool("pay_with_card", ARGS, 3)

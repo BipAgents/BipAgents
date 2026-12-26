@@ -294,7 +294,7 @@ class FakeChrome:
 
 
 def pay_bridge(bridges, fakes, chrome=None, change=None, place=None, prepare=None):
-    LAST_ASKED.clear()   # a new test: confirm_payment's default `total` is ARGS' until it pays (`tool`)
+    LAST_ASKED.clear()   # a new test: the page shows ARGS' total until it pays
     bridge = bridges.new(place or "bridge")
     if prepare:   # before it starts (its fake commands' rules)
         prepare(bridge)
@@ -337,17 +337,12 @@ def snapshot_of(frame, url, text):
         "textBoxes": boxes}]}
 
 
-# The amount of the last pay_with_card asked (`pay`): what an agent reading the page right gives confirm_payment's
-# `total` when a test doesn't say (fix-pay-total-check, Correction 2: `total` is required, the bridge compares it).
+# The amount of the last pay_with_card asked (`pay`): the total the fake page shows (`FakeChrome`).
 LAST_ASKED = {}
 
 
 def tool(bridge, name, arguments=None):
-    arguments = dict(arguments or {})
-    if name == "confirm_payment" and "total" not in arguments:
-        asked = LAST_ASKED or {"amount": "12,50", "currency": "eur"}
-        arguments["total"] = f"{asked['amount']} {asked['currency']}"
-    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments or {}}}
     resp = bridge.post(PAY, json=body, headers={"Authorization": f"Bearer {TOKEN}"}, timeout=60)
     return resp.json()["result"]
 
@@ -1340,7 +1335,7 @@ def test_terra_moka_a_gift_card_on_a_cafes_ordering_platform_asks_only_the_payme
         assert len([q for q in asked if q]) == 1   # exactly the payment card
         assert not [c for c in cards() if c["run_id"].startswith(("bip-site-", "bip-ok-"))], cards()
         assert "site" not in {p.get("t") for p in fakes.apns.payloads()}
-        confirmed = tool(bridge, "confirm_payment", {"button": "Payer 30,00 €", "total": "30,00 eur"})
+        confirmed = tool(bridge, "confirm_payment", {"button": "Payer 30,00 €"})
         assert confirmed["isError"] is False, confirmed
         assert cards() == [], cards()
     finally:

@@ -218,26 +218,3 @@ def test_a_pay_button_in_another_currency_is_never_pressed(bridges, fakes, tmp_p
     finally:
         browser.stop()
         shop.shutdown()
-
-
-def test_the_agents_total_only_stops_a_verified_payment_when_higher(bridges, fakes):
-    # Correction 3 (c2): the bridge read the page « approved »; a lower total from the agent (a subtotal) is logged and
-    # pressed; a higher one stops it, the person told it was the agent's figure
-    shop, browser, bridge = start(bridges, fakes, "cawl.html")
-    try:
-        result, _ = pay(bridge, CAWL)
-        assert result["isError"] is False, result
-        # not one amount: nothing pressed, the payment still waits
-        said = c.tool(bridge, "confirm_payment", {"button": "Payer", "total": "le total"})["content"][0]["text"]
-        assert said.startswith("Not done: Nothing was pressed") and "cawl.html" in "".join(browser.pages()), said
-        said = c.tool(bridge, "confirm_payment", {"button": "Payer", "total": "35,00 €"})["content"][0]["text"]
-        assert "BipAgents cancelled the payment itself" in said and "Cart ready" in said, said
-        line = "Payment stopped: the total given by Vie (€35.00) is not the one you had approved (€27.97). Nothing was paid."
-        assert [l["text"] for l in lines(bridge)] == [line], lines(bridge)
-        browser.open(f"http://127.0.0.1:{shop.server_port}/cawl.html")
-        result, _ = pay(bridge, CAWL)
-        said = c.tool(bridge, "confirm_payment", {"button": "Payer", "total": "24,50 €"})["content"][0]["text"]
-        assert "moved on" in said, said
-    finally:
-        browser.stop()
-        shop.shutdown()

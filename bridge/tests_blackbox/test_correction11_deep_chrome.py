@@ -37,7 +37,7 @@ def test_t3_a_3000_deep_page_pays_or_hands_over_in_bounded_time(bridges, fakes, 
         confirmed = ""
         if result["isError"] is False and "the amount the person approved" in said:
             started = time.monotonic()
-            confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer", "total": "27,97 €"})["content"][0]["text"]
+            confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer"})["content"][0]["text"]
             print(f"confirm_payment: {time.monotonic() - started:.1f} s\n{confirmed[:200]}")
         pages = [u.split("/")[-1].split("?")[0] for u in browser.pages()]
         print(f"pages: {pages}")

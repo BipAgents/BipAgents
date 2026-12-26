@@ -595,7 +595,7 @@ pub fn tools() -> Vec<Value> {
         json!({
             "name": CONFIRM,
             "description": format!("After {PAY}: press the page's pay button (you can't use your browser \
-        meanwhile). Give the button's text as you read it before, e.g. « Pay », and {}", crate::card_pay::CONFIRM_TOTAL),
+        meanwhile). Give the button's text as you read it before, e.g. « Pay »."),
             "inputSchema": crate::card_pay::confirm_schema(),
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": true},
         }),
