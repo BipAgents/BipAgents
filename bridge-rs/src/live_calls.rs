@@ -760,6 +760,15 @@ impl Drop for DispatchGuard {
     }
 }
 
+/// The files the person got in the call: those its replies name, but one nobody made. `give_file`'s left out were sent again
+/// after it (6 of 42, 26/12).
+fn given_in(config: &Config, agent: &AgentConfig, record: &Value) -> Vec<String> {
+    record["media"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .filter(|path| crate::agent_tools::served_media(config, path).is_some()
+            || crate::sent_files::for_media(config, agent, path).is_ok())
+        .map(str::to_string).collect()
+}
+
 fn dispatch(state: &AppState, agent: &AgentConfig, call: ClosingCall, record: &Value) -> std::io::Result<()> {
     let key = (state.briefs.folder.clone(), call.agent.clone(), call.live_session.clone());
     if !lock(&DISPATCHING).insert(key.clone()) {
@@ -775,15 +784,20 @@ fn dispatch(state: &AppState, agent: &AgentConfig, call: ClosingCall, record: &V
         return Ok(());
     }
     let mut transcript = crate::live_brief::transcript(&lines, LINE_CHARS);
-    let media: Vec<_> = record["media"].as_array().into_iter().flatten().filter_map(Value::as_str)
-        .filter(|path| crate::made_files::MADE.made_since(&agent.name, path, call.started_at)).collect();
-    if !media.is_empty() {
-        transcript.push_str(&format!("\nAlready delivered: {}", media.join(", ")));
-    }
-    let owed = noted_things(&call.after).len() > media.len();
-    let (state, agent) = (state.clone(), agent.clone());
+    let (state, agent, config, record) = (state.clone(), agent.clone(), state.config(), record.clone());
     tokio::spawn(async move {
         let _guard = guard;
+        let name = agent.name.clone();
+        let given = tokio::task::spawn_blocking({
+            let agent = agent.clone();
+            move || given_in(&config, &agent, &record)
+        }).await.unwrap_or_default();
+        if !given.is_empty() {
+            transcript.push_str(&format!("\nAlready delivered: {}", given.join(", ")));
+        }
+        // a file given or shown again counts for nothing noted: only one made since the call began does
+        let made = given.iter().filter(|path| crate::made_files::MADE.made_since(&name, path, call.started_at)).count();
+        let owed = noted_things(&call.after).len() > made;
         make_after_call(&state, &agent, &calls, &call, &transcript, owed).await;
     });
     Ok(())
@@ -1284,6 +1298,16 @@ mod tests {
         assert_eq!(std::fs::read(calls.open_path()).unwrap(), b"{");
         std::fs::write(calls.open_path(), saved).unwrap();
         assert!(calls.finish_end(pending.as_ref()).unwrap());
+    }
+
+    #[test]
+    fn a_file_given_in_the_call_is_told_as_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(40));
+        config.media_roots.insert("/envoi".into(), dir.path().to_string_lossy().into_owned());
+        std::fs::write(dir.path().join("devis.pdf"), "x").unwrap();
+        let record = json!({"media": ["/envoi/devis.pdf", "/bipagents/pages/vie/made-up.html"]});
+        assert_eq!(given_in(&config, &AgentConfig { name: "vie".into(), ..Default::default() }, &record), ["/envoi/devis.pdf"]);
     }
 
     #[test]

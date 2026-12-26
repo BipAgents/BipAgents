@@ -3242,7 +3242,7 @@ mod tests {
                 texts.push((name, result["content"][0]["text"].as_str().unwrap().to_string()));
             }
             for (what, text) in texts {
-                let found = crate::names::french_said(&text.replace("\"du\" in German", ""), lang);
+                let found = crate::names::french_said(&text, lang);
                 assert!(if lang == "fr" { what != "soul" || text.contains("Carnet") } else { found.is_none() }, "{lang} {what}: {found:?} {text}");
             }
             if lang != "fr" {

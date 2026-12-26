@@ -69,7 +69,6 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::{json, Value};
 
-use crate::souls::FAMILIAR_RULE;
 use crate::app::AppState;
 use crate::config::AgentConfig;
 use crate::threads::{threads_of, Thread};
@@ -345,11 +344,12 @@ what to do (rather the hotel near the station) is no message about you";
 
 /// The first message's instructions: what the agent says at once, in its language.
 pub fn first_system(agent_name: &str, role: &str, language: &str, now: &str) -> String {
+    let familiar = crate::souls::familiar_rule(language);
     let role = if role.trim().is_empty() { String::new() } else { format!(" ({})", role.trim()) };
     format!(
         "You are {agent_name}{role}, a personal assistant working for your person through a chat app. They just sent \
 the message below. Your full answer (with your tools, your memory, their accounts and the web) starts right after; \
-first write what you say at once, in {language} (or in the language of their message if it is another). {FAMILIAR_RULE} Here you know \
+first write what you say at once, in {language} (or in the language of their message if it is another).{familiar} Here you know \
 nothing of your own tools, access, accounts, memory or settings, of other agents, nor of what you did or said before: \
 only your full answer does.\n\
 - If the message is {ABOUT_YOU}, asks how your work is going or what you did before (how far you are, whether you \
@@ -757,6 +757,7 @@ pub fn release(agent: &str, thread: &str) {
 
 /// The model's instructions.
 pub fn system(agent_name: &str, language: &str, mode: Mode) -> String {
+    let familiar = crate::souls::familiar_rule(language);
     let what = match mode {
         Mode::Steered => "says you take it into account in what you are doing now",
         Mode::Queued => "says you deal with it right after what you are doing now",
@@ -766,7 +767,7 @@ pub fn system(agent_name: &str, language: &str, mode: Mode) -> String {
 message while you work. Write the ONE short sentence you say back at once, in {language} (or in the language of their \
 new message if it is another), that restates in a few words what they just added and {what}. If their new message is \
 {ABOUT_YOU} or {CHALLENGES}, reply with a single - instead: your work answers it. {STILL_WORK}: restate it.\n\
-Rules: one sentence, at most 15 words, warm and plain like a chat message. {FAMILIAR_RULE} {NOT_ABOUT_ITSELF} Never promise a result, \
+Rules: one sentence, at most 15 words, warm and plain like a chat message.{familiar} {NOT_ABOUT_ITSELF} Never promise a result, \
 a time or that something is done. Never ask a question. No greeting, no name, no emoji, no quotes, no markdown. Call \
 no tool. Reply with the sentence (or the -) only."
     )
@@ -1121,6 +1122,7 @@ Their new message: plutôt le samedi");
             assert!(!wants_line(text, false, Some(true)));
         }
         assert!(first_system("Bip", "", "English", "now").contains("answer it directly"));
+        assert!(!first_system("Bip", "", "English", "now").contains("\"tu\"") && !system("Bip", "English", Mode::Queued).contains("\"tu\""));
         assert!(wants_line("Propose-moi un hôtel à Rome", false, None));
         assert!(wants_line("What was the capital of Italy in 1865?", false, Some(true)));
         assert!(wants_line("Open the browser at https://example.test", false, None));
