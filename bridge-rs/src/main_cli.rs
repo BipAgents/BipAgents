@@ -228,7 +228,7 @@ pub fn main(argv: Vec<String>) -> i32 {
     if argv.first().map(String::as_str) == Some("space") {
         return crate::space::cli(&argv[1..]);
     }
-    // `bipbridge vault-keys …`: the vault's keys sealed (sealed_keys.rs), its own command line.
+    // `bipbridge vault-keys …`: the vault's keys sealed (sealed_keys.rs), a command line of its own.
     if argv.first().map(String::as_str) == Some("vault-keys") {
         return crate::sealed_keys::cli(&argv[1..]);
     }
@@ -621,9 +621,15 @@ async fn vault_check(config: &Config) -> i32 {
             continue;
         }
         checked += 1;
-        let mut request = serde_json::Map::new();
-        request.insert("op".into(), serde_json::json!("list"));
-        match crate::vault::run_in_hermes(crate::vault::vault_target(config, agent), request).await {
+        let read = if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
+            let vault = crate::vault::Vault::new(&crate::py::join(&config.data_dir(), "vault"));
+            vault.items_for_agent(&agent.name).map(|_| ())
+        } else {
+            let mut request = serde_json::Map::new();
+            request.insert("op".into(), serde_json::json!("list"));
+            crate::vault::run_in_hermes(crate::vault::vault_target(config, agent), request).await.map(|_| ())
+        };
+        match read {
             Ok(_) => println!("{}: vault OK", agent.name),
             Err(exc) => {
                 println!("{}: vault out of reach ({})", agent.name, crate::agents_admin::tail(&exc.to_string(), 200));

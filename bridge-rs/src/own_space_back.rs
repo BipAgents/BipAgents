@@ -5,7 +5,7 @@
 //! freed. What other people send it runs as guest turns now (Hermes patch 0018), so it keeps the hub private.
 //!
 //! Never a project agent (its guests' turns are its own: vault.rs `hub_breakers`), never while the hub hosts one,
-//! never an agent whose credentials the hub couldn't keep (vault.rs `holds_in_hub`: the hub's Python, its tools in a
+//! never an agent whose credentials the hub can't keep (vault.rs `holds_in_hub`: the hub's Python, its tools in a
 //! sandbox of their own; the family's agent holds none, only the hub's privacy counts for it), never a space this
 //! bridge didn't make (`[spaces] root`), never an agent set up by hand, never on an install that doesn't protect the
 //! vault. An agent that moved at its first secret (before 24/11) and that nobody else talks to stays where it is.
@@ -70,7 +70,7 @@ fn comes_back_with(config: &Config, agent: &AgentConfig, sandboxed: bool) -> boo
     if crate::vault::hub_leaving(config) {
         return false; // the hub isn't private now
     }
-    crate::family_agent::is_family(config, &agent.name) || (!config.hermes.python.is_empty() && sandboxed)
+    crate::family_agent::is_family(config, &agent.name) || (crate::vault::reaches_hub(config) && sandboxed)
 }
 
 /// The agents that come back into the shared hub (`comes_back`), in name order.
