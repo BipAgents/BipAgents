@@ -24,6 +24,20 @@ impl RustAgentRuntime {
     }
 }
 
+/// The line with the language the person's `words` are in, when they tell it. GLM read « the person's language » from the
+/// place's zone and the towns asked about: « Je cherche les vols… » to an English person, 5 first calls of 8, none of 8
+/// with it (26/12).
+pub(super) fn written_in(line: &str, words: &str) -> String {
+    let said = crate::threads::timeline::title_text(words);
+    match said.and_then(|said| crate::handback::detect_text_language(&said)) {
+        Some(lang) => {
+            let lang = crate::souls::language_name(lang);
+            line.replace("-->", &format!(", written in {lang}: answer in it unless asked otherwise-->"))
+        }
+        None => line.to_string(),
+    }
+}
+
 /// Only the reserved, standalone first line is bridge metadata. Keep everything
 /// after it byte for byte, including other notes, quoted dates and literal tags.
 fn stamp_text(text: &mut String, line: &str) {

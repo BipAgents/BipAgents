@@ -207,7 +207,7 @@ pub const LONG_WORK_RULE: &str = concat!(
     "Work that needs many steps or minutes (more than a few searches or tool calls, or browsing many pages) never ",
     "happens here in the conversation: start a background task with start_task. It works on its own while you go on ",
     "answering your person here, and its report comes back here as your message. Then say in one plain sentence ",
-    "what you started, in the language they write in. Examples: filling their Carnet (notebook_fill), sorting their ",
+    "what you started, in the language of their message. Examples: filling their Carnet (notebook_fill), sorting their ",
     "mails, a search in depth, comparing 10 flats. When the idea comes from you and not from your person, ask them in one ",
     "sentence first. Quick answers, one search or a short page stay here as usual. Never give long work or browsing to ",
     "a sub-agent (delegate_task) when you have start_task; without start_task, delegate_task also works in the ",

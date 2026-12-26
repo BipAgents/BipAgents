@@ -300,13 +300,21 @@ pub fn localize(text: &str, lang: &str) -> String {
     if text.contains(OWN) { text.replace(OWN, "") } else { text }
 }
 
+/// `text` with « in the language of their message » named. Left to guess, GLM wrote French to an English person who asked
+/// about Lille or Bordeaux (26/12, two answers of five with no French word left in what it reads).
+pub fn in_theirs(text: &str, lang: &str) -> String {
+    let named = crate::souls::language_name(&crate::souls::agent_language(Some(lang)));
+    let named = format!("in {named} (or the language of their message, if it is another)");
+    text.replace("in the language of their message", &named)
+}
+
 fn translated(text: &str, lang: &str) -> String {
-    let n = names(lang);
-    if n.lang == "fr" || !(FRENCH.is_match(text) || QUOTED.is_match(text)) {
-        return text.to_string();
+    let (n, text) = (names(lang), in_theirs(text, lang));
+    if n.lang == "fr" || !(FRENCH.is_match(&text) || QUOTED.is_match(&text)) {
+        return text;
     }
     let column = NAMES.iter().position(|x| x.lang == n.lang).unwrap_or(1);
-    let text = QUOTED.replace_all(text, |c: &Captures| {
+    let text = QUOTED.replace_all(&text, |c: &Captures| {
         let label = LABELS.iter().find(|l| l[0] == &c[2]).map_or(&c[2], |l| l[column]);
         format!("«{}{label}{}»", &c[1], &c[3])
     });

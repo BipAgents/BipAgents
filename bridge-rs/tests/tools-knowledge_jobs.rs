@@ -224,7 +224,7 @@ async fn a_task_runs_in_its_own_conversation_and_ends_with_its_report() {
     let input = common::without_now(posted[1]["input"].as_str().unwrap());
     assert!(input.starts_with("Écoles du quartier\n\nCompare"));
     // its few key comments' rule after its own (key_comments.rs)
-    let rules = format!("{}\n{}", jobs::INSTRUCTIONS, bipbridge::key_comments::RULE);
+    let rules = format!("{}\n{}", bipbridge::names::in_theirs(jobs::INSTRUCTIONS, "fr"), bipbridge::key_comments::RULE);
     assert!(input.ends_with(&format!("<!--bip:task-rules\n{rules}\n-->")), "{input}");
     // no push of a task's own (1.2): its result is the agent's message in its conversation (handback.rs), and this
     // board has none to hand it back to
@@ -377,7 +377,7 @@ async fn a_finished_task_is_handed_back_to_the_conversation_it_came_from() {
     assert!(turn.get("instructions").is_none(), "{turn}");
     let note = &common::without_now(turn["input"].as_str().unwrap());
     // the message is the result itself (04/12, Alex: no report to open): no page in it, the report's words to write
-    assert!(note.contains(bipbridge::handback::INSTRUCTIONS));
+    assert!(note.contains(&bipbridge::names::in_theirs(bipbridge::handback::INSTRUCTIONS, "fr")));
     let page = format!("/bipagents/pages/coach/rapport-{id}.html");
     assert!(note.starts_with("<!--bip:task\nYour background work « Écoles » is finished."), "{note}");
     assert!(note.contains("- Pasteur : cantine bio") && !note.contains("MEDIA:") && note.ends_with("-->"), "{note}");
@@ -418,7 +418,7 @@ MEDIA:/bipagents/pages/coach/tables-etoilees.html"
     board.wait(&id).await;
     let runs = posted_runs(&fake);
     let note = &common::without_now(runs[1]["input"].as_str().unwrap());
-    assert!(note.contains(bipbridge::handback::PAGE_INSTRUCTIONS), "{note}");
+    assert!(note.contains(&bipbridge::names::in_theirs(bipbridge::handback::PAGE_INSTRUCTIONS, "fr")), "{note}");
     assert!(note.contains("End your message with these lines:\nMEDIA:/bipagents/pages/coach/tables-etoilees.html\n-->"));
     assert!(!note.contains("rapport-"), "{note}");
     assert!(!dir.path().join(format!("data/agent-pages/coach/rapport-{id}.html")).exists());

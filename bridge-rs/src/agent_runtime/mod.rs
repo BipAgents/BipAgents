@@ -2070,7 +2070,10 @@ impl RustAgentRuntime {
         }
         let mut input = input;
         let anchor = self.time_line(&profile);
-        local_time::stamp(&mut input, &anchor);
+        // (a task's words are its agent's: not the person's language)
+        let words = if task { String::new() } else { format_user_input(&input, &[]).0 };
+        let stamped = local_time::written_in(&anchor, &words);
+        local_time::stamp(&mut input, &stamped);
         let external_hermes_session = profile.coexist_hermes && db.has_external_hermes_rows(&session_id);
         let scope = reading.then(|| HashSet::from(["web_search".to_owned(), "web_extract".to_owned()]));
         if reading {
@@ -2521,9 +2524,10 @@ impl RustAgentRuntime {
                     Some((dump_dir.as_path(), session_id.as_str())),
                     Some(stream_interrupt),
                     || {
-                        let clock = self.clock_update(&profile, &anchor);
+                        // (the last line of the request says the language too: what comes last weighs the most)
+                        let clock = self.clock_update(&profile, &anchor).map(|line| local_time::written_in(&line, &words));
                         match &source_hint {
-                            Some(hint) => Some(format!("{}\n{hint}", clock.as_deref().unwrap_or(&anchor))),
+                            Some(hint) => Some(format!("{}\n{hint}", clock.as_deref().unwrap_or(&stamped))),
                             None => reply_hint(clock, !routine && !guest_turn && blocked_last_batch),
                         }
                     },

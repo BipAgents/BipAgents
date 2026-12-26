@@ -553,8 +553,7 @@ end without them: when \
 a detail is open (which city's shop, which size, which of two offers alike), take the most likely reading, say which in \
 one short sentence of your report, and give the result; give several offers side by side rather than asking which one. \
 Ask with clarify only when nothing at all can go on without their answer. As soon as you have what was asked, stop on that \
-page (the offers found, the basket): what they say next goes on from there. End with your report, short, in the \
-language of their message, never the site's: the answer itself, each option's name, time, price and link (its own page's address) as the page gives them, and \
+page (the offers found, the basket): what they say next goes on from there. End with your report, short, in the language of their message, never the site's: the answer itself, each option's name, time, price and link (its own page's address) as the page gives them, and \
 what you could not check. No page of your own (create_page) nor file unless they asked for one. Only for work on several sites, keep a task list, and \
 end each step done with « ⇒ » and what it found: if the task has to stop early, these lines say it.";
 /// A browsing task starts on a short call (its first page is a second sooner): the request is the person's own message.
@@ -2908,7 +2907,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         let req_key = task_result_key(&id, my_runs);
         let mut request = match why {
             None => {
-                let mut request = hb::Request::new(agent, from, req_key, &title, hb::note("task", &title, report, &links));
+                let mut request = hb::Request::new(agent, from, req_key, &title, crate::names::in_theirs(&hb::note("task", &title, report, &links), &lang));
                 request.fallback = if silent {
                     hb::stopped_template(&lang, SILENT_REASON, &links)
                 } else {
@@ -2919,7 +2918,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
             }
             Some(why) => {
                 let mut request =
-                    hb::Request::new(agent, from, req_key, &title, hb::stopped_note(&title, why, report, &links));
+                    hb::Request::new(agent, from, req_key, &title, crate::names::in_theirs(&hb::stopped_note(&title, why, report, &links), &lang));
                 if why == "loop" {
                     request.on_brake(&lang, brake_report(job), step, &links);
                 } else if why == LIMIT_REASON && job.get("used_browser") == Some(&Value::Bool(true)) {
@@ -3564,14 +3563,14 @@ pub fn start_task_tool() -> Value {
     plain sentence what you started, and stop: don't do the work here as well. For an idea of your own, ask them \
     first. Never for something at a later time or on a schedule (in 2 minutes, tomorrow at 8, every morning): it would run now; that is a routine (routine_schedule, with its date and time).",
         "inputSchema": {"type": "object", "properties": {
-            "title": {"type": "string", "description": "a few words, in the language of their last message"},
+            "title": {"type": "string", "description": "a few words, in the language of their message"},
             "browser": {"type": "boolean", "description": "true when it opens a website in your browser: to look \
     something up on it, fill in, book, log in or buy"},
             "purchase": {"type": "boolean", "description": "true for a purchase your person asked for (never promise a \
     validation: the app asks when ready)"},
             "url": {"type": "string", "description": "with browser: the address to open first, one you know (the site's \
     home page, a link they gave), never a guess"},
-            "say": {"type": "string", "description": "your sentence to your person, in the language of their last message, shown at once: it ends your turn here, so leave it out when you still have something else to do for them. \
+            "say": {"type": "string", "description": "your sentence to your person, in the language of their message, shown at once: it ends your turn here, so leave it out when you still have something else to do for them. \
     Never a result nor an approval in it"},
             "instructions": {"type": "string", "description": "everything needed to do the task without this \
     conversation: the goal, what the person said, where to look, what to make. With browser, one short sentence: it reads \
@@ -4552,7 +4551,7 @@ pub fn started(outcome: anyhow::Result<Dict>, agent: &AgentConfig) -> anyhow::Re
             tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job queued by the agent");
             Ok(tool_text(
                 "Queued in the background: too much is running right now, so it starts by itself in a while, and your \
-report comes back here when it ends. Tell your person in one plain sentence that it will be done a bit \
+report comes back here when it ends. Tell your person in one plain sentence, in the language of their message, that it will be done a bit \
 later in the background, and stop here: don't do the work in this turn.",
                 false,
             ))
@@ -4566,7 +4565,7 @@ later in the background, and stop here: don't do the work in this turn.",
             tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job started by the agent");
             Ok(tool_text(
                 "Started in the background: it works on its own while you go on with your person here, and your \
-report comes back here when it ends. Tell them in one plain sentence what you started, in the language they write in, and stop here.",
+report comes back here when it ends. Tell them in one plain sentence what you started, in the language of their message, and stop here.",
                 false,
             ))
         }
