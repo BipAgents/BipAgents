@@ -248,7 +248,9 @@ def venv(folder: Path, runner: hermes.Runner, requirements: str = "requirements.
         runner.run(["uv", "venv", "--no-cache", "--python", "3.12", str(folder / ".venv")])
     cpu = ["--torch-backend", "cpu"] if folder.name == "pocket" and requirements == "requirements.txt" \
         and sys.platform.startswith("linux") else []
-    runner.run(["uv", "pip", "install", "--no-cache", "--quiet", *cpu, "--python",
+    # What it unpacks meanwhile on the disk: /tmp is memory on a server, counted in the place's part (PyTorch, 1 GB: a
+    # reserve place's install stood still, lab 25/12)
+    runner.run(["env", "TMPDIR=/var/tmp", "uv", "pip", "install", "--no-cache", "--quiet", *cpu, "--python",
                 str(folder / ".venv" / "bin" / "python"), "-r", str(folder / requirements)])
 
 
