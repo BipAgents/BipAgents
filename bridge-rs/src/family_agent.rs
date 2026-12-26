@@ -91,7 +91,9 @@ pub const NOTEBOOK_READ: &str = "family_notebook_read";
 pub const NOTEBOOK_WRITE: &str = "family_notebook_write";
 pub const TOOL_NAMES: [&str; 2] = [NOTEBOOK_READ, NOTEBOOK_WRITE];
 /// The bridge's MCP tools the family's agent may use, in every turn (its creator's too).
-pub const TOOLS: [&str; 15] = [
+pub const TOOLS: [&str; 16] = [
+    // what a voice call promises, made once it ends (the call's rules name it: live_calls.rs)
+    crate::live_calls::AFTER_CALL,
     crate::agent_tools::KNOWLEDGE_READ,
     crate::agent_tools::KNOWLEDGE_SEARCH,
     crate::weather::TOOL_NAME,

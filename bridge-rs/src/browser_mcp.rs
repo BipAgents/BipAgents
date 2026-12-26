@@ -12258,7 +12258,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert!(!address_holds_card(&dict(json!({"url": "https://shop.example/commande/12345?siret=73282932000074"}))));
         for refusal in [CARD_REFUSED, SCRIPT_CARD_REFUSED, CARD_UNDONE] {
             assert!(refusal.contains("pay_with_card") && refusal.contains("hand_over_payment"), "{refusal}");
-            assert!(crate::names::french_in(refusal).is_empty(), "no button by its French name: {refusal}");
+            assert!(crate::names::french_said(refusal, "en").is_none(), "no button by its French name: {refusal}");
             assert!(refusal.contains("Never ask your person") || refusal.contains("never ask your person"), "{refusal}");
         }
     }

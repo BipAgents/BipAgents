@@ -3221,11 +3221,9 @@ mod tests {
             std::fs::write(folder.join("SOUL.md"), &soul).unwrap();
             config.agents.insert(agent.name.clone(), agent.clone());
 
-            let tools = tools_for_at(&config, &agent, true);
             let family = crate::souls::split_language(&soul).1;
             let mut texts = vec![
                 ("soul", soul.clone()),
-                ("tools", serde_json::to_string(&tools).unwrap()),
                 ("task", crate::names::localize(crate::jobs::INSTRUCTIONS, lang)),
                 ("fill", crate::names::localize(crate::notebook::fill::PROMPT, lang)),
                 ("family", crate::family_agent::with_family(&soul, true)),
@@ -3244,12 +3242,8 @@ mod tests {
                 texts.push((name, result["content"][0]["text"].as_str().unwrap().to_string()));
             }
             for (what, text) in texts {
-                let found = crate::names::french_in(&text);
-                if lang == "fr" {
-                    assert!(what != "soul" || found.contains(&"Carnet"), "French as it was: {text}");
-                } else {
-                    assert_eq!(found, Vec::<&str>::new(), "{lang} {what}: {text}");
-                }
+                let found = crate::names::french_said(&text, lang);
+                assert!(if lang == "fr" { what != "soul" || text.contains("Carnet") } else { found.is_none() }, "{lang} {what}: {found:?} {text}");
             }
             if lang != "fr" {
                 let notebook = crate::names::names(lang).notebook;
@@ -3319,6 +3313,41 @@ mod tests {
             descriptions(&json!(tools), &mut texts);
             let left: Vec<String> = texts.iter().filter_map(|t| Some(format!("{}: {t}", crate::names::french_said(t, lang)?))).collect();
             assert!(texts.len() > 300 && left.is_empty(), "{lang}: {}", left.join("\n"));
+        }
+    }
+
+    /// Alex 26/12, a call with the family's agent: « I'll prepare the list for after the call », then « I can't »: the
+    /// call's rules name `after_call`, which it did not have. What a call's texts name, each kind of agent has.
+    #[test]
+    fn a_call_names_only_tools_its_agent_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(40));
+        config.outbox.db_path = dir.path().join("outbox.db").to_string_lossy().into_owned();
+        for name in ["vie", "famille", "lisbonne", "muet"] {
+            config.agents.insert(name.into(), AgentConfig { name: name.into(), ..Default::default() });
+        }
+        std::fs::write(dir.path().join("family-agent.json"), r#"{"agent": "famille", "agents": ["famille"]}"#).unwrap();
+        crate::project_agent::mark(&config, "lisbonne", 2.0e9, "fr", Some("vie")).unwrap();
+        crate::notebook::set_enabled(&config, "muet", false).unwrap();
+        // the apps' own rule of a call, on both phones
+        let apps = ["App/Features/Call/LiveLines.swift", "android/app/src/main/java/io/github/bipagents/voice/LiveLines.kt"].map(|file| {
+            let source = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(file)).unwrap();
+            source.lines().find(|l| l.contains("In this call, say things instead of making them")).unwrap().to_string()
+        });
+        let known: std::collections::HashSet<String> =
+            every_served_tool().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        let word = regex::Regex::new(r"[a-z]+(?:_[a-z]+)+").unwrap();
+        for (name, agent) in &config.agents {
+            let has: Vec<String> = tools_for(&config, agent).iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+            let mut texts = apps.to_vec();
+            texts.push(crate::live_turns::with_note("<!--bip:note x-->", crate::live_brief::files_with(&config, name)).into_owned());
+            texts.extend(crate::live_brief::carnet_line(&config, name));
+            texts.extend([Ok(1), Err("nothing said"), Err("full"), Err("no call under way"), Err("not saved")]
+                .map(|noted| Value::Object(crate::live_calls::after_call_answer(noted)).to_string()));
+            let named: Vec<&str> = texts.iter().flat_map(|t| word.find_iter(t)).map(|m| m.as_str()).filter(|w| known.contains(*w)).collect();
+            assert!(named.contains(&crate::live_calls::AFTER_CALL));
+            let missing: Vec<&&str> = named.iter().filter(|w| !has.iter().any(|h| h == **w)).collect();
+            assert!(missing.is_empty(), "{name}: {missing:?}");
         }
     }
 

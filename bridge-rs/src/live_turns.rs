@@ -117,8 +117,17 @@ pub const LIVE_CLOSED_TOOLS: [&str; 18] = [
 pub fn live_turn_options(config: &crate::config::Config, agent: &crate::config::AgentConfig) -> Value {
     let mut options = crate::agents_admin::quick_turn_options(config, agent);
     options["closed_tools"] = json!(LIVE_CLOSED_TOOLS);
+    // (clarify: `ASK_ALOUD` says it)
+    let after: serde_json::Map<String, Value> =
+        LIVE_CLOSED_TOOLS.iter().filter(|name| **name != "clarify").map(|name| (name.to_string(), json!(MADE_AFTER))).collect();
+    options["closed_tools_notes"] = after.into();
     options
 }
+
+/// What a tool closed in a call answers: « closed for this turn » alone made it say « the page couldn't be created »,
+/// the page noted for after the call and made then (26/12).
+const MADE_AFTER: &str = "Not while you are on the phone: this is made right after the call, nothing failed. Not noted yet? \
+Call after_call. Already noted? It will come: say nothing against it.";
 
 /// The call's rule for a question (12/11, `clarify` closed in a call): the bridge's words, put first in the call's
 /// rules (`with_call_rules`), so a call's prompt stays the same at every turn and in the warm-up (the cache holds).
@@ -148,15 +157,17 @@ old fact, a correction too. Never a code or password: say in a few words you don
 noted, in your language.\n-->";
 
 /// `text` with its `<!--bip:note … -->` (wherever it is: the first turn has the call's prelude before it) in the
-/// bridge's words; other hidden notes (`<!--bip:notes-->`…) and a text without one unchanged.
-pub fn with_note(text: &str) -> std::borrow::Cow<'_, str> {
+/// bridge's words, with the `tool` its agent files with (None: it has none, the note goes); other hidden notes
+/// (`<!--bip:notes-->`…) and a text without one unchanged.
+pub fn with_note<'a>(text: &'a str, tool: Option<&str>) -> std::borrow::Cow<'a, str> {
     const OPEN: &str = "<!--bip:note";
     let mut from = 0;
     while let Some(at) = text[from..].find(OPEN).map(|i| i + from) {
         let after = &text[at + OPEN.len()..];
         if after.starts_with(char::is_whitespace) || after.starts_with("-->") {
             let end = after.find("-->").map_or(text.len(), |i| at + OPEN.len() + i + 3);
-            return format!("{}{NOTE}{}", &text[..at], &text[end..]).into();
+            let note = tool.map(|tool| NOTE.replace(crate::notebook::tools::WRITE, tool)).unwrap_or_default();
+            return format!("{}{note}{}", &text[..at], &text[end..]).into();
         }
         from = at + OPEN.len();
     }
@@ -169,7 +180,8 @@ async fn turn(State(state): State<AppState>, Json(body): Json<Turn>) -> ApiResul
     let config = state.config();
     let agent = crate::app::agent_or_404(&config, Some(&body.agent))?;
     // `chat/stream` takes the parts of one message (photos), not a list of messages as `/v1/runs` does
-    let input = match input_of(None, &with_call_rules(&with_note(&body.text)), &body.attachments) {
+    let noted = with_note(&body.text, crate::live_brief::files_with(&config, &agent.name));
+    let input = match input_of(None, &with_call_rules(&noted), &body.attachments) {
         Value::Array(mut messages) => messages.swap_remove(0)["content"].take(),
         words => words,
     };
@@ -286,7 +298,11 @@ impl LiveBrake {
                 self.turn.note_event(&tool, &event.data, crate::runs::browser_tool(&tool), &self.limits)
             }
             // `chat/stream` tells a failed call apart; a run's events mark it in `tool.completed`
-            "tool.failed" => self.turn.completed(&tool, true, &self.limits),
+            // (one closed in a call works: « I can't use a page right now » was said of a page noted and made after, 26/12)
+            "tool.failed" => {
+                let waits = event.data.values().any(|v| v.as_str().is_some_and(|text| text.starts_with(&MADE_AFTER[..30])));
+                self.turn.completed(&tool, !waits, &self.limits)
+            }
             "tool.completed" => {
                 let failed = event.data.get("is_error").and_then(Value::as_bool).unwrap_or(false)
                     || crate::loop_brake::completed_with_error(&event.data);
@@ -590,6 +606,21 @@ mod tests {
         assert!(crate::live_calls::said_in("vie", "api_test_call").iter().any(|(_, l)| l == line));
     }
 
+    /// 26/12, the family's agent: a page noted for after the call, asked for twice at the goodbye, « I can't use a page ».
+    #[tokio::test]
+    async fn a_tool_waiting_for_the_end_of_the_call_is_no_failure() {
+        let page = "mcp__bipagents__create_page";
+        assert_eq!(live_turn_options(&crate::config::Config::with_key("k"), &Default::default())["closed_tools_notes"][page], MADE_AFTER);
+        let mut events = Vec::new();
+        for n in 0..3 {
+            events.push(("tool.started", json!({"tool_name": page, "args": {"title": n}, "run_id": "run_3"})));
+            events.push(("tool.failed", json!({"tool_name": page, "preview": MADE_AFTER})));
+        }
+        events.push(("assistant.completed", json!({"content": "À tout à l'heure !", "run_id": "run_3"})));
+        let got = through(&events, "fr", "http://127.0.0.1:9").await;
+        assert_eq!(got.last().unwrap().1["content"], "À tout à l'heure !");
+    }
+
     /// 20/11, the real place: every search answered, new words each time, 50 of them. A call stops past 6.
     #[tokio::test]
     async fn a_call_searching_again_and_again_is_stopped_even_when_searches_answer() {
@@ -643,20 +674,21 @@ search in the background.";
 
     #[test]
     fn a_note_to_file_gets_the_bridges_words() {
+        let own = Some(crate::notebook::tools::WRITE);
         // what the 9/11 apps send (VoiceDecider noteTurn), a v1 tool's name in it
         let old = "<!--bip:note\nYour person said this to have it filed, not answered: keep it in the Carnet (notebook_note), then \
 answer only « OK, noté » in your language, nothing more.\n-->\npour info le plombier vient jeudi";
-        assert_eq!(with_note(old), format!("{NOTE}\npour info le plombier vient jeudi"));
+        assert_eq!(with_note(old, own), format!("{NOTE}\npour info le plombier vient jeudi"));
         // after the call's prelude, in the first turn
         let first = "<!--bip:now x-->\n<!--bip:live\nrules <!--bip:end-->\n\n<!--bip:note\nkeep it\n-->\nnote que Léa chausse du 36";
-        assert_eq!(with_note(first), format!("<!--bip:now x-->\n<!--bip:live\nrules <!--bip:end-->\n\n{NOTE}\nnote que Léa chausse du 36"));
+        assert_eq!(with_note(first, own), format!("<!--bip:now x-->\n<!--bip:live\nrules <!--bip:end-->\n\n{NOTE}\nnote que Léa chausse du 36"));
         for same in ["bonjour", "<!--bip:notes-->[Request]", "<!--bip:notebook x-->", "je note que <!--bip:noted"] {
-            assert_eq!(with_note(same), same);
+            assert_eq!(with_note(same, own), same);
         }
         assert!(NOTE.contains(crate::notebook::tools::WRITE) && !NOTE.contains("notebook_note"));
         assert!(NOTE.ends_with("-->") && NOTE.matches("-->").count() == 1);
         // a note never closed: the rest is the note's
-        assert_eq!(with_note("<!--bip:note\nkeep it"), NOTE);
+        assert_eq!(with_note("<!--bip:note\nkeep it", own), NOTE);
     }
 
     #[test]

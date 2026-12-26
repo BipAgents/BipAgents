@@ -396,48 +396,14 @@ pub fn agent_language(config: &crate::config::Config, agent: &str) -> String {
     }
 }
 
-/// What must never reach a person who doesn't read French: the French product names (whole words, case kept:
-/// « Agenda », « Salon » or « Archives » are English too, « carnet » Spanish). The apps' strings have their own check
-/// (scripts/french-names-check.py).
-#[cfg(test)]
-pub const FRENCH_NAMES: [&str; 18] = [
-    "Carnet",
-    "Boîte",
-    "Tâches de fond",
-    "Tâche de fond",
-    "Rappels",
-    "Réglages",
-    "Coffre",
-    "Coordonnées",
-    "veilleur",
-    "Fiches",
-    "Noté dans",
-    "voir le document",
-    "Google Agenda",
-    "Paiements par",
-    "Oui",
-    "Non merci",
-    "Prévoir",
-    "Panier prêt",
-];
-
-/// The `FRENCH_NAMES` found in `text`.
-#[cfg(test)]
-pub fn french_in(text: &str) -> Vec<&'static str> {
-    FRENCH_NAMES
-        .iter()
-        .filter(|w| Regex::new(&format!(r"(?:^|[^\w-]){}(?:[^\w-]|$)", regex::escape(w))).unwrap().is_match(text))
-        .copied()
-        .collect()
-}
-
-/// A French word in `text`, for a person who reads `lang` (« la », « un »… are Spanish too, « des » German).
+/// A French word in `text`, the app's French names among them, for a person who reads `lang` (« la », « un »… are Spanish
+/// too, « des » German). The apps' strings have their own check (scripts/french-names-check.py).
 #[cfg(test)]
 pub fn french_said(text: &str, lang: &str) -> Option<String> {
-    static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:je|j'|c'est|d'|mes|ton|ta|tes|toi|les|une|des|du|pour|dans|sur|qui|sont|tous|lundi|quand|avec|oui|payer|cuisine|agenda|maison|le|la|et|un|au|moi|dis|rappelle|ce|cet|cette|prochain|mardi|samedi|demain|noté|perso|courses?|billets?|heure|cartes?|livraison|pointure|taille)\b|[êèçàùœ]").unwrap());
+    static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:je|j'|c'est|d'|mes|ton|ta|tes|toi|les|une|des|du|pour|dans|sur|qui|sont|tous|lundi|quand|avec|oui|payer|cuisine|agenda|maison|le|la|et|un|au|moi|dis|rappelle|ce|cet|cette|prochain|mardi|samedi|demain|noté|perso|courses?|billets?|heure|cartes?|livraison|pointure|taille|carnet|boîte|tâches?|rappels|réglages|coffre|coordonnées|veilleur|fiches|prévoir|panier)\b|[êèçàùœ]").unwrap());
     let theirs: &[&str] = match lang {
         "de" => &["des", "du", "es"],
-        "es" => &["la", "un", "perso", "agenda", "tu", "les", "des", "es", "au", "sur"],
+        "es" => &["la", "un", "carnet", "perso", "agenda", "tu", "les", "des", "es", "au", "sur"],
         _ => &[],
     };
     WORDS.find_iter(text).map(|m| m.as_str().to_string()).find(|w| !theirs.contains(&w.to_lowercase().as_str()))
@@ -535,7 +501,7 @@ mod tests {
         assert_eq!(localize("ton coffre Obsidian, un Coffret", "en"), "ton coffre Obsidian, un Coffret", "whole words, case kept");
         assert_eq!(localize(text, "fr"), text);
         for lang in ["en", "de", "es"] {
-            assert_eq!(french_in(&localize(text, lang)), Vec::<&str>::new(), "{lang}");
+            assert_eq!(french_said(&localize(text, lang), lang), None, "{lang}");
         }
     }
 
@@ -605,7 +571,7 @@ mod tests {
         assert_eq!(rule("fr"), None);
         for lang in ["en", "de", "es", "nl"] {
             let text = rule(lang).unwrap();
-            assert_eq!(french_in(&text), Vec::<&str>::new(), "{text}");
+            assert_eq!(french_said(&text, lang), None, "{text}");
             assert!(text.contains(names(lang).notebook), "{text}");
         }
     }

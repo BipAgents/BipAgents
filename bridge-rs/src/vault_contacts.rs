@@ -366,18 +366,18 @@ pub fn tools() -> Vec<Value> {
         "emails": {"type": "array", "items": {"type": "string"}},
     });
     let mut save_props = fields.as_object().cloned().unwrap_or_default();
-    save_props.insert("label".into(), json!({"type": "string", "description": "a short name, e.g. « Domicile » or « Kerfy Studio (pro) »"}));
+    save_props.insert("label".into(), json!({"type": "string", "description": "a short name, in their words"}));
     save_props.insert("hint".into(), json!({"type": "string", "description": "when to use it, in the person's words"}));
     vec![
         json!({
             "name": READ,
-            "description": "The person's contact details (coordonnées) kept in their vault for you: name, birth \
+            "description": "The person's contact details kept in their vault for you: name, birth \
         date, postal address, phones, e-mails, each entry with its label and when to use it. Use them for a letter, \
         an e-mail, a message or a form (a sign-up, a delivery): in a web form, type each field yourself as the entry has \
         it (browser_vault is only for logins saved for a site, never for these). Never make a detail up, \
         not even a placeholder: one a form requires and the entry lacks, ask the person for that one only, then \
         offer to keep it (vault_save_contact_details). When the person names an entry (their work address), call \
-        with its label. Personal data: use it only for what the person asked.",
+        with its label. Personal data: use it only for what the person asked. Keywords: address, coordonnées.",
             "inputSchema": {"type": "object", "properties": {
                 "label": {"type": "string", "description": "the entry to use, as the person names it; leave out only \
 to see which entries there are"},
@@ -386,9 +386,9 @@ to see which entries there are"},
         }),
         json!({
             "name": SAVE,
-            "description": format!("Keep contact details (coordonnées) in the person's vault when they ask you to: a \
+            "description": format!("Keep contact details in the person's vault when they ask you to: a \
 label, when to use it, and the fields they gave. The person sees and edits it \
-        in the vault. Call again with the same label to change an entry you saved. {SAVE_RULE}"),
+        in the vault. Call again with the same label to change an entry you saved. {SAVE_RULE} Keywords: address, coordonnées."),
             "inputSchema": {"type": "object", "properties": save_props, "required": ["label"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         }),
