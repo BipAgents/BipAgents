@@ -155,6 +155,35 @@ fn everything_goes_but_the_programs_and_the_place_is_as_new() {
     assert_eq!(accept(&new, &order, NOW), None);
 }
 
+/// Review of 26/12: the order's file dropped in a home that is not the offer's emptied it at the next start.
+#[test]
+fn a_file_dropped_in_a_home_never_empties_it() {
+    let dir = place();
+    let home = dir.path();
+    let source = home.join(".config/bipagents/bridge.toml");
+    let order = guichet(home)(json!({}));
+    let setup = serde_json::from_str::<Value>(order["body"].as_str().unwrap()).unwrap()["setup"].clone();
+    let before = found(home).len();
+    let mut forged = order.clone();
+    forged["signature"] = json!(base64::engine::general_purpose::STANDARD.encode([0u8; 64]));
+    // as the first version wrote it, and signed by nobody: a place of the offer, but no order of the guichet's
+    for dropped in [json!({"order": 12, "setup": setup}), json!({"order": 12, "signed": forged})] {
+        write(&home.join(ORDER), dropped).unwrap();
+        assert!(!finish(&source).unwrap());
+    }
+    // the guichet's own order, in a home that is not the offer's
+    write(&home.join(ORDER), json!({"order": 12, "signed": order})).unwrap();
+    let toml = std::fs::read_to_string(&source).unwrap();
+    std::fs::write(&source, toml.replace("cloud = true", "cloud = false")).unwrap();
+    assert!(!finish(&source).unwrap());
+    assert_eq!(found(home).len(), before, "nothing moved");
+    std::fs::write(&source, toml).unwrap();
+    // begun, then unreadable: never served half empty
+    std::fs::create_dir_all(home.join(TRASH)).unwrap();
+    write(&home.join(ORDER), json!({"order": 12, "signed": forged})).unwrap();
+    assert!(finish(&source).is_err());
+}
+
 #[test]
 fn only_the_guichets_order_for_this_place_now_is_taken() {
     let dir = place();
@@ -174,10 +203,8 @@ fn only_the_guichets_order_for_this_place_now_is_taken() {
     let mut forged = signed(json!({}));
     forged["body"] = json!(forged["body"].as_str().unwrap().replace("\"order\":12", "\"order\":13"));
     assert_eq!(said(&forged), None, "changed after it was signed");
-    for keys in ["keys", "vault_keys"] {
-        let sealed = json!({"setup": {"pair": crate::py::token_urlsafe(32), keys: {"url": "https://k.example"}}});
-        assert_eq!(said(&signed(sealed)), None, "{keys}: the seat agent's");
-    }
+    let encrypted = json!({"setup": {"pair": crate::py::token_urlsafe(32), "keys": {"url": "https://k.example"}}});
+    assert_eq!(said(&signed(encrypted)), None, "an encrypted space: the seat agent's");
     let lock = home.join(".local/state/bipagents/update.lock");
     std::fs::write(&lock, "").unwrap();
     let held = std::fs::File::open(&lock).unwrap();

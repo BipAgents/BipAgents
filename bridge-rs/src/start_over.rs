@@ -61,24 +61,30 @@ fn write(path: &Path, value: Value) -> io::Result<()> {
     write_atomic_with(path, value.to_string().as_bytes(), 0o600)
 }
 
-/// The guichet's order checked as the seat agent does (seat-agent.py `accepted`), then written down for the next start.
-/// None: not for this place now, or the seat agent's (keys to seal, an update under way, a place laid out otherwise).
-fn accept(config: &Config, order: &Value, now: f64) -> Option<()> {
+/// The guichet's order for this place, checked as the seat agent does (seat-agent.py `accepted`): its words. None: not
+/// the guichet's or another place's, no place of the offer, or the seat agent's (a space to encrypt, another layout).
+fn ours(config: &Config, order: &Value) -> Option<Value> {
     let home = PathBuf::from(config.place_home.as_deref()?);
     let (server, seat) = crate::seat_nudge::own_doorbell(&config.nudge_dir)?;
     let (text, signature) = (order["body"].as_str()?, order["signature"].as_str()?);
     let signed = crate::seat_nudge::signed_by_the_guichet(&config.guichet_pub, text, signature);
     let body: Value = serde_json::from_str(text).ok()?;
-    let (number, setup) = (body["order"].as_i64()?, &body["setup"]);
-    crate::cloud_setup::decode_pair(setup["pair"].as_str()?)?;
-    let ours = body["action"] == "reset" && body["server"] == json!(server) && body["seat"] == json!(seat);
-    let new = body["expires"].as_f64()? > now && number > read(&home.join(ORDER))["order"].as_i64().unwrap_or(0);
+    crate::cloud_setup::decode_pair(body["setup"]["pair"].as_str()?)?;
+    let here = body["action"] == "reset" && body["server"] == json!(server) && body["seat"] == json!(seat);
     let plain = config.cloud && Path::new(&config.data_dir()) == home.join(".local/share/bipagents");
-    let able = plain && config.hermes.rust_agent && !setup["keys"].is_object() && !setup["vault_keys"].is_object();
+    let able = plain && config.hermes.rust_agent && !body["setup"]["keys"].is_object();
+    (signed && here && able).then_some(body)
+}
+
+/// A new order of the guichet's ([`ours`]), written down for the next start. None: refused, or an update is under way.
+fn accept(config: &Config, order: &Value, now: f64) -> Option<()> {
+    let (body, home) = (ours(config, order)?, PathBuf::from(config.place_home.as_deref()?));
+    let last = read(&home.join(ORDER))["order"].as_i64().unwrap_or(0);
+    let new = body["expires"].as_f64()? > now && body["order"].as_i64()? > last;
     let updating = std::fs::File::open(home.join(".local/state/bipagents/update.lock"))
         .is_ok_and(|lock| !crate::sealed_keys::flock(&lock, libc::LOCK_EX));
-    let write = || write(&home.join(ORDER), json!({"order": number, "setup": setup})).ok();
-    (signed && ours && new && able && !updating).then(write)?
+    let write = || write(&home.join(ORDER), json!({"order": body["order"], "signed": order})).ok();
+    (new && !updating).then(write)?
 }
 
 pub(crate) async fn asked(State(state): State<AppState>, body: axum::body::Bytes) -> ApiResult<Response> {
@@ -100,22 +106,61 @@ fn run(program: &str, args: &[&str]) -> io::Result<()> {
     done.status.success().then_some(()).ok_or_else(|| io::Error::other(format!("{program} {args:?}: {}", done.status)))
 }
 
-/// At start, before the config (`source`) is read: the order under way done (true), or none.
+/// At start, before the config (`source`) is used: the order under way done (true), or none. The order is checked again:
+/// a file dropped in a home that is not the offer's empties nothing (review of 26/12).
 pub fn finish(source: &Path) -> io::Result<bool> {
-    let asked = |home: &&Path| read(&home.join(ORDER))["setup"].is_object();
+    let asked = |home: &&Path| !read(&home.join(ORDER))["signed"].is_null();
     let Some(home) = source.ancestors().nth(3).filter(asked) else { return Ok(false) };
     let order = read(&home.join(ORDER));
+    let config = crate::config::load_config(source.to_str()).ok();
+    let Some(body) = config.and_then(|c| ours(&c, &order["signed"])) else {
+        tracing::error!(target: "bipbridge::start_over", "an order that is not the guichet's for this place: nothing done");
+        return if home.join(TRASH).exists() { Err(io::Error::other("half emptied")) } else { Ok(false) };
+    };
+    let trash = home.join(TRASH).join(crate::py::token_hex(8));
+    std::fs::create_dir_all(&trash)?;
     // these reach all that is the account's: in its real home only (tests run in a folder of another's)
     if crate::py::home_of_uid().is_some_and(|h| Path::new(&h) == home) {
         stop()?;
     }
-    let trash = home.join(TRASH).join(crate::py::token_hex(8));
-    std::fs::create_dir_all(&trash)?;
+    let data = home.join(".local/share/bipagents");
+    for key in ["vault/vault.key", "mail/mail.key", "connections/connections.key", "space/vault.share"] {
+        let _ = crate::sealed_keys::wipe(&data.join(key)); // (not there: another layout)
+    }
     set_aside(home, "", &trash)?;
-    renew(home, source, &order["setup"])?;
+    renew(home, source, &body["setup"])?;
+    seal(home, source, &body["setup"]["vault_keys"])?;
     write(&home.join(ORDER), json!({"order": order["order"]}))?;
     tracing::info!(target: "bipbridge::start_over", "the place is as new");
     Ok(true)
+}
+
+/// The new vault's keys sealed with the key service before anything is kept in it, as at an install (vault_keys.py
+/// `enable`): the old half is gone, the new keys are never written in clear. Tried once, for 6 s (the phone waits, and
+/// after 20 s the seat agent would reinstall the place); a failure is said to the seat agent, the place then as one
+/// whose vault isn't sealed.
+fn seal(home: &Path, source: &Path, keys: &Value) -> io::Result<()> {
+    if !keys.is_object() {
+        return Ok(());
+    }
+    let mut sealing = Command::new("timeout");
+    sealing
+        .arg("6")
+        .arg(std::env::current_exe()?)
+        .args(["vault-keys", "enable", "--config"])
+        .arg(source)
+        .stdin(Stdio::null());
+    for name in ["url", "token", "grant", "signature"] {
+        sealing.env(format!("BIPAGENTS_KEYS_{}", name.to_uppercase()), keys[name].as_str().unwrap_or_default());
+    }
+    let done = sealing.output()?;
+    if done.status.success() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&done.stderr).lines().last().unwrap_or("no answer in 6 s").to_string();
+    tracing::warn!(target: "bipbridge::start_over", %why, "the vault's keys are not sealed");
+    let state = json!({"state": "failed", "at": crate::py::time_time(), "error": why});
+    write(&home.join(".local/state/bipagents/vault-keys.json"), state)
 }
 
 /// Everything of the agents' that runs, their containers with their volumes, and the account's temporary files.
@@ -129,6 +174,8 @@ fn stop() -> io::Result<()> {
         let _ = run("systemctl", &[act, &units[..]].concat()); // (none runs: refused)
     }
     let me = std::fs::metadata("/proc/self")?.uid();
+    // the vault's key and the agents' copies of it, kept in memory
+    crate::erase::remove(&PathBuf::from(format!("/run/user/{me}/bipagents")))?;
     for entry in ["/tmp", "/var/tmp"].iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten() {
         if entry.metadata().is_ok_and(|m| m.uid() == me) {
             let _ = crate::erase::remove(&entry.path());
