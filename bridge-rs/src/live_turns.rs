@@ -126,8 +126,8 @@ pub fn live_turn_options(config: &crate::config::Config, agent: &crate::config::
 
 /// What a tool closed in a call answers: « closed for this turn » alone made it say « the page couldn't be created »,
 /// the page noted for after the call and made then (26/12).
-const MADE_AFTER: &str = "Not while you are on the phone: this is made right after the call, nothing failed. Not noted yet? \
-Call after_call. Already noted? It will come: say nothing against it.";
+const MADE_AFTER: &str = "This comes after the call: nothing failed, nothing is made yet, don't call it again now. Not noted \
+yet? Call after_call. Already noted? Say at most that it comes after the call: not that it is ready, not that you can't.";
 
 /// The call's rule for a question (12/11, `clarify` closed in a call): the bridge's words, put first in the call's
 /// rules (`with_call_rules`), so a call's prompt stays the same at every turn and in the warm-up (the cache holds).

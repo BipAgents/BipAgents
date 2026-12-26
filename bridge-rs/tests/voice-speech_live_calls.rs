@@ -283,6 +283,24 @@ async fn credit_used_up_every_sweep_ends_the_call_again() {
     assert!(h.posts.is_empty() && !path.exists());
 }
 
+/// 26/12: « voilà ta page » at the goodbye (a file nobody made), then silence, the page noted never made.
+#[tokio::test]
+async fn a_note_is_owed_whatever_the_agent_said_in_the_call() {
+    for (after, asked) in [(json!(["the page of the bakeries"]), 2), (json!([]), 1)] {
+        let s = setup().await;
+        let now = time_time();
+        let path = idle_closing(&s, now);
+        let mut open: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        open["closing"][0]["after"] = after;
+        std::fs::write(&path, open.to_string()).unwrap();
+        s.fake.lock().unwrap().runs.insert("after".into(), "completed".into()); // without a word
+        assert_eq!(end_idle(&s.app.app.state, now).await, 1);
+        wait_for(&s.app, "api_main", |_| s.fake.lock().unwrap().posts.len() >= asked).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(s.fake.lock().unwrap().posts.len(), asked);
+    }
+}
+
 #[tokio::test]
 async fn restart_after_recording_dispatches_from_the_record_even_if_the_live_session_is_gone() {
     let s = setup().await;
