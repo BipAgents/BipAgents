@@ -258,7 +258,7 @@ def test_the_persons_own_details_to_a_new_site_wait_for_their_card(both_browsers
     said = browser.tool("type_text", selector="#name", text="camille@example.org")
     # the site that would receive them: the form's (localhost), not the page's (127.0.0.1)
     assert said.startswith("Not typed: your person's own contact details (email) go to localhost"), said
-    assert "vault_give_contact_details" in said and "Donner tes coordonnées à localhost ?" in said, said
+    assert 'Call vault_give_contact_details with site "localhost"' in said, said
     assert browser.page("document.getElementById('name').value") == ""
     asked = json.loads((browser.dir / "contact-asked.json").read_text())
     assert [(a["s"], a["k"]) for a in asked] == [("localhost", ["email"])], asked   # what its card will name
