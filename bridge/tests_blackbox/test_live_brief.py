@@ -35,6 +35,16 @@ LIVE_OPTIONS = {"reasoning": {"enabled": False}, "closed_tools": LIVE_CLOSED}
 # bridge's words, first in the prelude's note) say to ask out loud.
 ASK_ALOUD = ("No clarify tool in this call (the person sees no card): to ask something, ask it out loud in one short "
              "sentence and wait for the person's spoken answer. ")
+# What a tool closed in a call answers (26/12), but `clarify`, whose rule says it.
+AFTER = "This comes after the call: nothing failed"
+
+
+def sent_options(options):
+    notes = options.pop("closed_tools_notes")
+    assert set(notes) == set(LIVE_CLOSED) - {"clarify"} and all(note.startswith(AFTER) for note in notes.values())
+    return options
+
+
 # The quick ones a call keeps.
 LIVE_KEPT = ["web_search", "web_extract", "mcp__bipagents__notebook_search", "mcp__bipagents__notebook_write",
              "mcp__bipagents__calendar_list", "mcp__bipagents__calendar_add", "mcp__bipagents__reminders_add",
@@ -141,7 +151,7 @@ def test_a_call_start_has_the_model_read_its_prelude_without_waiting(bridge, fak
     chat, = hermes.chats
     ruled = "<!--bip:live\n" + ASK_ALOUD + "Rules\n\nBrief of s1\n-->"
     assert chat["message"].startswith(ruled + "\n\n<!--bip:warm") and not chat.get("instructions")
-    assert chat["model_options"] == LIVE_OPTIONS   # what the call's turns send: the same tools in the cache
+    assert sent_options(chat["model_options"]) == LIVE_OPTIONS   # what the call's turns send: the same tools in the cache
     (_, call), (_, warm) = hermes.created
     assert call["title"].startswith("Live · ") and warm["title"].startswith("BipAgents · live · ")
     assert hermes.deleted == [chat["session"]] and chat["session"] != "api_s1"   # never the call's own session
@@ -187,6 +197,7 @@ def test_a_call_s_turns_go_through_the_bridge(bridge, fakes):
             assert json.loads(first[6:]) == {"event": "assistant.delta", "run_id": "run_l1", "delta": "Salut"}
             assert any("run.completed" in line for line in lines)
     turn, = hermes.streams
+    sent_options(turn["model_options"])
     assert turn == {"agent": "", "session": live, "input": "<!--bip:live\n" + ASK_ALOUD + "Rules\n-->\n\nBonjour",
                     "model_options": LIVE_OPTIONS}
     hermes.stream_script = []
