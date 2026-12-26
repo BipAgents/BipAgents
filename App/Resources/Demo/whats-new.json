@@ -1,0 +1,27 @@
+[
+ {"version": "1.3.2", "news": [
+  {"icon": "safari", "fr": "Tes agents naviguent bien mieux", "en": "Your agents browse much better", "de": "Deine Agenten surfen viel besser", "es": "Tus agentes navegan mucho mejor"},
+  {"icon": "arrowshape.turn.up.left", "fr": "Réponds ou réagis à un message", "en": "Reply or react to a message", "de": "Direkt antworten oder reagieren", "es": "Responde o reacciona a mensajes"},
+  {"icon": "heart", "fr": "Connecte tes données Santé", "en": "Connect your Health data", "de": "Verbinde deine Gesundheitsdaten", "es": "Conecta tus datos de Salud"},
+  {"icon": "envelope", "fr": "Gmail se connecte pas à pas", "en": "Connect Gmail step by step", "de": "Gmail Schritt für Schritt verbinden", "es": "Conecta Gmail paso a paso"},
+  {"icon": "tag", "fr": "Prix et dispos lus sur le site même", "en": "Prices and availability from the site", "de": "Preise, Verfügbarkeit vom Anbieter", "es": "Precios y disponibilidad de la web"},
+  {"icon": "bolt", "fr": "Les longues conversations s’ouvrent vite", "en": "Long conversations open fast", "de": "Lange Unterhaltungen öffnen schnell", "es": "Conversaciones largas, más rápidas"},
+  {"icon": "phone.down", "fr": "« À plus » raccroche l’appel", "en": "“See you” ends the call", "de": "„Bis dann“ beendet den Anruf", "es": "«Hasta luego» termina la llamada"},
+  {"icon": "calendar", "fr": "Fini les vieux rendez-vous ressortis", "en": "Past appointments stay in the past", "de": "Alte Termine tauchen nicht mehr auf", "es": "Las citas pasadas ya no vuelven"},
+  {"icon": "photo", "fr": "Tes photos restent affichées", "en": "Your photos stay on screen", "de": "Deine Fotos bleiben sichtbar", "es": "Tus fotos siguen a la vista"}
+ ]},
+ {"version": "1.3.1", "news": [
+  {"icon": "exclamationmark.bubble", "fr": "Un message pas parti reste affiché", "en": "An unsent message stays on screen", "de": "Nicht Gesendetes bleibt sichtbar", "es": "Un mensaje no enviado sigue ahí"},
+  {"icon": "desktopcomputer", "fr": "Ton ordinateur se relie simplement", "en": "Linking your computer is simpler", "de": "Computer einfacher verbinden", "es": "Vincular tu ordenador es más fácil"},
+  {"icon": "checkmark.shield", "fr": "Ton accord avant toute réservation", "en": "Your OK before every booking", "de": "Dein Ja vor jeder Buchung", "es": "Tu permiso antes de cada reserva"},
+  {"icon": "magnifyingglass", "fr": "Des recherches web menées au bout", "en": "Web searches run to the end", "de": "Websuchen laufen bis zum Ende", "es": "Las búsquedas web llegan al final"},
+  {"icon": "wrench.adjustable", "fr": "Beaucoup de corrections", "en": "Many fixes", "de": "Viele Korrekturen", "es": "Muchas correcciones"}
+ ]},
+ {"version": "1.3", "news": [
+  {"icon": "sparkles", "fr": "Un nouveau moteur pour tes agents", "en": "A new engine for your agents", "de": "Ein neuer Motor für deine Agenten", "es": "Un motor nuevo para tus agentes"},
+  {"icon": "bolt", "fr": "Les conversations s’ouvrent aussitôt", "en": "Conversations open at once", "de": "Unterhaltungen öffnen sich sofort", "es": "Conversaciones abiertas al instante"},
+  {"icon": "paperplane", "fr": "Plus de message perdu ni en double", "en": "No message lost or sent twice", "de": "Keine Nachricht geht mehr verloren", "es": "Ningún mensaje perdido ni repetido"},
+  {"icon": "waveform", "fr": "Le Live reste dans la conversation", "en": "Live stays in the conversation", "de": "Live bleibt in der Unterhaltung", "es": "El Live se queda en la conversación"},
+  {"icon": "globe", "fr": "Ce que fait l’agent, dans ta langue", "en": "The agent’s work, in your language", "de": "Was der Agent tut, in deiner Sprache", "es": "Lo que hace el agente, en tu idioma"}
+ ]}
+]
