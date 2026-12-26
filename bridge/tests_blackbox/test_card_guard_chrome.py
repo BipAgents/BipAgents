@@ -663,14 +663,14 @@ def test_hidden_metadata_on_a_new_document_is_not_a_card_entry(shopping_browser,
         url = f"http://127.0.0.1:{shop.server_address[1]}/list.html"
         browser.tool("navigate", url=url)
         text = browser.tool("click_element", selector="#open")
-        assert "Notebook" in text and "pay_with_card" not in text, text
+        assert "Notebook" in text and "Not done" not in text, text
         assert browser.page("document.querySelector('input').value") == ""
         assert CARD_UNDONE in browser.tool("click_element", selector="#change")
         assert browser.page("document.querySelector('input').value") == ""
         assert "pay_with_card" in browser.tool("type_text", selector="#number", text="4")
         assert value(browser, "number") == ""
         text = browser.tool("navigate", url=url, then_click="Open item")
-        assert "Notebook" in text and "pay_with_card" not in text
+        assert "Notebook" in text and "Not done" not in text
     finally:
         shop.shutdown()
         shop.server_close()

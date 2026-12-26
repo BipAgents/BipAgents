@@ -218,6 +218,12 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
         if scenario == "expired":
             assert "too_late" in journal()
         assert claim not in texts(), texts()
+        # the answered line, on both phones: what, where, which card, in their language; never an id nor the question's words
+        lines = [i["approval"] for i in page(b, root)["items"] if i["kind"] == "approval"]
+        assert "pay_" not in json.dumps([{**line, "run_id": "", "request_id": ""} for line in lines]), lines
+        if scenario == "purchase":
+            assert [(line["bip_summary"], line["command"], line["description"]) for line in lines] == [
+                ("45 € sur 127.0.0.1, carte Petits achats", None, None)]
         expected = int(scenario == "purchase")
         assert journal().count("typed") == journal().count("clicked") == expected, str(calls) + str(journal())
         assert [line for line in shop.log() if line.startswith("POST")] == ["POST /payer card=ok"] * expected

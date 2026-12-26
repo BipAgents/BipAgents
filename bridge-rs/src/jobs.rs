@@ -539,8 +539,8 @@ has to stop early, these lines say what it found.";
 const BROWSE_INSTRUCTIONS: &str =
     "This is a background task: your person gets your report as your own message in their conversation with you. The work \
 is in your browser, which they can watch live and take over: go straight to the page. If a page is already open, look at \
-it first: keep its address, its choices and its filled fields, and do nothing twice. For a purchase call pay_with_card \
-on the checkout page: the app alone asks for approval, in your conversation with them. A table, a visit, an appointment \
+it first: keep its address, its choices and its filled fields, and do nothing twice. For a purchase, or a card asked to \
+guarantee a booking (a hotel), fill in the rest, then call pay_with_card on that page: the app alone asks for approval, in your conversation with them. A table, a visit, an appointment \
 or a class with nothing to pay now, which they asked for: fill in their « Coordonnées » (vault_contact_details) and press \
 its button yourself, without asking again, once the day and the time are theirs. They gave no day or no time, it is \
 taken, or the page adds a condition they haven't agreed to (a deposit, a fee for not coming): never choose for them, \
@@ -3567,7 +3567,7 @@ pub fn start_task_tool() -> Value {
     Never a result nor an approval in it"},
             "instructions": {"type": "string", "description": "everything needed to do the task without this \
     conversation: the goal, what the person said, where to look, what to make. With browser, one short sentence: it reads \
-    their last message itself, add only what they said before it, never a choice of your own (an hour, how many people)"}},
+    their last message itself, add only what they said before it, never a choice of your own (an hour, how many people, to stop before the card)"}},
             "required": ["title", "instructions"]},
     })
 }

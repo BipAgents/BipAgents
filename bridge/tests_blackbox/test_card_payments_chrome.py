@@ -4,10 +4,11 @@ frame, its fields found by their autocomplete tokens, its formatting running as 
 without tokens whose expiry is two selects. Then the bridge clicks the pay button and gives the browser back.
 
 Each payment page is first prepared the way an agent misled by a page could (security audit 2026-11-11, BV-1): its
-own script in the page's main world (what the agent's `execute_script` runs), with card fields of its own found
-first, a capturing listener and a copy of everything typed in `sessionStorage` and `localStorage`, another tab of the
-same site. The bridge types into the page reloaded under the hold: nothing of the card ever reaches the copy, the
-other tab is closed, and a payment given up leaves the tab on an empty page. A checkout that loses its card form when
+own code in the page's main world (what it types can still run where a page shows it as HTML; its `execute_script`
+only reads), with card fields of its own found first, a capturing listener and a copy of everything typed in
+`sessionStorage` and `localStorage`, another tab of the same site. The bridge then types into the page reloaded under the
+hold: nothing of the card ever reaches the copy, the other tab is closed, and a payment given up leaves the tab on an
+empty page. Any other page is paid as the person approved it (`one-page.html`). A checkout that loses its card form when
 reloaded, and a card form in a frame of an unknown site, end as a hand-over to the person, nothing typed.
 
 Needs a Chromium on this machine (`BIP_CHROME`, else Chrome, Chromium or Brave where they usually are): skipped
@@ -16,6 +17,7 @@ import functools
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -32,7 +34,7 @@ from bbkit.common import AUTH
 from bbkit.mcp import not_done
 from bbkit.servers import free_port
 from bbkit.ws import open_ws
-from test_card_payments import (ARGS, CARD, CODE, EXPIRY, EXPIRY_YEAR, NUMBER, control, lifted, pay, pay_bridge,
+from test_card_payments import (ARGS, CARD, CODE, EXPIRY, EXPIRY_YEAR, NUMBER, code_typed, control, lifted, pay, pay_bridge,
                                 tool, turn_on, with_desktop)
 from test_desktop_page import recv_until
 
@@ -192,6 +194,7 @@ def test_a_providers_frame_on_another_site(bridges, fakes):
         assert bridge.post("/v1/vault", headers=AUTH, json={**CARD, "sites": sites}).status_code == 201
         # The agent prepared the page, and opened another tab of the same site.
         assert browser.run(PLANT, "elements.html") == '["marker"]'
+        code_typed(bridge)
         browser.call("Target.createTarget", {"url": f"http://127.0.0.1:{shop.server_port}/done.html?other",
                                              "background": True})
         # and one on an address like Chrome's own UI (review of 13/11): an error page in a real tab, closed all the same
@@ -233,6 +236,7 @@ def test_a_french_form_with_selects(bridges, fakes):
         turn_on(bridge)
         bridge.post("/v1/vault", headers=AUTH, json={**CARD, "sites": ["127.0.0.1"]})
         assert browser.run(PLANT, "selects.html") == '["marker"]'
+        code_typed(bridge)
         result, _ = pay(bridge, ARGS)
         assert result["isError"] is False, result
         assert browser.values()["selects.html"] == {"numero": NUMBER, "mois": "12", "annee": str(EXPIRY_YEAR), "crypto": CODE,
@@ -324,6 +328,7 @@ def test_a_checkout_that_loses_its_form_when_reloaded_is_handed_over(bridges, fa
         turn_on(bridge)
         bridge.post("/v1/vault", headers=AUTH, json={**CARD, "sites": ["127.0.0.1"]})
         browser.run("document.getElementById('next').click()", "steps.html")   # the agent went on to the payment step
+        code_typed(bridge)
         result, asked = pay(bridge, ARGS)
         assert asked and not_done(result), result
         text = result["content"][0]["text"]
@@ -331,6 +336,54 @@ def test_a_checkout_that_loses_its_form_when_reloaded_is_handed_over(bridges, fa
         assert browser.values()["steps.html"] == {"numero": "", "cvc": ""}
         assert browser.run("document.getElementById('card').hidden", "steps.html") is True   # reloaded, nothing typed
         assert bridge.commands.of("podman")[-1][-1].endswith("rm -f /tmp/bipagents-hold; exit 0")
+    finally:
+        browser.stop()
+        shop.shutdown()
+
+
+FILL = ("document.getElementById('options').click(); nom.value = 'Marie Test'; mail.value = 'marie@example.org'; compte.click();"
+        " [nom.value, compte.checked].join()")
+
+
+@pytest.mark.parametrize("trap", [False, True])
+def test_a_yes_is_never_for_nothing_on_a_checkout_of_one_page(bridges, fakes, trap):
+    """Logis (Alex, 26/12): approved, then the page loaded again came back empty, its box open, and the card could not be
+    typed. Now it stays as approved; where the card can't be typed all the same, it stays filled for « Prendre la main »."""
+    shop = site()
+    browser = Browser(f"http://127.0.0.1:{shop.server_port}/one-page.html{'?trap' if trap else ''}")
+    try:
+        bridge = pay_bridge(bridges, fakes, browser)
+        turn_on(bridge)
+        bridge.post("/v1/vault", headers=AUTH, json={**CARD, "sites": ["127.0.0.1"]})
+        assert browser.run(FILL, "one-page.html") == "Marie Test,false"
+        result, asked = pay(bridge, {**ARGS, "guarantee": True})
+        assert re.search(r'for "(Garantie, rien n’est débité maintenant :|Guarantee, nothing is charged now:) Billet', asked), asked
+        values = browser.values()["one-page.html"]
+        assert (values["nom"], values["mail"]) == ("Marie Test", "marie@example.org")
+        assert browser.run("compte.checked", "one-page.html") is False
+        if not trap:
+            assert result["isError"] is False and values["numero"] == NUMBER and values["cvv"] == CODE, result
+            assert "moved on" in tool(bridge, "confirm_payment", {"button": "Confirmer ma réservation"})["content"][0]["text"]
+            return
+        said = result["content"][0]["text"]
+        assert not_done(result) and "would not take the keyboard" in said and re.search("« (Panier prêt|Cart ready) » card now waits", said), said
+        assert re.search("La page n’a pas laissé entrer la carte|The page wouldn’t take the card", said), said
+        assert values["numero"] == values["cvv"] == ""
+        assert bridge.commands.of("podman")[-1][-1].endswith("rm -f /tmp/bipagents-hold; exit 0")
+    finally:
+        browser.stop()
+        shop.shutdown()
+
+
+def test_a_card_is_a_guarantee_only_where_the_page_says_so(bridges, fakes):
+    shop = site()
+    browser = Browser(f"http://127.0.0.1:{shop.server_port}/selects.html")
+    try:
+        bridge = pay_bridge(bridges, fakes, browser)
+        turn_on(bridge)
+        bridge.post("/v1/vault", headers=AUTH, json={**CARD, "sites": ["127.0.0.1"]})
+        _, asked = pay(bridge, {**ARGS, "guarantee": True}, app="deny", hermes="decline")
+        assert 'for "Billet Paris-Lyon"' in asked, asked
     finally:
         browser.stop()
         shop.shutdown()

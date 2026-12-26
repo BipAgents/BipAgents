@@ -805,7 +805,7 @@ pub const SHOPPING_RULE: &str = concat!(
 );
 /// A card lets the agent pay (`{cards}` their names, `{card}` the first).
 pub const CARD_RULE: &str = concat!(
-    "You may pay with their card {cards}. When they want to buy something, propose it in one sentence, e.g. « Je ",
+    "You may pay with their card {cards}, or give it where a booking asks one as a guarantee. When they want to buy something, propose it in one sentence, e.g. « Je ",
     "peux payer avec ta carte {card} : tu valideras le montant avant. »; once they agree, pay_with_card (delivery: ",
     "the « Coordonnées » entry used), then confirm_payment. If they'd rather pay themselves, hand_over_payment. "
 );

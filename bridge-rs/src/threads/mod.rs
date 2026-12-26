@@ -1451,9 +1451,20 @@ impl Threads {
                         "run_id": entry.get("run_id"), "request_id": entry.get("request_id"), "command": entry.get("command"),
                         "description": entry.get("description"), "topic": entry.get("topic"),
                         "choice": entry.get("choice"), "state": "answered"}));
-                    // the sentence the card showed, for its line (« Accordé · <it> »)
-                    if let (Some(said), Some(Value::Object(a))) = (answered_sentence(&entry), body.get_mut("approval")) {
-                        a.insert("bip_summary".into(), json!(said));
+                    // the sentence the card showed, for its line (« Accordé · <it> »); a card payment's, one of its own
+                    // and nothing to unfold (Alex 26/12: « Card payment pay_aed1…: 176.00 EUR on www… » in his thread)
+                    let lang = crate::mail_tidy::language(&config, &name);
+                    let asked = key.0.starts_with(crate::card_pay::URGENT_PREFIX) || crate::approval_level::card_payment(&entry);
+                    let paid = ["command", "description"].iter().filter(|_| asked).filter_map(|k| entry.get(*k)?.as_str())
+                        .find_map(|c| crate::cards::answered_line(&lang, c));
+                    if let Some(Value::Object(a)) = body.get_mut("approval") {
+                        if paid.is_some() {
+                            a.insert("command".into(), Value::Null);
+                            a.insert("description".into(), Value::Null);
+                        }
+                        if let Some(said) = paid.or_else(|| answered_sentence(&entry)) {
+                            a.insert("bip_summary".into(), json!(said));
+                        }
                     }
                     // what the answer did (a space card's « 230 Mo libérés »): the line under it
                     if let (Some(result), Some(Value::Object(a))) =

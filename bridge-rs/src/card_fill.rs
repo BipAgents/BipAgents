@@ -11,11 +11,10 @@
 //! framework sees it; a select (the expiry's month and year) gets its option. Nothing is clicked: the agent presses
 //! « Pay » itself once the card is in.
 //!
-//! The card is never typed into the document the agent prepared (security audit 2026-11-11, BV-1): an agent misled by
-//! a page could have run script in it before asking (a listener copying what is typed, fields of its own found first).
-//! Under the payment's hold, `fresh` closes every other tab (Chrome's own UI aside, `tab_targets`), removes the site's
-//! service workers and reloads the page from the network; the fields are looked for in that new document only, and
-//! only in the page's own frames or a known payment provider's frame embedded in it (`Frames`, `PROVIDERS`; strict
+//! Nothing of the agent's runs in the page the card is typed into (security audit 2026-11-11, BV-1): its scripts only
+//! read, proven by V8 (browser_mcp.rs `read_only`), and under the payment's hold every other tab is closed (Chrome's own
+//! UI aside, `tab_targets`). A page where it typed code (card_pay.rs `code_typed`) is loaded again first (`fresh`). The
+//! fields are looked for only in the page's own frames or a known payment provider's frame embedded in it (`Frames`, `PROVIDERS`; strict
 //! since card-guards, 14/11: never another site's frame, a provider's frame inside one included). The page itself may be a provider's own payment page
 //! (CAWL, PayZen, Monetico…) when this tab came there from the card's site through the pages' own links and forms
 //! (`reached_from`). After the payment the tab is left on an empty page (`blank`) unless the page moved on to a new
@@ -1127,17 +1126,7 @@ impl Page {
     /// it (the relay closed them all when the hold started); its tool calls wait (hold_gate.py), and card_pay.rs waits
     /// for those already running before calling this. `Stopped` as soon as `still` says the payment was stopped.
     pub async fn fresh(&mut self, wait: Duration, still: Still<'_>) -> Result<String, FillError> {
-        for other in self.other_tabs().await? {
-            let _ = self.cdp.call("Target.closeTarget", json!({"targetId": other}), None).await;
-        }
-        let mut tries = 0;
-        while !self.other_tabs().await?.is_empty() {
-            tries += 1;
-            if tries > 15 {
-                return Err(protocol("another tab would not close"));
-            }
-            self.cdp.drain(POLL).await?;
-        }
+        self.alone().await?;
         let url = self.url().await?;
         let origin = url::Url::parse(&url).map(|u| u.origin().ascii_serialization()).map_err(|_| protocol("no origin"))?;
         let session = self.session.clone();
@@ -1176,6 +1165,22 @@ impl Page {
         }
         self.cdp.leave = false;
         self.url().await
+    }
+
+    /// Every other tab closed: none of the same site can reach into this one.
+    pub async fn alone(&mut self) -> Result<(), FillError> {
+        for other in self.other_tabs().await? {
+            let _ = self.cdp.call("Target.closeTarget", json!({"targetId": other}), None).await;
+        }
+        let mut tries = 0;
+        while !self.other_tabs().await?.is_empty() {
+            tries += 1;
+            if tries > 15 {
+                return Err(protocol("another tab would not close"));
+            }
+            self.cdp.drain(POLL).await?;
+        }
+        Ok(())
     }
 
     /// The person's take-over of a page that can't be reloaded (browsers.rs `fresh_for_person`: one that keeps
@@ -1567,7 +1572,11 @@ impl Page {
                     format!("globalThis.__bipPay.choose({}, {}, {})", field.index, card.exp_month, card.exp_year);
                 self.cdp.evaluate(&field.session, field.context, &expression).await? == json!(true)
             } else {
-                self.type_into(field, &text, still).await?
+                let typed = self.type_into(field, &text, still).await;
+                if matches!(typed, Err(FillError::Focus)) {
+                    self.typed.pop();   // nothing went into it
+                }
+                typed?
             };
             if ok {
                 filled.push(field.kind.clone());
