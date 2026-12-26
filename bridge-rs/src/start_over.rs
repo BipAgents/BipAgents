@@ -9,6 +9,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::response::Response;
@@ -136,27 +137,30 @@ pub fn finish(source: &Path) -> io::Result<bool> {
 }
 
 /// The new vault's keys sealed with the key service before anything is kept in it, as at an install (vault_keys.py
-/// `enable`): the old half is gone, the new keys are never written in clear. Tried once, for 6 s (the phone waits, and
+/// `enable`): the old half is gone, the new keys are never written in clear. Tried for 6 s (the phone waits, and
 /// after 20 s the seat agent would reinstall the place); a failure is said to the seat agent, the place then as one
 /// whose vault isn't sealed.
 fn seal(home: &Path, source: &Path, keys: &Value) -> io::Result<()> {
     if !keys.is_object() {
         return Ok(());
     }
-    let mut sealing = Command::new("timeout");
-    sealing
-        .arg("6")
-        .arg(std::env::current_exe()?)
-        .args(["vault-keys", "enable", "--config"])
-        .arg(source)
-        .stdin(Stdio::null());
-    for name in ["url", "token", "grant", "signature"] {
-        sealing.env(format!("BIPAGENTS_KEYS_{}", name.to_uppercase()), keys[name].as_str().unwrap_or_default());
-    }
-    let done = sealing.output()?;
-    if done.status.success() {
-        return Ok(());
-    }
+    let end = Instant::now() + Duration::from_secs(6);
+    let done = loop {
+        let left = end.saturating_duration_since(Instant::now()).as_secs_f64();
+        let mut sealing = Command::new("timeout");
+        sealing.arg(left.to_string()).arg(std::env::current_exe()?).args(["vault-keys", "enable", "--config"]);
+        for name in ["url", "token", "grant", "signature"] {
+            sealing.env(format!("BIPAGENTS_KEYS_{}", name.to_uppercase()), keys[name].as_str().unwrap_or_default());
+        }
+        let done = sealing.arg(source).stdin(Stdio::null()).output()?;
+        if done.status.success() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(500)); // a server just started: its network a moment later
+        if end.saturating_duration_since(Instant::now()).as_millis() < 500 {
+            break done;
+        }
+    };
     let why = String::from_utf8_lossy(&done.stderr).lines().last().unwrap_or("no answer in 6 s").to_string();
     tracing::warn!(target: "bipbridge::start_over", %why, "the vault's keys are not sealed");
     let state = json!({"state": "failed", "at": crate::py::time_time(), "error": why});
