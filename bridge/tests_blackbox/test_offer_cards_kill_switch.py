@@ -158,6 +158,7 @@ def test_a_cut_while_the_card_is_being_filled_tells_the_agent_the_cut(bridges, f
     chrome = FakeChrome()
     try:
         bridge, switch = offer_place(bridges, fakes, chrome, tmp_path)
+        code_typed(bridge)        # (the one case where the page is loaded again)
         chrome.reload_delay = 8   # past the watcher's 5 s, under the bridge's 10 s for one call
         paid = {}
         paying = threading.Thread(target=lambda: paid.update(result=pay_from_phone(bridge, ARGS, [FROM_PHONE_A])))

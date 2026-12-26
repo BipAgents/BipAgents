@@ -1481,7 +1481,7 @@ mod tests {
         // Alex 13/11: « Je t'ouvre le lien et c'est toi qui paye, pas moi » by default
         let soul = with_language("Tu es Vie.\n", Some("fr"));
         let card = with_payments(&soul, &Shopping::Card(vec!["Petits achats".into(), "Voyages".into()]));
-        assert!(card.contains("You may pay with their card « Petits achats », « Voyages »."), "{card}");
+        assert!(card.contains("You may pay with their card « Petits achats », « Voyages », or give it where a booking asks one as a guarantee."), "{card}");
         assert!(card.contains("« Je peux payer avec ta carte « Petits achats » : tu valideras le montant avant. »"));
         assert!(card.contains("once they agree, pay_with_card (delivery: the « Coordonnées » entry used)"));
         let set_up = with_payments(&soul, &Shopping::SetUp);

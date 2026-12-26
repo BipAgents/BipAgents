@@ -212,6 +212,7 @@ def test_a_providers_frame_on_another_site(bridges, fakes):
         values = browser.values()
         # Typed into the page reloaded under the hold: the agent's own fields are gone with the old document.
         assert values["elements.html"] == {"holder": "Alex Martin", "ship": ""}    # the shipping postcode left alone
+        assert values["provider.html"].pop("") == ""   # the trap for robots, before the real field
         assert values["provider.html"] == {"number": "4242 4242 4242 4242", "exp": EXPIRY.replace("/", " / "), "cvc": CODE,
                                            "zip": "75011"}
         confirmed = tool(bridge, "confirm_payment", {"button": "Payer 12,50 €"})
@@ -404,7 +405,7 @@ def test_a_card_form_in_a_frame_of_an_unknown_site_is_never_typed_into(bridges, 
         said = result["content"][0]["text"]
         assert "hand_over_payment" in said and "« Cart ready »" in said and "never type" in said, said
         values = browser.values()
-        assert values["provider.html"] == {"number": "", "exp": "", "cvc": "", "zip": ""}
+        assert values["provider.html"] == {"": "", "number": "", "exp": "", "cvc": "", "zip": ""}
         assert values["elements.html"] == {"holder": "", "ship": ""}
     finally:
         browser.stop()

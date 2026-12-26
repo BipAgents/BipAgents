@@ -371,9 +371,10 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   `browser_payment.js`): the agent presses its button, and types the name, phone and e-mail its form asks. That the person
   asked for it and settled the day and time, and that a deposit or a fee for not coming is told to them first, is the
   agent's rule: a page's text that talked it into booking would not be stopped by the browser. The browser only holds the
-  first press, to tell the agent what the form has chosen and the prices of the page. A price to pay, a total, a
-  card field, a saved card or a payment step: a payment, refused as any other (`pay_with_card`). Buttons that pay or
-  order are always refused.
+  first press, to tell the agent what the form has chosen and the prices of the page. A card
+  field, a saved card, a means of paying chosen, or a total on a button that confirms: a payment, refused as any other
+  (`pay_with_card`). Buttons that pay or order are always refused. A price alone holds nothing (26/12/2026): « Réserver »
+  leads to the card's page, where the person is asked once.
 - **A brake on loops** (`loop_brake.rs`): a turn that repeats the same tool or call too often, or makes too many calls,
   is stopped by the bridge, whatever the model says.
 - **Unsafe browser addresses refused**: `file:`, `chrome:`, `devtools:`, `view-source:` and similar pages are refused
@@ -563,7 +564,7 @@ offer_cards`, off by default, labelled « expérimental » during the beta), and
 flowchart TD
   A["Agent: pay 12.50 €<br/>on shop.fr, card X"]:::core --> B["Bridge checks site,<br/>card, cap (if set)"]:::core
   B --> C["Card: 12.50 € · shop.fr<br/>· card X + security code"]:::you
-  C -- "Yes + code" --> D["BipAgents reloads and checks<br/>the page before filling"]:::core
+  C -- "Yes + code" --> D["BipAgents checks the page again<br/>before filling"]:::core
   C -- "No, or no answer" --> E["Nothing paid"]:::no
   D -- "Checks pass" --> F["Confirm payment<br/>Bank may ask for approval"]:::core
   D -- "Checks fail" --> G["No details entered<br/>Hand back to you"]:::no
@@ -583,9 +584,10 @@ flowchart TD
    no; an elicitation has no « always ») and the app's, carrying the code. The security code is never stored (held in
    memory for that fill, then wiped). Payments never fold with other cards.
 4. On « Oui », the browser is held for the payment: the agent's browser tools wait and only the bridge's own DevTools
-   connections get through, so neither a page read nor a screenshot reaches the card's fields. The bridge never types
-   into the document the agent prepared: other tabs are closed, the page is reloaded from the network and checked again
-   (same page and site, https, a card field in a frame the card may go to); then the card is typed.
+   connections get through, so neither a page read nor a screenshot reaches the card's fields. Nothing of
+   the agent's waits in that page: its scripts only read (V8 proves it). Other tabs are closed and the page the person
+   approved is checked again (same page, site and total, https, a card field in a frame the card may go to); then the card
+   is typed. Where the agent typed text a page could run as code, the page is reloaded from the network first.
 5. The agent asks the bridge to press the pay button; the bridge clicks and watches. When the page moves on, or after
    5 minutes, the card's fields are emptied and the browser given back. A bank confirmation (3-D Secure) is the
    person's, in their bank's app or by taking over the browser.

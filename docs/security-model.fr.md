@@ -374,8 +374,10 @@ comptent sont donc celles du code.
   24/12/2026 ; `browser_payment.js`) : l'agent appuie lui-même et tape le nom, le téléphone et l'e-mail que son formulaire
   demande. Que tu l'aies demandée, que le jour et l'heure soient fixés, et qu'un acompte ou des frais d'absence te soient
   dits avant, c'est la règle de l'agent : si le texte d'une page le persuadait de réserver, le navigateur ne l'arrêterait
-  pas. Il retient seulement le premier appui, pour dire à l'agent ce que le formulaire a choisi et les prix de la page. Un prix à payer, un total, un champ de carte, une carte enregistrée ou une étape de paiement : c'est un paiement,
-  refusé comme les autres (`pay_with_card`). Les boutons qui paient ou commandent sont toujours refusés.
+  pas. Il retient seulement le premier appui, pour dire à l'agent ce que le formulaire a choisi et les prix de la page. 
+  Un champ de carte, une carte enregistrée, un moyen de paiement choisi, ou un total sur un bouton qui confirme : c'est un
+  paiement, refusé comme les autres (`pay_with_card`). Les boutons qui paient ou commandent sont toujours refusés. Un prix
+  seul ne retient rien (26/12/2026) : « Réserver » mène à la page de la carte, où ton accord est demandé une fois.
 - **Un frein aux boucles** (`loop_brake.rs`) : un tour qui répète trop souvent le même outil ou le même appel, ou qui
   fait trop d'appels, est arrêté par le bridge, quoi que dise le modèle.
 - **Adresses dangereuses refusées dans le navigateur** : `file:`, `chrome:`, `devtools:`, `view-source:` et pages
@@ -580,7 +582,7 @@ peut les couper à distance.
 flowchart TD
   A["L'agent : payer 12,50 €<br/>sur boutique.fr, carte X"]:::core --> B["Le serveur vérifie site,<br/>carte, plafond (s'il y en a un)"]:::core
   B --> C["Carte : 12,50 € · boutique.fr<br/>· carte X + code de sécurité"]:::you
-  C -- "Oui + code" --> D["BipAgents recharge et vérifie<br/>la page avant la saisie"]:::core
+  C -- "Oui + code" --> D["BipAgents revérifie la page<br/>avant la saisie"]:::core
   C -- "Non, ou pas de réponse" --> E["Rien n'est payé"]:::no
   D -- "Contrôles réussis" --> F["Confirmation du paiement<br/>La banque peut demander ton accord"]:::core
   D -- "Échec" --> G["Aucune saisie<br/>Tu reprends la main"]:::no
@@ -603,9 +605,10 @@ flowchart TD
    paiements ne se regroupent jamais avec d'autres cartes.
 4. Sur « Oui », le navigateur est retenu pour le paiement : les outils de navigateur de l'agent attendent et seules
    les connexions DevTools du bridge passent, si bien que ni une lecture de page ni une capture n'atteint les champs de
-   la carte. Le bridge ne tape jamais dans le document que l'agent a préparé : les autres onglets sont fermés, la page
-   est rechargée depuis le réseau et revérifiée (même page et même site, https, un champ de carte dans un cadre où la
-   carte a le droit d'aller) ; ensuite seulement la carte est tapée.
+   la carte. Rien de l'agent n'attend dans cette page : ses scripts ne font que lire (V8 le prouve). Les autres onglets
+   sont fermés et la page que tu as acceptée est revérifiée (même page, même site, même total, https, un champ de carte
+   dans un cadre où la carte a le droit d'aller) ; ensuite seulement la carte est tapée. Si l'agent a tapé un texte que la
+   page pourrait exécuter comme du code, elle est d'abord rechargée depuis le réseau.
 5. L'agent demande au bridge d'appuyer sur le bouton de paiement ; le bridge clique et surveille. Quand la page avance,
    ou au bout de 5 minutes, les champs de la carte sont vidés et le navigateur rendu. Une confirmation de la banque
    (3-D Secure) te revient, dans l'app de ta banque ou en prenant la main sur le navigateur.

@@ -1446,10 +1446,10 @@ async fn prepare_payment(
             Err(why) => refusal(&why),
         });
     }
-    attempt.block = Some(Block::Card);
     if crate::urgent_pay::refuses_payment(state, &agent.name, PAY).await {
         return Ok(refusal(crate::urgent_pay::REHEARSAL_NO_PAY));
     }
+    attempt.block = Some(Block::Browser);   // another payment has it
     // one call at a time, the second refused at once (never queued to ask the person again after the first)
     let Some(_paying) = Paying::start(&agent.name) else {
         return Ok(refusal(ANOTHER_PAYMENT));
@@ -1458,6 +1458,7 @@ async fn prepare_payment(
     if held().contains_key(&agent.name) {
         return Ok(refusal("A payment is already in progress: confirm_payment or cancel_payment first."));
     }
+    attempt.block = Some(Block::Card);
     let card = match state.vault.card_for(&agent.name, &label)? {
         Ok(card) => card,
         Err(labels) if labels.is_empty() => return Ok(refusal(NO_CARD)),
