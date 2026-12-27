@@ -177,3 +177,36 @@ def test_a_doorbell_is_never_handed_to_another_account(tmp_path, monkeypatch):
         os.close(old)
     assert (folder / "1").read_text() == "" and os.lstat(folder / "1").st_mtime == 0
     assert chowned and chowned[-1][1] == me[0] + 1
+
+
+def test_a_reset_is_done_only_while_the_guichet_still_orders_it(tmp_path, monkeypatch):
+    """Review of 26/12: a round holds its orders while an update runs before them; the place emptied itself meanwhile
+    and its person paired it: wiped a second time."""
+    import contextlib
+    import json
+    agent = _seat_agent()
+    (tmp_path / "guichet.json").write_text('{"url": "https://g", "token": "t", "server": "vps-1"}')
+    for name in ("CONF", "SETTINGS", "DONE"):
+        monkeypatch.setattr(agent, name, str(tmp_path / {"CONF": "guichet.json"}.get(name, name)))
+    for name in ("health", "vitals", "disk_settled", "beat_of"):
+        monkeypatch.setattr(agent, name, lambda *a: {})
+    for name in ("memory_settled", "zram", "deny_places_ssh", "hold_reboot", "journal_retention", "backup_lock", "doors",
+                 "place_check_start", "retry_stuck_rust_rollbacks", "clean_imports_start", "_shared_search_round_repo"):
+        monkeypatch.setattr(agent, name, lambda *a: None)
+    monkeypatch.setattr(agent, "verified", lambda body, signature: True)
+    monkeypatch.setattr(agent, "accepted", lambda order, server, done, now: json.loads(order["body"]))
+    monkeypatch.setattr(agent, "ordinary_seat", lambda seat: contextlib.nullcontext(True))
+    wiped = []
+    monkeypatch.setattr(agent, "_other_order", lambda body, order: wiped.append(order["id"]) or True)
+    orders = [{"id": n, "body": json.dumps({"action": "reset", "seat": n}), "signature": "s"} for n in (7, 8)]
+    now = {"orders": orders[1:]}   # 7: the place did it by itself since the beat
+
+    def call(conf, method, path, body=None):
+        if path == "/v1/server/orders" and now is None:
+            raise OSError("no guichet")
+        return now if path == "/v1/server/orders" else {"orders": orders}
+    monkeypatch.setattr(agent, "call", call)
+    assert agent.main([]) == 0 and wiped == [8]
+    now = None   # nothing wiped without asking: the next round does
+    (tmp_path / "DONE").unlink()
+    assert agent.main([]) == 0 and wiped == [8]

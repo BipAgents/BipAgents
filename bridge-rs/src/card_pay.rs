@@ -24,14 +24,12 @@
 //!    person's own hold, reading « card <token> »): from then on the agent's browser tools wait (hold_gate.py) and
 //!    Chrome's DevTools only let the bridge's own connections through (devtools_relay.py, by the token), so neither
 //!    a DOM read nor a screenshot can reach the card's fields; Hermes' own desktop lease is taken too when the agent
-//!    has one. Never into the document the agent prepared (it could have run script there before asking: a listener
-//!    copying what is typed, card fields of its own found first; security audit 2026-11-11, BV-1): once the agent's
-//!    browser tool calls still running have ended, every other tab is closed and the page reloaded from the network
-//!    (card_fill.rs `fresh`), then checked again in that new document (the same page and site the person approved,
-//!    https, a card number field in a frame the card may go to, card_fill.rs `Frames`), and the card typed in. A page
-//!    that comes back without its card form (a one-page checkout that loses its state), or whose form is only in a
-//!    frame of an unknown payment service, ends with nothing typed: the agent is told to hand the payment over to the
-//!    person (`hand_over_payment`, handover.rs);
+//!    has one. Once the agent's browser tool calls still running have ended, every other tab is closed and the page
+//!    checked again, as the person saw it (the same address, site, total, a card number field in a frame the card may
+//!    go to, card_fill.rs `Frames`), and the card typed in. The agent's scripts only read (browser_mcp.rs `read_only`):
+//!    none of its own can wait there for the card (security audit 2026-11-11, BV-1); where it typed code
+//!    (`code_typed`), the page is loaded again first (card_fill.rs `fresh`). What can't be typed is told with its
+//!    reason and handed over to the person (`not_typed`), the page left as it was filled;
 //! 5. the agent asks the bridge to press the pay button (`confirm_payment`, with the button's text as it read it
 //!    before): the bridge clicks it and watches. When the page moves on, the card's fields left are emptied and the
 //!    browser given back. If the bank asks for a confirmation (3-D Secure, « confirm in your banking app »), the agent
@@ -161,11 +159,12 @@ pub fn tools() -> Vec<Value> {
         json!({
             "name": PAY,
             "description": format!("Pay with one of the person's cards in your browser. Open the site's payment step \
-        first (the page with the card number field), note the total and the pay button's text, then call this with \
+        first (the page with the card number field), fill in the rest, the kind of card too (list_cards says it), note the total and the pay button's text, then call this with \
         the card's name, the amount and currency shown on the page and what it is for. The person is asked to approve \
         this exact payment; on « yes » the card is typed into the page for you (you never see its numbers) and your \
         browser is paused until the payment ends: then call confirm_payment. The payment step may be the shop's own \
-        page or its payment service's (CAWL, Stripe, PayZen, Monetico…) reached through the shop's own buttons. \
+        page or its payment service's (CAWL, Stripe, PayZen, Monetico…) reached through the shop's own buttons. A card \
+        asked only to guarantee a booking (a hotel) is given the same way. \
         {CARD_RULE} {RULES}"),
             "inputSchema": {"type": "object", "properties": {
                 "card": {"type": "string", "description": "the card's name, as list_cards gives it"},
@@ -623,6 +622,16 @@ async fn give_up(config: &Config, agent: &str, token: &str, outcome: &'static st
     refusal(if why.is_some() { stopped_text(STOPPED) } else { say })
 }
 
+/// Approved, but the card could not be typed (`block`: what stood in the way, said to the person): never a yes for
+/// nothing, the payment page as it was filled and « Panier prêt » wait for them.
+async fn not_typed(state: &AppState, agent: &AgentConfig, entry: &Held, block: Option<Block>, say: &str) -> Dict {
+    if stopped(&agent.name, &entry.token).is_some() {
+        return give_up(&state.config(), &agent.name, &entry.token, "failed", say).await;
+    }
+    let line = block.unwrap_or(Block::Page).line(&crate::handback::language_of(&state.config(), agent));
+    bridge_stops(state, agent, entry, (line, &say.replace(HAND_IT_OVER, "")), entry.cents, "failed").await
+}
+
 fn journal(config: &Config, held: &Held, agent: &str, outcome: &str) {
     let mut line = json!({"payment": held.payment, "card": held.card, "last4": held.last4, "site": held.site,
                           "amount": cards::format_cents(held.cents), "currency": held.currency, "agent": agent,
@@ -654,30 +663,13 @@ async fn hosted_page(page: &mut Page, host: &str, sites: &[String], test: &[Stri
     card_fill::reached_from(&entries, current, sites, test).map(|shop| Some((shop, name))).ok_or(())
 }
 
-/// How long before a provider's payment page a script of the agent's on the card's site keeps it from being filled.
-const SCRIPTED_WINDOW: f64 = 3600.0;
-
-/// A script of the agent's ran on a page of `shop` (its host) within the hour (bip-browser-mcp writes each one down,
-/// browser_mcp.rs `note_script`; « unknown » counts for any site): the provider's page the tab then reached may be
-/// another merchant's (review of 14/11: a link added by a script and clicked is « link » in the history, like the
-/// shop's own). The shop's own payment page is then never filled: the agent hands the payment over.
-fn scripted_before(config: &Config, agent: &str, shop: &str) -> bool {
+/// The agent typed what a page could run as code within the hour (browser_mcp.rs `types_code`: a page that shows what is
+/// typed in it would run it): the payment page is loaded again before the card. Its scripts can't write in a page.
+fn code_typed(config: &Config, agent: &str) -> bool {
     let path = crate::browsers::folder(config, agent).join(crate::browser_mcp::SCRIPTS_FILE);
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let since = crate::py::time_time() - SCRIPTED_WINDOW;
-    text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).any(|line| {
-        let recent = line.get("t").and_then(Value::as_f64).is_some_and(|t| t >= since);
-        let origin = line.get("origin").and_then(Value::as_str).unwrap_or("unknown");
-        let host = card_fill::origin_of(origin).map(|(_, h)| h);
-        recent && (origin == "unknown" || origin == "null" || host.as_deref() == Some(shop))
-    })
-}
-
-fn scripted_text(shop: &str, page: &str) -> String {
-    format!(
-        "A script of yours ran on {shop} before your browser came to this payment page ({page}): BipAgents can't be sure \
-         it is the shop's own payment page, so it fills no card here. Nothing was asked or typed. {HAND_IT_OVER}"
-    )
+    let since = Some(py::time_time() - 3600.0);
+    std::fs::read_to_string(path).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .any(|line| line["code"] == true && line["t"].as_f64() >= since)
 }
 
 /// The page without its fragment: moving on means another page.
@@ -747,9 +739,8 @@ async fn release_entry(config: &Config, agent: &str, outcome: &str, entry: Held)
             }
             let moved_on = outcome == "page_moved_on"
                 && page.loader().await.is_ok_and(|now| !entry.loader.is_empty() && now != entry.loader);
-            // Nothing typed yet (the fresh page did not come): the agent's page stays as it was. Stopped (cancel,
-            // suspend) while reloading or typing: left on an empty page all the same.
-            if entry.typed || entry.stop.is_some() {
+            // Nothing typed yet: the page stays as it was, filled, for the person to take over.
+            if entry.typed {
                 if !moved_on {
                     match page.blank().await {
                         Ok(()) => blanked = true,
@@ -763,7 +754,7 @@ async fn release_entry(config: &Config, agent: &str, outcome: &str, entry: Held)
                 if let Err(exc) = page.forget_history().await {
                     tracing::warn!(agent = %agent, exc = %exc, "card payment: history not forgotten, tab closed");
                     let _ = page.close().await;
-                } else if blanked && matches!(outcome, "amount_differs" | "handed_over") {
+                } else if blanked && matches!(outcome, "amount_differs" | "handed_over" | "failed") {
                     // handed over to the person (« Panier prêt »): the checkout page again, a new document with
                     // nothing typed, for them to pay in the agent's browser if they want to
                     if let Err(exc) = page.go_to(&entry.url).await {
@@ -1264,8 +1255,8 @@ fn list(state: &AppState, agent: &AgentConfig) -> Dict {
                 .map(|s| s.iter().map(py::py_str).collect())
                 .unwrap_or_default();
             let sites = if sites.is_empty() { "any site".to_string() } else { sites.join(", ") };
-            let last4 = meta.get("last4").map(py::py_str).unwrap_or_default();
-            format!("- « {label} » (ending {last4}): {sites}; {}", card_state(meta))
+            let said = |k: &str| meta.get(k).map(py::py_str).unwrap_or_default();
+            format!("- « {label} » ({} ending {}): {sites}; {}", said("brand"), said("last4"), card_state(meta))
         })
         .collect();
     text(&format!("{}\n{RULES}", lines.join("\n")))
@@ -1446,10 +1437,10 @@ async fn prepare_payment(
             Err(why) => refusal(&why),
         });
     }
-    attempt.block = Some(Block::Card);
     if crate::urgent_pay::refuses_payment(state, &agent.name, PAY).await {
         return Ok(refusal(crate::urgent_pay::REHEARSAL_NO_PAY));
     }
+    attempt.block = Some(Block::Browser);   // another payment has it
     // one call at a time, the second refused at once (never queued to ask the person again after the first)
     let Some(_paying) = Paying::start(&agent.name) else {
         return Ok(refusal(ANOTHER_PAYMENT));
@@ -1458,6 +1449,7 @@ async fn prepare_payment(
     if held().contains_key(&agent.name) {
         return Ok(refusal("A payment is already in progress: confirm_payment or cancel_payment first."));
     }
+    attempt.block = Some(Block::Card);
     let card = match state.vault.card_for(&agent.name, &label)? {
         Ok(card) => card,
         Err(labels) if labels.is_empty() => return Ok(refusal(NO_CARD)),
@@ -1522,11 +1514,9 @@ async fn prepare_payment(
     }
     // A payment provider's own page (the shop sent the tab to CAWL, PayZen, Monetico…): only when this tab came there
     // from the card's site, by the pages' own links or forms (card_fill.rs `reached_from`).
-    match hosted_page(&mut page, &host, &sites, &card_fill::test_providers(&config)).await {
-        Ok(Some((shop, _))) if scripted_before(&config, &agent.name, &shop) => {
-            journal(&config, &entry, &agent.name, "refused_script");
-            return Ok(refusal(&scripted_text(&shop, &host)));
-        }
+    // (nor after code typed in a page: a link it drew there may lead to another merchant's)
+    let reached = hosted_page(&mut page, &host, &sites, &card_fill::test_providers(&config)).await;
+    match reached.and_then(|h| if h.is_some() && code_typed(&config, &agent.name) { Err(()) } else { Ok(h) }) {
         Ok(hosted) => entry.hosted = hosted,
         Err(()) => {
             journal(&config, &entry, &agent.name, "refused_site");
@@ -1651,7 +1641,7 @@ async fn prepare_payment(
             return Ok(refusal(say));
         }
     };
-    attempt.block = Some(Block::Checkout);
+    attempt.block = Some(Block::Browser);
     journal(&config, &entry, &agent.name, "approved");
     // read before the switch: « Suspendre » writes the switch, then counts (`stop_all`)
     entry.epoch = suspends();
@@ -1686,13 +1676,14 @@ async fn prepare_payment(
         ask_stop(agent_name, "suspended");
     }
     let still = || still_ours(agent_name, token);
-    let (mut page, fields) = match fresh_page(&config, &agent.name, &entry, &still).await {
+    let (mut page, fields) = match fresh_page(&config, &agent.name, &entry, &still, &mut attempt.block).await {
         Ok(found) => found,
         Err(say) => {
             drop(code);
-            return Ok(give_up(&config, &agent.name, token, "failed", &say).await);
+            return Ok(not_typed(state, agent, &entry, attempt.block, &say).await);
         }
     };
+    attempt.block = Some(Block::Total);
     // The page's total, read before the card is typed (no card in the page to echo back; Relecture 1, 19/11, 10)
     // and again right before the press (`confirm`).
     let total = read_total(&config, &agent.name, &entry, &mut page, false).await;
@@ -1707,6 +1698,7 @@ async fn prepare_payment(
     // The payment kept on the card, the card read again (audit 17/11, 2.3): removed or its cap lowered meanwhile, or a
     // single-use card taken by another agent's payment approved meanwhile. Ends with the card typed (counted in `spent`
     // then) or with the payment.
+    attempt.block = Some(Block::Card);
     let reservation = match state.vault.reserve_card_payment(&card.id, &entry.payment, cents, &currency).await? {
         Ok(reservation) => reservation,
         Err(why) => {
@@ -1723,13 +1715,14 @@ async fn prepare_payment(
         return Ok(give_up(&config, &agent.name, token, "failed", stopped_text(STOPPED)).await);
     }
     let mut mark = None;
+    attempt.block = Some(Block::Field);
     let typed = type_card(&card, code, &mut page, &fields, &still, &mut mark).await;
     keep_mark(&agent.name, token, mark);
     kept_typed(&agent.name, token, &mut page);
     drop(page);
     let filled = match typed {
         Ok(filled) => filled,
-        Err(say) => return Ok(give_up(&config, &agent.name, token, "failed", &say).await),
+        Err(say) => return Ok(not_typed(state, agent, &entry, attempt.block, &say).await),
     };
     let mut payment = json!({"at": entry.since_text, "site": shown, "cents": cents, "amount": cards::format_cents(cents),
                              "currency": currency, "agent": agent.name, "for": merchant, "payment": entry.payment});
@@ -2192,7 +2185,9 @@ async fn fresh_page(
     agent: &str,
     entry: &Held,
     still: card_fill::Still<'_>,
+    block: &mut Option<Block>,
 ) -> Result<(Page, Vec<card_fill::Field>), String> {
+    *block = Some(Block::Browser);
     tokio::time::sleep(RELAY_CLOSES).await;
     let deadline = Instant::now() + CALLS_WAIT;
     loop {
@@ -2224,6 +2219,7 @@ async fn fresh_page(
         Page::attach(entry.port, Some(&entry.token), &entry.target).await
     };
     let mut page = opened.map_err(|e| unreachable_text(&e))?;
+    *block = Some(Block::Page);
     if let Some(kept) = held().get_mut(agent) {
         kept.target = page.target.clone();
     }
@@ -2242,9 +2238,6 @@ async fn fresh_page(
                  {HAND_IT_OVER}"
             ));
         }
-        if scripted_before(config, agent, shop) {
-            return Err(scripted_text(shop, &entry.site));
-        }
     }
     let lost = format!(
         "The payment page was refreshed for the payment and came back without its card form (some sites lose the \
@@ -2253,7 +2246,15 @@ async fn fresh_page(
     if !still() {
         return Err(STOPPED.into());
     }
-    let url = match page.fresh(RELOAD_WAIT, still).await {
+    // The page stays as the person saw it: a checkout of one page came back empty from a reload, its boxes open again
+    // (Logis, 26/12: approved for nothing).
+    let ready = if code_typed(config, agent) { page.fresh(RELOAD_WAIT, still).await } else {
+        match page.alone().await {
+            Ok(()) => page.url().await,
+            Err(exc) => Err(exc),
+        }
+    };
+    let url = match ready {
         Ok(url) => url,
         Err(FillError::Stopped) => return Err(STOPPED.into()),
         Err(FillError::Protocol(why)) => {
@@ -2322,6 +2323,7 @@ async fn typing_into(agent: &str, token: &str, page: &mut Page) -> bool {
 fn kept_typed(agent: &str, token: &str, page: &mut Page) {
     let typed = std::mem::take(&mut page.typed);
     if let Some(entry) = held().get_mut(agent).filter(|e| e.token == token) {
+        entry.typed = !typed.is_empty();   // nothing went in: the page stays, filled, for the person
         entry.fields = typed;
     }
 }
@@ -2634,7 +2636,7 @@ pub(crate) async fn pay_with_values(
     journal(&config, &entry, &agent.name, "approved");
     let (agent_name, token) = (agent.name.as_str(), entry.token.as_str());
     let still = || still_ours(agent_name, token);
-    let (mut page, fields) = match fresh_page(&config, &agent.name, &entry, &still).await {
+    let (mut page, fields) = match fresh_page(&config, &agent.name, &entry, &still, &mut None).await {
         Ok(found) => found,
         Err(say) => {
             drop(values);

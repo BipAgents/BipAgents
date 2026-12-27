@@ -254,7 +254,7 @@ pub fn expanduser(path: &str) -> String {
     }
 }
 
-fn home_of_uid() -> Option<String> {
+pub(crate) fn home_of_uid() -> Option<String> {
     // SAFETY: getpwuid returns a pointer into static storage (or null); read at once, never kept.
     unsafe {
         let pw = libc::getpwuid(libc::getuid());

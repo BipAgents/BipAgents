@@ -1,6 +1,8 @@
 <!doctype html>
 <html><head><meta charset="utf-8"><title>Card</title></head>
 <body>
+<!-- Shopify's frames (26/12): fields no person sees, a trap for robots, before the real ones -->
+<input class="trap" autocomplete="cc-number" aria-hidden="true" tabindex="-1" style="position:absolute;left:-2px;top:-2px;width:2px;height:2px" onfocus="this.blur()">
 <!-- A payment provider's frame, Stripe Elements-like: autocomplete tokens, the number reformatted as typed. -->
 <input id="number" name="cardnumber" autocomplete="cc-number" inputmode="numeric" placeholder="1234 1234 1234 1234" aria-label="Card number">
 <input id="exp" name="exp-date" autocomplete="cc-exp" placeholder="MM / YY" aria-label="Expiry">

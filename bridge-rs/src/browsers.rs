@@ -1099,7 +1099,7 @@ pub enum Hold {
 }
 
 /// How long a script of the agent's on a site keeps that site's page from the person's hand until it is reloaded (as
-/// card_pay.rs `SCRIPTED_WINDOW`: bip-browser-mcp writes each script down, browser_mcp.rs `note_script`).
+/// card_pay.rs `SCRIPTED_WINDOW`: bip-browser-mcp writes each script down, browser_mcp.rs `note_code`).
 const SCRIPTED_FOR_PERSON: f64 = 3600.0;
 
 /// The page last made fresh for the person, by agent: when, and its document (DevTools' loader id).
@@ -1118,7 +1118,7 @@ const SCRIPTED_DOCUMENT_FOR_PERSON: f64 = 24.0 * 3600.0;
 /// off, and the sites the agent scripted that long ago are the person's own again.
 const SCRIPTED_WORKERS_FOR_PERSON: f64 = 7.0 * 86400.0;
 
-/// What the agent's scripts ran on (scripts.jsonl, bip-browser-mcp's `note_script`).
+/// What the agent's scripts ran on (scripts.jsonl, bip-browser-mcp's `note_code`).
 #[derive(Debug, Default)]
 struct Scripted {
     /// The documents (DevTools' loader ids) within `SCRIPTED_DOCUMENT_FOR_PERSON` (hotfix v2 of 15/11).

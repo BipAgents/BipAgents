@@ -22,7 +22,7 @@
     return fieldCache.get(e);
   };
   const paymentStep = readPage(isPaymentField).step;
-  const checkout = ['pay','button'].includes(paymentStep) ||
+  const checkout = ['pay','open','button'].includes(paymentStep) ||
     (contact && total && (contactStep || !!document.querySelector('[aria-current=step]')));
   const targets = new Set();
   if (submitter) targets.add(submitter);

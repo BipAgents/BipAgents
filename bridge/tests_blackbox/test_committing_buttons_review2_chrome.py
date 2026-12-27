@@ -91,12 +91,22 @@ def test_what_only_opens_a_booking_is_pressed_at_once(shop):
     assert shop.page("document.title") == "Table", said
 
 
-@pytest.mark.parametrize("label,total", [("Réserver et payer", ""), ("Kostenpflichtig reservieren", ""), ("Commander", ""), ("Réserver", "<p>Total 42 €</p>"),
-                                         ("Réserver", "<p>Visa •••• 4242</p>"), ("Réserver (42 €)", "")])
+@pytest.mark.parametrize("label,total", [("Réserver et payer", ""), ("Kostenpflichtig reservieren", ""), ("Commander", ""), ("Confirmer la réservation", "<p>Total 42 €</p>"),
+                                         ("Réserver", "<p>Visa •••• 4242</p>")])
 def test_a_booking_to_pay_is_still_a_payment(shop, label, total):
     page(shop, "<h1>Salon Essai</h1><p>Coupe 42 €</p>" + total + WHO % label)
     said = shop.tool("click_element", selector="#go")
     assert shop.page("window.sent || 0") == 0 and "pay_with_card" in said, said
+
+
+@pytest.mark.parametrize("label,total", [("Réserver", "<p>Total 42 €</p>"), ("Réserver (42 €)", "<p>Coloration 60 €</p>")])
+def test_a_price_before_the_card_s_page_does_not_hold_the_way_there(shop, label, total):
+    """No means of paying is there (Alex, 26/12): the agent reads the price, then goes on."""
+    page(shop, "<h1>Salon Essai</h1><p>Coupe 42 €</p>" + total + WHO % label)
+    said = shop.tool("click_element", selector="#go")
+    assert shop.page("window.sent || 0") == 0 and "Not pressed yet" in said and "42 €" in said, said
+    said = shop.tool("click_element", selector="#go")
+    assert shop.page("window.sent || 0") == 1, said
 
 
 @pytest.mark.parametrize("label", ["Voir mes rendez-vous", "Annuler le rendez-vous", "Continuer vers la réservation", "Demander une réservation"])

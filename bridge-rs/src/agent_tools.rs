@@ -3375,17 +3375,17 @@ mod tests {
         std::fs::write(dir.path().join("family-agent.json"), r#"{"agent": "famille", "agents": ["famille"]}"#).unwrap();
         crate::project_agent::mark(&config, "lisbonne", 2.0e9, "fr", Some("vie")).unwrap();
         crate::notebook::set_enabled(&config, "muet", false).unwrap();
-        // the apps' own rule of a call, on both phones
-        let apps = ["App/Features/Call/LiveLines.swift", "android/app/src/main/java/io/github/bipagents/voice/LiveLines.kt"].map(|file| {
-            let source = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(file)).unwrap();
-            source.lines().find(|l| l.contains("In this call, say things instead of making them")).unwrap().to_string()
-        });
+        // the apps' own rule of a call, on both phones (the public repository has no apps)
+        let apps = ["App/Features/Call/LiveLines.swift", "android/app/src/main/java/io/github/bipagents/voice/LiveLines.kt"].into_iter().filter_map(|file| {
+            let source = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(file)).ok()?;
+            Some(source.lines().find(|l| l.contains("In this call, say things instead of making them")).unwrap().to_string())
+        }).collect::<Vec<_>>();
         let known: std::collections::HashSet<String> =
             every_served_tool().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
         let word = regex::Regex::new(r"[a-z]+(?:_[a-z]+)+").unwrap();
         for (name, agent) in &config.agents {
             let has: Vec<String> = tools_for(&config, agent).iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-            let mut texts = apps.to_vec();
+            let mut texts = apps.clone();
             texts.push(crate::live_turns::with_note("<!--bip:note x-->", crate::live_brief::files_with(&config, name)).into_owned());
             texts.extend(crate::live_brief::carnet_line(&config, name));
             texts.extend([Ok(1), Err("nothing said"), Err("full"), Err("no call under way"), Err("not saved")]

@@ -14,7 +14,7 @@ import httpx
 from bbkit.mcp import not_done
 from bbkit.common import AUTH
 from bbkit.servers import wait_until
-from test_card_payments import (ARGS, FROM_PHONE_A, NUMBER, PAY, PHONE_CARD, TOKEN, FakeChrome, pay_bridge, pay_from_phone,
+from test_card_payments import (ARGS, CALLS_CHECK, FROM_PHONE_A, NUMBER, PAY, PHONE_CARD, TOKEN, FakeChrome, pay_bridge, pay_from_phone,
                                 tool, turn_on)
 
 NOTICE = "Les paiements par carte sont suspendus pour le moment."
@@ -153,16 +153,19 @@ def test_a_payment_typed_then_confirmed_before_the_watcher_looks_is_never_presse
 
 
 def test_a_cut_while_the_card_is_being_filled_tells_the_agent_the_cut(bridges, fakes, tmp_path):
-    """Review 18/11 F1: stopped half-way (the page reloading under the hold), the agent is told the cut, never « the
+    """Review 18/11 F1: stopped half-way (its last tool call waited for under the hold), the agent is told the cut, never « the
     person suspended the payments »."""
     chrome = FakeChrome()
     try:
         bridge, switch = offer_place(bridges, fakes, chrome, tmp_path)
-        chrome.reload_delay = 8   # past the watcher's 5 s, under the bridge's 10 s for one call
+        look = ["exec", "bipagents-browser-vie", "sh", "-c", CALLS_CHECK]
+        bridge.commands.rule("podman", look, exit=0, times=1)    # before asking
+        bridge.commands.rule("podman", look, exit=4, times=16)   # under the hold: past the watcher's 5 s
         paid = {}
         paying = threading.Thread(target=lambda: paid.update(result=pay_from_phone(bridge, ARGS, [FROM_PHONE_A])))
         paying.start()
-        assert wait_until(lambda: chrome.reloading, timeout=60), "the payment page was never reloaded"
+        held = lambda: any("printf 'card %s'" in part for c in bridge.commands.of("podman") for part in c)
+        assert wait_until(held, timeout=60), "the browser was never held"
         cut(switch)
         paying.join(60)
         result, _, answers = paid["result"]

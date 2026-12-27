@@ -522,7 +522,7 @@ fn bridge_locks() -> std::sync::MutexGuard<'static, HashMap<PathBuf, std::fs::Fi
 }
 
 /// `flock(how | LOCK_NB)` on `file`; a lock it holds already is converted (shared to alone, or back).
-fn flock(file: &std::fs::File, how: libc::c_int) -> bool {
+pub(crate) fn flock(file: &std::fs::File, how: libc::c_int) -> bool {
     use std::os::unix::io::AsRawFd;
     // SAFETY: flock on a descriptor `file` owns; its lock goes with the last descriptor of that open file.
     unsafe { libc::flock(file.as_raw_fd(), how | libc::LOCK_NB) == 0 }
