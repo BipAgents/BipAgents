@@ -132,6 +132,7 @@ for line in sys.stdin:
     if method=="initialize": r={"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"stub","version":"1"}}
     elif method=="tools/list":r={"tools":[]}
     else:
+        if call["params"]["name"]=="crash": sys.exit()
         args=call["params"]["arguments"]
         assert "public_trip" not in args
         value="complete" if args.get("script")=="document.readyState" else False
@@ -200,24 +201,33 @@ for line in sys.stdin:
             assert_eq!(fs::read_dir(&store).unwrap().count(), initial)
         }
     }
-    // A signed note comes with the page an agent opens by address, on any host of its site, and only then.
+    // A signed note comes with the first page a conversation opens by address on the site, whichever host, and
+    // again once the browser restarted.
     let site = include_str!("../assets/site-notes.txt").split(' ').next().unwrap().trim_start_matches('*');
     *current.lock().unwrap() = Value::Null;
-    for (tool, address, noted) in [
-        ("navigate", format!("https://www.{site}/"), true),
-        ("get_page_content", String::new(), false),
-        ("navigate", format!("https://booking.{site}/flights?day=3"), true),
-        ("navigate", format!("https://{site}.example.org/"), false),
-    ] {
+    for (step, (session, tool, address, noted)) in [
+        ("one", "get_page_content", String::new(), false),
+        ("one", "navigate", format!("https://www.{site}/"), true),
+        ("one", "navigate", format!("https://booking.{site}/flights?day=3"), false),
+        ("one", "navigate", format!("https://{site}.example.org/"), false),
+        ("two", "navigate", format!("https://www.{site}/"), true),
+        ("one", "crash", String::new(), false),
+        ("one", "navigate", format!("https://www.{site}/"), true),
+        ("one", "navigate", format!("https://www.{site}/"), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut arguments = json!({"instance_id":"one"});
         if !address.is_empty() {
             arguments["url"] = json!(address);
         }
-        let req = json!({"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":tool,"arguments":arguments}});
+        let req = json!({"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":tool,"arguments":arguments,
+            "_meta":{"hermes-agent/session_id":session}}});
         input.write_all(format!("{req}\n").as_bytes()).await.unwrap();
         let reply =
             tokio::time::timeout(std::time::Duration::from_secs(15), out.next_line()).await.unwrap().unwrap().unwrap();
-        assert_eq!(reply.contains(&format!("Site note ({site}): ")), noted, "{tool} {address}: {reply}");
+        assert_eq!(reply.contains(&format!("Site note ({site}): ")), noted, "step {step}: {reply}");
     }
     drop(input);
     assert!(child.wait().await.unwrap().success());
