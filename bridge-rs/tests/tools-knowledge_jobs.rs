@@ -875,12 +875,14 @@ async fn short_of_memory_a_browsing_task_shares_its_agents_browser_and_waits_onl
         let asked = board.create_launched(&agent, "Da Nang", prompt, None, "asked", Some("api_1"), launch).await.unwrap();
         assert_eq!(asked["state"], "running", "browser {browse}: {asked:?}");
         let _ = board.pause_for_move(&id_of(&asked)).await;
+        board.wait(&id_of(&asked)).await;
         forget(&config, &agent, &id_of(&asked)).await;
     }
-    // stopped before they are forgotten: a run still going (its rounds, slower on a loaded server) saved its task back
-    // after its file was removed, so the agent's browser read as taken below (red once under load, 1/12)
+    // stopped and over before they are forgotten: a run still ending (its rounds, slower on a loaded server) saved its
+    // task back after its file was removed, so the agent's browser read as taken below (7 times of 200 under load, 27/12)
     for job in [&first, &second, &third] {
         let _ = board.pause_for_move(&id_of(job)).await;
+        board.wait(&id_of(job)).await;
         forget(&config, &agent, &id_of(job)).await;
     }
     // over the floor, the bridge's own minute starts a waiting one; with room, a browser of its own as before
@@ -890,6 +892,7 @@ async fn short_of_memory_a_browsing_task_shares_its_agents_browser_and_waits_onl
     assert_eq!(board.resume_after_memory().await, 1);
     assert_eq!(jobs::load(&config, &waiting).unwrap()["browser"], "agent");
     let _ = board.pause_for_move(&waiting).await;
+    board.wait(&waiting).await;
     forget(&config, &agent, &waiting).await;
     *free.lock().unwrap() = Some(4096);
     let roomy = create(&board, &agent, "Comparer", "Compare trois offres.").await.unwrap();
