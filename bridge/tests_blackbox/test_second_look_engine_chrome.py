@@ -120,7 +120,7 @@ def test_no_answer_presses_nothing(shop):
 
 
 def slow(body):
-    time.sleep(6)
+    time.sleep(9)
     return {"content": ORDER}
 
 

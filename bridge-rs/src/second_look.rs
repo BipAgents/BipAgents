@@ -30,8 +30,8 @@ pub const METHOD: &str = "bipagents/press";
 pub const KIND: &str = "press";
 /// The call that presses, for the held cards (held_approvals.rs).
 const TOOL: &str = "click_element";
-/// How long the model has.
-pub const LOOK: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long the model has: Mistral 5 Flash took 2.2 s, one answer in five over 3 s, 4.9 s at the 95th percentile (27/12).
+pub const LOOK: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// Measured on 380 pages in seven languages (27/12), DeepSeek V4.1 Flash without thinking.
 pub const RULES: &str = "\
