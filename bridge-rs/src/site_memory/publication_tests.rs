@@ -862,3 +862,23 @@ fn signed_source_order_is_data_and_grants_no_observation_rights() {
         assert!(catalog::install(dir.path(), &bytes, &pin).is_err());
     }
 }
+
+#[test]
+fn a_signed_note_is_words_for_its_site_and_grants_no_observation_rights() {
+    let dir = tempdir().unwrap();
+    let key = signer(43);
+    let pin = hex::encode(key.public_key().as_ref());
+    fs::write(dir.path().join("feed.json"), json!({"url":"https://example.net/list","public_key":pin}).to_string())
+        .unwrap();
+    let mut m = Memory::new(dir.path().into());
+    assert!(m.note("example.org").is_none());
+    let bytes = signed_text(&key, 1, "@example.net\n*example.org Choose the city in the list.\n");
+    assert!(catalog::install(dir.path(), &bytes, &pin).unwrap());
+    assert_eq!(m.note("example.org").unwrap(), "Site note (example.org): Choose the city in the list.");
+    assert!(m.note("example.net").is_none());
+    assert!(m.probe_navigation("www.example.org", "\"{}\"", None).is_none());
+    for row in ["*www.example.org Words.", "*example.org", "*example.org One.\n*example.org Two."] {
+        let bytes = signed_text(&key, 2, &format!("@example.net\n{row}"));
+        assert!(catalog::install(dir.path(), &bytes, &pin).is_err());
+    }
+}

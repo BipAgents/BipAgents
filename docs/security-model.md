@@ -376,7 +376,7 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   day and hour given, with nothing to pay now. On a page that takes a card, the vault's payment card is the only one
   (`pay_with_card`), also for the shop's last button right after it, at the same total. The model reads the page's text and the names of its fields, never what was typed in them; the page
   is data for it, and one that tells it what to answer is a trap. Given up: a model can be wrong, most on a page
-  that shows neither who orders nor how it is paid. With no answer in 3 seconds, or an agent on another engine, only a short list of
+  that shows neither who orders nor how it is paid. With no answer in 6 seconds, or an agent on another engine, only a short list of
   buttons that can only end an order is held.
 - **A brake on loops** (`loop_brake.rs`): a turn that repeats the same tool or call too often, or makes too many calls,
   is stopped by the bridge, whatever the model says.

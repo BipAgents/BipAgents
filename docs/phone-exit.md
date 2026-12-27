@@ -49,7 +49,11 @@ may reconnect (network change, app restart) and the session goes on with the sam
 | `paused` | It was active; the tunnel is gone, or the phone said `PAUSE` (Wi-Fi only on 4G, the app put away, person's pause) | refused `paused` (`wifi_only` when that is why) |
 | `ended` | Over, with a reason (below); it is in the journal | refused with the end reason for 10 min, then `not_allowed`; after `idle` at once as if never asked (a « Toujours » site gets its restart card, any other `not_allowed`: ask again) |
 
-A card refused (« Non ») makes no session.
+A card refused (« Non ») makes no session. A session **no phone came to carry** (or came back to, with no pause of its
+own) within `start_wait_seconds` asks again: `ask_phone_exit` and the browser's `ASK` make a card as after a refusal,
+its « Oui » is a new session (the old one ends `replaced`) that starts the phone in one tap, and `STATE` no longer says
+« LIVE » for it (27/12, Alex's Android: nothing on the phone could start it again).
+The phone comes by itself meanwhile: the card goes with no answer kept, and the agent that asked goes on.
 
 **End reasons** (`ended`, also `BYE`/`END` payloads): `user_stop` (Arrêter on the phone, Settings, or the bridge's
 kill switch), `expired` (the internal time limit), `idle` (no stream for `idle_minutes`), `off` (the person
@@ -234,7 +238,7 @@ never as a refusal.
 
 - The browser tool appends one plain line to a page that failed because the phone refused (the bridge keeps each
   agent's last refusals for 2 min), e.g. « Phone exit (vinted.fr, not_started): your person said yes, but their phone
-  has not started opening this site … Do NOT say the site blocks you, do NOT blame their Wi-Fi or mobile network …
+  never connected … Do NOT say the site blocks you, do NOT blame their Wi-Fi or mobile network …
   Never say « relay », « server » or « session ». » (04/12: `paused` read « … or it lost its network », and the agent
   blamed the person's Wi-Fi when their phone had been refused).
 - A page that is a challenge or block page for servers (Cloudflare « Just a moment », DataDome, PerimeterX,

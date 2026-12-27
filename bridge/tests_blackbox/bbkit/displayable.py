@@ -252,8 +252,6 @@ def tool_card_problems(card: Dict[str, Any], where: str) -> List[str]:
             out.append(f"{where}: bip_tool.{name} missing or not a string ({tool.get(name)!r})")
     if tool.get("kind") not in ("phone", "account", "server", "screen"):
         out.append(f"{where}: bip_tool.kind {tool.get('kind')!r} no app knows")
-    if not isinstance(tool.get("line"), str):
-        out.append(f"{where}: bip_tool.line is {type(tool.get('line')).__name__}")
     icon = tool.get("icon")
     if not (isinstance(icon, dict) and isinstance(icon.get("sf"), str) and isinstance(icon.get("material"), str)):
         out.append(f"{where}: bip_tool.icon without its two symbols ({icon!r})")

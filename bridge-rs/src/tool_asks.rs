@@ -168,9 +168,8 @@ pub struct Entry {
     /// The apps' tile id (AppsAndTools.swift, ToolTiles.kt), or Hermes' toolset.
     pub id: &'static str,
     pub kind: Kind,
-    /// The card's name and line (French: the apps show their own words for the ids they know).
+    /// The card's name (French: the apps show their own words for the ids they know).
     pub label: &'static str,
-    pub line: &'static str,
     /// What it is, for the model (in the tool's description, only for ids that don't say it).
     pub gloss: &'static str,
     /// Its symbol in each app (SF Symbol, Material icon).
@@ -187,14 +186,13 @@ const fn e(
     id: &'static str,
     kind: Kind,
     label: &'static str,
-    line: &'static str,
     gloss: &'static str,
     icons: (&'static str, &'static str),
     risk: Risk,
     also: bool,
     when: When,
 ) -> Entry {
-    Entry { id, kind, label, line, gloss, sf: icons.0, material: icons.1, risk, also, when }
+    Entry { id, kind, label, gloss, sf: icons.0, material: icons.1, risk, also, when }
 }
 
 use Kind::{Account, Phone, Screen, Server};
@@ -204,36 +202,36 @@ use When::{Calm, NextTurn, Now};
 /// Every tool of « Applis et outils » and « Ce qu'il a appris », in the apps' order (the note's table). The tiles not
 /// here are in [`NOT_ASKABLE`], with why.
 pub const REGISTRY: &[Entry] = &[
-    e("web", Server, "Recherche web", "Cherche et lit des pages pour toi", "web search", ("magnifyingglass", "Search"), Internet, true, NextTurn),
-    e("browser", Server, "Navigateur", "Réserve, remplit et compare à ta place", "a browser of your own (book, fill in, compare)", ("safari", "Explore"), Check, true, NextTurn),
-    e("weather", Server, "Météo", "Donne le temps qu'il fera, ici ou ailleurs", "", ("cloud.sun.fill", "WbSunny"), Harmless, true, Now),
-    e("mail", Account, "Mails", "Chercher, lire, préparer des brouillons. Jamais envoyer.", "their mailboxes (search, read, drafts)", ("envelope.fill", "Email"), Check, true, Now),
-    e("calendar", Phone, "Calendrier", "Lit ton agenda et y ajoute des rendez-vous", "their phone's calendar", ("calendar", "CalendarMonth"), Check, true, Now),
-    e("email_address", Screen, "Adresse e-mail", "Sa propre adresse, pour recevoir et répondre", "an e-mail address of your own", ("at", "AlternateEmail"), Check, false, Calm),
-    e("reminders", Phone, "Rappels", "Lire, ajouter et cocher tes rappels", "their phone's reminders", ("checklist", "Checklist"), Check, true, Now),
-    e("contacts", Phone, "Contacts", "Cherche dans tes contacts et voit les anniversaires", "their address book", ("person.crop.circle", "Contacts"), Check, true, Now),
-    e("health", Phone, "Santé", "Lit ce que tu choisis de ta santé", "their health data", ("heart.fill", "Favorite"), Check, false, Now),
-    e("vision", Server, "Photos", "Regarde tes photos et tes captures", "look at images", ("photo.on.rectangle.angled", "PhotoLibrary"), Harmless, true, NextTurn),
-    e("memory", Server, "Mémoire", "Se souvient de ce que tu lui apprends", "remember across conversations", ("brain.head.profile", "Psychology"), Harmless, true, NextTurn),
-    e("notebook", Server, "Carnet", "Range ce que tu lui dis dans ton Carnet", "their Carnet (people, projects, dates)", ("book.closed.fill", "MenuBook"), Check, true, Now),
-    e("cronjob", Server, "Routines", "Fait des choses tout seul, à l'heure dite", "routines on a clock", ("clock.arrow.circlepath", "Schedule"), Harmless, true, Now),
-    e("file", Server, "Fichiers", "Lit et range des documents dans son espace", "files in your space", ("folder.fill", "Folder"), Check, true, NextTurn),
-    e("image_gen", Server, "Images", "Dessine des images à ta demande", "draw images", ("paintpalette.fill", "Palette"), Harmless, true, NextTurn),
-    e("archives", Screen, "Archives", "Un dossier, une boîte mail", "folders and old mails to search", ("archivebox.fill", "Inventory2"), Check, false, Now),
-    e("whatsapp_import", Screen, "WhatsApp (import)", "Importe une discussion exportée", "a WhatsApp chat they export to your Archives", ("bubble.left.and.text.bubble.right", "Chat"), Check, false, Now),
-    e("home_assistant", Screen, "Home Assistant", "Lumières, chauffage, prises", "their home (lights, heating, plugs)", ("house.fill", "Home"), Check, false, Calm),
-    e("github", Screen, "GitHub", "Tes dépôts de code", "their code repositories", ("chevron.left.forwardslash.chevron.right", "Code"), Check, false, Calm),
-    e("notion", Account, "Notion", "Tes pages et bases Notion", "their Notion", ("doc.text", "Description"), Check, true, Calm),
-    e("finary", Account, "Finary", "Ton patrimoine, en lecture seule", "their Finary (wealth, read only)", ("chart.pie", "PieChart"), Check, true, Calm),
-    e("link", Screen, "Link", "Payer avec Link (États-Unis, Canada)", "pay with Link (US, Canada)", ("creditcard", "CreditCard"), Check, false, Calm),
+    e("web", Server, "Recherche web", "web search", ("magnifyingglass", "Search"), Internet, true, NextTurn),
+    e("browser", Server, "Navigateur", "a browser of your own (book, fill in, compare)", ("safari", "Explore"), Check, true, NextTurn),
+    e("weather", Server, "Météo", "", ("cloud.sun.fill", "WbSunny"), Harmless, true, Now),
+    e("mail", Account, "Mails", "their mailboxes (search, read, drafts)", ("envelope.fill", "Email"), Check, true, Now),
+    e("calendar", Phone, "Calendrier", "their phone's calendar", ("calendar", "CalendarMonth"), Check, true, Now),
+    e("email_address", Screen, "Adresse e-mail", "an e-mail address of your own", ("at", "AlternateEmail"), Check, false, Calm),
+    e("reminders", Phone, "Rappels", "their phone's reminders", ("checklist", "Checklist"), Check, true, Now),
+    e("contacts", Phone, "Contacts", "their address book", ("person.crop.circle", "Contacts"), Check, true, Now),
+    e("health", Phone, "Santé", "their health data", ("heart.fill", "Favorite"), Check, false, Now),
+    e("vision", Server, "Photos", "look at images", ("photo.on.rectangle.angled", "PhotoLibrary"), Harmless, true, NextTurn),
+    e("memory", Server, "Mémoire", "remember across conversations", ("brain.head.profile", "Psychology"), Harmless, true, NextTurn),
+    e("notebook", Server, "Carnet", "their Carnet (people, projects, dates)", ("book.closed.fill", "MenuBook"), Check, true, Now),
+    e("cronjob", Server, "Routines", "routines on a clock", ("clock.arrow.circlepath", "Schedule"), Harmless, true, Now),
+    e("file", Server, "Fichiers", "files in your space", ("folder.fill", "Folder"), Check, true, NextTurn),
+    e("image_gen", Server, "Images", "draw images", ("paintpalette.fill", "Palette"), Harmless, true, NextTurn),
+    e("archives", Screen, "Archives", "folders and old mails to search", ("archivebox.fill", "Inventory2"), Check, false, Now),
+    e("whatsapp_import", Screen, "WhatsApp (import)", "a WhatsApp chat they export to your Archives", ("bubble.left.and.text.bubble.right", "Chat"), Check, false, Now),
+    e("home_assistant", Screen, "Home Assistant", "their home (lights, heating, plugs)", ("house.fill", "Home"), Check, false, Calm),
+    e("github", Screen, "GitHub", "their code repositories", ("chevron.left.forwardslash.chevron.right", "Code"), Check, false, Calm),
+    e("notion", Account, "Notion", "their Notion", ("doc.text", "Description"), Check, true, Calm),
+    e("finary", Account, "Finary", "their Finary (wealth, read only)", ("chart.pie", "PieChart"), Check, true, Calm),
+    e("link", Screen, "Link", "pay with Link (US, Canada)", ("creditcard", "CreditCard"), Check, false, Calm),
     // « Ce qu'il a appris » (AgentTools.swift, AgentSettingsScreen.kt)
-    e("skills", Server, "Apprendre des savoir-faire", "Retient une façon de faire pour la refaire", "learn and keep know-how", ("book", "MenuBook"), Harmless, true, NextTurn),
-    e("session_search", Server, "Retrouver d'anciennes conversations", "Cherche dans vos conversations passées", "find old conversations", ("text.magnifyingglass", "ImageSearch"), Harmless, true, NextTurn),
-    e("todo", Server, "Planifier ses tâches", "Découpe un travail en étapes", "plan your steps", ("checklist", "Checklist"), Harmless, true, NextTurn),
-    e("delegation", Server, "Déléguer des sous-tâches", "Lance un assistant pour un travail long", "sub-tasks for a helper", ("person.2", "Groups"), Harmless, true, NextTurn),
-    e("terminal", Screen, "Lancer des commandes", "Dans son espace", "run commands in your space", ("terminal", "Terminal"), Check, false, NextTurn),
-    e("code_execution", Screen, "Exécuter du code", "Dans son espace", "run code", ("chevron.left.forwardslash.chevron.right", "Code"), Check, false, NextTurn),
-    e("computer_use", Screen, "Utiliser un ordinateur", "Agit sur un écran à sa place", "drive a computer screen", ("desktopcomputer", "Computer"), Check, false, NextTurn),
+    e("skills", Server, "Apprendre des savoir-faire", "learn and keep know-how", ("book", "MenuBook"), Harmless, true, NextTurn),
+    e("session_search", Server, "Retrouver d'anciennes conversations", "find old conversations", ("text.magnifyingglass", "ImageSearch"), Harmless, true, NextTurn),
+    e("todo", Server, "Planifier ses tâches", "plan your steps", ("checklist", "Checklist"), Harmless, true, NextTurn),
+    e("delegation", Server, "Déléguer des sous-tâches", "sub-tasks for a helper", ("person.2", "Groups"), Harmless, true, NextTurn),
+    e("terminal", Screen, "Lancer des commandes", "run commands in your space", ("terminal", "Terminal"), Check, false, NextTurn),
+    e("code_execution", Screen, "Exécuter du code", "run code", ("chevron.left.forwardslash.chevron.right", "Code"), Check, false, NextTurn),
+    e("computer_use", Screen, "Utiliser un ordinateur", "drive a computer screen", ("desktopcomputer", "Computer"), Check, false, NextTurn),
 ];
 
 /// The tiles never asked for from a conversation, and why (the note's table: none dropped).
@@ -257,7 +255,6 @@ pub struct Item {
     pub id: String,
     pub kind: Kind,
     pub label: String,
-    pub line: String,
     #[serde(skip)]
     pub gloss: String,
     pub sf: String,
@@ -291,7 +288,6 @@ impl Entry {
             id: self.id.to_string(),
             kind: self.kind,
             label: self.label.to_string(),
-            line: self.line.to_string(),
             gloss: self.gloss.to_string(),
             sf: self.sf.to_string(),
             material: self.material.to_string(),
@@ -312,7 +308,6 @@ fn toolset_item(name: &str, label: &str) -> Item {
         id: name.to_string(),
         kind: if sensitive { Screen } else { Server },
         label: if label.is_empty() { name.to_string() } else { label },
-        line: String::new(),
         gloss: String::new(),
         sf: "puzzlepiece.extension".into(),
         material: "Extension".into(),
@@ -336,7 +331,6 @@ fn connector_item(c: &crate::connectors::Connector) -> Item {
         kind: Server,
         // the bridge's words: its name and description are the agent's (review R10)
         label: format!("Connecteur « {} »", crate::cards::quoted(&c.name, 40)),
-        line: "Un connecteur qu'il a fait, approuvé avant".into(),
         gloss: String::new(),
         sf: "puzzlepiece.extension".into(),
         material: "Extension".into(),
@@ -872,9 +866,9 @@ fn pick<'a>(lang: &str, fr: &'a str, en: &'a str, de: &'a str, es: &'a str) -> &
     crate::approval_text::pick(lang, fr, en, de, es)
 }
 
-/// The registry's names, and the lines the apps don't have (« Ce qu'il a appris »), in the apps' own words for them
+/// The registry's names, in the apps' own words for them
 /// (App/Resources/Localizable.xcstrings): fr, en, de, es.
-const WORDS: [[&str; 4]; 37] = [
+const WORDS: [[&str; 4]; 24] = [
     ["Recherche web", "Web search", "Websuche", "Búsqueda web"],
     ["Navigateur", "Browser", "Browser", "Navegador"],
     ["Météo", "Weather", "Wetter", "Tiempo"],
@@ -899,19 +893,6 @@ const WORDS: [[&str; 4]; 37] = [
     ["Lancer des commandes", "Run commands", "Befehle ausführen", "Ejecutar comandos"],
     ["Exécuter du code", "Run code", "Code ausführen", "Ejecutar código"],
     ["Utiliser un ordinateur", "Use a computer", "Einen Computer bedienen", "Usar un ordenador"],
-    ["Payer avec Link (États-Unis, Canada)", "Pay with Link (United States, Canada)", "Mit Link bezahlen (USA, Kanada)", "Pagar con Link (Estados Unidos, Canadá)"],
-    ["Retient une façon de faire pour la refaire", "Keeps a way of doing to do it again", "Merkt sich eine Vorgehensweise, um sie zu wiederholen", "Recuerda una forma de hacer para repetirla"],
-    ["Cherche dans vos conversations passées", "Searches your past conversations", "Sucht in euren früheren Gesprächen", "Busca en vuestras conversaciones pasadas"],
-    ["Découpe un travail en étapes", "Splits a job into steps", "Teilt eine Arbeit in Schritte", "Divide un trabajo en pasos"],
-    ["Lance un assistant pour un travail long", "Starts a helper for a long job", "Startet einen Helfer für eine lange Arbeit", "Lanza un asistente para un trabajo largo"],
-    ["Dans son espace", "In its space", "In seinem Bereich", "En su espacio"],
-    ["Agit sur un écran à sa place", "Acts on a screen for you", "Bedient einen Bildschirm für dich", "Actúa en una pantalla por ti"],
-    ["Un dossier, une boîte mail", "A folder, a mailbox", "Ein Ordner, ein Postfach", "Una carpeta, un buzón"],
-    ["Importe une discussion exportée", "Imports an exported chat", "Importiert einen exportierten Chat", "Importa un chat exportado"],
-    ["Lumières, chauffage, prises", "Lights, heating, plugs", "Licht, Heizung, Steckdosen", "Luces, calefacción, enchufes"],
-    ["Tes dépôts de code", "Your code repositories", "Deine Code-Repositorys", "Tus repositorios de código"],
-    ["Tes pages et bases Notion", "Your Notion pages and databases", "Deine Notion-Seiten und -Datenbanken", "Tus páginas y bases de Notion"],
-    ["Ton patrimoine, en lecture seule", "Your wealth, read only", "Dein Vermögen, nur lesen", "Tu patrimonio, solo lectura"],
 ];
 
 /// `fr` (a registry's word) in `lang`; what the table doesn't hold stays as it is (a brand, a toolset's own label).
@@ -919,7 +900,7 @@ fn word_in(lang: &str, fr: &str) -> String {
     WORDS.iter().find(|w| w[0] == fr).map(|w| pick(lang, w[0], w[1], w[2], w[3]).to_string()).unwrap_or_else(|| fr.to_string())
 }
 
-/// `item` in `agent`'s language (its name and line, a connector's words).
+/// `item` in `agent`'s language (its name, a connector's words).
 fn in_language(config: &Config, agent: &str, mut item: Item) -> Item {
     let lang = lang_of(config, agent);
     if let Switch::Connector(_) = item.switch {
@@ -930,12 +911,9 @@ fn in_language(config: &Config, agent: &str, mut item: Item) -> Item {
             "es" => format!("Conector «{name}»"),
             _ => format!("Connecteur « {name} »"),
         };
-        item.line = pick(lang, "Un connecteur qu'il a fait, approuvé avant", "A connector it made, approved before",
-                         "Ein Connector, den es gebaut hat, schon freigegeben", "Un conector que hizo, aprobado antes").to_string();
         return item;
     }
     item.label = word_in(lang, &item.label);
-    item.line = word_in(lang, &item.line);
     item
 }
 
@@ -1076,7 +1054,6 @@ fn card_of(config: &Config, ask: &Ask) -> Dict {
             "tool": ask.tool,
             "kind": kind,
             "label": ask.label,
-            "line": item_json.get("line").cloned().unwrap_or(json!("")),
             "icon": {"sf": item_json.get("sf").cloned().unwrap_or(json!("puzzlepiece.extension")),
                      "material": item_json.get("material").cloned().unwrap_or(json!("Extension"))},
             "risk": item_json.get("risk").cloned().unwrap_or(json!("check")),
@@ -1191,6 +1168,10 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict, run: 
         let ids: Vec<String> = askable(&config, agent).into_iter().map(|i| i.id).collect();
         return tool_text(&format!("tool: one of {}.", ids.join(", ")), true);
     };
+    // on the offer, « Santé » closed to its model: said now, never a card whose « Oui » would open nothing
+    if let Some(why) = (item.id == "health").then(|| crate::health::eu_refusal(&config, agent)).flatten() {
+        return tool_text(&why, true);
+    }
     let reason = crate::cards::quoted(arguments.get("why").and_then(Value::as_str).unwrap_or(""), REASON_MAX);
     if reason.is_empty() {
         return tool_text("why: one short sentence in their language, what you'll do with it for them.", true);
@@ -1859,7 +1840,7 @@ mod tests {
         let mut config = config_in(&dir, true);
         config.agents.get_mut("vie").unwrap().display_name = "Vie".into();
         let item = in_language(&config, "vie", connector_item(&connector));
-        assert!(item.label.contains("Garmin") && !item.line.is_empty());
+        assert!(item.label.contains("Garmin"));
     }
 
     #[test]

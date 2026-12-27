@@ -794,7 +794,9 @@ async fn gone(state: &AppState, agent: &AgentConfig, run_id: &str, place: &Place
     crate::notifications::read_card(state, &agent.name, id, run_id).await;
     // answered through its own route (the secure field, the sites' or the connector's screen): the decision it kept;
     // none (withdrawn, expired): nobody answered, nothing to resume
-    if let Some(choice) = decision_since(&state.config(), &agent.name, run_id, 0.0) {
+    let config = state.config();
+    let came = || crate::phone_exit::agent::came_for(&config, run_id).then(|| "once".to_string());
+    if let Some(choice) = decision_since(&config, &agent.name, run_id, 0.0).or_else(came) {
         decide(state, run_id, place, &choice);
     }
 }

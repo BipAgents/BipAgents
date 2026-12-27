@@ -164,7 +164,7 @@ def test_the_card_flow(bridges):
     """The agent asks; the card (« Oui » / « Non » only, 1.2); « once » makes the session the phone carries; an older
     app's « always » is a plain « Oui », no site kept for good; « Non » makes nothing; the tool says what happened and
     never lets the agent retry blindly."""
-    bridge = exit_bridge(bridges)
+    bridge = exit_bridge(bridges, start_wait_seconds=5)
     names = [t["name"] for t in rpc(bridge, "tools/list").json()["result"]["tools"]]
     assert "ask_phone_exit" in names
     asked = call(bridge, "ask_phone_exit", {"site": f"https://www.{SITE}/espace?x=1", "reason": "Cloudflare"})
@@ -323,6 +323,44 @@ def test_no_phone_never_the_datacenter_and_the_agent_told_why(bridges):
     assert "Toujours" in card["description"] or "Always" in card["description"]
     reasons = [e["reason"] for e in bridge.logged("phone exit refused")]
     assert reasons[-2:] == ["not_started", "paused"], reasons
+
+
+def test_yes_and_no_phone_came_asking_again_makes_a_card_that_starts_it(bridges):
+    """27/12 (Alex's Android): « Oui », no phone came, and asking again only answered « it has not started yet »: nothing
+    on the phone could start it again. A session no phone came to carry asks again; its « Oui » is a new session the
+    phone carries at once, « Non » leaves nothing waiting."""
+    bridge = exit_bridge(bridges)
+
+    def answer(choice):
+        [card] = cards(bridge)
+        return bridge.post("/v1/approve", headers=AUTH, json={"agent": "wellness", "run_id": card["run_id"],
+                                                               "choice": choice}).json()
+
+    async def stream():
+        line, _, writer = await exit_stream(sock(bridge), HOST)
+        writer.close()
+        return line, await hub_line(sock(bridge), f"STATE wellness {HOST}")
+
+    call(bridge, "ask_phone_exit", {"site": SITE})
+    first = answer("once")["exit"]["session"]
+    assert asyncio.run(stream()) == ("ERR not_started", "NONE")
+    assert "got a card" in text_of(call(bridge, "ask_phone_exit", {"site": SITE}))
+    assert asyncio.run(hub_line(sock(bridge), f"STATE wellness {HOST}")) == "WAITING"
+    assert "exit" not in answer("deny")
+    call(bridge, "ask_phone_exit", {"site": SITE})
+    second = answer("once")["exit"]["session"]
+    assert second["id"] != first["id"] and second["state"] == "accepted"
+    assert [s["id"] for s in bridge.get("/v1/exit/sessions", headers=AUTH).json()["sessions"]] == [second["id"]]
+
+    async def steps(phone, got):
+        # carried: live, no card any more however long ago the « Oui » was
+        await asyncio.sleep(0.6)
+        return await carry(bridge, 1000), await hub_line(sock(bridge), f"ASK wellness {HOST} DataDome")
+
+    assert asyncio.run(with_phone(bridge, steps, [second["id"]])) == (True, "LIVE")
+    time.sleep(1.5)   # the Boîte's look, every second: nothing said of the one replaced, as the new one works
+    assert bridge.get("/v1/exit/journal", headers=AUTH).json()["sessions"][0]["ended"] == "replaced"
+    assert not [i for i in boite_items(bridge) if "phone.example" in json.dumps(i)], boite_items(bridge)
 
 
 def test_a_challenge_page_asks_the_person(bridges):
@@ -849,6 +887,22 @@ def test_yes_to_the_phone_card_resumes_the_agent_once_in_its_conversation(bridge
     assert answered.status_code == 200 and answered.json()["exit"]["session"]["sites"] == [SITE], answered.text
     told = once(fakes, "api_vinted")
     assert "ALLOWED" in told and f"open {SITE} again now" in told, told
+
+
+def test_the_phone_back_by_itself_takes_its_useless_card_away_and_the_agent_goes_on(bridges, fakes):
+    """27/12 (review): a phone lost a while, a card made to start it again, the phone back by itself: the card stayed.
+    It goes, no answer is written for the person, and the agent that waited for it goes on, once."""
+    from test_cards_resume import once
+    bridge, card = phone_card_in_a_turn(bridges, fakes, "api_back", "run_back")
+    session = start_session(bridge, agent="vie")
+
+    async def steps(phone, got):
+        return await asyncio.to_thread(wait_for, lambda: not cards(bridge)), await asyncio.to_thread(once, fakes, "api_back")
+
+    gone, told = asyncio.run(with_phone(bridge, steps, [session["id"]]))
+    assert gone and f"open {SITE} again now" in told, told
+    kept = bridge.state_dir / "approvals" / "vie.jsonl"
+    assert not kept.exists() or card["run_id"] not in kept.read_text()
 
 
 def test_no_to_the_phone_card_resumes_the_agent_once_to_say_it_cannot(bridges, fakes):
