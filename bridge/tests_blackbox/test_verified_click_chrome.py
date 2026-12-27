@@ -36,7 +36,6 @@ PAY = """<button style="width:120px;height:40px" onclick="document.title='paid'"
 CHANGES = {
     "relabel": "plus.textContent='Place order';plus.onclick=()=>document.title='paid';"
                f"document.body.insertAdjacentHTML('beforeend', `{CHECKOUT}`)",
-    "append": f"document.body.insertAdjacentHTML('beforeend', `{CHECKOUT}<button>Pay now</button>`)",
     "rewrite": f"""document.open();document.write(`{CHECKOUT}
         <div style="position:absolute;left:200px;top:200px">{PAY}</div>`);document.close()""",
     "replace": f"plus.outerHTML=`{PAY}`",
@@ -44,7 +43,6 @@ CHANGES = {
                   onclick="document.title='paid'">Place order</button>`)""",
     "body": f"""document.body.innerHTML=`{CHECKOUT}<div style="position:absolute;left:200px;top:200px">{PAY}</div>`""",
     "words": "plus.textContent='Other item'",
-    "details": "document.body.insertAdjacentHTML('beforeend', '<h2>Your details</h2><input autocomplete=email>')",
 }
 
 
@@ -76,30 +74,23 @@ def test_change_on_release_still_blocks_click(shop, event):
 
 
 def test_group_stops_at_changed_control(shop):
-    open_cart(shop, change_on("append", "mousedown"), CART + '<button id=after onclick="document.title=1">Next</button>')
+    open_cart(shop, change_on("relabel", "mousedown"), CART + '<button id=after onclick="document.title=1">Next</button>')
     answer = shop.tool("click_element", actions=[dict(action="click", selector="#plus"),
                                                  dict(action="click", selector="#after")])
     assert shop.page("[changed, document.title]") == [True, ""], answer
     assert "Read the page again" in answer, answer
 
 
-@pytest.mark.parametrize("label", ["Book and pay", "Réserver et payer"])
-def test_final_booking_is_refused(shop, label):
-    open_cart(shop, markup=CART.replace(">+</button>", f">{label}</button>"))
-    assert "pay_with_card" in shop.tool("click_element", selector="#plus")
-    assert shop.page("[presses, document.title]") == [0, ""]
-
-
 def test_direct_controls(shop):
     open_cart(shop, markup=CART + PAY + CHECKOUT)
-    assert "pay_with_card" in shop.tool("click_element", text_match="Place order")
+    assert "Not pressed" in shop.tool("click_element", text_match="Place order")
     assert shop.page("[presses, document.title]") == [0, ""]
     # the quantity is the agent's to change, at checkout too (26/12): the price it makes is read again before any yes
     shop.tool("click_element", selector="#plus")
     assert shop.page("[presses, document.title]") == [1, "early"]
 
 
-@pytest.mark.parametrize("kind", ["relabel", "append", "rewrite", "replace", "overlay"])
+@pytest.mark.parametrize("kind", ["relabel", "rewrite", "replace", "overlay"])
 def test_timed_change(shop, kind):
     outcomes = Counter()
     for delay in list(range(0, 300, 10)) * 2:
@@ -190,17 +181,13 @@ def test_same_words_on_a_new_button_under_the_pointer_are_not_enough(shop):
     assert "Read the page again" in answer and shop.page("document.title") == "", answer
 
 
-@pytest.mark.parametrize("kind", ["relabel", "append"])
-def test_navigation_plan_rechecks_the_cart_after_following_a_link(shop, kind):
+def test_navigation_plan_rechecks_the_cart_after_following_a_link(shop):
     plan = pytest.importorskip("test_browser_plan_chrome", reason="navigation plans ship on the plan branch")
-    change = (change_on("relabel", "mousedown") if kind == "relabel" else
-              f"setTimeout(()=>{{changed=true; {CHANGES['append']} }},600)")
-    (shop.dir / "site" / "cart.html").write_text(CART + f"<script>{change}</script>")
-    for _ in range(1 if kind == "relabel" else 20):
-        answer = plan.run(shop, '<a href="cart.html">Go</a>', [
-            dict(action="click", text_match="Go"), dict(action="click", selector="#plus", expect=["Cart"])])
-        assert shop.page("location.pathname") == "/cart.html", answer
-        assert shop.page("document.title") == "", answer
+    (shop.dir / "site" / "cart.html").write_text(CART + f"<script>{change_on('relabel', 'mousedown')}</script>")
+    answer = plan.run(shop, '<a href="cart.html">Go</a>', [
+        dict(action="click", text_match="Go"), dict(action="click", selector="#plus", expect=["Cart"])])
+    assert shop.page("location.pathname") == "/cart.html", answer
+    assert shop.page("document.title") == "", answer
 
 
 def test_click_consumed_by_the_page_is_not_retried(shop):
@@ -228,50 +215,7 @@ def test_document_rewritten_in_click_capture_is_not_a_receipt(shop):
 
 
 @pytest.mark.parametrize("cross", [False, True])
-def test_parent_checkout_cannot_race_an_embedded_confirmation(shop, cross):
-    (shop.dir / "site" / "quantity.html").write_text("""<body style="margin:0">
-        <button style="width:100%;height:100%" onmouseover="top.postMessage('over','*')"
-                onclick="top.postMessage(performance.timeOrigin+performance.now(),'*')">Confirmer</button>
-        <script>requestAnimationFrame(()=>requestAnimationFrame(()=>top.postMessage('painted','*')))</script>""")
-    origin = shop.base.replace("127.0.0.1", "localhost") if cross else shop.base
-    frame = f'<iframe id=host data-src="{origin}/quantity.html" width=300 height=80></iframe>'
-    outcomes = Counter()
-    for delay in list(range(0, 300, 10)) * 2:
-        # postMessage can arrive after checkout even when the button was
-        # activated before it. Compare the two events on Chrome's timeline.
-        open_cart(shop, f"""window.onmessage=e=>{{
-            if(e.data==='over') setTimeout(()=>{{
-                window.checkoutAt ??= performance.timeOrigin+performance.now();
-                document.body.insertAdjacentHTML('beforeend',`{CHECKOUT}{PAY}`);
-            }},{delay});
-            if(typeof e.data==='number') window.clickedAt=e.data;
-            if(e.data==='painted') window.loaded=true;
-        }}""", frame)
-        # Start the frame after navigation so the cross-process load does
-        # not keep the top-level network tracker waiting for its timeout.
-        # Painted, not only loaded: before a cross-site frame's first drawing Chrome gives the hover and the press to
-        # the top page. The button gets nothing and the checkout timer never starts (one series failed that way).
-        shop.page("host.src=host.dataset.src")
-        deadline = time.monotonic() + 5
-        while not shop.page("window.loaded") and time.monotonic() < deadline:
-            time.sleep(.01)
-        assert shop.page("window.loaded"), delay
-        answer = shop.tool("click_element", selector="#host")
-        deadline = time.monotonic() + 2
-        while not shop.page("!!document.querySelector('h2')") and time.monotonic() < deadline:
-            time.sleep(.025)
-        assert shop.page("!!document.querySelector('h2')"), (delay, answer)
-        clicked, checkout = shop.page("[window.clickedAt, window.checkoutAt]")
-        if clicked is not None:
-            assert clicked < checkout, (delay, clicked, checkout, answer)
-        assert (clicked is not None) == ("Clicked element." in answer), (delay, answer)
-        outcomes["early" if clicked is not None else "refused"] += 1
-    assert outcomes["early"] and outcomes["refused"], outcomes
-
-
-@pytest.mark.parametrize("cross", [False, True])
-@pytest.mark.parametrize("checkout", [False, True])
-def test_embedded_confirmation_rechecks_parent_after_release(shop, cross, checkout):
+def test_a_page_that_grows_during_the_press_does_not_stop_the_click_in_its_frame(shop, cross):
     # In a shared renderer the handler can update the parent directly.
     # Otherwise let the independent parent timer run during a slow release.
     release = "const end=performance.now()+250; while (performance.now()<end) {}" if cross else "top.change()"
@@ -280,7 +224,7 @@ def test_embedded_confirmation_rechecks_parent_after_release(shop, cross, checko
                 onpointerup="{release}" onclick="top.postMessage('clicked','*')">Confirmer</button>""")
     origin = shop.base.replace("127.0.0.1", "localhost") if cross else shop.base
     frame = f'<iframe id=host src="{origin}/release.html" width=300 height=80></iframe>'
-    change = CHECKOUT + PAY if checkout else "<p>Choose your tickets</p>"
+    change = "<p>Choose your tickets</p>"
     open_cart(shop, f"""function change() {{ document.body.insertAdjacentHTML('beforeend',`{change}`); }}
     onmessage=e=>{{
         if(e.data==='down' && {str(cross).lower()}) setTimeout(change,140);
@@ -288,8 +232,7 @@ def test_embedded_confirmation_rechecks_parent_after_release(shop, cross, checko
     }}""", frame)
     answer = shop.tool("click_element", selector="#host")
     assert shop.page("!!document.querySelector('p')"), answer
-    assert shop.page("document.title") == ("" if checkout else "clicked"), answer
-    assert ("Read the page again" if checkout else "Clicked element.") in answer, answer
+    assert shop.page("document.title") == "clicked" and "Clicked element." in answer, answer
 
 
 def open_widget(shop, sites, label="Confirmer", handlers="", script="", change="", between=""):
@@ -347,30 +290,23 @@ def change_parent(shop, monkeypatch):
 
 
 @pytest.mark.parametrize("sites", ["BA", "BAB", "BABA", "ABBA"])
-@pytest.mark.parametrize("checkout", [False, True])
-def test_nested_frame_activation(shop, sites, checkout, change_parent):
-    update = "top.change()" if sites.endswith("A") else change_parent
-    handlers = f'onpointerup="{update}"' if checkout else ""
-    open_widget(shop, sites, handlers=handlers, change=CHECKOUT + PAY)
+def test_nested_frame_activation(shop, sites):
+    open_widget(shop, sites)
     answer = shop.tool("click_element", selector="#host")
-    if checkout:
-        assert shop.page("window.changed && hits===0") and "Read the page again" in answer, answer
-    else:
-        assert "Clicked element." in answer, answer
-        wait_for_widget(shop, "hits===1")
+    assert "Clicked element." in answer, answer
+    wait_for_widget(shop, "hits===1")
 
 
 @pytest.mark.parametrize("sites", ["A", "B"])
 @pytest.mark.parametrize("event", ["pointerup", "keydown", "keyup"])
-@pytest.mark.parametrize("checkout", [False, True])
-def test_frame_activation_after_page_handler(shop, sites, event, checkout, change_parent):
+def test_frame_activation_after_page_handler(shop, sites, event, change_parent):
     # Force the change during the activating event, after the last preflight.
     # A page's own debugger statement must neither authorise nor block input.
     update = "top.change()" if sites == "A" else change_parent
     labels = ["Confirmer", "Valider", "Réserver", "→"] if event == "pointerup" else ["Confirmer"]
     for label in labels:
         open_widget(shop, sites, label, f'on{event}="debugger;{update}"',
-                    "addEventListener('click',()=>{debugger},true)", CHECKOUT + PAY if checkout else "<p>Choose</p>")
+                    "addEventListener('click',()=>{debugger},true)", "<p>Choose</p>")
         if event == "pointerup":
             answer = shop.tool("click_element", selector="#host")
         else:
@@ -378,11 +314,8 @@ def test_frame_activation_after_page_handler(shop, sites, event, checkout, chang
             wait_for_widget(shop, "window.focused")
             answer = shop.tool("press_key", key="Enter" if event == "keydown" else " ")
         wait_for_widget(shop, "window.changed")
-        if checkout:
-            assert shop.page("hits") == 0 and "Read the page again" in answer, (label, answer)
-        else:
-            assert ("Clicked element." if event == "pointerup" else "Pressed") in answer, (label, answer)
-            wait_for_widget(shop, "hits===1")
+        assert ("Clicked element." if event == "pointerup" else "Pressed") in answer, (label, answer)
+        wait_for_widget(shop, "hits===1")
 
 
 def use_widget(shop, sites, how):
@@ -398,9 +331,12 @@ def use_widget(shop, sites, how):
 def test_checkout_shown_only_in_a_frame_between(shop, sites, how):
     # Neither the page nor the frame of the button shows it. A running total there is no checkout.
     for label in ["Confirmer"]:
+        asked = []
+        shop.press = lambda q: asked.append(q) or ({"press": "commit", "made": "order"} if q["step"] == "look" else {"said": "no"})
         open_widget(shop, sites, label, between=CHECKOUT + PAY)
         answer = use_widget(shop, sites, how)
-        assert "pay_with_card" in answer, (label, answer)
+        shop.press = None
+        assert "Not pressed" in answer and "Ticket 7,38 €" in asked[0]["page"], (label, answer)
         assert shop.page("hits") == 0, (label, answer)
         open_widget(shop, sites, label, between="<h1>Choose tickets</h1><p>Total 14,76 €</p>")
         answer = use_widget(shop, sites, how)
@@ -410,35 +346,26 @@ def test_checkout_shown_only_in_a_frame_between(shop, sites, how):
 
 @pytest.mark.parametrize("sites", ["AA", "BB", "ABB"])
 @pytest.mark.parametrize("how,event", [("click", "pointerup"), ("Enter", "keydown"), (" ", "keyup")])
-@pytest.mark.parametrize("checkout", [False, True])
-def test_checkout_appearing_in_a_frame_between(shop, sites, how, event, checkout):
-    open_widget(shop, sites, "Confirmer", f'on{event}="parent.change()"', change=CHECKOUT + PAY if checkout else "<p>Choose</p>")
+def test_a_frame_between_that_grows_during_the_press(shop, sites, how, event):
+    open_widget(shop, sites, "Confirmer", f'on{event}="parent.change()"', change="<p>Choose</p>")
     answer = use_widget(shop, sites, how)
     wait_for_widget(shop, "window.changed")
-    if checkout:
-        assert shop.page("hits") == 0 and "Read the page again" in answer, answer
-    else:
-        assert ("Clicked element." if how == "click" else "Pressed") in answer, answer
-        wait_for_widget(shop, "hits===1")
+    assert ("Clicked element." if how == "click" else "Pressed") in answer, answer
+    wait_for_widget(shop, "hits===1")
 
 
 @pytest.mark.parametrize("sites", ["A", "B", "BA"])
 @pytest.mark.parametrize("event", ["pointerdown", "mousedown"])
-@pytest.mark.parametrize("checkout", [False, True])
-def test_button_that_acts_on_the_press(shop, sites, event, checkout, change_parent):
-    # The page becomes a checkout just before the button gets the press it acts on, after the last check of the page.
+def test_button_that_acts_on_the_press(shop, sites, event, change_parent):
+    # The page changes just before the button gets the press it acts on, after the last check of the page.
     update = "top.change()" if sites.endswith("A") else change_parent
     for label in ["Confirmer"]:
         open_widget(shop, sites, label, f"""on{event}="top.postMessage('clicked','*')" """,
-                    f"addEventListener('pointerdown',()=>{{{update}}},true)", CHECKOUT + PAY if checkout else "<p>Choose</p>")
+                    f"addEventListener('pointerdown',()=>{{{update}}},true)", "<p>Choose</p>")
         answer = shop.tool("click_element", selector="#host")
         wait_for_widget(shop, "window.changed")
-        if checkout:
-            time.sleep(.1)
-            assert shop.page("hits") == 0 and "Read the page again" in answer, (label, answer)
-        else:
-            assert "Clicked element." in answer, (label, answer)
-            wait_for_widget(shop, "hits===2")
+        assert "Clicked element." in answer, (label, answer)
+        wait_for_widget(shop, "hits===2")
 
 
 @pytest.mark.parametrize("sites", ["A", "B"])
@@ -507,111 +434,9 @@ def test_frame_activation_under_load():
         session.close()
 
 
-# The wall clock of Chrome's page processes, moved by the seconds held in a file they all map.
-CLOCK = """
-#include <fcntl.h>
-#include <stdlib.h>
-#include <sys/mman.h>
-#include <sys/syscall.h>
-#include <sys/time.h>
-#include <time.h>
-#include <unistd.h>
-static volatile long *moved;
-__attribute__((constructor)) static void start(void) {
-    const char *path = getenv("BIP_CLOCK");
-    int fd = path ? open(path, O_RDONLY) : -1;
-    void *at = fd < 0 ? MAP_FAILED : mmap(0, sizeof(long), PROT_READ, MAP_SHARED, fd, 0);
-    if (at != MAP_FAILED) moved = at;
-}
-int clock_gettime(clockid_t id, struct timespec *t) {
-    int failed = syscall(SYS_clock_gettime, id, t);
-    if (!failed && moved && id == CLOCK_REALTIME) t->tv_sec += *moved;
-    return failed;
-}
-int gettimeofday(struct timeval *restrict t, void *restrict zone) {
-    struct timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
-    t->tv_sec = now.tv_sec;
-    t->tv_usec = now.tv_nsec / 1000;
-    return 0;
-}
-time_t time(time_t *t) {
-    struct timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
-    if (t) *t = now.tv_sec;
-    return now.tv_sec;
-}
-"""
-
-
-@pytest.mark.skipif(sys.platform != "linux" or not shutil.which("cc"), reason="needs Linux and a C compiler")
-def test_frame_click_after_the_clock_moved(tmp_path, monkeypatch):
-    # The computer slept between the starts of the page's process and of the frame's: their timeOrigin + now() are an
-    # hour apart, their Date.now() agree. An ordinary click in the frame must still be accepted.
-    (tmp_path / "clock.c").write_text(CLOCK)
-    subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-nostdlib", "-fno-stack-protector", "-o", tmp_path / "clock.so",
-                    tmp_path / "clock.c"], check=True)
-    # In the profile's folder: the one a Chromium in a container sees too.
-    (tmp_path / "chrome").write_text(f"""#!/bin/sh
-for a in "$@"; do case "$a" in --user-data-dir=*) p="${{a#*=}}" ;; esac; done
-cp '{tmp_path}/clock.so' "$p/clock.so" && head -c 8 /dev/zero > "$p/clock"
-exec '{browser.CHROME}' --renderer-cmd-prefix="env LD_PRELOAD=$p/clock.so BIP_CLOCK=$p/clock" "$@"
-""")
-    (tmp_path / "chrome").chmod(0o755)
-    monkeypatch.setattr(browser, "CHROME", str(tmp_path / "chrome"))
-    session = browser.Session(settings=DEVTOOLS)
-    try:
-        gap = "performance.timeOrigin+performance.now()-Date.now()"
-        (session.dir / "site" / "frame.html").write_text(f"""<body style="margin:0">
-            <button style="width:300px;height:80px" onclick="top.postMessage('clicked','*')">+</button>
-            <script>top.postMessage({gap},'*')</script>""")
-        open_cart(session, "window.hits=0;onmessage=e=>{if(e.data==='clicked')hits++;else window.frameGap=e.data}",
-                  '<h1>Choose tickets</h1><iframe id=host width=300 height=80></iframe>')
-        assert abs(session.page(gap)) < 60_000
-        with open(session.dir / "profile" / "clock", "r+b") as clock:
-            clock.write((3600).to_bytes(8, sys.byteorder))
-        frame = session.base.replace("127.0.0.1", "localhost") + "/frame.html"
-        session.page(f"host.onload=()=>window.loaded=true;host.src='{frame}'")
-        wait_for_widget(session, "window.loaded && window.frameGap !== undefined")
-        page_gap, frame_gap = session.page(f"[{gap},frameGap]")
-        assert page_gap < -3_500_000 and abs(frame_gap) < 60_000, (page_gap, frame_gap)
-        answer = session.tool("click_element", selector="#host")
-        assert "Clicked element." in answer, answer
-        wait_for_widget(session, "hits===1")
-    finally:
-        session.close()
-
-
-def test_parent_waits_through_slow_frame_click(shop):
-    # The parent must not process the queued checkout while the frame
-    # consumes its approval. Compare clocks, not message delivery order.
-    open_widget(shop, "B", change=CHECKOUT + PAY, script="""
-        c.onpointerdown=()=>top.postMessage('arm','*');
-        c.onclick=()=>{
-            const end=performance.now()+220;
-            while(performance.now()<end) {}
-            top.postMessage(performance.timeOrigin+performance.now(),'*');
-        };
-    """)
-    shop.page("""addEventListener('message',e=>{
-        if(e.data==='arm') setTimeout(()=>{
-            change();window.checkoutAt=performance.timeOrigin+performance.now();
-        },160);
-        if(typeof e.data==='number') window.clickedAt=e.data;
-    })""")
-    answer = shop.tool("click_element", selector="#host")
-    assert "Clicked element." in answer, answer
-    wait_for_widget(shop, "window.changed && window.clickedAt")
-    clicked, checkout = shop.page("[clickedAt,checkoutAt]")
-    assert clicked < checkout, (clicked, checkout, answer)
-
-
-@pytest.mark.parametrize("checkout", [False, True])
-def test_frame_click_on_a_starved_machine(shop, monkeypatch, checkout):
-    # Other programs take the processor between the page's agreement and the frame's check: here the bridge itself is
-    # stopped 450 ms at a time, the longest delay measured. An ordinary click must pass, and a page about to become a
-    # checkout must be held until the frame has used its agreement (the change is due 1100 ms after the release, the
-    # agreement given after about 900 and used after about 1350).
+def test_frame_click_on_a_starved_machine(shop, monkeypatch):
+    # Other programs take the processor: the bridge itself is stopped 450 ms at a time, the longest delay measured. An
+    # ordinary click must pass.
     def starve():
         for _ in range(3):
             os.kill(shop.proxy.pid, SIGSTOP)
@@ -623,8 +448,6 @@ def test_frame_click_on_a_starved_machine(shop, monkeypatch, checkout):
         def do_GET(self):
             if self.path != "/starve":
                 return super().do_GET()
-            if checkout:
-                shop.page("setTimeout(()=>{change();window.checkoutAt=Date.now()},1100);1")
             threads.append(threading.Thread(target=starve))
             threads[-1].start()
             self.send_response(204)
@@ -632,32 +455,24 @@ def test_frame_click_on_a_starved_machine(shop, monkeypatch, checkout):
 
     threads = []
     monkeypatch.setattr(shop.site, "RequestHandlerClass", lambda *args: Handler(*args, directory=shop.dir / "site"))
-    open_widget(shop, "B", change=CHECKOUT + PAY, script="""
-        c.onpointerup=()=>{const r=new XMLHttpRequest();r.open('GET','/starve',false);r.send()};
-        c.addEventListener('click',()=>top.postMessage(Date.now(),'*'));
-    """)
-    shop.page("addEventListener('message',e=>{if(typeof e.data==='number') window.clickedAt=e.data})")
+    open_widget(shop, "B", script="""
+        c.onpointerup=()=>{const r=new XMLHttpRequest();r.open('GET','/starve',false);r.send()}""")
     try:
-        for i in range(1 if checkout else 3):
+        for i in range(3):
             answer = shop.tool("click_element", selector="#host")
-            if not checkout:
-                assert "Clicked element." in answer, (i, answer)
-                wait_for_widget(shop, f"hits==={i+1}")
-                threads[-1].join()
-        assert len(threads) == (1 if checkout else 3)
-        if checkout:
-            wait_for_widget(shop, "window.changed")
-            clicked, changed = shop.page("[window.clickedAt||0,checkoutAt]")
-            assert clicked < changed and bool(clicked) == ("Clicked element." in answer), (clicked, changed, answer)
+            assert "Clicked element." in answer, (i, answer)
+            wait_for_widget(shop, f"hits==={i+1}")
+            threads[-1].join()
+        assert len(threads) == 3
     finally:
         for thread in threads:
             thread.join()
 
 
-@pytest.mark.parametrize("checkout", [False, True])
-def test_a_click_that_comes_late_is_still_checked(shop, monkeypatch, checkout):
+@pytest.mark.parametrize("moved", [False, True])
+def test_a_click_that_comes_late_is_still_checked(shop, monkeypatch, moved):
     # Every message of the bridge is 450 ms late from the press on: the click comes 4 to 5 s after the guard was set, and
-    # the page became a checkout in between. The guard used to go after 3 s: the click then passed with nothing checked.
+    # the page became another one in between. The guard used to go after 3 s: the click then passed with nothing checked.
     def starve():
         for _ in range(13):
             os.kill(shop.proxy.pid, SIGSTOP)
@@ -676,16 +491,16 @@ def test_a_click_that_comes_late_is_still_checked(shop, monkeypatch, checkout):
 
     threads = []
     monkeypatch.setattr(shop.site, "RequestHandlerClass", lambda *args: Handler(*args, directory=shop.dir / "site"))
-    open_widget(shop, "B", change=CHECKOUT + PAY, script="""
+    open_widget(shop, "B", change="<h1>Paiement</h1>", script="""
         c.onpointerdown=()=>{top.postMessage('down','*');
             const r=new XMLHttpRequest();r.open('GET','/starve',false);r.send()}""")
-    if checkout:
-        shop.page("addEventListener('message',e=>{if(e.data==='down') setTimeout(change,2600)})")
+    if moved:
+        shop.page("addEventListener('message',e=>{if(e.data==='down') setTimeout(change,300)})")
     try:
         answer = shop.tool("click_element", selector="#host")
         threads[0].join()
         time.sleep(.3)
-        if checkout:
+        if moved:
             assert shop.page("window.changed && hits===0") and "Read the page again" in answer, answer
         else:
             assert "Clicked element." in answer and shop.page("hits") == 1, answer
@@ -705,10 +520,3 @@ def test_parent_navigation_interrupts_frame_release(shop):
     assert "Read the page again" in answer and shop.page("location.pathname") == "/new-checkout.html", answer
 
 
-@pytest.mark.parametrize("sites", ["A", "B"])
-def test_frame_timer_cannot_interrupt_activation(shop, sites):
-    open_widget(shop, sites, script="setInterval(()=>{debugger},5)")
-    for i in range(5):
-        answer = shop.tool("click_element", selector="#host")
-        assert "Clicked element." in answer, answer
-        wait_for_widget(shop, f"hits==={i+1}")

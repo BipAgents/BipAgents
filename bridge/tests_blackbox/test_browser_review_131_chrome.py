@@ -1,6 +1,5 @@
 """The three-week browser review (21/12) on invented pages in a real Chromium, no model, no site, no card: a frame of
-another site no longer costs five seconds, the agent is told what it can't read, a booking with nothing to
-pay now is pressed while nothing about paying is loosened, a long letter is written whole, a passenger's title and country are no order."""
+another site no longer costs five seconds, the agent is told what it can't read, a long letter is written whole, a passenger's title and country are no order."""
 import http.server
 import threading
 import time
@@ -94,54 +93,7 @@ def test_only_frames_a_person_sees_are_named_and_without_their_fragment(shop, sl
     assert "Rendez-vous" in shop.tool("get_page_content"), "read again: still said"
 
 
-# --- 3: a booking with nothing to pay now ------------------------------------------------------------------------------
-
-FREE = "<h1>Restaurant Essai</h1><p>Réservation gratuite, sans carte bancaire.</p>"
-BARE = "<h1>Restaurant Essai</h1><p>Table pour deux, jeudi à 20 h.</p>"
-BOOK = "<button id=go type=button onclick=\"window.sent=(window.sent||0)+1\">{}</button>"
-
-
-def book(shop, words, label="Confirmer la réservation", script=""):
-    page(shop, words + BOOK.format(label), script)
-    return twice(shop, lambda: shop.tool("click_element", selector="#go")), shop.page("window.sent || 0")
-
-
-def twice(shop, press):
-    """A booking's press: again once the agent was told what its form has chosen and the page's prices."""
-    said = press()
-    if "Not pressed yet" in said:
-        assert shop.page("window.sent || 0") == 0, said
-        said = press()
-    return said
-
-
-# Nothing to pay now, as the page shows it: what it adds (a fee for not coming, a deposit in a picture) is the agent's to
-# read and to ask about before pressing (jobs.rs `BROWSE_INSTRUCTIONS`, owner 24/12).
-GOES = {
-    "called free": FREE,
-    "nothing said": BARE,
-    "a total of zero": "<h1>Visite</h1><p>Total : 0,00 €</p>",
-    "nothing today": "<h1>Hôtel</h1><p>Total à payer aujourd'hui : 0 €</p><p>Le solde est à régler sur place.</p>",
-    "a menu's price": FREE + "<p>Menu du soir 35 €</p>",
-    "a fee for not coming": FREE + "<p>En cas d'absence, la totalité du menu vous sera demandée.</p>",
-}
-
-
-@pytest.mark.parametrize("kind", GOES)
-@pytest.mark.parametrize("label", ["Confirmer la réservation", "Book now", "Confirm booking", "Confirm your reservation"])
-def test_a_booking_with_nothing_to_pay_now_is_pressed(shop, kind, label):
-    said, sent = book(shop, GOES[kind], label)
-    assert sent == 1 and "Clicked element." in said and "confirm_booking" not in said, said
-
-
-@pytest.mark.parametrize("how", ["press_enter", "newline", "key"])
-def test_enter_in_a_booking_form_sends_it_once(shop, how):
-    page(shop, FREE + """<form id=f onsubmit="window.sent=(window.sent||0)+1;return false"><label>Prénom <input id=n></label>
-        <button>Confirmer la réservation</button></form>""")
-    said = twice(shop, lambda: shop.tool("press_key", selector="#n", key="Enter") if how == "key" else
-                 shop.tool("type_text", selector="#n", text="Sam" + ("\n" if how == "newline" else ""), press_enter=how == "press_enter"))
-    assert shop.page("window.sent || 0") == 1, said
-
+# --- 3: keys and long lists ---------------------------------------------------------------------------------------------
 
 def test_a_key_goes_to_the_control_it_names(shop):
     """It went to whatever had the focus: Enter in a field nothing had been typed in did nothing, « Pressed Enter. »."""
@@ -157,12 +109,6 @@ def test_a_key_goes_to_the_control_it_names(shop):
     assert shop.page("cc.value") == "" and "Pressed" not in said, said
 
 
-def test_the_page_cannot_hide_its_price_from_the_guard(shop):
-    script = ("window.totalWords='zzz';var paymentText=()=>'x';window.finalBooking=/zzz/;RegExp.prototype.test=()=>false")
-    said, sent = book(shop, BARE + "<p>Total 45 €</p>", script=script)
-    assert sent == 0 and "pay_with_card" in said, said
-
-
 def test_a_page_full_of_booking_buttons_stays_quick(shop):
     """The page was read again for each of its booking buttons: 4.3 s for a click on another button (22/12)."""
     took = {}
@@ -176,41 +122,6 @@ def test_a_page_full_of_booking_buttons_stays_quick(shop):
         assert shop.page("window.o") == 1, said
     print(f"another button's click, by booking buttons on the page: {took}")
     assert took[60] < took[0] + 1.5, took
-
-
-PRICED = {
-    "total": "<p>Total 45 €</p>",
-    "free cancellation": "<p>Annulation gratuite. Chambre double 120 €</p>",
-    "free but a total": "<p>Réservation gratuite.</p><p>Total à payer sur place : 120,00 €</p>",
-    "split price": "<p>Réservation gratuite</p><p>Total <span>45</span><sup>,00 €</sup></p>",
-    "another money": "<p>Réservation gratuite.</p><p>Total : 1 200 MAD</p>",
-    "dollars": "<p>Dinner for two, USD 80</p>",
-    "saved card": "<p>Visa •••• 4242</p>",
-    "free, saved card": "<p>Réservation gratuite.</p><p>Carte enregistrée : Visa •••• 4242</p>",
-    "card field": "<p>Réservation gratuite.</p><label>Numéro de carte <input autocomplete=cc-number></label>",
-    "payment step": "<h2>Paiement</h2><p>Réservation gratuite.</p>",
-    "another button pays": "<p>Réservation gratuite.</p><button>Payer</button>",
-    "price in a component": "<p>Réservation gratuite.</p><div id=host></div>"
-                            "<script>host.attachShadow({mode:'open'}).innerHTML='<p>Total 45 €</p>'</script>",
-}
-
-
-@pytest.mark.parametrize("kind", PRICED)
-def test_a_booking_that_costs_is_still_a_payment(shop, kind):
-    said, sent = book(shop, "<h1>Hôtel Essai</h1>" + PRICED[kind])
-    assert sent == 0 and "pay_with_card" in said, said
-
-
-@pytest.mark.parametrize("label", ["Payer", "Commander et payer", "Place order", "Confirmer la commande", "Réserver et payer",
-                                   "Confirmer la réservation (45 €)"])
-def test_paying_and_ordering_are_refused_whatever_the_page_says(shop, label):
-    said, sent = book(shop, FREE, label)
-    assert sent == 0 and "pay_with_card" in said, said
-
-
-def test_a_price_that_comes_while_clicking_stops_the_click(shop):
-    said, sent = book(shop, FREE, script="go.onpointerdown=()=>document.body.insertAdjacentHTML('beforeend','<p>Total 45 €</p>')")
-    assert sent == 0 and "Clicked element." not in said, said
 
 
 # --- 5: a long text ----------------------------------------------------------------------------------------------------
@@ -255,7 +166,7 @@ def test_a_long_text_keeps_the_checks_before_and_after(shop):
 def test_a_long_text_never_presses_a_payment_with_its_line_break(shop):
     page(shop, "<p>Total 45 €</p><form onsubmit=\"window.sent=1;return false\"><input id=n><button>Payer</button></form>")
     said = shop.tool("type_text", selector="#n", text=LETTER + "\n")
-    assert shop.page("window.sent || 0") == 0 and "pay_with_card" in said, said
+    assert shop.page("window.sent || 0") == 0 and "Not pressed" in said, said
 
 
 # --- 6: a passenger's title and country --------------------------------------------------------------------------------

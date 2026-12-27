@@ -26,7 +26,7 @@
 //!   sites only (`purchase_sites`, the paid site, a hosted payment's shop), kept until a card is answered yes: that
 //!   yes gives the site (review #15).
 //!   Under way too: a purchase watcher's own turns on its shop (`purchase_starts`), before any button; a booking whose
-//!   own form asks them (browser_payment.js `bookingForm`; owner 24/12: a booking the person asked for has no card).
+//!   own form asks them (browser_press.js `bookingForm`; owner 24/12: a booking the person asked for has no card).
 //! - Given up: details typed key by key (`press_key`) or set by a page script are not seen here, nor what a page's own
 //!   script sends; a purchase started with no button of `cart_action` (a timetable's « Choisir ») asks the card beside
 //!   the payment's; details given outside the browser (a terminal, a web fetch, an outside service's tool) are not

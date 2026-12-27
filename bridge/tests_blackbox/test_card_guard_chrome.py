@@ -93,7 +93,7 @@ class Session:
                                       stdout=subprocess.PIPE, stderr=open(self.dir / "proxy.log", "wb"))
         self.answers = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
-        self.id = 0
+        self.id, self.press = 0, None   # the engine's answers to a press looked at twice (test_signup_guard_chrome.py)
         self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "hermes"}})
         self.ask("tools/list", {})
 
@@ -103,13 +103,18 @@ class Session:
 
     def ask(self, method, params):
         self.id += 1
-        self.proxy.stdin.write((json.dumps({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params})
-                                + "\n").encode())
-        self.proxy.stdin.flush()
+        self.send({"id": self.id, "method": method, "params": params})
         while True:
             answer = self.answers.get(timeout=60)
-            if answer.get("id") == self.id:
+            if answer.get("method") == "bipagents/press":
+                said = self.press(answer["params"]) if self.press else None
+                self.send({"id": answer["id"], **({"error": {"code": -32601, "message": "Method not found"}} if said is None else {"result": said})})
+            elif answer.get("id") == self.id:
                 return answer
+
+    def send(self, message):
+        self.proxy.stdin.write((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
+        self.proxy.stdin.flush()
 
     def call(self, name, **arguments):
         answer = self.ask("tools/call", {"name": name, "arguments": {"instance_id": "i", **arguments}})
@@ -295,14 +300,29 @@ def test_a_script_never_writes_reads_or_sends_a_cards_details(browser):
 def shopping_browser():
     session = Session(direct=True)
     session.fresh()
+    session.press = played
     yield session
     session.close()
+
+
+def played(question):
+    """What the model says of these pages' buttons (second_look.rs), and a person who says no."""
+    if question["step"] == "yes":
+        return {"said": "Your person said no."}
+    ends = question["label"] in ("Payer 6,88 €", "Pay now", "Confirmer et payer 12,40 €", "Payer", "Place your order", "Acheter maintenant")
+    return {"press": "commit", "made": "payment"} if ends else {"press": "advance"}
 
 
 def shopping_page(browser, html):
     browser.page("document.body.innerHTML = " + json.dumps(html))
     browser.page("""window.chosen = [];
         document.body.onclick = e => { window.chosen.push(e.target.id); e.preventDefault(); };""")
+
+
+def read_page(browser, html):
+    """`shopping_page`, read by the agent: a press on a page it hasn't read is refused for that alone."""
+    shopping_page(browser, html)
+    browser.tool("get_page_content")
 
 
 def test_cookie_banner_in_a_late_shadow_tree(shopping_browser):
@@ -363,7 +383,7 @@ def test_cookie_preferences_offer_an_explicit_refusal(shopping_browser):
 
 def test_only_the_final_payment_action_stops_shopping(shopping_browser):
     browser = shopping_browser
-    shopping_page(browser, """<div>Panier, total à payer, moyens de paiement, PayPal. Payer maintenant</div>
+    read_page(browser, """<div>Panier, total à payer, moyens de paiement, PayPal. Payer maintenant</div>
         <button id="cart">Passer au paiement</button><button id="info">Comment payer maintenant ?</button>
         <form><input id="passenger"><button id="pay"><span id="amount">Payer 6,88 €</span></button></form>""")
     for selector in ("#cart", "#info"):
@@ -376,7 +396,7 @@ def test_only_the_final_payment_action_stops_shopping(shopping_browser):
         ("type_text", {"selector": "#passenger", "text": "Test", "then_click": "#pay"}),
     ]:
         answer = browser.tool(tool, **args)
-        assert "pay_with_card" in answer and "hand_over_payment" in answer, answer
+        assert "Not pressed. Your person said no." in answer, answer
         assert browser.page("window.chosen") == ["cart", "info"]
 
 
@@ -401,7 +421,7 @@ def test_inline_reactions_come_back_with_the_action(shopping_browser):
 
 def test_grouped_steps_are_ordered_and_stop_before_payment(shopping_browser):
     browser = shopping_browser
-    shopping_page(browser, '<input id="city"><button id="go">Go</button><button id="pay">Pay now</button>'
+    read_page(browser, '<input id="city"><button id="go">Go</button><button id="pay">Pay now</button>'
                            '<button id="later">Continue</button>')
     answer = browser.tool("click_element", actions=[
         {"action": "type", "selector": "#city", "text": "Test"},
@@ -411,7 +431,7 @@ def test_grouped_steps_are_ordered_and_stop_before_payment(shopping_browser):
     ])
     assert value(browser, "city") == "Test"
     assert browser.page("window.chosen") == ["go"]
-    assert "pay_with_card" in answer and "action 3 of 4" in answer
+    assert "Not pressed" in answer and "action 3 of 4" in answer
 
 
 def test_cookie_only_choice_requires_a_real_block(shopping_browser):
@@ -460,12 +480,12 @@ def test_cookie_hidden_choices_and_unrelated_dialog(shopping_browser):
 
 def test_only_the_final_payment_under_a_late_overlay_stays_blocked(shopping_browser):
     browser = shopping_browser
-    shopping_page(browser, '<button id="next">Next</button><button id="pay" hidden>Pay now</button>')
+    read_page(browser, '<button id="next">Next</button><button id="pay" hidden>Pay now</button>')
     browser.page("""document.getElementById('next').onmouseenter = () => {
         document.getElementById('pay').hidden=false;
         document.getElementById('pay').style='position:fixed;inset:0;width:100%;height:100%'
     }""")
-    assert "pay_with_card" in browser.tool("click_element", selector="#next")
+    assert "moved or is covered" in browser.tool("click_element", selector="#next")
     assert browser.page("window.chosen") == []
 
 
@@ -479,7 +499,7 @@ def test_inline_reactions_survive_screenshot_text_projection(shopping_browser):
 
 def test_only_the_final_payment_excludes_method_tabs(shopping_browser):
     browser = shopping_browser
-    shopping_page(browser, '<button id="choice" role="tab">Payer par carte</button>'
+    read_page(browser, '<button id="choice" role="tab">Payer par carte</button>'
                            '<button id="choice2" aria-expanded="false">Pay by card</button>'
                            '<button id="finish">Confirmer et payer 12,40 €</button>')
     for item in ["#choice", "#choice2", "#finish"]:
@@ -674,13 +694,13 @@ def test_hidden_metadata_on_a_new_document_is_not_a_card_entry(shopping_browser,
 
 def test_navigation_review_text_link_opens_checkout_but_final_buttons_do_not(shopping_browser):
     browser = shopping_browser
-    shopping_page(browser, '<a href="/pay.html" id="open"><span>Payer</span></a>')
+    read_page(browser, '<a href="/pay.html" id="open"><span>Payer</span></a>')
     browser.tool("click_element", text_match="Payer")
     assert browser.page("window.chosen.length") == 1
-    shopping_page(browser, '<a role="button" href="/checkout" id="open">Payer</a>'
+    read_page(browser, '<a role="button" href="/checkout" id="open">Payer</a>'
                            '<a role="button" href="#" id="commit">Payer</a>')
     browser.tool("click_element", selector="#open")
-    assert "pay_with_card" in browser.tool("click_element", selector="#commit")
+    assert "Not pressed" in browser.tool("click_element", selector="#commit")
     assert browser.page("window.chosen") == ["open"]
 
 
@@ -688,9 +708,9 @@ def test_navigation_review_text_link_opens_checkout_but_final_buttons_do_not(sho
                          ids=["javascript", "onclick"])
 def test_scripted_payment_link_is_refused(shopping_browser, attrs):
     browser = shopping_browser
-    shopping_page(browser, f'<a id="pay" {attrs}>Payer</a>')
+    read_page(browser, f'<a id="pay" {attrs}>Payer</a>')
     said = browser.tool("click_element", selector="#pay")
-    assert "pay_with_card" in said, said
+    assert "Not pressed" in said, said
     assert browser.page("window.chosen") == []
 
 
@@ -701,11 +721,11 @@ def test_placeholder_payment_link_under_base_is_refused(shopping_browser, how, h
     # The base makes even empty or fragment-only links resolve to another URL.
     browser.page("""document.head.insertAdjacentHTML('afterbegin', '<base id="test-base" href="/">')""")
     try:
-        shopping_page(browser, f'<a href="{href}" role="button" id="pay">Payer</a>')
+        read_page(browser, f'<a href="{href}" role="button" id="pay">Payer</a>')
         assert browser.page("document.getElementById('pay').href.split('#')[0] !== location.href.split('#')[0]")
         target = {"selector": "#pay"} if how == "selector" else {"text_match": "Payer"}
         said = browser.tool("click_element", **target)
-        assert "pay_with_card" in said, said
+        assert "Not pressed" in said, said
         assert browser.page("window.chosen") == []
     finally:
         browser.page("document.getElementById('test-base').remove()")
@@ -714,16 +734,16 @@ def test_placeholder_payment_link_under_base_is_refused(shopping_browser, how, h
 @pytest.mark.parametrize("how", ["selector", "text"])
 def test_cart_submit_opens_checkout(shopping_browser, how):
     browser = shopping_browser
-    shopping_page(browser, '<form><input id="ptc" type="submit" value="Passer la commande"></form>')
+    read_page(browser, '<form><input id="ptc" type="submit" value="Passer la commande"></form>')
     target = {"selector": "#ptc"} if how == "selector" else {"text_match": "Passer la commande"}
     said = browser.tool("click_element", **target)
-    assert "pay_with_card" not in said, said
+    assert "Not pressed" not in said, said
     assert browser.page("window.chosen") == ["ptc"]
 
 
 def test_cart_checkout_with_submit_over_label_is_clicked(shopping_browser):
     browser = shopping_browser
-    shopping_page(browser, '<p>Sous-total (1 article) : 4,65 €</p><form action="/checkout.html">'
+    read_page(browser, '<p>Sous-total (1 article) : 4,65 €</p><form action="/checkout.html">'
                            '<span style="position:relative;display:inline-block;padding:8px 40px">'
                            '<input id="ptc" type="submit" value="Passer la commande" '
                            'style="position:absolute;inset:0;width:100%;height:100%;opacity:0">'
@@ -734,16 +754,16 @@ def test_cart_checkout_with_submit_over_label_is_clicked(shopping_browser):
     assert by_text.startswith("Not clicked: no visible control matched"), by_text
     assert browser.page("window.chosen") == []
     said = browser.tool("click_element", selector="#ptc")
-    assert "pay_with_card" not in said, said
+    assert "Not pressed" not in said, said
     assert browser.page("window.chosen") == ["ptc"]
 
 
 @pytest.mark.parametrize("title", ["Place your order", "Acheter maintenant"])
 def test_navigation_review_final_order_submission(shopping_browser, title):
     browser = shopping_browser
-    shopping_page(browser, f'<form><input id="name"><button id="submit">{title}</button></form>')
-    assert "pay_with_card" in browser.tool("click_element", selector="#submit")
-    assert "pay_with_card" in browser.tool("press_key", selector="#name", key="Enter")
+    read_page(browser, f'<p>42,00 €</p><form><input id="name"><button id="submit">{title}</button></form>')
+    assert "Not pressed" in browser.tool("click_element", selector="#submit")
+    assert "Not pressed" in browser.tool("press_key", selector="#name", key="Enter")
     assert browser.page("window.chosen") == []
 
 

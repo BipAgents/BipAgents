@@ -13,9 +13,19 @@ FORM = """<meta charset=utf-8><form onsubmit="document.title='paid';return false
 <input id=q><button id=go>Continue</button></form>"""
 
 
+def order(question):
+    return {"press": "commit", "made": "order"} if question["step"] == "look" else {"said": "no"}
+
+
+@pytest.fixture(autouse=True)
+def alone(shop):
+    yield
+    shop.press = None
+
+
 def assert_interrupted(shop, answer):
     assert shop.page("[window.changed, document.title]") == [True, ""], answer
-    assert "Read the page again" in answer or "pay_with_card" in answer, answer
+    assert "Read the page again" in answer or "Not pressed" in answer, answer
 
 
 @pytest.mark.parametrize("key", ["Enter", " "])
@@ -36,7 +46,7 @@ def test_key_on_timer(shop, key):
         assert shop.page("window.changed"), answer
         title = shop.page("document.title")
         if not title:
-            assert "Read the page again" in answer or "pay_with_card" in answer, answer
+            assert "Read the page again" in answer or "Not pressed" in answer, answer
         counts[title or "refused"] += 1
     print(f"timed {key!r}: {counts}")
     assert counts["early"] + counts["refused"] == 15, counts
@@ -61,7 +71,6 @@ def test_enter_in_field(shop, tool, change):
     "go.onkeyup=()=>{changed=true;go.textContent='Place order'}",
     "go.onkeydown=()=>{changed=true;q.focus()}",
     "go.onkeydown=()=>{changed=true;go.form.action='/changed'}",
-    "go.onkeydown=()=>{changed=true;" + DETAILS + "}",
     "go.onclick=()=>{changed=true;go.textContent='Place order'}",
 ])
 def test_key_release_and_submit(shop, change):
@@ -91,6 +100,7 @@ LABELS = {
 
 @pytest.mark.parametrize("kind", LABELS)
 def test_checkout_payment_label(shop, kind):
+    shop.press = order
     markup = '<meta charset=utf-8><style>#pay{width:120px;height:40px}</style>' + PAYMENT + LABELS[kind]
     open_cart(shop, "window.presses=0;pay.onpointerdown=()=>presses++;pay.onclick=()=>{document.title='paid';return false}", markup)
     answer = shop.tool("click_element", selector="#pay")
@@ -112,6 +122,7 @@ def test_name_changes_during_press(shop, kind):
 
 @pytest.mark.parametrize("key", ["Enter", "Space", "Return", "NumpadEnter", "\r", "\n"])
 def test_keys_never_activate_at_payment(shop, key):
+    shop.press = order
     open_cart(shop, "window.keys=0;go.focus();go.onkeydown=()=>keys++", PAYMENT + FORM)
     answer = shop.tool("press_key", key=key)
     assert shop.page("[keys, document.title]") == [0, ""], answer
@@ -119,6 +130,7 @@ def test_keys_never_activate_at_payment(shop, key):
 
 
 def test_typed_spaces_are_text_but_enter_is_blocked_at_payment(shop):
+    shop.press = order
     open_cart(shop, "window.keys=0;q.onkeydown=e=>{if(e.key==='Enter')keys++}", PAYMENT + FORM)
     answer = shop.tool("type_text", selector="#q", text="New York", press_enter=True)
     assert shop.page("[q.value, keys, document.title]") == ["New York", 0, ""], answer
@@ -132,17 +144,12 @@ def test_press_enter_does_not_follow_the_focus_after_change(shop):
 
 
 @pytest.mark.parametrize("tool", ["click_element", "press_key"])
-@pytest.mark.parametrize("markup", [
-    '<label for=pay>Place order</label><button id=pay></button>',
-    '<button id=pay>Place <span aria-hidden=true>decorative</span> order</button>',
-], ids=["native-label", "ax-only"])
-def test_chrome_accessible_name(shop, tool, markup):
-    # The second button's innerText differs from the name computed by Chrome.
+def test_a_buttons_native_label_is_its_name(shop, tool):
     open_cart(shop, "pay.focus();pay.onclick=()=>document.title=1",
-              '<style>#pay{width:160px;height:40px}</style>' + markup)
+              '<style>#pay{width:160px;height:40px}</style><label for=pay>Place order</label><button id=pay></button>')
     args = {"selector": "#pay"} if tool == "click_element" else {"key": "Enter"}
     answer = shop.tool(tool, **args)
-    assert "pay_with_card" in answer and shop.page("document.title") == "", answer
+    assert "Not pressed" in answer and shop.page("document.title") == "", answer
 
 
 @pytest.mark.parametrize("kind", ["image", "css", "labelledby", "title"])
@@ -150,10 +157,10 @@ def test_lookup_by_payment_text(shop, kind):
     markup = '<meta charset=utf-8><style>#pay{width:120px;height:40px}</style>' + CHECKOUT + LABELS[kind]
     open_cart(shop, "pay.onclick=()=>document.title=1", markup)
     answer = shop.tool("click_element", text_match="Place order")
-    assert "pay_with_card" in answer and shop.page("document.title") == "", answer
+    assert "Not pressed" in answer and shop.page("document.title") == "", answer
 
 
-@pytest.mark.parametrize("kind", ["replace", "contact", "closed-shadow", "frame"])
+@pytest.mark.parametrize("kind", ["replace", "closed-shadow", "frame"])
 def test_space_keeps_the_same_recipient(shop, kind):
     markup = '<button id=go onclick="top.document.title=1">Details</button>'
     if kind == "closed-shadow":
@@ -166,9 +173,8 @@ def test_space_keeps_the_same_recipient(shop, kind):
                   "`;const button=host.contentDocument.querySelector('button');")
     else:
         body, script = markup, "const button=go;"
-    change = {"replace": "const next=button.cloneNode(true);button.replaceWith(next);next.focus()",
-              "contact": "document.body.insertAdjacentHTML('beforeend','<h2>Your details</h2><input type=email>')"
-              }.get(kind, "button.textContent='Place order'")
+    change = ("const next=button.cloneNode(true);button.replaceWith(next);next.focus()" if kind == "replace" else
+              "button.textContent='Place order'")
     open_cart(shop, script + f"window.changed=false;button.focus();button.onkeydown=()=>{{changed=true;{change}}}", body)
     assert_interrupted(shop, shop.tool("press_key", key=" "))
 
@@ -177,4 +183,4 @@ def test_implicit_image_submitter_outside_form(shop):
     open_cart(shop, "q.focus()", '<form id=f onsubmit="document.title=1;return false"><input id=q></form>'
               '<input type=image form=f alt="Place order">')
     answer = shop.tool("press_key", key="Enter")
-    assert "pay_with_card" in answer and shop.page("document.title") == "", answer
+    assert "Not pressed" in answer and shop.page("document.title") == "", answer

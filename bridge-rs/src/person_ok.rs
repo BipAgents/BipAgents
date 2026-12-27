@@ -37,6 +37,9 @@
 //! - **the person's own contact details given to a new site** (contact_sites.rs, owner 10/12: « Une carte »):
 //!   « Donner tes coordonnées à <site> ? », once per site (`contact_site`).
 //!
+//! - **an order, a booking or a payment its browser is about to make** (second_look.rs, Alex 26/12): « Commander sur
+//!   <site> ? » with the amounts the page shows (`press`), then the press.
+//!
 //! The other kinds are critical (approval_level.rs: always asked, whatever the level). Not a Python module.
 
 use std::collections::HashMap;
@@ -51,7 +54,7 @@ use crate::config::{AgentConfig, Config};
 use crate::{py, Dict};
 
 /// The kinds whose `bip_detail` is a sentence, not code: the apps show it as plain text (`bip_detail_plain`).
-pub const PLAIN_DETAIL: &[&str] = &[crate::contact_sites::KIND];
+pub const PLAIN_DETAIL: &[&str] = &[crate::contact_sites::KIND, crate::second_look::KIND];
 
 /// The run id of a card (the apps show it as any card of the bridge's).
 pub const RUN_PREFIX: &str = "bip-ok-";
@@ -141,6 +144,7 @@ pub fn kind_of(item: &Dict) -> &'static str {
         Some(NOTES_CHANGE) => NOTES_CHANGE,
         Some(NOTES_DELETE) => NOTES_DELETE,
         Some(crate::contact_sites::KIND) => crate::contact_sites::KIND,
+        Some(crate::second_look::KIND) => crate::second_look::KIND,
         Some(CALENDAR_WRITE) => CALENDAR_WRITE,
         Some(CALENDAR_WRITE_OUTLOOK) => CALENDAR_WRITE,
         // Outlook's mails tidied (outlook_mail.rs `mail_bulk`): the same kinds as the IMAP boxes' cards

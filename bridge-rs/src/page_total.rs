@@ -314,8 +314,8 @@ fn items_price(class: Class, line_before: &str, above: &[&str]) -> bool {
     }
 }
 
-/// A total to pay's label (the browser's guard reads it too: browser_payment.js).
-pub(crate) const TO_PAY_WORDS: &str = r"net [àa] payer|[àa] payer|to pay|\bdue\b|zu zahlen|a pagar|te betalen|[àa] r[ée]gler|grand total|order total|total ttc|montant total|gesamtbetrag|gesamtsumme|endbetrag|importe total|total amount|totaalbedrag|לתשלום";
+/// A total to pay's label.
+const TO_PAY_WORDS: &str = r"net [àa] payer|[àa] payer|to pay|\bdue\b|zu zahlen|a pagar|te betalen|[àa] r[ée]gler|grand total|order total|total ttc|montant total|gesamtbetrag|gesamtsumme|endbetrag|importe total|total amount|totaalbedrag|לתשלום";
 static TO_PAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("(?i){TO_PAY_WORDS}")).expect("to pay pattern"));
 /// What a total includes (« inkl. MwSt. », « incl. VAT », « TVA incluse », « IVA incluido », « incl. btw »,
 /// « livraison comprise »): left out of a label, so that it never makes the total a part.
@@ -371,7 +371,7 @@ static CENTS_NEXT_LINE: LazyLock<Regex> =
 static WHOLE_PRICE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{1,3}(?:[ .,'\x{2019}]\d{3})*[.,]\d{2}$").expect("price pattern"));
 /// A total's label.
-pub(crate) const TOTAL_WORDS: &str = r"total|montant|amount|betrag|gesamt|summe|importe|totaal|bedrag|סה״כ|סה\x22כ|סכום|לתשלום";
+const TOTAL_WORDS: &str = r"total|montant|amount|betrag|gesamt|summe|importe|totaal|bedrag|סה״כ|סה\x22כ|סכום|לתשלום";
 static TOTAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("(?i){TOTAL_WORDS}")).expect("total pattern"));
 
 /// How far before an amount its label is looked for (characters).

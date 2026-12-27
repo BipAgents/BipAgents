@@ -385,8 +385,10 @@ def test_a_chained_click_is_checked_in_the_guards_own_world(devtools_browser):
     nothing: a chained click on an order's button is refused before it."""
     browser = devtools_browser
     browser.tool("navigate", url=f"{browser.base}/terms.html")
+    browser.press = lambda q: {"press": "commit" if q["label"] == "Commander et payer" else "advance"} if q["step"] == "look" else {"said": "no"}
     said = browser.tool("click_element", selector="#step1", then_click=["#order"])
-    assert "confirms a payment or an order" in said, said
+    browser.press = None
+    assert "Not pressed" in said, said
     assert browser.page("document.title") == "Inscription"
 
 

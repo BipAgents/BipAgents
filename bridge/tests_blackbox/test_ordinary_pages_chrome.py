@@ -38,16 +38,44 @@ PAYING = {
 }
 
 
+CARDS = {"card frame", "card frame's title", "provider's form"}
+
+
+@pytest.fixture(autouse=True)
+def alone(shop):
+    yield
+    shop.press = None
+
+
+def played(asked, says):
+    """The model's part (second_look.rs): what it `says` of « Confirmer », and a person who says no."""
+    def press(question):
+        asked.append(question)
+        if question["step"] == "yes":
+            return {"said": "Your person said no."}
+        return {"press": says if question["label"] == "Confirmer" else "advance", "made": "order"}
+    return press
+
+
 @pytest.mark.parametrize("kind", ORDINARY)
 def test_an_ordinary_page_is_no_checkout(shop, kind):
+    asked = []
+    shop.press = played(asked, "advance")
     open_cart(shop, "", "<meta charset=utf-8>" + SEARCH + ORDINARY[kind])
     said = [shop.tool("click_element", selector=s) for s in ("#go", "#pick")]
-    assert shop.page("document.title") == "CP", said
+    assert shop.page("document.title") == "CP" and len(asked) == 2, said
+    # none of it is a card to type: an order there would have the person's own yes, never be sent to the vault
+    shop.press = played(asked, "commit")
+    open_cart(shop, "", "<meta charset=utf-8>" + SEARCH + ORDINARY[kind])
+    said = shop.tool("click_element", selector="#go")
+    assert shop.page("document.title") == "" and "Your person said no" in said and "takes a card" not in said, said
 
 
 @pytest.mark.parametrize("kind", PAYING)
 def test_a_payment_step_is_still_held(shop, kind):
+    asked = []
+    shop.press = played(asked, "commit")
     open_cart(shop, "", "<meta charset=utf-8>" + SEARCH + PAYING[kind])
     said = [shop.tool("click_element", selector=s) for s in ("#go", "#pick")]
-    # its button is held; the choice beside it is the agent's (the order's lock is gone, 26/12)
-    assert shop.page("document.title") == "P" and "pay_with_card" in said[0], said
+    # its button is held, by the vault where a card is typed; the choice beside it is the agent's (the order's lock is gone, 26/12)
+    assert shop.page("document.title") == "P" and ("pay_with_card" if kind in CARDS else "Your person said no") in said[0], said

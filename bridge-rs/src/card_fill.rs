@@ -360,8 +360,6 @@ pub struct Cdp {
     events: VecDeque<Value>,
     // A trusted click can destroy its context before mouseReleased returns.
     click_receipt: Option<(String, i64, String)>,
-    // Pending isolated evaluation holding the parent during an iframe click.
-    parent_hold: Option<(u64, std::time::Instant)>,
     // Optional on the short-lived navigation connection only. Never retain headers, URLs or bodies.
     requests: Option<Box<Loading>>,
 
@@ -403,13 +401,6 @@ fn frame_site(url: &str) -> Option<String> {
     let url = url::Url::parse(url).ok()?;
     Some(format!("{}://{}", url.scheme(), crate::contact_sites::site_of(url.host_str()?)))
 }
-
-/// How long the page's agreement to a click or key in one of its frames is worth. The frame checks it after two or three
-/// messages: 50 ms as a rule, up to 450 ms on a core taken by other programs (22/12, 5 good clicks of 20 refused at 350).
-pub(crate) const PARENT_AGREES_MS: u64 = 1350;
-/// How long the page then stays in our own task, unable to change, unless the frame is done first: always longer than
-/// its agreement is worth, so a late click is refused, never made on a page that moved.
-pub(crate) const PARENT_HOLD_MS: u64 = PARENT_AGREES_MS + 150;
 
 impl Cdp {
     pub(crate) async fn watch_loading(&mut self, session: &str) {
@@ -518,7 +509,7 @@ impl Cdp {
             .await
             .map_err(|_| FillError::Unreachable)?
             .map_err(|_| FillError::Unreachable)?;
-        Ok(Cdp { ws: Box::new(ws), next: 0, events: VecDeque::new(), click_receipt: None, parent_hold: None, requests: None, leave: false })
+        Ok(Cdp { ws: Box::new(ws), next: 0, events: VecDeque::new(), click_receipt: None, requests: None, leave: false })
     }
 
     /// An event read while waiting: a « leave this page? » answered when `leave`, everything else kept for `frames`.
@@ -570,15 +561,7 @@ impl Cdp {
     }
 
     async fn read_one(&mut self, deadline: tokio::time::Instant) -> Result<Option<Value>, FillError> {
-        let answer = self.read_one_wiping(deadline, false).await?;
-        if let (Some((id, _)), Some(message)) = (&self.parent_hold, &answer) {
-            if message["id"].as_u64() == Some(*id) || message["method"] == "Page.frameNavigated"
-                || message["method"] == "Runtime.executionContextsCleared"
-            {
-                self.parent_hold = None;
-            }
-        }
-        Ok(answer)
+        self.read_one_wiping(deadline, false).await
     }
 
     /// `read_one`; `wipe`: the frame's raw text overwritten once parsed, when the bridge holds it alone (a snapshot
@@ -610,93 +593,6 @@ impl Cdp {
 
     pub(crate) fn take_click_receipt(&mut self, session: &str, ctx: i64, token: &str) -> bool {
         self.click_receipt.take().is_some_and(|(s, c, t)| s == session && c == ctx && t == token)
-    }
-
-    /// Wait for our isolated listener or a completed input without activation.
-    /// A page can pause independently, even in a timer before the input arrives.
-    pub(crate) async fn dispatch_to_guard(
-        &mut self,
-        session: &str,
-        frame: &str,
-        method: &str,
-        input: Value,
-        token: &str,
-    ) -> Result<bool, FillError> {
-        let id = self.send_command(method, input, Some(session)).await?;
-        let guard = format!("bipFrameGuard_{token}");
-        let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
-        while let Some(answer) = self.read_one(deadline).await? {
-            if answer["id"] == id {
-                return if answer.get("error").is_some() { Err(protocol("input failed")) } else { Ok(false) };
-            }
-            let params = &answer["params"];
-            if answer["sessionId"] == frame && answer["method"] == "Debugger.paused" {
-                if params["callFrames"][0]["functionName"] == guard {
-                    return Ok(true);
-                }
-                // Do not wait for the resume reply: the input acknowledgement
-                // or our own pause may arrive first.
-                self.send_command("Debugger.resume", json!({}), Some(frame)).await?;
-                continue;
-            }
-            if (answer["method"] == "Target.detachedFromTarget" && params["sessionId"] == frame)
-                || (answer["sessionId"] == session && answer["method"] == "Page.frameNavigated"
-                    && params["frame"].get("parentId").is_none())
-            {
-                self.note(answer).await?;
-                return Err(protocol("frame navigated during input"));
-            }
-            if answer.get("method").is_some() {
-                self.note(answer).await?;
-            }
-        }
-        Err(protocol("input timed out"))
-    }
-
-    /// The parent renderer reports its deadline *during* the final check.
-    /// Waiting for the evaluation reply would reopen the race with page JS.
-    pub(crate) async fn parent_click_deadline(
-        &mut self,
-        session: &str,
-        ctx: i64,
-        expression: String,
-        token: &str,
-    ) -> Result<Option<f64>, FillError> {
-        let started = std::time::Instant::now();
-        let params = json!({"expression":expression, "contextId":ctx, "timeout":PARENT_HOLD_MS + 500});
-        let id = self.send_command("Runtime.evaluate", params, Some(session)).await?;
-        let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
-        while let Some(answer) = self.read_one(deadline).await? {
-            if answer["id"] == id {
-                break;
-            }
-            let p = &answer["params"];
-            if answer["sessionId"] == session && answer["method"] == "Runtime.bindingCalled"
-                && p["executionContextId"] == ctx && p["name"] == "__bipParentReady"
-            {
-                let until = p["payload"].as_str().and_then(|s| s.strip_prefix(token))
-                    .and_then(|s| s.parse::<f64>().ok()).filter(|t| t.is_finite());
-                if until.is_some() {
-                    self.parent_hold = Some((id, started));
-                }
-                return Ok(until);
-            }
-            if answer.get("method").is_some() {
-                self.note(answer).await?;
-            }
-        }
-        Ok(None)
-    }
-
-    /// Only interrupt our own still-running isolated evaluation. A reply
-    /// or navigation cancels the hold. After a stall leave the watchdog to
-    /// finish it rather than risk interrupting the next page task.
-    pub(crate) async fn finish_parent_click(&mut self, session: &str) {
-        if let Some((_, started)) = self.parent_hold.take() {
-            if started.elapsed() < Duration::from_millis(PARENT_HOLD_MS / 2) {
-                let _ = self.call("Runtime.terminateExecution", json!({}), Some(session)).await;
-            }
-        }
     }
 
     /// Background Chrome queues pointer movement until the next paint, often five seconds away.

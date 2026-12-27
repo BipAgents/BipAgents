@@ -102,25 +102,15 @@ def test_contact_keyboard(shop, how):
     assert shop.page("document.title") == "S", answer
 
 
-@pytest.mark.parametrize("method", [
-    "<input autocomplete=cc-number>", "<input placeholder='Card number'>",
-    "<label>Visa •••• 1234</label>", "<p>Carte enregistrée</p>", "<input type=radio name=payment_method checked>",
-    "<button>Pay now</button>",
-], ids=["number", "card-label", "visa", "saved", "chosen", "final"])
 @pytest.mark.parametrize("how", ["click", "enter", "space"])
-def test_ambiguous_submission_at_payment(shop, method, how):
-    page(shop, CHECKOUT + method + """<form onsubmit="document.title='ordered';return false">
+def test_an_order_beside_a_card_field_is_the_vaults(shop, how):
+    shop.press = lambda q: {"press": "commit", "made": "order"} if q["step"] == "look" else {"yes": True}
+    page(shop, CHECKOUT + """<input autocomplete=cc-number><form onsubmit="document.title='ordered';return false">
         <input id=q><button id=go onclick="document.title='clicked'">Continuer</button></form>""",
          "q.focus()" if how == "enter" else "go.focus()")
     answer = activate(shop, how)
+    shop.press = None
     assert shop.page("document.title") == "" and "pay_with_card" in answer, answer
-
-
-@pytest.mark.parametrize("method", ["<h2>Mode de paiement</h2>", "<input type=radio name=payment_method>"], ids=["method", "choice"])
-def test_a_way_to_pay_still_to_choose_does_not_hold_the_next_step(shop, method):
-    page(shop, CHECKOUT + method + """<form onsubmit="return false"><button id=go onclick="document.title='next'">Continuer</button></form>""")
-    answer = shop.tool("click_element", selector="#go")
-    assert shop.page("document.title") == "next", answer
 
 
 @pytest.mark.parametrize("how", ["click", "space"])
@@ -154,7 +144,7 @@ def test_terms_are_the_agents_to_accept_and_the_order_is_not(shop, where, how):
     answer = activate(shop, how)
     assert shop.page("[go.checked, document.title]") == [True, ""], answer
     answer = shop.tool("click_element", selector="#pay")
-    assert shop.page("document.title") == "" and "confirms a payment or an order" in answer, answer
+    assert shop.page("document.title") == "" and "Not pressed" in answer, answer
 
 
 @pytest.mark.parametrize("enter", [False, True])
@@ -168,7 +158,6 @@ def test_field_not_found(shop, enter):
 @pytest.mark.parametrize("focus,key,event,action", [
     ("q", "Enter", "keydown", "go.textContent='Place order';f.requestSubmit(go)"),
     ("q", "Enter", "keydown", "f.requestSubmit(pay)"),
-    ("q", "Enter", "keydown", "go.textContent='Place order';f.requestSubmit()"),
     ("go", " ", "keydown", "go.textContent='Place order';f.requestSubmit()"),
     ("go", " ", "keyup", "f.requestSubmit(pay)"),
     ("q", " ", "keydown", "f.requestSubmit(pay)"),
@@ -216,7 +205,7 @@ STYLE = "<style>#go{width:140px;height:40px}svg{width:20px;height:20px}</style>"
 def test_hidden_final_action(shop, kind, where, how):
     page(shop, STYLE + where + HIDDEN[kind], "go.focus();go.onclick=()=>document.title='ordered'")
     answer = activate(shop, how)
-    assert shop.page("document.title") == "" and "pay_with_card" in answer, answer
+    assert shop.page("document.title") == "" and "Not pressed" in answer, answer
 
 
 @pytest.mark.parametrize("how", ["click", "space"])
@@ -246,9 +235,9 @@ def test_implicit_submission(shop, how, step, button, final):
     answer = shop.tool("type_text", selector="#q", text="12 rue", press_enter=how == "type")
     if how == "enter":
         answer = shop.tool("press_key", key="Enter")
-    blocked = final or "cc-number" in step
+    blocked = final
     assert shop.page("[q.value,document.title]") == ["12 rue", "" if blocked else "S"], answer
-    assert ("pay_with_card" in answer) == blocked, answer
+    assert ("Not pressed" in answer) == blocked, answer
 
 
 def focus_widget(shop, how):
@@ -274,8 +263,8 @@ def test_embedded_payment(shop, contact, cross, label, how):
          "onmessage=e=>document.title=e.data")
     focus_widget(shop, how)
     answer = activate(shop, how)
-    if contact or label == "Pay now":
-        assert "pay_with_card" in answer and shop.page("document.title") != "clicked", answer
+    if label == "Pay now":
+        assert "Not pressed" in answer and shop.page("document.title") != "clicked", answer
     else:
         assert shop.page("document.title") == "clicked", answer
 

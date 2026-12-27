@@ -1,7 +1,7 @@
 // Runs in the guard's isolated world. Never include field values in a snapshot.
-(({capture, selectors = [], indexed, point, active, element, submitter, fieldCache}) => {
+(({capture, selectors = [], indexed, point, active, element, submitter}) => {
   const visible = e => e.getClientRects().length && e.checkVisibility({opacityProperty:true, visibilityProperty:true});
-  const clean = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim().toLowerCase();
+  const clean = s => plain(s || '').toLowerCase();
   const control = 'button,[role=button],a[href],input,select,textarea,[role=option],[role=checkbox],[role=radio],[role=combobox],[role=spinbutton],label';
   const all = capture || indexed ? document.querySelectorAll(control) : [];
   const headingNodes = [...document.querySelectorAll('h1,h2,h3,legend,[role=heading],[aria-current=step]')].filter(visible);
@@ -10,20 +10,6 @@
   // The bar that follows the scroll repeats the page's heading (Booking, 25/12): counted once, a dialog's apart.
   const title = [...new Set(headingNodes.flatMap((e, i) => !e.matches(primary + ',[aria-current=step]') ? [] :
     (e.closest('dialog,[role=dialog],[aria-modal=true]') ? 'dialog ' : '') + headings[i].slice(0,120)))].join('|');
-  const contactFields = [...document.querySelectorAll('input,textarea')];
-  const contact = contactFields.some(e => isContact(e));
-  const details = /(?:coordonnees|vos informations|contact details|your details|guest details|passenger details|kontaktdaten|datos de contacto|dati personali|contactgegevens)/;
-  const text = contact ? clean(document.body?.innerText) : '';
-  const total = named(text, amounts(text), 'total|gesamt|totaal');
-  const contactStep = contact && headings.some(h => details.test(h));
-  const isPaymentField = e => {
-    if (!fieldCache || e.matches('iframe,frame')) return paymentField(e);
-    if (!fieldCache.has(e)) fieldCache.set(e, paymentField(e));
-    return fieldCache.get(e);
-  };
-  const paymentStep = readPage(isPaymentField).step;
-  const checkout = ['pay','open','button'].includes(paymentStep) ||
-    (contact && total && (contactStep || !!document.querySelector('[aria-current=step]')));
   const targets = new Set();
   if (submitter) targets.add(submitter);
   if (element) targets.add(element.closest(control) || element);
@@ -59,5 +45,6 @@
     for (let i=0; i<key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i),16777619);
     controls[tag+index] = hash;
   }
-  return {screen:[performance.timeOrigin,location.href,title],controls,checkout,contactStep,paymentStep};
+  const card = readAll().roots.some(r => [...r.querySelectorAll('input,select,textarea,iframe,frame')].some(e => shownHere(e) && paymentField(e)));
+  return {screen:[performance.timeOrigin,location.href,title],controls,card};
 })

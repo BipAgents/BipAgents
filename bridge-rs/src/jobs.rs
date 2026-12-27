@@ -544,7 +544,7 @@ const BROWSE_INSTRUCTIONS: &str =
     "This is a background task: your person gets your report as your own message in their conversation with you. The work \
 is in your browser, which they can watch live and take over: go straight to the page. If a page is already open, look at \
 it first: keep its address, its choices and its filled fields, and do nothing twice. For a purchase, or a card asked to \
-guarantee a booking (a hotel), fill in the rest, then call pay_with_card on that page: the app alone asks for approval, in your conversation with them. A table, a visit, an appointment \
+guarantee a booking (a hotel), fill in the rest, then call pay_with_card on that page: the app alone asks for approval, in your conversation with them. An order or a booking with no card to type: press its button, the app asks them the same way. A table, a visit, an appointment \
 or a class with nothing to pay now, which they asked for: fill in their « Coordonnées » (vault_contact_details) and press \
 its button yourself, without asking again, once the day and the time are theirs. They gave no day or no time, it is \
 taken, or the page adds a condition they haven't agreed to (a deposit, a fee for not coming): never choose for them, \
