@@ -165,6 +165,16 @@ def test_on_the_offer_only_the_models_the_guichet_opened_read_health(bridges, fa
     for closed in ({}, {"health_models": []}):   # a guichet of before, the line emptied
         guichet_said(**closed)
         assert refused("glm-5.3-flash")
+    # « Santé » off: the agent asking for it is told the same, no card offers what stays closed (27/12, on Mistral)
+    settings(bridge, "coach", health=False)
+
+    def asked():
+        give_token(bridge, "coach", COACH)
+        return text_of(mcp_call(bridge, "ask_for_tool", {"tool": "health", "why": "Pour tes pas"}, token=COACH))
+
+    assert "Health isn't available here yet" in asked()
+    guichet_said(health_models=["glm-5.3-flash"])
+    assert "Health isn't available here yet" not in asked()
 
 
 def test_isoler_then_sante_works_like_sante_then_isoler(bridges, fakes):
