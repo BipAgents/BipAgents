@@ -90,11 +90,12 @@ const MADE: [&str; 6] = ["order", "booking", "appointment", "subscription", "gif
 /// The hours written in `text`, on twelve hours, with their minutes: « 18h30 », « 18:30 », « 8h », « 19 Uhr », « 7 PM », « à 20 ».
 fn hours(text: &str) -> Vec<(u32, u32)> {
     static HOUR: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:(\d{1,2})\s?[:h]\s?(\d{2})|(\d{1,2})(?:\.(\d{2}))?\s?(?:h|uhr|uur|[ap]\.?m)|(?:à|at|um|om|alle|las)\s(\d{1,2}))\b").expect("hours")
+        Regex::new(r"(?i)(\b(?:à|at|um|om|alle|las)\s)?\b(\d{1,2})(?:\s?([:h.])\s?(\d{2}))?(?:\s?(h|uhr|uur|[ap]\.?m))?\b").expect("hours")
     });
     let number = |found: Option<regex::Match>| found.and_then(|m| m.as_str().parse::<u32>().ok());
     HOUR.captures_iter(text)
-        .filter_map(|c| Some((number(c.get(1).or(c.get(3)).or(c.get(5)))? % 12, number(c.get(2).or(c.get(4))).unwrap_or(0))))
+        .filter(|c| c.get(1).is_some() || c.get(5).is_some() || c.get(3).is_some_and(|mark| mark.as_str() != "."))
+        .filter_map(|c| Some((number(c.get(2)).filter(|h| *h <= 24)? % 12, number(c.get(4)).unwrap_or(0))))
         .collect()
 }
 
