@@ -26,7 +26,9 @@ pub enum Asked {
     No(String),
 }
 
-/// A card for `agent` about the site of `raw` (a host or URL), unless one is waiting or a session covers it.
+/// A card for `agent` about the site of `raw` (a host or URL), unless one is waiting or a session covers it. A session
+/// no phone came to carry (`stalled`) asks again: its « Oui » starts the phone in one tap (Alex's Android, 27/12: the
+/// agent only heard « live », nothing on the phone could start it again).
 pub fn ask(config: &Config, agent: &str, raw: &str, reason: &str) -> std::io::Result<Asked> {
     if !config.phone_exit.enabled {
         return Ok(Asked::No("off_place".into()));
@@ -48,7 +50,7 @@ pub fn ask(config: &Config, agent: &str, raw: &str, reason: &str) -> std::io::Re
         if mode == "never" {
             return Asked::No("never".into());
         }
-        if let Some(live) = s.session_for(agent, &site) {
+        if let Some(live) = s.session_for(agent, &site).filter(|live| !super::stalled(config, live)) {
             return Asked::Live(live.clone());
         }
         let now = py::time_time();
@@ -75,7 +77,7 @@ pub fn ask(config: &Config, agent: &str, raw: &str, reason: &str) -> std::io::Re
 
 /// Where the phone stands for `agent` and the site of `raw`, asked without ever making a card (antibot-guard review 2,
 /// B3: the browser's wait for the person's hand asked again with `ask`, which made a new card and notification after
-/// each « Refuser »): « LIVE » (a session covers it), « WAITING » (its card waits), else « NONE » (refused, gone, or
+/// each « Refuser »): « LIVE » (a session covers it, not `stalled`), « WAITING » (its card waits), else « NONE » (refused, gone, or
 /// never asked).
 pub fn state(config: &Config, agent: &str, raw: &str) -> &'static str {
     if !config.phone_exit.enabled {
@@ -83,7 +85,7 @@ pub fn state(config: &Config, agent: &str, raw: &str) -> &'static str {
     }
     let Ok(site) = super::checks::site_of(raw) else { return "NONE" };
     let store = store::load(config);
-    if store.session_for(agent, &site).is_some() {
+    if store.session_for(agent, &site).is_some_and(|live| !super::stalled(config, live)) {
         return "LIVE";
     }
     let now = py::time_time();
@@ -96,12 +98,13 @@ pub fn state(config: &Config, agent: &str, raw: &str) -> &'static str {
 /// The person answered card `id`: `once` or `deny` (1.2, Alex 30/11: no « Toujours » on the card any more; an older
 /// app's `always` is a plain « Oui », no site kept for good; a site set to « Toujours » in Réglages, or before, stays).
 /// Some(Some(session)): the session the phone now carries (a live one covering the site is reused); Some(None):
-/// refused; None: no such card (answered already, or gone).
+/// refused; None: no such card (answered already, or gone). A « Oui » in place of a `stalled` session: a new one.
 pub fn answer(config: &Config, agent: &str, id: &str, choice: &str, via: &str) -> anyhow::Result<Option<Option<Session>>> {
     let choice = match choice.trim().to_lowercase().as_str() {
         "once" | "session" | "always" => "once",
         _ => "deny", // `deny`, or a word this card does not offer: refused (11/11 review B-1)
     };
+    let mut stalled = None;
     let answered = store::change(config, |s| {
         let i = s.cards.iter().position(|c| c.agent == agent && c.id == id)?;
         let card = s.cards.remove(i);
@@ -109,7 +112,10 @@ pub fn answer(config: &Config, agent: &str, id: &str, choice: &str, via: &str) -
             return Some((card, None));
         }
         if let Some(live) = s.session_for(agent, &card.site) {
-            return Some((card, Some(live.clone())));
+            if !super::stalled(config, live) {
+                return Some((card, Some(live.clone())));
+            }
+            stalled = Some(live.id.clone());
         }
         let mut session = store::new_session(config, s, agent, vec![card.site.clone()], via);
         session.card = Some(format!("{RUN_PREFIX}{}", card.id));
@@ -117,6 +123,9 @@ pub fn answer(config: &Config, agent: &str, id: &str, choice: &str, via: &str) -
         Some((card, Some(session)))
     })?;
     let Some((card, session)) = answered else { return Ok(None) };
+    if let Some(old) = stalled {
+        super::end_session(config, &old, "replaced");
+    }
     let lang = store::lang_of(config, agent);
     let fields = json!({"session_id": null, "run_id": format!("{RUN_PREFIX}{}", card.id), "request_id": card.id,
         "command": card.site, "description": store::card_sentence(lang, &store::shown_name(config, agent), &card),
@@ -305,8 +314,8 @@ site and that they can start it again from the card or the notification. Never s
 « session ».",
         "not_started" => "your person said yes, but their phone never connected to open this site (the relay did \
 not start on it). Do NOT say the site blocks you, do NOT blame their Wi-Fi or mobile network. Retry once in a little \
-while; if it still fails, tell them in one short sentence that their phone did not connect and that they can open the \
-app and try again (in their language). Never say « relay », « server » or « session ».",
+while; if it still fails, call ask_phone_exit for this site again (they get a card that starts it in one tap) and tell \
+them in one short sentence that their phone did not connect (in their language). Never say « relay », « server » or « session ».",
         "phone_refused" => "your person said yes, but their phone tried to connect and was not accepted (its link \
 to here is not valid any more). Do NOT say the site blocks you, do NOT blame their Wi-Fi or mobile network, do not \
 retry in a loop. Tell them in one short sentence that their phone was not accepted and that they can open the app and \
@@ -322,7 +331,7 @@ you still need it.",
 need it.",
         "rate" => "too many new connections in a minute: go on more slowly.",
         "dns" | "connect" => "your person's phone is connected, but it could not reach this site itself (its own \
-network, or the site is down). Retry later; if it still fails, tell them in one short sentence that their phone \
+network, a VPN on it, or the site is down). Retry later; if it still fails, tell them in one short sentence that their phone \
 could not reach the site. Never say « relay », « server » or « session ».",
         "private" => "your person's phone refused this address (a local or blocked address on their network: an \
 ad blocker, for example). Not an error of the site.",
