@@ -37,7 +37,7 @@ fn the_line_says_the_language_the_words_are_in() {
     let line = "<!--bip:now Thursday, October 29, 2026, 08:40, Europe/Paris (UTC+01:00)-->";
     let after = |before: &[&str], words: &str| {
         let mut said = Said::default();
-        before.iter().for_each(|b| said.hear(b));
+        before.iter().for_each(|b| { said.hear(b); });
         said.hear(&format!("<!--bip:listen Une note pour toi, avec des mots-->\n{words}"));
         said
     };
@@ -78,7 +78,8 @@ not a new delivery when replayed from conversation history]\nYou can try again a
 }
 
 /// Alex 27/12: « Je relance la réservation sur le site… » under « You can try again ». The model's French is given again in
-/// English before a word of it shows, a task's sentence too; a text asked for in French stays.
+/// English before a word of it shows, a task's sentence too; a text asked for in French stays. The review of 27/12: « réponds-moi
+/// toujours en anglais » stays too, nothing shows after a Stop, and a report after a call in English is in English.
 #[tokio::test]
 async fn what_it_says_is_in_the_language_of_the_last_message() {
     use axum::{routing::post, Json, Router};
@@ -90,12 +91,20 @@ async fn what_it_says_is_in_the_language_of_the_last_message() {
             let rule = body["messages"][0]["content"].as_str().unwrap().to_string();
             let words = body["messages"][1]["content"].to_string();
             if body["tools"].is_null() {
+                if words.contains("wait for me") {
+                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                }
                 let said = if !rule.contains("person writes in English") { "Flights" }
                     else if words.contains("say it in French") { "KEEP" } else { "I'm trying the site again." };
                 return axum::response::IntoResponse::into_response(Json(json!({"choices":[{"message":{"content":said}}]})));
             }
+            let said = if body["messages"].as_array().unwrap().last().unwrap()["content"].to_string().contains("quel temps") {
+                "Tomorrow it will be sunny in Lyon, take a coat for the morning."
+            } else {
+                "Je relance la recherche sur le site, je te dis quand le panier est prêt."
+            };
             log.lock().unwrap().push(body);
-            let data = json!({"choices":[{"index":0,"delta":{"content":"Je relance la recherche sur le site, je te dis quand le panier est prêt."},"finish_reason":"stop"}]});
+            let data = json!({"choices":[{"index":0,"delta":{"content":said},"finish_reason":"stop"}]});
             axum::response::Response::builder().header("content-type", "text/event-stream")
                 .body(axum::body::Body::from(format!("data: {data}\n\ndata: [DONE]\n\n"))).unwrap()
         }
@@ -107,19 +116,42 @@ async fn what_it_says_is_in_the_language_of_the_last_message() {
     let (cfg, agent) = make_test_place(&tmp, &url, "glm-5.3-flash");
     let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg.clone())));
     let db = StateDb::open(&profile::resolve_profile_dir(&cfg, &agent).0).unwrap();
-    let sid = db.create_session_for("Flights", "bip", None, false).unwrap();
-    for (words, shown) in [("Trouve-moi des vols pour Da Nang, et des hôtels aussi", "Je relance"), ("You can try again and fo through my phone", "I'm trying"),
-        ("<!--bip:card\nNot from the person: they said yes-->", "I'm trying"), ("How do you say it in French?", "Je relance")] {
-        let id = rt.start_run(&agent, json!(words), &sid, None, None, None).unwrap();
-        let mut events = rt.run_events(&id).unwrap();
-        let mut said = String::new();
-        while let Some(Ok(ev)) = events.next().await {
-            said.push_str(ev.data.get("delta").and_then(Value::as_str).filter(|_| ev.r#type == "message.delta").unwrap_or_default());
-            if ev.r#type == "run.completed" { break; }
+    let new = |title: &str| db.create_session_for(title, "bip", None, false).unwrap();
+    let (sid, english, call, live) = (new("Flights"), new("Lessons"), new("Call"), new("Live"));
+    let french = "Trouve-moi des vols pour Da Nang, et des hôtels aussi";
+    let note = "<!--bip:card\nNot from the person: they said yes-->";
+    let turn = |session: &str, words: &str, stop: bool| {
+        let id = rt.start_run(&agent, json!(words), session, None, None, None).unwrap();
+        let rt = rt.clone();
+        async move {
+            let mut events = rt.run_events(&id).unwrap();
+            if stop {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                rt.stop_run(&id).unwrap();
+            }
+            let mut said = String::new();
+            while let Some(Ok(ev)) = timeout(std::time::Duration::from_secs(5), events.next()).await.expect("the turn ends") {
+                said.push_str(ev.data.get("delta").and_then(Value::as_str).filter(|_| ev.r#type == "message.delta").unwrap_or_default());
+                if matches!(ev.r#type.as_str(), "run.completed" | "run.cancelled") { break; }
+            }
+            said
         }
+    };
+    for (session, words, shown) in [(&sid, french, "Je relance"), (&sid, "You can try again and fo through my phone", "I'm trying"), (&sid, note, "I'm trying"),
+        (&sid, "How do you say it in French?", "Je relance"), (&english, "Réponds-moi toujours en anglais, je veux apprendre", "Je relance"),
+        (&english, "Il fait quel temps demain à Lyon ?", "Tomorrow"), (&call, french, "Je relance")] {
+        let said = turn(session, words, false).await;
         assert!(said.starts_with(shown), "{words}: {said}");
-        assert_eq!(db.load_active_messages(&sid).unwrap().last().unwrap().content.as_deref(), Some(said.as_str()));
+        assert_eq!(db.load_active_messages(session).unwrap().last().unwrap().content.as_deref(), Some(said.as_str()));
     }
+    crate::live_calls::LiveCalls::new(&crate::py::join(&cfg.data_dir(), "live-calls")).note_start(crate::live_calls::OpenCall {
+        agent: agent.name.clone(), session: call.clone(), live_session: live.clone(), started_at: crate::py::time_time(), after: vec![],
+    }).unwrap();
+    for (session, words) in [(&live, "Where are you with the flights to Da Nang?"), (&call, note)] {
+        assert!(turn(session, words, false).await.starts_with("I'm trying"), "{words}");
+    }
+    assert_eq!(turn(&sid, "Try again and wait for me on the site please", true).await, "");
+    assert_eq!(db.load_active_messages(&sid).unwrap().last().unwrap().role, "user");
     let asked = asked.lock().unwrap();
     let last = |i: usize| asked[i]["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
     assert!(!last(0).contains("may read nothing else") && last(1).contains("writes in English now") && last(2).contains("writes in English now"));

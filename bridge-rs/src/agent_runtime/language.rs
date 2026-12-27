@@ -6,7 +6,8 @@
 use serde_json::Value;
 
 use super::llm::{short_answer, CallUsage, ToolCall};
-use super::{profile::ModelEndpoint, state_db::StoredMessage};
+use super::{profile::ModelEndpoint, state_db::{StateDb, StoredMessage}};
+use crate::config::Config;
 use crate::handback::{foreign, language_after};
 use crate::souls::{familiar_rule, language_name};
 use crate::threads::timeline::{message_parts, person_text};
@@ -14,26 +15,41 @@ use crate::threads::timeline::{message_parts, person_text};
 /// The arguments of a call that its person reads.
 const SHOWN: [&str; 3] = ["say", "question", "reason"];
 
-/// The person's side of a conversation: the language of their last message, its words, whether another came before.
+/// The person's side of a conversation: the language of their last message, their words, whether another came before.
 #[derive(Default)]
 pub(super) struct Said {
     pub lang: Option<&'static str>,
-    words: String,
+    words: Vec<String>,
+    told: Option<&'static str>,
     mixed: bool,
 }
 
 impl Said {
-    pub fn of(rows: &[StoredMessage]) -> Self {
+    /// The person's rows of the conversation, then of a call that goes on from it since (its own session); a call's follow
+    /// those of the conversation it goes on from.
+    pub fn of(config: &Config, agent: &str, db: &StateDb, session: &str, rows: &[StoredMessage]) -> Self {
+        let load = |session: &str| db.load_active_messages(session).unwrap_or_default();
+        let before = crate::live_calls::continued_by(config, agent, session).map(|session| load(&session)).unwrap_or_default();
+        let theirs = |r: &&StoredMessage| r.role == "user" && !r.is_summary;
         let mut said = Self::default();
-        for row in rows.iter().filter(|r| r.role == "user" && !r.is_summary) {
-            said.hear(row.content.as_deref().unwrap_or_default());
+        let mut written = 0.0;
+        for row in before.iter().chain(rows).filter(theirs) {
+            if said.hear(row.content.as_deref().unwrap_or_default()) {
+                written = row.timestamp;
+            }
         }
+        let calls = crate::live_calls::sessions_of(config, agent, &[session.to_string()]);
+        let mut spoken: Vec<_> = calls.iter().flat_map(|call| load(call)).filter(|r| theirs(&r) && r.timestamp > written).collect();
+        spoken.sort_by(|a, b| a.timestamp.total_cmp(&b.timestamp));
+        spoken.iter().for_each(|row| {
+            said.hear(row.content.as_deref().unwrap_or_default());
+        });
         said
     }
 
     /// One more row of theirs: a message, words added during a turn, what they said last in a call (its closing note).
-    /// A note of the bridge's says nothing.
-    pub fn hear(&mut self, raw: &str) {
+    /// False: a note of the bridge's, which says nothing.
+    pub fn hear(&mut self, raw: &str) -> bool {
         let words = if raw.contains("<!--bip:after-call") {
             raw.lines().rev().find_map(|l| l.strip_prefix("- The person: ")).unwrap_or_default().to_string()
         } else {
@@ -41,11 +57,13 @@ impl Said {
             crate::family_thread::unframe(&own).map_or(own.clone(), |(_, rest)| rest)
         };
         if words.trim().is_empty() {
-            return;
+            return false;
         }
-        let lang = language_after(self.lang, &words);
-        self.mixed |= self.lang.is_some() && lang != self.lang;
-        (self.lang, self.words) = (lang, words);
+        self.lang = language_after(self.lang, &words);
+        self.mixed |= self.lang.is_some() && self.told.is_some_and(|told| Some(told) != self.lang);
+        self.told = self.lang.or(self.told);
+        self.words.push(words);
+        true
     }
 
     /// The clock's line with the language.
@@ -64,20 +82,22 @@ impl Said {
     pub fn tail(&self) -> Option<String> {
         let lang = language_name(self.lang.filter(|_| self.mixed)?);
         Some(format!("Your person writes in {lang} now and may read nothing else: what they see from you is in {lang}, whatever \
-language came before, unless they ask for another. Don't speak of the language."))
+language came before, except one they asked you to use, now or in an earlier message. Don't speak of the language."))
     }
 
+    /// Only once they changed language: before, words in another are what they asked for (« réponds-moi toujours en
+    /// anglais », put back in French 13 times of 15, 27/12).
     pub fn wrong(&self, text: &str) -> bool {
-        self.lang.is_some_and(|lang| foreign(text, lang))
+        self.lang.is_some_and(|lang| self.mixed && foreign(text, lang))
     }
 
-    /// `text` as it is shown: in their language, unless their message asks for these words in another.
+    /// `text` as it is shown: in their language, unless their last messages ask for these words in another.
     pub async fn put(&self, http: &reqwest::Client, endpoint: &ModelEndpoint, used: &(dyn Fn(&CallUsage) + Sync), text: &mut String) {
         let Some(lang) = self.lang.filter(|_| self.wrong(text)).map(language_name) else { return };
         let rule = format!("An assistant's person writes in {lang}. Give the text it is about to show them in {lang}: same meaning, \
-tone and layout; names, figures, links, and lines starting with MEDIA: or <!-- as they are. If their message asks for words in another \
-language (a translation, a text to write in it), reply only KEEP. Reply with the text only.");
-        let ask = format!("Their message:\n{}\n\nAbout to be shown:\n{text}", self.words);
+tone and layout; names, figures, links, and lines starting with MEDIA: or <!-- as they are. If their messages ask for words in another \
+language (a translation, a text to write in it, to be answered in it), reply only KEEP. Reply with the text only.");
+        let ask = format!("Their last messages:\n{}\n\nAbout to be shown:\n{text}", self.words[self.words.len().saturating_sub(4)..].join("\n"));
         let answer = tokio::time::timeout(std::time::Duration::from_secs(20), short_answer(http, endpoint, true, &rule, &ask)).await;
         let Ok(Ok(got)) = answer else {
             tracing::warn!(lang, "words in another language than the person's: shown as they are");
@@ -129,7 +149,7 @@ pub(super) struct Held {
 
 impl Held {
     pub fn new(said: &Said) -> Self {
-        Self { lang: said.lang, kept: String::new() }
+        Self { lang: said.lang.filter(|_| said.mixed), kept: String::new() }
     }
 
     /// More words: those to show now.

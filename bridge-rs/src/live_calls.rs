@@ -119,6 +119,11 @@ pub(crate) fn erase(config: &crate::config::Config, gone: &crate::erase::Gone) -
     Ok(())
 }
 
+/// The conversation the call `live`, under way, goes on from.
+pub(crate) fn continued_by(config: &crate::config::Config, agent: &str, live: &str) -> Option<String> {
+    at_home(config).snapshot().all().find(|c| c.agent == agent && c.live_session == live).map(|c| c.session.clone())
+}
+
 /// The Hermes sessions of the calls held in `sessions` (each call has its own, never shown).
 pub(crate) fn sessions_of(config: &crate::config::Config, agent: &str, sessions: &[String]) -> Vec<String> {
     let calls = at_home(config);

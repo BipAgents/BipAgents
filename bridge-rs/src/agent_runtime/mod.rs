@@ -91,10 +91,8 @@ const MAX_FINISHED_RUNS_KEPT: usize = 16;
 
 /// The language the person wrote last in `session`, for what the bridge says there itself.
 pub fn language_in(config: &Config, agent: &AgentConfig, session: &str) -> String {
-    let rows = is_enabled(Some(config), &agent.name)
-        .then(|| StateDb::open(&profile::resolve_profile_dir(config, agent).0).and_then(|db| db.load_active_messages(session)).ok())
-        .flatten();
-    let said = rows.and_then(|rows| language::Said::of(&rows).lang);
+    let db = is_enabled(Some(config), &agent.name).then(|| StateDb::open(&profile::resolve_profile_dir(config, agent).0).ok()).flatten();
+    let said = db.and_then(|db| language::Said::of(config, &agent.name, &db, session, &db.load_active_messages(session).ok()?).lang);
     said.map_or_else(|| crate::handback::language_of(config, agent), str::to_string)
 }
 
@@ -2050,10 +2048,10 @@ impl RustAgentRuntime {
         let mut heard = if reading || rescue {
             language::Said::default()
         } else if task {
-            let from = model_options.as_ref().and_then(|o| o["bip_from"].as_str());
-            language::Said::of(&from.and_then(|from| db.load_active_messages(from).ok()).unwrap_or_default())
+            let from = model_options.as_ref().and_then(|o| o["bip_from"].as_str()).unwrap_or_default();
+            language::Said::of(&cfg, &agent.name, &db, from, &db.load_active_messages(from).unwrap_or_default())
         } else {
-            language::Said::of(&history)
+            language::Said::of(&cfg, &agent.name, &db, &session_id, &history)
         };
         let mut seen_notes = HashSet::new();
         let mut history_called_tools = HashSet::new();
@@ -2690,14 +2688,25 @@ impl RustAgentRuntime {
             }
             let used = |usage: &llm::CallUsage| usage_tracker.record(&endpoint.model, usage);
             let (unsaid, whole) = (held.rest(), resp.content.trim().to_string());
-            if !task {
-                heard.put(&self.http, endpoint, &used, &mut resp.content).await;
-            }
-            for call in &mut resp.tool_calls {
-                heard.put_call(&self.http, endpoint, &used, call).await;
-            }
-            // (the words of a `respond` aren't those that were streamed)
-            if unsaid.trim() == whole {
+            let again = async {
+                if !task {
+                    heard.put(&self.http, endpoint, &used, &mut resp.content).await;
+                }
+                for call in &mut resp.tool_calls {
+                    heard.put_call(&self.http, endpoint, &used, call).await;
+                }
+            };
+            let stopped = tokio::select! {
+                biased;
+                _ = handle.wait_for_stop() => true,
+                _ = again => false,
+            };
+            // (stopped: words never shown stay so; those of a `respond` aren't the ones streamed)
+            if stopped {
+                if unsaid.trim() == whole {
+                    resp.content.clear();
+                }
+            } else if unsaid.trim() == whole {
                 handle.say(resp.content.clone());
             } else if !heard.wrong(&unsaid) {
                 handle.say(unsaid);
