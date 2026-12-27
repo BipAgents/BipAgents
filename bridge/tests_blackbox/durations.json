@@ -103,6 +103,7 @@
 "test_fcm.py": 6.8,
 "test_feature_tips.py": 1.6,
 "test_finitions_1_1.py": 13.9,
+"test_first_agent_podman.py": 11.0,
 "test_form_check_chrome.py": 137.9,
 "test_fresh_rust_install_no_hermes.py": 2.3,
 "test_friends_cards.py": 0.8,

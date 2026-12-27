@@ -500,12 +500,13 @@ pub async fn forget(config: &Config, agent: &str, run: &Run) -> anyhow::Result<(
     crate::rules::change(config, |rules| rules.forget_agent(agent))?;
     sync(config, run).await?;
     forget_holder(config, agent, run).await;
-    if volume_folders(config).contains_key(agent) {
-        if let Some(podman) = crate::sandbox::engine(config) {
-            if let Err(exc) = run(args(&[&podman, "volume", "rm", "-f", &volume_name(agent)]), BTreeMap::new()).await {
-                tracing::warn!(target: "bipbridge::sandbox", agent, error = %crate::agents_admin::tail(&exc.to_string(), 200), "shared folder's volume not removed");
-            }
+    // (also the one no agent ever read, made by its sandbox alone: an agent of the same name would find its files)
+    if let Some(podman) = crate::sandbox::engine(config) {
+        if let Err(exc) = run(args(&[&podman, "volume", "rm", "-f", &volume_name(agent)]), BTreeMap::new()).await {
+            tracing::warn!(target: "bipbridge::sandbox", agent, error = %crate::agents_admin::tail(&exc.to_string(), 200), "shared folder's volume not removed");
         }
+    }
+    if volume_folders(config).contains_key(agent) {
         forget_volume(config, agent);
     }
     let root = shares_root(config);
