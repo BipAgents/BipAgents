@@ -5135,7 +5135,19 @@ it again."));
               if (!el) return JSON.stringify({{found: false, absent:true}}); \
               const {{send, payment, booking}} = clickInfo(el); \
               el.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}}); \
-              rememberTarget(el, ({SCREEN_JS})({{element:el}})); const r = el.getBoundingClientRect(); \
+              let at = null; \
+              const lab = !el.closest('a, button') && el.closest('label'), box = lab?.control; \
+              if (['checkbox', 'radio'].includes(box?.type)) {{ \
+                /* its middle may be a link in the label (the terms): the box then, or the label's own words */ \
+                const words = document.createTreeWalker(lab, 4), lines = []; \
+                while (words.nextNode()) {{ const g = document.createRange(); g.selectNodeContents(words.currentNode); lines.push(...g.getClientRects()); }} \
+                for (const b of [el.getBoundingClientRect(), box.getBoundingClientRect(), ...lines]) {{ \
+                  const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2); \
+                  if (!hit || hit !== box && !(lab.contains(hit) && !hit.closest('a, button'))) continue; \
+                  el = hit === box ? box : el.contains(hit) ? el : lab; at = b; break; \
+                }} \
+              }} \
+              rememberTarget(el, ({SCREEN_JS})({{element:el}})); const r = at || el.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, absent: true}}); \
               const words = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 120); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName, send, \
