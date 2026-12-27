@@ -9,6 +9,7 @@ pub mod browser_vault;
 pub(crate) mod bubbles;
 pub mod builtin_tools;
 mod compaction;
+mod language;
 mod links;
 pub mod llm;
 mod local_time;
@@ -87,6 +88,15 @@ fn removal_gate(server: &str, tool: &str, arguments: &crate::Dict) -> String {
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
 
 const MAX_FINISHED_RUNS_KEPT: usize = 16;
+
+/// The language the person wrote last in `session`, for what the bridge says there itself.
+pub fn language_in(config: &Config, agent: &AgentConfig, session: &str) -> String {
+    let rows = is_enabled(Some(config), &agent.name)
+        .then(|| StateDb::open(&profile::resolve_profile_dir(config, agent).0).and_then(|db| db.load_active_messages(session)).ok())
+        .flatten();
+    let said = rows.and_then(|rows| language::Said::of(&rows).lang);
+    said.map_or_else(|| crate::handback::language_of(config, agent), str::to_string)
+}
 
 /// Hidden switch: returns true when `agent_name` should run on the native Rust agent engine instead of Hermes.
 /// OFF by default so all existing places and tests keep Hermes untouched unless explicitly opted in.
@@ -2036,6 +2046,15 @@ impl RustAgentRuntime {
                 !background
             });
         }
+        // (a task's words are its agent's: the person's are in the conversation that asked for it)
+        let mut heard = if reading || rescue {
+            language::Said::default()
+        } else if task {
+            let from = model_options.as_ref().and_then(|o| o["bip_from"].as_str());
+            language::Said::of(&from.and_then(|from| db.load_active_messages(from).ok()).unwrap_or_default())
+        } else {
+            language::Said::of(&history)
+        };
         let mut seen_notes = HashSet::new();
         let mut history_called_tools = HashSet::new();
         let mut user_api_texts: Vec<&str> = Vec::new();
@@ -2070,9 +2089,10 @@ impl RustAgentRuntime {
         }
         let mut input = input;
         let anchor = self.time_line(&profile);
-        // (a task's words are its agent's: not the person's language)
-        let words = if task { String::new() } else { format_user_input(&input, &[]).0 };
-        let stamped = local_time::written_in(&anchor, &words);
+        if !task && !reading && !rescue {
+            heard.hear(&format_user_input(&input, &[]).0);
+        }
+        let stamped = heard.stamp(&anchor);
         local_time::stamp(&mut input, &stamped);
         let external_hermes_session = profile.coexist_hermes && db.has_external_hermes_rows(&session_id);
         let scope = reading.then(|| HashSet::from(["web_search".to_owned(), "web_extract".to_owned()]));
@@ -2496,6 +2516,9 @@ impl RustAgentRuntime {
                 }),
             };
             let mut links = links::Links { pictured, ..Default::default() };
+            let mut held = language::Held::new(&heard);
+            // (their words or a note come last, not a tool's result or the browser's picture)
+            let fresh = _step == 0 || messages.last().is_some_and(|m| m["role"] == "user" && m["content"].is_string());
             let source_hint = handle.state.lock().unwrap_or_else(|e| e.into_inner())
                 .search.as_mut().and_then(sources::Search::next_hint);
             let response = if let Some(url) = open.take() {
@@ -2525,22 +2548,27 @@ impl RustAgentRuntime {
                     Some(stream_interrupt),
                     || {
                         // (the last line of the request says the language too: what comes last weighs the most)
-                        let clock = self.clock_update(&profile, &anchor).map(|line| local_time::written_in(&line, &words));
+                        let clock = self.clock_update(&profile, &anchor).map(|line| heard.stamp(&line));
+                        let clock = match heard.tail().filter(|_| fresh) {
+                            Some(tail) => Some(format!("{}\n{tail}", clock.as_deref().unwrap_or(&stamped))),
+                            None => clock,
+                        };
                         match &source_hint {
                             Some(hint) => Some(format!("{}\n{hint}", clock.as_deref().unwrap_or(&stamped))),
                             None => reply_hint(clock, !routine && !guest_turn && blocked_last_batch),
                         }
                     },
-                    |delta| h_delta.say(links.check(delta, false, &messages)),
+                    |delta| h_delta.say(held.more(links.check(delta, false, &messages))),
                     |call_u| {
                         tracker_step.record(&model_step, call_u);
                     },
                 ).await
             };
-            handle.say(links.check("", true, &messages));
+            handle.say(held.more(links.check("", true, &messages)));
             let mut resp = match response {
                 Ok(r) => r,
                 Err(e) => {
+                    handle.say(held.rest());
                     // N12 + N12-bis: HTTP 400/404/422 ("malformed request rejected by the router") is an engine fault
                     // (e.g. N10 invalid history/payload) and counts toward `engine_failures`; 401/402/403/429/5xx,
                     // exhausted credit, and network timeouts stay informational in `last_turn_ok` ONLY!
@@ -2660,6 +2688,16 @@ impl RustAgentRuntime {
             if !reading {
                 resp.content = links::Links { pictured, ..Default::default() }.check(&resp.content, true, &messages);
             }
+            let used = |usage: &llm::CallUsage| usage_tracker.record(&endpoint.model, usage);
+            let (unsaid, whole) = (held.rest(), resp.content.trim().to_string());
+            if !task {
+                heard.put(&self.http, endpoint, &used, &mut resp.content).await;
+            }
+            for call in &mut resp.tool_calls {
+                heard.put_call(&self.http, endpoint, &used, call).await;
+            }
+            // (the words of a `respond` aren't those that were streamed)
+            handle.say(if unsaid.trim() == whole { resp.content.clone() } else { unsaid });
             if resp.tool_calls.is_empty() {
                 // D-n5: on user Stop during final streaming, save whatever text was already displayed to `state.db`
                 // instead of losing it on reload!
@@ -2718,6 +2756,7 @@ impl RustAgentRuntime {
                             messages.push(assistant_message(&final_output, reasoning.filter(|_| flash), None));
                         }
                         let Ok(wrapped) = clarification.persist(&handle, &db, &session_id) else { return };
+                        heard.hear(&wrapped);
                         messages.push(json!({"role": "user", "content": wrapped}));
                         continue;
                     }
@@ -3056,6 +3095,7 @@ impl RustAgentRuntime {
             // Hermes' exact steering marker so rapid additions combine into one clarification inside the same turn.
             if let Some(clarification) = drain_steer(&handle, false) {
                 let Ok(wrapped) = clarification.persist(&handle, &db, &session_id) else { return };
+                heard.hear(&wrapped);
                 messages.push(json!({"role": "user", "content": wrapped}));
             }
         }

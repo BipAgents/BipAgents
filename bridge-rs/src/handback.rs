@@ -181,8 +181,22 @@ pub fn own_language(text: &str) -> Option<&'static str> {
     (!pasted).then(|| language_said(&NOT_THEIRS.replace_all(text, " "), true)).flatten()
 }
 
+/// The language of a conversation once the person wrote `words` after `before`: a message that doesn't tell it (« ok », a
+/// name, a pasted mail) leaves it, unless it is whole in another (theirs, or pasted?).
+pub fn language_after(before: Option<&'static str>, words: &str) -> Option<&'static str> {
+    own_language(words).or_else(|| before.filter(|lang| language_said(words, false).is_none_or(|l| l == *lang)))
+}
+
+/// Whether the agent's own words (a draft, a quote and an address left out) tell another language more than `lang`.
+pub fn foreign(text: &str, lang: &str) -> bool {
+    let told = marks(&NOT_THEIRS.replace_all(text, " "), false);
+    let of = |at: usize| told.iter().map(|m| m[at]).sum::<usize>();
+    let mine = TELLING.iter().position(|(l, _)| *l == lang).map_or(usize::MAX, of);
+    (0..5).any(|at| of(at) > mine)
+}
+
 /// `sure`: names are left out (« the Place des Vosges »), and a word of another language only makes it None.
-fn language_said(text: &str, sure: bool) -> Option<&'static str> {
+fn marks(text: &str, sure: bool) -> Vec<[usize; 6]> {
     // the person's words only: the bridge's hidden notes are in English (spoken.rs `REMINDER`)
     let text = crate::threads::timeline::NOTES.replace_all(text, "").replace('’', "'");
     let words: Vec<&str> =
@@ -204,11 +218,17 @@ fn language_said(text: &str, sure: bool) -> Option<&'static str> {
         }
         told.push(marks);
     }
+    told
+}
+
+fn language_said(text: &str, sure: bool) -> Option<&'static str> {
+    let told = marks(text, sure);
     let mut scores: Vec<(usize, usize)> = (0..5).map(|at| (told.iter().map(|m| m[at]).sum(), at)).collect();
     scores.sort_by_key(|s| std::cmp::Reverse(s.0));
     let (score, best) = scores[0];
     let doubtful = sure && told.iter().any(|m| m[5] > 0 || m[best] == 0 && m.iter().any(|n| *n > 0));
-    let greeting = matches!(text.to_lowercase().trim_matches(|c: char| !c.is_alphabetic()),
+    let text = crate::threads::timeline::NOTES.replace_all(text, "").to_lowercase();
+    let greeting = matches!(text.trim_matches(|c: char| !c.is_alphabetic()),
         "bonjour" | "merci" | "salut" | "hello" | "thanks" | "danke" | "hola" | "gracias" | "bedankt");
     ((score >= 2 || greeting) && score > scores[1].0 && !doubtful).then_some(TELLING[best].0)
 }
@@ -1052,7 +1072,7 @@ pub(crate) async fn deliver_reserved(pipeline: &Pipeline, request: &Request, key
                 _ => request.session.clone(),
             };
             let text = if newer.messages > 0 {
-                let lang = language_of(&pipeline.config.get(), agent);
+                let lang = crate::agent_runtime::language_in(&pipeline.config.get(), agent, &request.session);
                 format!("{}\n\n{}", started_before(&lang), request.fallback)
             } else {
                 request.fallback.clone()

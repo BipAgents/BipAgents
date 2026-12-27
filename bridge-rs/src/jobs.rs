@@ -1824,8 +1824,13 @@ impl Jobs {
         // the task's rules in its message (a note the apps hide), never as run instructions: the system prompt stays
         // the agent's conversations' own, and so does the model server's prompt cache; « Tâches de fond » by its name
         // in the agent's language (names.rs)
+        let from = from_of(job);
+        let spoken = match &from {
+            Some(from) => crate::agent_runtime::language_in(&self.config.get(), &agent, from),
+            None => crate::handback::language_of(&self.config.get(), &agent),
+        };
         let own_rules = if browse { BROWSE_INSTRUCTIONS } else { INSTRUCTIONS };
-        let mut rules = crate::names::localize(own_rules, &crate::handback::language_of(&self.config.get(), &agent));
+        let mut rules = crate::names::localize(own_rules, &spoken);
         if browse && own_browser {
             rules.push_str(&format!(" {SECOND_BROWSER}"));
         }
@@ -1850,6 +1855,7 @@ impl Jobs {
         // Both engines stop on the third identical refusal before another model call (patch 0038).
         // Rust also uses the task's model and reasoning.
         options["bip_task"] = json!(true);
+        options["bip_from"] = json!(from);
         if browse {
             options["bip_browse"] = json!(true);
             options[crate::agent_runtime::ATTENDED] = json!(browses_for_them(job));
@@ -2833,7 +2839,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         let config = self.config.get();
         let id = tk::str_or_empty(job.get("id"));
         let title = tk::str_or_empty(job.get("title"));
-        let lang = hb::language_of(&config, agent);
+        let lang = crate::agent_runtime::language_in(&config, agent, from);
         let controlled = payment::controlled_report(job).then_some(report);
         let (_, mut links) = crate::media::extract_media(report);
         // the work's files wherever it wrote them, not only its `MEDIA:` lines (Alex 07/12: Wellness's report written

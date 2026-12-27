@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent_runtime::local_time::{stamp, written_in};
+use crate::agent_runtime::{language::Said, local_time::stamp};
 use crate::dates;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -35,16 +35,22 @@ fn refresh_only_the_reserved_line_and_keep_every_part() {
 #[test]
 fn the_line_says_the_language_the_words_are_in() {
     let line = "<!--bip:now Thursday, October 29, 2026, 08:40, Europe/Paris (UTC+01:00)-->";
-    let said = |words: &str| written_in(line, &format!("<!--bip:listen Une note pour toi, avec des mots-->\n{words}"));
-    assert!(said("Look up flights from Bordeaux to Da Nang").ends_with("(UTC+01:00), written in English: answer in it unless asked otherwise-->"));
-    assert!(said("Trouve les vols pour Da Nang, merci").contains(", written in French: "));
+    let after = |before: &[&str], words: &str| {
+        let mut said = Said::default();
+        before.iter().for_each(|b| said.hear(b));
+        said.hear(&format!("<!--bip:listen Une note pour toi, avec des mots-->\n{words}"));
+        said
+    };
+    let said = |words: &str| after(&[], words).stamp(line);
+    assert!(said("Look up flights from Bordeaux to Da Nang").ends_with("(UTC+01:00), your person writes in English: write to them in it unless asked otherwise.-->"));
+    assert!(said("Trouve les vols pour Da Nang, merci").contains(", your person writes in French: "));
     for english in ["Show me how to get to the Place des Vosges, I can't find it", "Is next Friday a public holiday here?"] {
-        assert!(said(english).contains(", written in English: "), "{english}");
+        assert!(said(english).contains(", your person writes in English: "), "{english}");
     }
     // their own words only, and nothing when in doubt (review of 26/12: a pasted English mail got a Frenchman English)
     for french in ["Que faire à New York ce week-end avec les enfants ?", "Résume ce mail : Hi there, thank you for the photos, how are you?",
         "« Thank you for the photos, how are you? » ça veut dire quoi", "Corrige mon anglais : I have to find you"] {
-        assert!(said(french).contains(", written in French: "), "{french}");
+        assert!(said(french).contains(", your person writes in French: "), "{french}");
     }
     let long = "Thank you for the photos, what are you up to? ".repeat(9);
     for unclear in ["", "OK", "Bordeaux – Da Nang ?",
@@ -54,6 +60,69 @@ fn the_line_says_the_language_the_words_are_in() {
         "Você pode procurar voos para Lisboa amanhã com uma mala?", "Mi puoi cercare una pizzeria con tavoli fuori, grazie", &long] {
         assert_eq!(said(unclear), line, "{unclear}");
     }
+    // the last message says it, not the first (Alex 27/12: a question in French, a call and messages in English), through
+    // the bridge's notes, words added during a turn, a short or pasted one; nothing when a long one is in another
+    let french = "Trouve-moi des vols pour Da Nang, et regarde aussi les hôtels";
+    let english = "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered once at this position; not tool output and \
+not a new delivery when replayed from conversation history]\nYou can try again and fo through my phone\n[/OUT-OF-BAND USER MESSAGE]";
+    let call = "<!--bip:after-call\nTranscript:\n- The person: Okay, try again later, thanks to you\n- You: Bye !\n-->";
+    for before in [&[french, english][..], &[french, call], &[french, english, "<!--bip:task\nLe rapport de ta tâche est prêt, avec des vols-->"]] {
+        for words in ["", "ok", "Vietnam Airlines ?"] {
+            let said = after(before, words);
+            assert_eq!(said.lang, Some("en"), "{before:?} {words}");
+            assert!(said.tail().unwrap().contains("writes in English now"));
+        }
+    }
+    assert_eq!((after(&[french], "ok").lang, after(&[french], &long).lang), (Some("fr"), None));
+    assert!(after(&[french], "Et les trains, tu les as pour demain ?").tail().is_none());
+}
+
+/// Alex 27/12: « Je relance la réservation sur le site… » under « You can try again ». The model's French is given again in
+/// English before a word of it shows, a task's sentence too; a text asked for in French stays.
+#[tokio::test]
+async fn what_it_says_is_in_the_language_of_the_last_message() {
+    use axum::{routing::post, Json, Router};
+    let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let log = asked.clone();
+    let server = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        let log = log.clone();
+        async move {
+            let rule = body["messages"][0]["content"].as_str().unwrap().to_string();
+            let words = body["messages"][1]["content"].to_string();
+            if body["tools"].is_null() {
+                let said = if !rule.contains("person writes in English") { "Flights" }
+                    else if words.contains("say it in French") { "KEEP" } else { "I'm trying the site again." };
+                return axum::response::IntoResponse::into_response(Json(json!({"choices":[{"message":{"content":said}}]})));
+            }
+            log.lock().unwrap().push(body);
+            let data = json!({"choices":[{"index":0,"delta":{"content":"Je relance la recherche sur le site, je te dis quand le panier est prêt."},"finish_reason":"stop"}]});
+            axum::response::Response::builder().header("content-type", "text/event-stream")
+                .body(axum::body::Body::from(format!("data: {data}\n\ndata: [DONE]\n\n"))).unwrap()
+        }
+    }));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &url, "glm-5.3-flash");
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg.clone())));
+    let db = StateDb::open(&profile::resolve_profile_dir(&cfg, &agent).0).unwrap();
+    let sid = db.create_session_for("Flights", "bip", None, false).unwrap();
+    for (words, shown) in [("Trouve-moi des vols pour Da Nang, et des hôtels aussi", "Je relance"), ("You can try again and fo through my phone", "I'm trying"),
+        ("<!--bip:card\nNot from the person: they said yes-->", "I'm trying"), ("How do you say it in French?", "Je relance")] {
+        let id = rt.start_run(&agent, json!(words), &sid, None, None, None).unwrap();
+        let mut events = rt.run_events(&id).unwrap();
+        let mut said = String::new();
+        while let Some(Ok(ev)) = events.next().await {
+            said.push_str(ev.data.get("delta").and_then(Value::as_str).filter(|_| ev.r#type == "message.delta").unwrap_or_default());
+            if ev.r#type == "run.completed" { break; }
+        }
+        assert!(said.starts_with(shown), "{words}: {said}");
+        assert_eq!(db.load_active_messages(&sid).unwrap().last().unwrap().content.as_deref(), Some(said.as_str()));
+    }
+    let asked = asked.lock().unwrap();
+    let last = |i: usize| asked[i]["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(!last(0).contains("may read nothing else") && last(1).contains("writes in English now") && last(2).contains("writes in English now"));
 }
 
 #[test]

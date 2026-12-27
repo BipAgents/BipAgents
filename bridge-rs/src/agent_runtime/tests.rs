@@ -4869,7 +4869,7 @@ async fn d_n4_mid_turn_addition_cuts_final_stream_immediately_and_d_n5_stop_save
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, std::io::Error>>();
                 tokio::spawn(async move {
                     if idx == 0 {
-                        let _ = tx.send(Ok("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Premier vers...\"}}]}\n\n".into()));
+                        let _ = tx.send(Ok("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Premier vers, sur la mer et le vent du large...\"}}]}\n\n".into()));
                         tokio::time::sleep(Duration::from_millis(400)).await;
                         let _ = tx.send(Ok("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" SECOND_VERS_COUPÉ\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()));
                     } else {

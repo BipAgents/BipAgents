@@ -554,15 +554,18 @@ pub fn first(state: &AppState, agent: &AgentConfig, thread: &Thread, client_id: 
         let config = state.config();
         let asked = async {
             let call = line_call(&config, &agent)?;
-            let lang = crate::handback::language_for_text(&config, &agent, &words);
             // the person's own lines only (Relecture 2): the agent's replies quote web pages and mails, never read here
             let lines = last_lines(&state, &agent, &thread, &client_id, true).await;
+            let told = language(&lines, &words);
+            let lang = told.map_or_else(|| crate::handback::language_for_text(&config, &agent, &words), str::to_string);
             let shown = if agent.display_name.is_empty() { agent.name.clone() } else { agent.display_name.clone() };
             let now = crate::dates::now::line(&config, &agent);
             let now = now.trim_start_matches(crate::dates::now::OPEN).trim_end_matches("-->");
             let system = first_system(&shown, agent.category.as_deref().unwrap_or(""), crate::souls::language_name(&lang), now);
-            let body = body(&call, &system, &user_message(&lines, &words), &crate::model_route::order_of(&config, &agent.name));
-            ask_raw(&state.http, &call, &body).await
+            let body = body(&call, &system, &user_message(&lines, &words, told), &crate::model_route::order_of(&config, &agent.name));
+            let (raw, tokens_in, tokens_out, cut) = ask_raw(&state.http, &call, &body).await?;
+            // (a line in another language isn't shown: the turn's own words come)
+            Some((raw.clone(), tokens_in, tokens_out, cut || told.is_some_and(|lang| crate::handback::foreign(&raw, lang))))
         };
         let got = tokio::time::timeout(LATE, asked).await;
         let secs = started.elapsed().as_secs_f64();
@@ -774,7 +777,7 @@ no tool. Reply with the sentence (or the -) only."
 }
 
 /// What the model reads: the last lines of the conversation (oldest first), then the new message.
-pub fn user_message(lines: &[(String, String)], words: &str) -> String {
+pub fn user_message(lines: &[(String, String)], words: &str, lang: Option<&str>) -> String {
     let mut out = String::new();
     if !lines.is_empty() {
         out.push_str("The conversation so far (latest last):\n");
@@ -783,7 +786,9 @@ pub fn user_message(lines: &[(String, String)], words: &str) -> String {
         }
         out.push('\n');
     }
-    out.push_str(&format!("Their new message: {}", cut(words.trim(), 1200)));
+    // (its language last: after a conversation in French the line came in French to an English message, Alex 27/12)
+    let lang = lang.map_or("the language of this message", crate::souls::language_name);
+    out.push_str(&format!("Their new message: {}\n\nWhat you say to them now is in {lang}.", cut(words.trim(), 1200)));
     out
 }
 
@@ -909,6 +914,11 @@ async fn last_lines(state: &AppState, agent: &AgentConfig, thread: &Thread, clie
     lines
 }
 
+/// The language the person wrote last, `words` after their `lines`, when they tell it.
+fn language(lines: &[(String, String)], words: &str) -> Option<&'static str> {
+    lines.iter().filter(|(who, _)| who == "Person").map(|(_, said)| said.as_str()).chain([words]).fold(None, crate::handback::language_after)
+}
+
 /// Who wrote a line, as the model reads it: the person, the agent itself, or another agent (Bot Chat: its name).
 pub fn author(body: &serde_json::Map<String, Value>) -> String {
     let s = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("");
@@ -933,15 +943,16 @@ pub fn answer(state: &AppState, agent: &AgentConfig, thread: &Thread, client_id:
         let config = state.config();
         // D-n3: detect language from the person's message first so an untagged personal Hermes profile
         // speaks the person's language (FR/EN/DE/ES/NL) even for canned fallback replies.
-        let lang = crate::handback::language_for_text(&config, &agent, &words);
+        let lines = if common { Vec::new() } else { last_lines(&state, &agent, &thread, &client_id, false).await };
+        let told = language(&lines, &words);
+        let lang = told.map_or_else(|| crate::handback::language_for_text(&config, &agent, &words), str::to_string);
         let asked = async {
             let model = crate::mail_scan::model_of(&config, &agent).ok()?;
             let call = Call { base_url: model["base_url"].clone(), key: model["key"].clone(), model: model["model"].clone() };
-            let lines = if common { Vec::new() } else { last_lines(&state, &agent, &thread, &client_id, false).await };
             let shown = if agent.display_name.is_empty() { agent.name.clone() } else { agent.display_name.clone() };
             let system = system(&shown, crate::souls::language_name(&lang), mode);
-            let body = body(&call, &system, &user_message(&lines, &words), &crate::model_route::order_of(&config, &agent.name));
-            ask(&state.http, &call, &body).await
+            let body = body(&call, &system, &user_message(&lines, &words, told), &crate::model_route::order_of(&config, &agent.name));
+            ask(&state.http, &call, &body).await.filter(|(said, ..)| !said.as_deref().zip(told).is_some_and(|(said, lang)| crate::handback::foreign(said, lang)))
         };
         let (said, by_model) = match tokio::time::timeout(TIMEOUT, asked).await.ok().flatten() {
             Some((Some(said), input, output)) => {
@@ -1049,10 +1060,15 @@ mod tests {
     #[test]
     fn the_model_reads_the_last_lines_and_the_new_message() {
         let lines = vec![("Person".to_string(), "Trouve un dentiste".to_string()), ("You".to_string(), "Je cherche à Lyon.".to_string())];
-        let user = user_message(&lines, "  plutôt le samedi ");
+        let user = user_message(&lines, "  plutôt le samedi ", Some("fr"));
         assert_eq!(user, "The conversation so far (latest last):\nPerson: Trouve un dentiste\nYou: Je cherche à Lyon.\n\n\
-Their new message: plutôt le samedi");
-        assert_eq!(user_message(&[], "x"), "Their new message: x");
+Their new message: plutôt le samedi\n\nWhat you say to them now is in French.");
+        // a first question in French, then English (Alex 27/12): the last one, « ok » as the one before it
+        let mut lines = lines;
+        assert_eq!(language(&lines, "You can try again and fo through my phone"), Some("en"));
+        lines.push(("Person".into(), "You can try again and fo through my phone".into()));
+        assert_eq!((language(&lines, "ok"), language(&lines, "Réessaie avec mon téléphone, tu peux ?")), (Some("en"), Some("fr")));
+        assert_eq!(user_message(&[], "x", None), "Their new message: x\n\nWhat you say to them now is in the language of this message.");
         let peer = json!({"role": "peer", "from": "vie", "from_name": "Vie"});
         assert_eq!(author(peer.as_object().unwrap()), "Another agent (Vie)");
         assert_eq!(author(json!({"role": "agent"}).as_object().unwrap()), "You");
