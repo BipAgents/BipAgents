@@ -4797,7 +4797,8 @@ def main(argv=()):
         number = int(argv[at + 1]) if len(argv) > at + 1 and argv[at + 1].isdigit() else 0
         if not 1 <= number <= MAX_SEATS:
             return 2
-        keys, settings = read_json(setup_path(number)).get("keys"), read_json(SETTINGS)
+        setup = argv[at + 2] if len(argv) > at + 2 else setup_path(number)   # (first boot: user-data.yaml's place 1)
+        keys, settings = read_json(setup).get("keys"), read_json(SETTINGS)
         if isinstance(keys, dict) and _place_disk().new(account(number), keys, disk_gib(settings)):
             return 0   # its setup asks for an encrypted one (the server hardened before)
         return 0 if own_disk(account(number), settings) else 1

@@ -147,10 +147,14 @@ def write(path, text, mode=0o600):
     synced(os.path.dirname(path))
 
 
-def synced(folder):
-    fd = os.open(folder, os.O_RDONLY)
-    os.fsync(fd)
-    os.close(fd)
+def synced(path):
+    """On the server's disk for good, and out of its memory: read again, it comes from the disk."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
 
 
 def encrypted(user, home=None):
@@ -362,6 +366,7 @@ def new(user, keys, gib):
             mount(user, stage)
             run("cp", "-a", entry.pw_dir + "/.", stage + "/")   # (a fresh account's few files)
             patiently("umount", stage)
+            synced(image(user))
             commit(user, entry)
     except (DiskError, OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
         log("place %s: its disk is not encrypted: %s" % (user, exc))
@@ -441,6 +446,7 @@ def encrypt(user, url, token):
             # block by block: its files keep their numbers and dates, which its bridge knows them by
             run("dd", "if=" + image(user, "img"), "of=" + mapper(user), "bs=4M", "oflag=direct", "status=none")
             shut(user)
+            synced(image(user))   # a cut right after the change would leave holes in it (lab, 27/12: a place lost)
             unlock(user)   # the other half asked again: this disk opens as it will at the next boot
             run("cmp", image(user, "img"), mapper(user))
             commit(user, entry)

@@ -40,6 +40,7 @@ def disk(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "run", lambda *args, data=None: module.ran.append(args) or "tmpfs")
     monkeypatch.setattr(module, "never_written", lambda home, on: None)
     monkeypatch.setattr(module, "shut", lambda user, *where: module.ran.append(("shut", *where)))
+    monkeypatch.setattr(module, "unlock", lambda user, key=None: None)
     return module
 
 
@@ -146,6 +147,26 @@ def test_a_place_whose_step_fails_is_put_back(disk, monkeypatch):
     assert "differ" in Path(disk.key_file("bip2", "failed")).read_text()
 
 
+def test_the_copy_is_on_the_server_s_disk_before_it_is_compared_and_the_place_changes(disk, monkeypatch):
+    """Found on a rented server: the power cut right after the change, gigabytes of the copy still in memory only."""
+    on_a_clear_disk(disk)
+    steps = []
+
+    class Moves:
+        AUTO_WINDOW = 1800
+        bridge = quiet_moment = drained = staticmethod(lambda *a, **k: {})
+    monkeypatch.setattr(disk, "moves", Moves)
+    monkeypatch.setattr(disk, "MARGIN", 0)
+    monkeypatch.setattr(disk, "is_open", lambda home: True)
+    monkeypatch.setattr(disk, "key_of", lambda user: b"k" * 32)
+    monkeypatch.setattr(disk, "tidy", lambda user: None)
+    monkeypatch.setattr(disk, "run", lambda *args, data=None: steps.append(args[0]) or "tmpfs")
+    monkeypatch.setattr(disk, "synced", lambda path, real=disk.synced: (steps.append(Path(path).name), real(path)))
+    assert disk.encrypt("bip2", "https://k", "t" * 32) is True
+    copied, kept, compared = steps.index("dd"), steps.index("bip2.luks"), steps.index("cmp")
+    assert copied < kept < compared < steps.index("units"), steps
+
+
 def test_the_two_halves_make_the_key_and_the_reasons_are_said_plainly(disk, monkeypatch):
     disk.keep_keys("bip2", {"url": "https://k", "token": "t" * 32, "grant": "g", "signature": "s"})
     ours = disk.unb64(disk.read(disk.key_file("bip2"))["share"])
@@ -248,3 +269,29 @@ def test_the_locked_door_answers_with_the_place_s_own_certificates(disk, tmp_pat
     code, body, cert = ask(b"/health", "a.p.example", router)
     assert (code, body["ok"], body["space"], body["reason"]) == (200, False, "locked", "key service unreachable")
     assert cert.strip() == named[0].strip()
+
+
+def test_a_place_whose_setup_carries_keys_gets_its_disk_encrypted_at_first_boot_and_when_installed_again(tmp_path, monkeypatch):
+    """Place 1 is read from cloud.json at first boot and from add-seat.sh's own file afterwards (lab, 27/12: installed
+    again, it was on a clear disk, unsaid)."""
+    spec = importlib.util.spec_from_file_location("seat_agent_disk", CLOUD / "seat-agent.py")
+    agent = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agent)
+    first, again, asked = tmp_path / "cloud.json", tmp_path / "cloud1.json", []
+    first.write_text(json.dumps({"keys": {"token": "first"}}))
+    again.write_text(json.dumps({"keys": {"token": "again"}}))
+    monkeypatch.setattr(agent, "setup_path", lambda number: str(first))
+    monkeypatch.setattr(agent, "own_disk", lambda *a: asked.append("clear") or True)
+
+    class Disk:
+        works = True
+
+        def new(self, user, keys, gib):
+            asked.append((user, keys["token"], gib))
+            return self.works
+    monkeypatch.setattr(agent, "_place_disk", Disk)
+    assert agent.main(["--own-disk", "1"]) == 0 and agent.main(["--own-disk", "1", str(again)]) == 0
+    assert asked == [("bip", "first", 5), ("bip", "again", 5)]
+    Disk.works = False   # the key service away: a clear one, which says it failed
+    assert agent.main(["--own-disk", "1", str(again)]) == 0 and asked[-1] == "clear"
+    assert '--own-disk "$n" "$setup"' in (CLOUD / "add-seat.sh").read_text()
