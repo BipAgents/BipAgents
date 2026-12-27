@@ -545,12 +545,13 @@ a backup that leaked, even with the backup key; a rescue boot that the provider'
 >   [privacy policy](legal/privacy.en.md)).
 > - A provider that lies in its own API, or reads the disk without booting the server, is outside the rescue check.
 
-The encrypted folder holds conversations, files, browser profiles and managed agent volumes. A disk copy or a
-hosting provider’s image alone cannot open it. A stolen backup remains unreadable without its separate key.
-After a restart the place waits for its key share before opening the folder. No phone is needed. If only the
-vault is waiting, other functions remain available. Someone who controls the running server can still read open
-data. Migration tries to overwrite the originals before deleting them. Plaintext traces can remain, especially
-on SSDs. Earlier disk images remain outside this protection.
+**The place's disk, on the offer (turned on place by place).** Once encrypted, everything the place writes is inside an
+encrypted volume: conversations, Notebook, memory, files, the place's logs, the agents' browsers and sandboxes. Its key is in
+two halves, like the vault's: a copy of the server's disk is not enough to open it. After a restart the place waits for the
+other half, with nothing for anyone to do. How much room it takes can still be seen from outside. Whoever controls the
+running server can still read what is open, and Kerfy Studio, which runs the key service, could technically put both halves
+together. For a place already in use, the former disk is overwritten then deleted; an image of the disk taken before stays
+readable.
 
 ---
 
@@ -725,7 +726,7 @@ After you unlink locally, the phones with the old QR code keep their key and you
 | What | How it is kept | Who could read it |
 |---|---|---|
 | Vault, mailbox passwords, connections' secrets | encrypted (Fernet), files 0600 | not the agents; whoever has the whole disk could, unless the place is sealed ([above](#the-split-key-vault-offer)) |
-| Conversations, memory, Notebook, files | Encrypted folder after migration, plaintext beforehand | Anyone who controls the running server while the folder is open |
+| Conversations, memory, Notebook, files | On an encrypted disk once turned on for the place, plaintext beforehand | Anyone who controls the running server |
 | Backups on the offer | restic, encrypted on the place before they leave | not the guichet that stores them; the key is on the place and on the person's phones, plus a copy sealed with their recovery code |
 | The key service's database | backed up encrypted | neither that server nor the storage provider holds the key (operational practice, not code in this repository) |
 
