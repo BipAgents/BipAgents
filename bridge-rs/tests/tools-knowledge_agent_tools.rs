@@ -471,6 +471,7 @@ fn the_tools_version_is_the_pythons() {
     // Then app_help's screen for every tool, asked first, the card under the reply, the cards' answers quoted, `say` in
     // the person's language (1.3.2, 2026-12-24).
     // Then no example in French, and the language of `say` and of a task's title named (1.3.2, 2026-12-26).
+    // Then start_task's instructions never saying to stop before the card (1.3.2, 2026-12-26).
     // daily_ideas_settings (1.3.1, 2026-12-18) belongs to eligible agents only.
     // It changes their own tool lists and leaves this shared version unchanged.
     assert!(!agent_tools::tools().iter().any(|t| t["name"] == bipbridge::plans::offers::daily::TOOL));

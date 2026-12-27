@@ -316,6 +316,7 @@ pub mod link_wallet;
 pub mod cards;
 pub mod cloud_setup;
 pub mod console_removed; // the web console, gone in 1.1: its file deleted at start
+pub mod start_over; // « Remettre à zéro »: the place empties itself and starts again as new
 pub mod seat_nudge; // the guichet's doorbell: a place's seat agent looks at its orders now
 pub mod contacts;
 pub mod desktop;

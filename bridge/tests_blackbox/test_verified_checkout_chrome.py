@@ -104,9 +104,9 @@ def test_contact_keyboard(shop, how):
 
 @pytest.mark.parametrize("method", [
     "<input autocomplete=cc-number>", "<input placeholder='Card number'>",
-    "<label>Visa •••• 1234</label>", "<p>Carte enregistrée</p>", "<h2>Mode de paiement</h2>",
-    "<input type=radio name=payment_method>", "<button>Pay now</button>",
-], ids=["number", "card-label", "visa", "saved", "method", "choice", "final"])
+    "<label>Visa •••• 1234</label>", "<p>Carte enregistrée</p>", "<input type=radio name=payment_method checked>",
+    "<button>Pay now</button>",
+], ids=["number", "card-label", "visa", "saved", "chosen", "final"])
 @pytest.mark.parametrize("how", ["click", "enter", "space"])
 def test_ambiguous_submission_at_payment(shop, method, how):
     page(shop, CHECKOUT + method + """<form onsubmit="document.title='ordered';return false">
@@ -114,6 +114,13 @@ def test_ambiguous_submission_at_payment(shop, method, how):
          "q.focus()" if how == "enter" else "go.focus()")
     answer = activate(shop, how)
     assert shop.page("document.title") == "" and "pay_with_card" in answer, answer
+
+
+@pytest.mark.parametrize("method", ["<h2>Mode de paiement</h2>", "<input type=radio name=payment_method>"], ids=["method", "choice"])
+def test_a_way_to_pay_still_to_choose_does_not_hold_the_next_step(shop, method):
+    page(shop, CHECKOUT + method + """<form onsubmit="return false"><button id=go onclick="document.title='next'">Continuer</button></form>""")
+    answer = shop.tool("click_element", selector="#go")
+    assert shop.page("document.title") == "next", answer
 
 
 @pytest.mark.parametrize("how", ["click", "space"])

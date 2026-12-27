@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><title>Finalisez votre réservation</title></head>
+<body>
+<!-- Logis (26/12): who comes and the card on one page, a box of options over it at each load, which keeps the keyboard;
+     loaded again, the page comes back empty and the box open. `?trap`: the box opens as the card is typed. -->
+<div id="box" role="dialog" tabindex="-1" style="position:fixed;inset:0;background:#fff"><p>Vos options</p><button id="options" type="button">Valider mes options</button></div>
+<h1>Votre séjour</h1><p>TOTAL 12,50 €</p>
+<form onsubmit="event.preventDefault(); location.href='done.html'">
+  <label>Nom <input id="nom" name="nom"></label> <label>E-mail <input id="mail" type="email" name="mail"></label>
+  <label><input id="compte" type="checkbox" name="compte" checked> Créer un compte</label>
+  <h2>Garantie : 12,50 €</h2><p>Aucun paiement n’est nécessaire maintenant, vous paierez sur place.</p>
+  <label>Numéro de carte <input id="numero" name="card_numero"></label> <label>Expiration <input id="exp" name="date_expiration"></label>
+  <label>CVV <input id="cvv" name="card_cvv"></label>
+  <button id="go">Confirmer ma réservation</button>
+</form>
+<script>
+  const box = document.getElementById("box"), trap = location.search.includes("trap");
+  document.addEventListener("focusin", (e) => {
+    if (trap && e.target.id === "numero") { box.hidden = false; box.style.display = "block"; }
+    if (!box.hidden && !box.contains(e.target)) box.focus();
+  });
+  document.getElementById("options").onclick = () => { box.hidden = true; box.style.display = "none"; };
+</script>
+</body></html>
