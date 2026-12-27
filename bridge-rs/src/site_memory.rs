@@ -125,6 +125,10 @@ impl Memory {
         ))
     }
 
+    pub fn note(&mut self, site: &str) -> Option<String> {
+        self.catalog.note(&self.folder, site).map(|words| format!("Site note ({site}): {words}"))
+    }
+
     fn probe_for(&self, host: &str) -> Option<String> {
         let check = self.offered.as_ref().filter(|(_, t, _)| t == host).and(self.expected.as_ref()).map(|e| &e.check);
         serde_json::to_string(&(self.catalog.scope(host).dates(), self.catalog.pair(host), check)).ok()

@@ -9762,9 +9762,7 @@ impl Proxy {
         }
         let site = &check_site(host);
         let extra =
-            self.config.get("site_memory").and_then(Value::as_str)
-                .filter(|p| !p.is_empty() && observation.is_some() && !instance.is_empty()).and_then(|path| {
-                let memory = self.current_tab.site_memory.get_or_init(|| Mutex::new(crate::site_memory::Memory::new(path.into())));
+            self.site_memory().filter(|_| observation.is_some() && !instance.is_empty()).and_then(|memory| {
                 let guard = check_probe_script(Acted::Nothing);
                 let request = observation.filter(|_| tool == "navigate").and_then(|args| args["url"].as_str());
                 let script = memory.lock().unwrap_or_else(|e| e.into_inner()).probe_navigation(host, &guard, request)?;
@@ -9812,12 +9810,12 @@ impl Proxy {
             None => Verdict::Clear,
         };
         match verdict {
-            Verdict::Clear => Vec::new(),
+            Verdict::Clear => self.site_note(tool, site, observation).into_iter().collect(),
             Verdict::Present(kind) => {
                 if self.checked_now(site).is_some() {
                     return vec![check_again_text(site)];
                 }
-                vec![check_present_text(kind)]
+                std::iter::once(check_present_text(kind)).chain(self.site_note(tool, site, observation)).collect()
             }
             Verdict::Blocking(kind) => {
                 if self.checked_now(site).is_some() {
@@ -9827,6 +9825,17 @@ impl Proxy {
             }
             Verdict::Banned(kind) => self.banned(host, site, kind, exit).await,
         }
+    }
+
+    /// Kerfy's signed note on how `site` is used, when the agent opens one of its pages by address.
+    fn site_note(&self, tool: &str, site: &str, observation: Option<&Value>) -> Option<String> {
+        observation.filter(|_| matches!(tool, "navigate" | "reload_page" | "new_tab"))?;
+        self.site_memory()?.lock().unwrap_or_else(|e| e.into_inner()).note(site)
+    }
+
+    fn site_memory(&self) -> Option<&Mutex<crate::site_memory::Memory>> {
+        let path = self.config.get("site_memory").and_then(Value::as_str).filter(|p| !p.is_empty())?;
+        Some(self.current_tab.site_memory.get_or_init(|| Mutex::new(crate::site_memory::Memory::new(path.into()))))
     }
 
     /// A ban of the server's address (Alex, 01/12, review point A): never handed to the person (their hand drives this

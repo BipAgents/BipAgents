@@ -16,6 +16,7 @@ use std::{
 
 const MAX_BYTES: usize = 1_000_000;
 const MAX_TEXT: u64 = 4_000_000;
+const NOTE_BYTES: usize = 2048;
 const REVOCATIONS: &str = "revocations.v1";
 const BUNDLE: &str = "catalog.v1";
 // Only the offline publisher can sign a bundle. Feed configuration selects a URL, never a new trust root.
@@ -44,6 +45,7 @@ struct Index {
     words: Vocabulary,
     approved: HashSet<String>,
     sources: HashMap<String, Vec<String>>,
+    notes: HashMap<String, String>,
     values: HashMap<String, String>,
     tables: HashMap<String, Table>,
     routes: HashMap<String, (String, String)>,
@@ -73,6 +75,16 @@ fn parse(text: &str) -> Option<Index> {
                     || index.sources.insert(word.to_owned(), sites.clone()).is_some() {
                     return None;
                 }
+            }
+        }
+        // How a site is used, in words, for the agent that opens it. Never permission to observe or learn there.
+        if let Some(row) = line.strip_prefix('*') {
+            let (site, words) = row.split_once(' ')?;
+            if row.len() > NOTE_BYTES
+                || host_root(site)? != site
+                || index.notes.insert(site.into(), words.into()).is_some()
+            {
+                return None;
             }
         }
         if let Some(host) = line.strip_prefix('@').filter(|h| host_root(h).is_some()) {
@@ -232,6 +244,11 @@ impl Catalog {
         let id = watch::id(kind, target, item);
         !authority.known.contains(&id) || (self.current(now()) && !self.manifest.revoked.contains(&id))
     }
+    /// The signed note of a registrable site, whichever of its hosts is open.
+    pub fn note(&mut self, dir: &Path, site: &str) -> Option<String> {
+        self.approved(dir, site); // reads a new publication
+        self.current(now()).then(|| self.index.notes.get(site).cloned())?
+    }
     pub fn scope(&self, host: &str) -> &shape::Scope {
         self.index.words.scope(host)
     }
@@ -364,12 +381,15 @@ mod tests {
         let pin = PUBLISHER_PIN;
         let bytes = SEED;
         let (version, index) = verified(bytes, pin).unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 12);
         let mut text = String::new();
         GzDecoder::new(&bytes[76..]).read_to_string(&mut text).unwrap();
         let rows: Vec<_> = text.lines().filter(|l| l.starts_with('>')).collect();
         assert_eq!(rows.join("\n"), include_str!("../../assets/site-sources.txt").trim_end());
         assert_eq!(index.sources["vols"], ["skyscanner.fr", "kayak.fr", "momondo.fr"]);
+        let notes: Vec<_> = text.lines().filter(|l| l.starts_with('*')).collect();
+        assert_eq!(notes.join("\n"), include_str!("../../assets/site-notes.txt").trim_end());
+        assert_eq!(index.notes.len(), notes.len());
         assert!(index.authority.is_none());
         assert!(index.vocabulary);
         assert_eq!(index.routes.len(), include_str!("../../assets/site-memory.txt").lines().count());
