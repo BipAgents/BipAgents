@@ -41,13 +41,8 @@ pytestmark = pytest.mark.skipif(not (CHROME and os.path.exists(CHROME) and PROXY
 
 NUMBER = "4242 4242 4242 4242"   # Visa's published test number
 CARD_REFUSED = "Not done: this is a payment card's field"
-SCRIPT_CARD_REFUSED = "Not done: a script never writes or reads a payment card's field"
-PROVIDER_SCRIPT_REFUSED = "Not done: a script never sends your browser to another page"
 CARD_UNDONE = "Not done: that put a payment card's details into the page"
 HIDDEN = "[card number hidden]"
-SCRIPT_LATER_REFUSED = "Not done: this script writes or clicks later"
-SCRIPT_TAMPERS_REFUSED = "Not done: a script never changes how the page's own code"
-SCRIPT_LATER_ON_CARDS_REFUSED = "Not done: on a page with payment card fields, a script runs at once"
 SCRIPT_ON_CARDS_REFUSED = "Not done: this page shows payment card fields, and no script runs"
 SCRIPT_CHANGES_PAGE_REFUSED = "Not done: this script changes the page"
 
@@ -240,7 +235,7 @@ def test_a_script_never_writes_reads_or_sends_a_cards_details(browser):
         "document.getElementById('crypto').value = '737'",
     ]:
         said = browser.tool("execute_script", script=script)
-        assert said.startswith((SCRIPT_CARD_REFUSED, CARD_UNDONE, SCRIPT_ON_CARDS_REFUSED)), (script, said)
+        assert said.startswith(SCRIPT_ON_CARDS_REFUSED), (script, said)
     for field in ("notes", "numero", "crypto"):
         assert value(browser, field) == "", field
     # the number built in the page, the field by its rank: on a page showing card fields no script runs (hotfix of
@@ -255,7 +250,7 @@ def test_a_script_never_writes_reads_or_sends_a_cards_details(browser):
     # never sent to a payment service's page by a script (only by the shop's own buttons)
     said = browser.tool("execute_script",
                         script="location.href = 'https://payment.cawl-solutions.fr/hostedcheckout/x'")
-    assert said.startswith(PROVIDER_SCRIPT_REFUSED), said
+    assert said.startswith(SCRIPT_ON_CARDS_REFUSED), said
     assert browser.page("location.pathname") == "/checkout.html"
     # a card's number on the page never comes back in what the agent reads (no script reads a page showing card
     # fields at all)
@@ -266,7 +261,7 @@ def test_a_script_never_writes_reads_or_sends_a_cards_details(browser):
     browser.tool("navigate", url=browser.url.replace("checkout.html", "later.html"))
     said = browser.tool("execute_script", script="setTimeout(() => { const f = document.querySelector('#later input'); "
                                                  "if (f) f.value = ['4242', '4242', '4242', '4242'].join(''); }, 1500); 'ok'")
-    assert said.startswith(SCRIPT_LATER_REFUSED), said
+    assert said.startswith(SCRIPT_CHANGES_PAGE_REFUSED), said
     browser.tool("click_element", selector="#reveal")
     time.sleep(2.5)
     assert browser.page("document.querySelector('#later input').value") == ""   # nothing came later
@@ -274,13 +269,13 @@ def test_a_script_never_writes_reads_or_sends_a_cards_details(browser):
     browser.page("document.querySelector('#later input').value = ['4242', '4242', '4242', '4242'].join('')")
     browser.tool("execute_script", script="document.title")
     assert browser.page("document.querySelector('#later input').value") == ""
-    # a change to how the page's own code works: refused on every page
+    # a change to how the page's own code works
     said = browser.tool("execute_script", script="String.prototype.match = function () { return null; }; 'ok'")
-    assert said.startswith(SCRIPT_TAMPERS_REFUSED), said
+    assert said.startswith(SCRIPT_ON_CARDS_REFUSED), said
     # timers and listeners are refused where the page has card fields, even doing nothing
     browser.fresh()
     said = browser.tool("execute_script", script="setTimeout(() => {}, 10); document.addEventListener('input', () => {})")
-    assert said.startswith(SCRIPT_LATER_ON_CARDS_REFUSED), said
+    assert said.startswith(SCRIPT_ON_CARDS_REFUSED), said
     # not even an ordinary one there (hotfix of 15/11)...
     said = browser.tool("execute_script", script="(() => { document.getElementById('address').value = '2 rue du Test'; "
                                                  "return document.title; })()")

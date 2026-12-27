@@ -49,5 +49,5 @@ def test_an_ordinary_page_is_no_checkout(shop, kind):
 def test_a_payment_step_is_still_held(shop, kind):
     open_cart(shop, "", "<meta charset=utf-8>" + SEARCH + PAYING[kind])
     said = [shop.tool("click_element", selector=s) for s in ("#go", "#pick")]
-    assert shop.page("document.title") == "", said
-    assert "pay_with_card" in said[0] and "read-only" in said[1], said
+    # its button is held; the choice beside it is the agent's (the order's lock is gone, 26/12)
+    assert shop.page("document.title") == "P" and "pay_with_card" in said[0], said

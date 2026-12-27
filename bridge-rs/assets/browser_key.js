@@ -15,14 +15,12 @@
   const screen = () => readScreen({element:el, submitter});
   const initial = textSpace ? null : screen();
   if (initial && (finalPayment(button, initial.paymentStep) || (['pay','open'].includes(initial.paymentStep) && enter && form && !button))) target.payment = true;
-  if (initial?.frameEdit) target.frameEdit = true;
-  if (initial?.orderChange) target.orderChange = true;
   if (typed && el !== globalThis.__bipTyped?.deref()) target.moved = true;
-  if (target.moved || target.orderChange || target.payment || (enter && target.enterPayment)) return target;
+  if (target.moved || target.payment || (enter && target.enterPayment)) return target;
 
   // Enter can activate an implicit submitter. Space in an editor is
   // text, and a key handler may suppress native activation altogether.
-  if (window !== top && !textSpace && (initial.frameEdit || finalPayment(button, 'pay') || (enter && form && !button))) {
+  if (window !== top && !textSpace && (finalPayment(button, 'pay') || (enter && form && !button))) {
     target.parentGuard = true;
   }
   const activation = frameActivation(receipt);
@@ -45,15 +43,11 @@
     if (el.form !== form || implicit() !== submitter || paymentButton(el) !== (submitter ? null : button) ||
         stamp() !== start || finalPayment(button) || JSON.stringify(screen()) !== expected) return false;
     const now = readTarget();
-    // Chrome toggles the box before firing its trusted click. Check the
-    // original label even when readTarget now sees a checked box.
-    if (checkbox) {
-      if (el.checked !== (type === 'click' ? !checked : checked)) return false;
-      now.terms = checked ? '' : label(el).slice(0, 300);
-    }
+    // Chrome toggles the box before firing its trusted click.
+    if (checkbox && el.checked !== (type === 'click' ? !checked : checked)) return false;
     if (submitter) now.enter = sendHost(form, submitter);
     return now.found && !now.payment && (!enter || (!now.enterPayment && !now.card)) &&
-      now.terms === target.terms && now.send === target.send && (!enter || now.enter === target.enter);
+      now.send === target.send && (!enter || now.enter === target.enter);
   };
   globalThis.__bipKey?.dispose();
   const controller = new AbortController();

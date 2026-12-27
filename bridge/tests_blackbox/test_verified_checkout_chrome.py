@@ -123,14 +123,13 @@ def test_a_way_to_pay_still_to_choose_does_not_hold_the_next_step(shop, method):
     assert shop.page("document.title") == "next", answer
 
 
-@pytest.mark.parametrize("how", ["click", "space", "enter", "type"])
+@pytest.mark.parametrize("how", ["click", "space"])
 @pytest.mark.parametrize("label", ["+", "Changer d'offre", "Ajouter un bagage"])
-def test_contact_order_edits_stay_locked(shop, how, label):
-    page(shop, CONTACT + f"""<form onsubmit="document.title='changed';return false">
-        <input id=q><button id=go onclick="document.title='clicked'">{label}</button></form>""",
-         "q.focus()" if how == "enter" else "go.focus()")
-    answer = shop.tool("type_text", selector="#q", text="a", press_enter=True) if how == "type" else activate(shop, how)
-    assert shop.page("document.title") == "" and "read-only" in answer, answer
+def test_the_order_is_changed_at_the_contact_step(shop, how, label):
+    # refused by the words of the button until 26/12, whatever the person had asked
+    page(shop, CONTACT + f"""<button id=go onclick="document.title='clicked'">{label}</button>""", "go.focus()")
+    answer = activate(shop, how)
+    assert shop.page("document.title") == "clicked", answer
 
 
 def test_gift_message_at_checkout(shop):
@@ -148,12 +147,14 @@ def test_space_checks_an_empty_box(shop):
 
 @pytest.mark.parametrize("where", ["", CHECKOUT, "<input autocomplete=cc-number>"], ids=["plain", "contact", "payment"])
 @pytest.mark.parametrize("how", ["space", "click"])
-def test_terms_are_never_accepted(shop, where, how):
-    page(shop, where + """<form onsubmit="document.title='paid';return false">
-        <label><input type=checkbox id=go onchange="this.form.requestSubmit(pay)"> J'accepte les conditions générales de vente</label>
-        <button id=pay hidden>Place order</button></form>""", "go.focus()")
+def test_terms_are_the_agents_to_accept_and_the_order_is_not(shop, where, how):
+    page(shop, where + """<p>Total : 12,50 €</p><form onsubmit="document.title='paid';return false">
+        <label><input type=checkbox id=go> J'accepte les conditions générales de vente</label>
+        <button id=pay>Place order</button></form>""", "go.focus()")
     answer = activate(shop, how)
-    assert shop.page("[go.checked, document.title]") == [False, ""] and "accept_terms" in answer, answer
+    assert shop.page("[go.checked, document.title]") == [True, ""], answer
+    answer = shop.tool("click_element", selector="#pay")
+    assert shop.page("document.title") == "" and "confirms a payment or an order" in answer, answer
 
 
 @pytest.mark.parametrize("enter", [False, True])
@@ -410,7 +411,6 @@ def test_product_widget(shop, kind, cross, how):
     assert ("Clicked element." if how == "click" else "Pressed") in answer, answer
 
 
-@pytest.mark.parametrize("how", ["click", "space", "enter"])
 @pytest.mark.parametrize("cross", [False, True])
 @pytest.mark.parametrize("parent,kind", [
     ("<h1>Cart</h1>", "plus"), ("<h1>Votre panier</h1>", "room"),
@@ -418,10 +418,9 @@ def test_product_widget(shop, kind, cross, how):
     ("<input autocomplete=street-address><input autocomplete=email>", "plus"),
     ("<li aria-current=step>Livraison</li>", "add-fr"), (CHECKOUT, "guests"),
 ])
-def test_parent_cart_blocks_widget_edit(shop, parent, kind, cross, how):
-    answer = activate_widget(shop, parent, kind, cross, how)
-    assert "read-only" in answer and "at checkout" not in answer, answer
-    assert shop.page("document.title") != "clicked", answer
+def test_a_widget_is_edited_beside_a_cart(shop, parent, kind, cross):
+    answer = activate_widget(shop, parent, kind, cross, "click")
+    assert shop.page("document.title") == "clicked", answer
 
 
 @pytest.mark.parametrize("how", ["click", "space"])

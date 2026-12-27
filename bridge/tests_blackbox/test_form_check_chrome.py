@@ -108,7 +108,8 @@ def made_browser(monkeypatch, settings=None):
     (site / "terms.html").write_text('<!doctype html><meta charset="utf-8"><title>Inscription</title>'
                                      '<script>Array.prototype.join = function () { return ""; };</script>'
                                      '<button id="step1" type="button">Suivant</button>'
-                                     '<input type="checkbox" id="cgu"><label for="cgu">J\'accepte les CGU</label>')
+                                     '<p>Total à payer : 12,50 €</p><button id="order" type="button" onclick="document.title=1">'
+                                     'Commander et payer</button>')
     other = f"http://localhost:{port}"
     (site / "links.html").write_text(f"""<!doctype html><meta charset="utf-8"><title>Lettre</title>
 <a id="track" href="{other}/sent.html?upn={UPN}">Voir la commande</a>
@@ -381,12 +382,12 @@ def test_a_search_form_sending_elsewhere_is_checked_too(browser):
 
 def test_a_chained_click_is_checked_in_the_guards_own_world(devtools_browser):
     """Google review #24: a page's own script that changes what the checks call (here `Array.prototype.join`) changes
-    nothing: a chained click on the site's terms box is refused before it, never ticked."""
+    nothing: a chained click on an order's button is refused before it."""
     browser = devtools_browser
     browser.tool("navigate", url=f"{browser.base}/terms.html")
-    said = browser.tool("click_element", selector="#step1", then_click=["#cgu"])
-    assert "this box accepts the site's terms" in said, said
-    assert browser.page("document.getElementById('cgu').checked") is False
+    said = browser.tool("click_element", selector="#step1", then_click=["#order"])
+    assert "confirms a payment or an order" in said, said
+    assert browser.page("document.title") == "Inscription"
 
 
 def test_r2_control_plain_click_on_li_around_a_submit_button(devtools_browser):
@@ -410,7 +411,7 @@ def test_r2_control_plain_click_on_li_around_a_submit_button(devtools_browser):
     assert b.page("window.sent") is True, said
 
 
-def test_container_click_checks_the_terms_label_under_the_pointer(devtools_browser):
+def test_a_click_on_a_container_ticks_the_box_under_the_pointer(devtools_browser):
     b = devtools_browser
     (b.dir / "site" / "conditions.html").write_text(
         '<!doctype html><meta charset="utf-8"><title>Inscription</title>'
@@ -418,8 +419,7 @@ def test_container_click_checks_the_terms_label_under_the_pointer(devtools_brows
         '<span>J’accepte les CGU</span></label></div>')
     b.tool("navigate", url=f"{b.base}/conditions.html")
     said = b.tool("click_element", selector="#row")
-    assert "this box accepts the site's terms" in said, said
-    assert b.page("document.getElementById('cgu').checked") is False
+    assert b.page("document.getElementById('cgu').checked") is True, said
 
 
 # Each local form records native submission and cancels it, including in child frames.

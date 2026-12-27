@@ -730,8 +730,8 @@ characters of this page. To read on, run execute_script with: "
     // a click too; a call without an instance waits for nothing
     std::fs::remove_file(tmp.join("calls.jsonl")).unwrap();
     proxy.handle(tool(4, "click_element", json!({"instance_id": "319ceedb", "selector": "a"}))).await;
-    // the look for a form whose captcha is not answered (antibot-guard review 1: never sent), what the target is
-    // (never the site's terms box), the page's fingerprints before (browser_mcp `guard_before_in`), the click, the
+    // the look for a form whose captcha is not answered (antibot-guard review 1: never sent), what the target is,
+    // the page's fingerprints before (browser_mcp `guard_before_in`), the click, the
     // page's state, the check after it (`guard_after`), then the look for a bot check
     assert_eq!(calls(tmp).len(), 7);
     assert!(calls(tmp)[0]["arguments"]["script"].as_str().unwrap().contains("bipagents-bot-check"));
@@ -965,13 +965,13 @@ fn a_list_cached_before_the_rule_is_tamed_too() {
 
 /// A browser's server as stealth-browser-mcp behind hold_gate.py: while `held` exists every call gets the gate's refusal
 /// (`isError`); `#folded` can't be clicked (an error); the target script (browser_mcp `target_script`) says
-/// `#register-password` is a password field and `#cgu` a terms box. Every call written to `calls.jsonl`.
+/// `#register-password` is a password field. Every call written to `calls.jsonl`.
 const GUARD_SERVER: &str = r##"
 import json, os, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 GATE = ("The person has taken over this browser in the BipAgents app (to log in, or to do something themselves). "
         "Do not use the browser until they hand it back: tell them you are waiting, or go on with something else.")
-page = {"typed": 0, "ticked": 0, "opened": None}
+page = {"typed": 0, "opened": None}
 def text(t, error=False):
     r = {"content": [{"type": "text", "text": t}]}
     if error:
@@ -1011,17 +1011,15 @@ for line in sys.stdin:
         elif name == "execute_script" and "bipagents guard: before" in script:
             # a page with a card's field when the test says so (`cardpage`)
             cards = {"#cc": "811c9dc5"} if os.path.exists(os.path.join(here, "cardpage")) else {}
-            r = script_answer(json.dumps({"pw": {"#register-password": ""}, "known": [], "boxes": ["#cgu"], "cards": cards}))
+            r = script_answer(json.dumps({"pw": {"#register-password": ""}, "known": [], "cards": cards}))
         elif name == "execute_script" and "bipagents guard: after" in script:
-            r = script_answer(json.dumps({"passwords": page["typed"], "terms": page["ticked"]}))
-            page["typed"] = page["ticked"] = 0
+            r = script_answer(json.dumps({"passwords": page["typed"]}))
+            page["typed"] = 0
         elif name == "execute_script" and "found: true" in script:
             if '"#late-password"' in script and not late_there:
                 target = {"found": False}
             else:
-                target = {"found": True, "password": "password" in script.split(";")[0],
-                          "terms": "J'accepte les conditions générales de vente  cgu cgu"
-                                   if '"#cgu"' in script or "span.box" in script else ""}
+                target = {"found": True, "password": "password" in script.split(";")[0]}
                 # the contact form of contact.example: its send button, and its message field (Enter); the page's
                 # script says where it sends, the page's host and what was typed (U+001F between them, SEND_JS)
                 if '"button[type=submit]"' in script:
@@ -1041,16 +1039,12 @@ for line in sys.stdin:
         else:
             if name == "click_element" and selector == "#open-register":
                 page["opened"] = time.time()
-            if name == "click_element" and "conditions" in args.get("text_match", ""):
-                page["ticked"] = 1            # the real server clicks by text, the selector unused
             if name in ("type_text", "paste_text") and "password" in selector:
                 page["typed"] = 1
             if name == "press_key" and "password" in selector and len(args.get("key", "")) == 1:
                 page["typed"] = 1
             if name == "execute_script" and ("Provisoire" in script + json.dumps(args.get("args", []))):
                 page["typed"] = 1
-            if name == "execute_script" and "'cgu'" in script and ".checked = true" in script:
-                page["ticked"] = 1
             r = text("did " + name)
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
 "##;
@@ -1152,9 +1146,8 @@ async fn submission_keys_stop_when_configured_devtools_cannot_check_focus() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_agent_never_types_a_password_nor_ticks_the_terms() {
-    // 13/11: Vie typed « a provisional password » itself; on the lab GLM typed into #register-password three times,
-    // and agents ticked the terms with a script
+async fn the_agent_never_types_a_password_and_ticks_the_terms_itself() {
+    // 13/11: Vie typed « a provisional password » itself; on the lab GLM typed into #register-password three times
     let dir = tempfile::tempdir().unwrap();
     let tmp = dir.path();
     let (proxy, out) = guarded_without_devtools(tmp).await;
@@ -1185,11 +1178,11 @@ async fn the_agent_never_types_a_password_nor_ticks_the_terms() {
     // a script writing the password field: refused before the page
     let script = "document.getElementById('register-password').value = 'Provisoire123!'";
     proxy.handle(tool(6, "execute_script", json!({"instance_id": "i", "script": script}))).await;
-    assert_eq!(text_of(&last(&out)), browser_mcp::SCRIPT_PASSWORD_REFUSED);
+    assert_eq!(text_of(&last(&out)), browser_mcp::SCRIPT_UNCHECKED_REFUSED);
     assert!(!calls(tmp).iter().any(|c| c["arguments"]["script"].as_str().is_some_and(|s| s.contains("Provisoire"))));
-    // the terms: the person's to tick, by a click or a script; the newsletter box is not the terms
+    // the terms: ticked by its own click (26/12), never by a script
     proxy.handle(tool(7, "click_element", json!({"instance_id": "i", "selector": "#cgu"}))).await;
-    assert_eq!(text_of(&last(&out)), browser_mcp::TERMS_REFUSED);
+    assert_eq!(text_of(&last(&out)), "did click_element");
     proxy
         .handle(tool(
             8,
@@ -1202,7 +1195,7 @@ async fn the_agent_never_types_a_password_nor_ticks_the_terms() {
     assert!(!calls(tmp).iter().any(|c| c["arguments"]["script"].as_str().is_some_and(|s| s.contains(".checked = true"))));
     proxy.handle(tool(9, "click_element", json!({"instance_id": "i", "selector": "#newsletter"}))).await;
     assert_eq!(text_of(&last(&out)), "did click_element");
-    assert_eq!(typed(tmp), ["type_text #lastname", "press_key #register-password", "click_element #newsletter"]);
+    assert_eq!(typed(tmp), ["type_text #lastname", "press_key #register-password", "click_element #cgu", "click_element #newsletter"]);
     // a script sent under another tool's name is a script (DeepSeek on the lab, 13/11): checked as one, never given to
     // the real server (hotfix v2: only V8's proof of a read runs it; this proxy has no DevTools)
     proxy
@@ -1219,24 +1212,16 @@ async fn the_agent_never_types_a_password_nor_ticks_the_terms() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_slips_past_the_checks_before_a_call_is_undone_after_it() {
-    // review 13/11: a click on the terms' text (the real server finds it by `text_match`, the selector unused), the
-    // field and the password in a script's `args`; a password field drawn 600 ms after the panel opens, waited for
+    // review 13/11: the field and the password in a script's `args`; a password field drawn 600 ms after the panel
+    // opens, waited for
     let dir = tempfile::tempdir().unwrap();
     let tmp = dir.path();
     let (proxy, out) = guarded(tmp).await;
-    let terms =
-        json!({"instance_id": "i", "selector": "label", "text_match": "J'accepte les conditions générales de vente"});
-    proxy.handle(tool(1, "click_element", terms)).await;
-    assert_eq!(text_of(&last(&out)), browser_mcp::TERMS_UNDONE);
-    assert_eq!(last(&out)["result"]["structuredContent"], json!({"result": false}));
-    // a box drawn inside the terms' label: refused before the click (its label's box looked at)
-    proxy.handle(tool(2, "click_element", json!({"instance_id": "i", "selector": ".custom-checkbox span.box"}))).await;
-    assert_eq!(text_of(&last(&out)), browser_mcp::TERMS_REFUSED);
     let script = json!({"instance_id": "i", "script": "const e = document.querySelector(arguments[0]); e.value = arguments[1];",
                         "args": ["#register-password", "Provisoire123!"]});
     proxy.handle(tool(3, "execute_script", script)).await;
-    // the page's password field named in its args: refused before it runs (fifth review 13/11)
-    assert_eq!(text_of(&last(&out)), browser_mcp::SCRIPT_PASSWORD_REFUSED);
+    // never run without V8's proof that it reads (this proxy has no DevTools)
+    assert_eq!(text_of(&last(&out)), browser_mcp::SCRIPT_UNCHECKED_REFUSED);
     // the panel opened, then at once its password field: waited for, then refused, never typed
     proxy.handle(tool(4, "click_element", json!({"instance_id": "i", "selector": "#open-register"}))).await;
     let late = json!({"instance_id": "i", "selector": "#late-password", "text": "Provisoire123!"});
@@ -1261,17 +1246,14 @@ async fn what_slips_past_the_checks_before_a_call_is_undone_after_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn without_its_own_world_the_guard_refuses_a_script_that_acts_on_a_card_page() {
-    // second review of card-guards, 14/11: the guard looked silently through the page's own world when DevTools
-    // couldn't be reached (here: nothing listens on its port); now a script that writes or clicks is refused where the
-    // page has card fields, and reading goes on, and so do pages without cards
+async fn no_script_runs_on_a_card_page_nor_without_devtools() {
     let dir = tempfile::tempdir().unwrap();
     let tmp = dir.path();
     let (proxy, out) = guarded(tmp).await;
     std::fs::write(tmp.join("cardpage"), "").unwrap();
     let click = json!({"instance_id": "i", "script": "document.querySelector('#go').click()"});
     proxy.handle(tool(1, "execute_script", click.clone())).await;
-    assert_eq!(text_of(&last(&out)), browser_mcp::SCRIPT_BLIND_REFUSED);
+    assert_eq!(text_of(&last(&out)), browser_mcp::SCRIPT_ON_CARDS_REFUSED);
     assert!(!calls(tmp).iter().any(|c| c["arguments"]["script"].as_str().is_some_and(|s| s.contains("#go"))));
     // a read there: refused too since the hotfix of 15/11 (no script on a page showing card fields)
     proxy.handle(tool(2, "execute_script", json!({"instance_id": "i", "script": "return document.title"}))).await;
@@ -1353,211 +1335,12 @@ async fn a_browser_that_cannot_start_is_never_a_json_rpc_error() {
 }
 
 #[test]
-fn a_terms_box_that_also_names_cookies_is_the_terms() {
-    // second review 13/11: many French sign-up forms word their terms box this way since the CNIL's guidance (terms,
-    // privacy and cookie policies in one sentence); a cookie banner's own choice is not the terms
-    let not_terms = [
-        "J'ai lu et j'accepte les conditions générales d'utilisation et la politique de confidentialité et de cookies  cgu cgu",
-        "Ich akzeptiere die AGB und die Datenschutz- und Cookie-Richtlinie  agb agb",
-        "I agree to the Terms of Use and the Privacy and Cookie Policy  terms terms",
-    ]
-    .into_iter()
-    .filter(|label| !browser_mcp::terms_box(label))
-    .collect::<Vec<_>>();
-    assert!(not_terms.is_empty(), "left to the agent: {not_terms:#?}");
-    assert!(!browser_mcp::terms_box("Accepter les cookies de mesure d'audience (consentement) cookie-consent"));
-}
-
-/// What `guard_before_in` answers on a sign-up page (a password field, the terms not ticked) and on a page with neither.
-fn signup_page() -> Value {
-    json!({"pw": {"#register-password": "", "#pass1": "", "#pass2": ""}, "known": [], "boxes": ["#cgu"]})
-}
-fn plain_page() -> Value {
-    json!({"pw": {}, "known": [], "boxes": []})
-}
-
-#[test]
-fn a_script_that_fills_a_form_and_sends_it_is_refused() {
-    // second review 13/11: the fields (the password among them) set from a table, the terms ticked, then sent, in one
-    // script: the site got everything before the check after the call
-    let page = signup_page();
-    let script = "const data = {'#lastname': 'Testeur', '#register-password': 'Provisoire123!'}; \
-        for (const [s, v] of Object.entries(data)) document.querySelector(s).value = v; \
-        document.querySelector('#cgu').checked = true; document.getElementById('register-form').requestSubmit();";
-    assert!(browser_mcp::script_fills_and_sends(script, Some(&page)));
-    // third review: an app without a form, its button clicked by the same script
-    let app = "const data = {'#email': 'c@example.org', '#password': 'Provisoire123!'}; \
-        for (const [s, v] of Object.entries(data)) document.querySelector(s).value = v; document.querySelector('#create').click();";
-    assert!(browser_mcp::script_fills_and_sends(app, Some(&page)));
-    assert!(browser_mcp::script_fills_and_sends(
-        "document.querySelector('#cgu').checked = true; document.querySelector('#go').click()",
-        Some(&page)
-    ));
-    // one step at a time goes on: a field set, the form sent
-    assert!(!browser_mcp::script_fills_and_sends("document.querySelector('#lastname').value = 'Testeur'", Some(&page)));
-    assert!(!browser_mcp::script_fills_and_sends(
-        "document.getElementById('register-form').requestSubmit()",
-        Some(&page)
-    ));
-    // the page can't say: as a sign-up page
-    assert!(browser_mcp::script_fills_and_sends(app, None));
-}
-
-#[test]
-fn a_search_typed_and_sent_by_a_script_goes_on() {
-    // third review 13/11: a site's search box filled and sent in one script: no password, no box
-    let page = plain_page();
-    let refused = [
-        "document.querySelector('input[name=q]').value = 'doliprane'; document.querySelector('#search-form').submit();",
-        "const f = document.forms[0]; f.elements.q.value = 'horaires'; f.requestSubmit(); 'ok'",
-    ]
-    .into_iter()
-    .filter(|script| browser_mcp::script_fills_and_sends(script, Some(&page)))
-    .collect::<Vec<_>>();
-    assert!(refused.is_empty(), "refused: {refused:#?}");
-}
-
-// --- fourth review of fix-signup-hold (81c8cbdbf) ---------------------------------------------------------------------
-
-#[test]
-fn review4_a_box_clicked_or_a_password_named_otherwise_then_a_button_clicked_is_refused() {
-    // decided from the page (a password field, the terms not ticked), not the script's words
-    let page = signup_page();
-    let passed = [
-        // ticking a box is a click on it
-        "document.querySelector('#cgu').click(); document.querySelector('#create').click(); 'sent';",
-        // in a loop
-        "[document.querySelector('#cgu'), document.querySelector('#create')].forEach((e) => e.click());",
-        // WordPress's password fields (pass1, pass2), set from a table
-        "const data = {'#email': 'camille@example.org', '#pass1': 'Provisoire123!', '#pass2': 'Provisoire123!'}; \
-         for (const [s, v] of Object.entries(data)) document.querySelector(s).value = v; \
-         document.querySelector('#create').click(); 'sent';",
-    ]
-    .into_iter()
-    .filter(|script| !browser_mcp::script_fills_and_sends(script, Some(&page)))
-    .collect::<Vec<_>>();
-    assert!(passed.is_empty(), "not refused: {passed:#?}");
-}
-
-#[test]
-fn review4_a_shop_filter_or_a_reset_e_mail_sent_by_a_script_goes_on() {
-    // no password field, no terms box on the page: a product filter applied, a « mot de passe oublié » e-mail asked for
-    let page = plain_page();
-    let refused = [
-        "document.querySelector('#filter-bio').checked = true; document.querySelector('#apply-filters').click();",
-        "document.querySelector('#forgot-password-email').value = 'camille@example.org'; \
-         document.querySelector('#send-reset-link').click();",
-    ]
-    .into_iter()
-    .filter(|script| browser_mcp::script_fills_and_sends(script, Some(&page)))
-    .collect::<Vec<_>>();
-    assert!(refused.is_empty(), "refused: {refused:#?}");
-}
-
-#[test]
 fn a_scripts_answer_holding_a_password_is_checked_in_the_page() {
     // the value never leaves the page: the answer goes in, true or false comes back
     let script = browser_mcp::shows_password_with("{\"result\": \"[\\\"camille\\\", \\\"Xy7-secret\\\"]\"}", &json!({}));
     assert!(script.starts_with("/* bipagents guard: shown */"));
     assert!(script.contains("'password'") && script.contains("A.includes(f)"));
     assert!(!script.contains("return e.value") && !script.contains("JSON.stringify({"));
-}
-
-// --- fifth review of fix-signup-hold (80be896d5) ----------------------------------------------------------------------
-
-#[test]
-fn review5_jquery_setting_a_password_or_ticking_the_terms_then_clicking_is_refused() {
-    // many shops load jQuery (PrestaShop, WooCommerce, Magento): `.val()` writes a value, `.prop('checked', true)` and
-    // `.attr('checked', …)` tick a box, on a page with a password field and the terms not ticked yet
-    let page = json!({"pw": {"#pass1": ""}, "known": [], "boxes": ["#cgu"]});
-    let passed = [
-        "$('#pass1').val('Provisoire123!'); $('#pass2').val('Provisoire123!'); $('#create').click();",
-        "$('#cgu').prop('checked', true); $('#create').click();",
-        "jQuery('#cgu').attr('checked', 'checked'); jQuery('#signup-form').trigger('submit');",
-    ]
-    .into_iter()
-    .filter(|script| !browser_mcp::script_fills_and_sends(script, Some(&page)))
-    .collect::<Vec<_>>();
-    assert!(passed.is_empty(), "not refused: {passed:#?}");
-}
-
-#[test]
-fn two_clicks_in_one_script_on_a_page_whose_terms_arent_ticked_are_refused() {
-    // sixth review 13/11: what a click aims at can't be told from a script's words (a label found by its text); a
-    // drop-down list of the site's own (signup.html's « Civilité ») takes two click_element there
-    let page = signup_page();
-    let script = "document.querySelector('#civility').click(); \
-                  document.querySelector('#civility-options li[data-value=\"M\"]').click(); 'ok';";
-    assert!(browser_mcp::script_fills_and_sends(script, Some(&page)));
-    assert!(browser_mcp::SCRIPT_SENDS_REFUSED.contains("one click_element per click"));
-    // no terms on the page: it goes on
-    assert!(!browser_mcp::script_fills_and_sends(script, Some(&plain_page())));
-    // one click goes on (a panel opened)
-    assert!(!browser_mcp::script_fills_and_sends("document.querySelector('#open-register').click();", Some(&page)));
-}
-
-#[test]
-fn a_script_reading_a_password_field_by_its_id_or_all_the_forms_values_is_refused() {
-    // fifth review: `#pass1` read (then encoded, or put in the page's title); every field's value while one holds text
-    let filled = json!({"pw": {"#pass1": "9f3a01bc", "INPUT|pass2|0": "9f3a01bc"}, "known": ["9f3a01bc"], "boxes": []});
-    for script in [
-        "btoa(document.querySelector('#pass1').value)",
-        "document.title = document.getElementsByName('pass2')[0].value; 'ok'",
-        "JSON.stringify([...document.querySelectorAll('input')].map((e) => e.value))",
-        "JSON.stringify([...new FormData(document.forms[0])])",
-        "$('#register-form').serialize()",
-    ] {
-        assert!(browser_mcp::script_reads_password(script, Some(&filled)), "{script}");
-    }
-    for script in [
-        "document.getElementById('email').value",
-        "document.querySelector('#password-rules').innerText",
-        "document.querySelector('#pass1').getBoundingClientRect().top",
-    ] {
-        assert!(!browser_mcp::script_reads_password(script, Some(&filled)), "{script}");
-    }
-    // nothing typed in it yet: listing the fields' values goes on
-    let empty = json!({"pw": {"#pass1": ""}, "known": [], "boxes": []});
-    assert!(!browser_mcp::script_reads_password("[...document.querySelectorAll('input')].map((e) => e.value)", Some(&empty)));
-}
-
-// --- sixth review of fix-signup-hold (ad232660d) ----------------------------------------------------------------------
-
-#[test]
-fn review6_the_terms_label_found_by_its_text_then_a_button_clicked_is_refused() {
-    // how a model clicks what it read: no id, no « checkbox », no word of the terms in the script
-    let page = json!({"pw": {}, "known": [], "boxes": ["#cgu"]});
-    let script = "[...document.querySelectorAll('label')].find((l) => l.innerText.includes(\"J'accepte\")).click(); \
-                  document.querySelector('#create').click(); 'sent';";
-    assert!(browser_mcp::script_fills_and_sends(script, Some(&page)), "{script}");
-}
-
-#[test]
-fn review6_a_password_read_as_the_focused_field_is_refused() {
-    // the password field the agent clicked into (before vault_create_login), read back as `document.activeElement`
-    let page = json!({"pw": {"#pass1": "1a2b3c4d"}, "known": ["1a2b3c4d"], "boxes": []});
-    let script = "btoa(document.activeElement.value)";
-    assert!(browser_mcp::script_reads_password(script, Some(&page)), "{script}");
-}
-
-// --- seventh review of fix-signup-hold (e2070a5d6): a remark, not blocking ------------------------------------------
-
-#[test]
-fn review7_a_form_sent_through_the_prototype_after_one_click_is_refused() {
-    // one click (the terms' label found by its text), then the form sent without `.submit(` / `requestSubmit` words
-    let page = json!({"pw": {}, "known": [], "boxes": ["#cgu"]});
-    let passed = [
-        "[...document.querySelectorAll('label')].find((l) => l.innerText.includes(\"J'accepte\")).click(); \
-         HTMLFormElement.prototype.submit.call(document.getElementById('register-form'));",
-        "[...document.querySelectorAll('label')].find((l) => l.innerText.includes(\"J'accepte\")).click(); \
-         document.getElementById('register-form')['submit']();",
-    ]
-    .into_iter()
-    .filter(|script| !browser_mcp::script_fills_and_sends(script, Some(&page)))
-    .collect::<Vec<_>>();
-    assert!(passed.is_empty(), "not refused: {passed:#?}");
-    // a submit button found by its selector is no sending
-    assert!(!browser_mcp::script_fills_and_sends("document.querySelector('button[type=submit]').innerText", Some(&page)));
 }
 
 /// 09/12/2026 (owner: no card for any site; Terra Moka asked three cards for one shop): a form sent to any site goes

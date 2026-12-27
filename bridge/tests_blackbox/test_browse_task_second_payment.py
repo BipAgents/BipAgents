@@ -64,7 +64,7 @@ def test_a_second_payment_the_person_asks_for_reaches_them(bridges, fakes, tmp_p
             return call("start_task", "bipagents", title="Billet", instructions="Achète le billet à 45 €.", browser=True,
                         purchase=True, say="Je m'en occupe.")
         if "Now call confirm_payment" in text:
-            return call("confirm_payment", button="Valider le paiement", total="45,00 €")
+            return call("confirm_payment", button="Valider le paiement")
         return {"content": "C'est fait." if task else "Je m'en occupe."}
 
     fake = MockOpenAI(model).start()

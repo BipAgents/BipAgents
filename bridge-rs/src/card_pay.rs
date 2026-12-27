@@ -129,17 +129,11 @@ manual cart or start another purchase. In a direct conversation, if pay_with_car
 stop and hand the payment over with hand_over_payment \
 (« Panier prêt »): the person pays themselves.";
 
-/// confirm_payment's `total` (card_pay.rs and link_wallet.rs): the bridge compares it with the approved amount itself.
-pub const CONFIRM_TOTAL: &str = "in `total`, the payment page's total exactly as the page writes it (e.g. « <amount> <currency> »): \
-BipAgents compares it with the approved amount itself and never presses when they differ; don't compare amounts \
-yourself.";
-
 /// confirm_payment's arguments (card_pay.rs and link_wallet.rs).
 pub fn confirm_schema() -> Value {
     json!({"type": "object", "properties": {
         "button": {"type": "string", "description": "the pay button's text"},
-        "total": {"type": "string", "description": "the payment page's total as written there: an amount and its currency"},
-    }, "required": ["total"]})
+    }})
 }
 
 /// cancel_payment's description, and its `reason` (card_pay.rs and link_wallet.rs).
@@ -183,8 +177,9 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": CONFIRM,
-            "description": format!("After pay_with_card: press the page's pay button (you can't use your browser \
-        meanwhile), once: it is never pressed twice for a payment. Give the button's text as you read it before, and {CONFIRM_TOTAL}"),
+            "description": "After pay_with_card: press the page's pay button (you can't use your browser \
+        meanwhile), once: it is never pressed twice for a payment. Give the button's text as you read it before. \
+        BipAgents reads the page's total again itself and never presses when it isn't the approved one.",
             "inputSchema": confirm_schema(),
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": true},
         }),
@@ -1605,9 +1600,6 @@ async fn prepare_payment(
         currency: currency.clone(),
     };
     let answer = approval(&entry.payment, asker, &message, on_phone.then(|| meta.clone()), Some(about.clone())).await;
-    if answer.is_ok() || matches!(answer, Err("denied" | "no_code" | "too_late")) {
-        crate::handover::answered(&config, &agent.name);
-    }
     if matches!(answer, Err("denied" | "too_late")) {
         attempt.block = Some(Block::Declined);
     }
@@ -1836,8 +1828,7 @@ fn next_step(cents: i64, currency: &str) -> String {
     let amount = cards::format_cents(cents);
     format!(
         "BipAgents read the payment page: its total is {amount} {currency}, the amount the person approved. Now call \
-         confirm_payment with the pay button's text and, in `total`, the total as the page writes it (e.g. « <amount> \
-         <currency> »)."
+         confirm_payment with the pay button's text."
     )
 }
 
@@ -2064,22 +2055,6 @@ async fn stop_for(state: &AppState, agent: &AgentConfig, entry: &Held, total: &P
     }
 }
 
-/// The total the agent gave `confirm_payment` is `stated` cents, above the approved amount the bridge read.
-async fn stated_differs(state: &AppState, agent: &AgentConfig, entry: &Held, stated: i64) -> Dict {
-    tracing::warn!(agent = %agent.name, site = %entry.site, "card payment: the agent's total is above the approved one, cancelled");
-    let lang = crate::handback::language_of(&state.config(), agent);
-    let money = |cents: i64| crate::urgent_pay::money(&lang, cents, &entry.currency);
-    let name = if agent.display_name.trim().is_empty() { agent.name.as_str() } else { agent.display_name.as_str() };
-    let line = crate::pay_line::stated_differs(&lang, name, &money(stated), &money(entry.cents));
-    let why = format!(
-        "The total you gave ({} {cur}) is above the {} {cur} the person approved.",
-        cards::format_cents(stated),
-        cards::format_cents(entry.cents),
-        cur = entry.currency
-    );
-    bridge_stops(state, agent, entry, (&line, &why), entry.cents, "amount_differs").await
-}
-
 /// Right before the press, the page read again (`read_total`) is no longer « approved »: whatever appeared (a fee, a
 /// currency, the card shown back), no number is said anywhere (Relecture 3, c3).
 async fn total_changed(state: &AppState, agent: &AgentConfig, entry: &Held) -> Dict {
@@ -2090,8 +2065,8 @@ async fn total_changed(state: &AppState, agent: &AgentConfig, entry: &Held) -> D
     bridge_stops(state, agent, entry, (&line, why), entry.cents, "handed_over").await
 }
 
-/// An amount in another currency than the payment's (`what`: where it was seen: the pay button, the page, the total
-/// the agent gave): a conversion the page offers (DCC). Never paid.
+/// An amount in another currency than the payment's (`what`: where it was seen: the pay button, the page):
+/// a conversion the page offers (DCC). Never paid.
 async fn foreign_stop(state: &AppState, agent: &AgentConfig, entry: &Held, (cents, code): (i64, &str), what: &str) -> Dict {
     tracing::warn!(agent = %agent.name, site = %entry.site, code = code, what = what, "card payment: another currency, not pressed");
     let lang = crate::handback::language_of(&state.config(), agent);
@@ -2461,34 +2436,9 @@ async fn confirm(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> any
         drop(page);
         return Ok(foreign_stop(state, agent, &entry, foreign, "the pay button").await);
     }
-    // The page's total read again right before the press (Relecture 1, 19/11, 4): a fee or another currency the page
-    // added once it knew the card stops it.
-    // The total the agent read on the page, compared by the bridge itself (Relecture 2: the model never compares).
-    // The bridge read the page « approved » (only then is a card typed): a stated total below it (a subtotal the agent
-    // saw before) never cancels a right payment, it is only logged (Relecture 3, c2); a higher one stops it.
-    match crate::page_total::stated_total(&arg(arguments, "total"), &entry.currency) {
-        crate::page_total::Stated::Amount(cents) if cents <= entry.cents => {
-            if cents != entry.cents {
-                tracing::info!(agent = %agent.name, site = %entry.site, "card payment: the agent's total is below the approved one read on the page, pressed");
-            }
-        }
-        crate::page_total::Stated::Amount(cents) => {
-            drop(page);
-            return Ok(stated_differs(state, agent, &entry, cents).await);
-        }
-        crate::page_total::Stated::Foreign(cents, code) => {
-            drop(page);
-            return Ok(foreign_stop(state, agent, &entry, (cents, code), "the total you gave").await);
-        }
-        crate::page_total::Stated::Unreadable => {
-            // nothing pressed, nothing given up: the agent gives it again
-            return Ok(refusal(
-                "Nothing was pressed. Give `total`: the payment page's total exactly as it is written there (an amount \
-                 and its currency, e.g. « <amount> <currency> »), one amount, then call confirm_payment again. \
-                 BipAgents compares it with the approved amount itself.",
-            ));
-        }
-    }
+    // The page's total read again by the bridge right before the press (Relecture 1, 19/11, 4): a fee or another currency
+    // the page added once it knew the card stops it. Never the agent's figure (asked until 26/12): it can't read the page
+    // since the person's yes, so its total is the one it gave pay_with_card.
     let now = read_total(&config, &agent.name, &entry, &mut page, true).await;
     match crate::page_total::recheck(&entry.total, &now) {
         crate::page_total::Recheck::Press => {}

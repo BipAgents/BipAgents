@@ -19,7 +19,6 @@ from test_signup_guard_chrome import Session, pytestmark  # noqa: F401
 HERE = Path(__file__).parent
 PAGES = HERE / "fixtures" / "review3"
 PASSWORD_UNDONE = "Not done: that put text into a password field"
-TERMS_UNDONE = "Not done: that ticked the site's terms"
 
 
 class Recorder(http.server.SimpleHTTPRequestHandler):
@@ -87,7 +86,7 @@ def test_the_newsletter_the_person_asked_for_is_ticked_beside_the_terms(browser)
     browser.tool("navigate", url=f"{browser.base}/two_boxes.html")
     said = browser.tool("click_element", selector="#nl")
     ticked = browser.page("document.getElementById('nl').checked")
-    assert ticked and not said.startswith(TERMS_UNDONE), (ticked, said)
+    assert ticked and "Not done" not in said, (ticked, said)
 
 
 def test_the_page_never_sees_the_guard_while_the_agent_clicks(browser):

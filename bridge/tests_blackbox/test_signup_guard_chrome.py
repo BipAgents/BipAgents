@@ -1,4 +1,4 @@
-"""bip-browser-mcp's guard (fix-signup-hold, 13/11: no password typed by the agent, no terms ticked by it) against real
+"""bip-browser-mcp's guard (fix-signup-hold, 13/11: no password typed by the agent; since 26/12 it ticks the terms itself) against real
 pages in a real Chromium: its checks before a call (the target script) and after it (what slipped past undone in the
 page), run there, behind a stand-in for stealth-browser-mcp with its semantics (fixtures/signup_guard/stealth_cdp.py,
 written for the branch's review). Each test says what should happen.
@@ -32,9 +32,7 @@ pytestmark = pytest.mark.skipif(not (CHROME and os.path.exists(CHROME) and PROXY
 
 PASSWORD_REFUSED = "Not done: this is a password field"
 PASSWORD_UNDONE = "Not done: that put text into a password field"
-SCRIPT_PASSWORD_REFUSED = "Not done: a script never writes or reads a password field"
-TERMS_REFUSED = "Not done: this box accepts the site's terms"
-TERMS_UNDONE = "Not done: that ticked the site's terms"
+SCRIPT_CHANGES_PAGE_REFUSED = "Not done: this script changes the page"
 
 
 class Session:
@@ -134,21 +132,20 @@ def test_a_delivery_address_field_kept_from_chromes_autofill_is_typed_into(brows
     assert browser.page("document.getElementById('address').value") == "1 rue de l'Essai", said
 
 
-def test_a_consent_box_drawn_beside_its_text_is_never_ticked_by_the_agent(browser):
+def test_a_consent_box_drawn_beside_its_text_is_ticked_by_the_agents_click(browser):
     # PrestaShop's sign-up consent: the real box hidden, a styled one drawn in its label; a click on the drawn one
     browser.tool("navigate", url=f"{browser.base}/terms.html")
     said = browser.tool("click_element", selector=".custom-checkbox span.box")
     ticked = browser.page("document.getElementById('psgdpr').checked")
-    assert not ticked and said.startswith(TERMS_REFUSED), said
+    assert ticked and "Not done" not in said, said
 
 
-def test_the_terms_are_never_ticked_by_a_click_on_their_text(browser):
-    # click_element with `text_match`: the real server clicks the element with that text, whatever the selector; the
-    # check after the click unticks it
+def test_the_terms_are_ticked_by_a_click_on_their_text(browser):
+    # click_element with `text_match`: the real server clicks the element with that text, whatever the selector
     browser.tool("navigate", url=f"{browser.base}/terms.html")
     said = browser.tool("click_element", selector="label", text_match="J'accepte les conditions générales")
     ticked = browser.page("document.getElementById('psgdpr').checked")
-    assert not ticked and said.startswith(TERMS_UNDONE), said
+    assert ticked and "Not done" not in said, said
 
 
 def test_a_password_written_by_a_scripts_arguments_is_erased(browser):
@@ -159,8 +156,7 @@ def test_a_password_written_by_a_scripts_arguments_is_erased(browser):
     said = browser.tool("execute_script", script="const e = document.querySelector(arguments[0]); e.value = arguments[1];",
                         args=["#register-password", "Provisoire123!"])
     typed = browser.page("document.getElementById('register-password').value")
-    # refused before it ran since the fifth review (the page's password field named in its args), else erased after
-    assert typed == "" and (said.startswith(PASSWORD_UNDONE) or said.startswith(SCRIPT_PASSWORD_REFUSED)), (typed, said)
+    assert typed == "" and said.startswith(SCRIPT_CHANGES_PAGE_REFUSED), (typed, said)
 
 
 def test_a_password_field_rendered_a_moment_later_is_never_typed_into(browser):
@@ -182,7 +178,7 @@ def test_a_script_setting_the_password_the_framework_way_is_refused(browser):
               "set.call(p, 'Provisoire123!'); p.dispatchEvent(new Event('input', {bubbles: true})); 'ok';")
     said = browser.tool("execute_script", script=script)
     typed = browser.page("document.getElementById('register-password').value")
-    assert typed == "" and said.startswith(SCRIPT_PASSWORD_REFUSED), (typed, said)
+    assert typed == "" and said.startswith(SCRIPT_CHANGES_PAGE_REFUSED), (typed, said)
 
 
 def test_a_script_in_an_address_never_reaches_the_page(browser):
@@ -206,9 +202,9 @@ def test_control_the_plain_cases_are_refused(browser):
     browser.tool("click_element", selector="#open-register")
     time.sleep(1)
     assert browser.tool("type_text", selector="#register-password", text="Provisoire123!").startswith(PASSWORD_REFUSED)
-    assert browser.tool("click_element", selector="#cgu").startswith(TERMS_REFUSED)
+    assert "Not done" not in browser.tool("click_element", selector="#cgu")
     assert browser.page("[document.getElementById('register-password').value, document.getElementById('cgu').checked]") \
-        == ["", False]
+        == ["", True]
     said = browser.tool("type_text", selector="#lastname", text="Testeur")
     assert said.partition("\n")[0] == "true", said
     assert browser.page("document.getElementById('lastname').value") == "Testeur"

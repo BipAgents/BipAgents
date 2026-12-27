@@ -36,7 +36,7 @@ def test_t1_a_deep_page_with_priced_lines_is_read_in_time(bridges, fakes, tmp_pa
         print(f"\npay_with_card on a {DEPTH}-deep page with priced lines: {took:.1f} s\n{said[:200]}")
         started = time.monotonic()
         if result["isError"] is False:
-            confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer", "total": "27,97 €"})["content"][0]["text"]
+            confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer"})["content"][0]["text"]
             print(f"confirm_payment: {time.monotonic() - started:.1f} s\n{confirmed[:120]}")
         assert took < 30, f"pay_with_card took {took:.1f} s"
     finally:

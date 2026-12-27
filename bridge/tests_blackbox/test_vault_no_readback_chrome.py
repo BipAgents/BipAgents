@@ -583,6 +583,8 @@ def test_the_bench_of_agents_scripts_reads_as_before(browser):
                 counts["same"] += 1
             elif before[0] == "value" and (leaks(json.dumps(before[1])) or leaks(json.dumps(before[1]), PIN)):
                 counts["same"] += 1   # it read a password: now empty, as meant
+            elif "a script always reads them as empty" in text:
+                counts["same"] += 1   # its length, or whether two are equal: empty too, and the answer says so
             else:
                 counts["differ"] += 1
                 differ.append((script[:100], f"{before} -> {got}"[:200]))

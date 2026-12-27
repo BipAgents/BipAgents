@@ -2,7 +2,7 @@
 //! branch should do; all failed on it (the reviewer's run), kept here as they were written, before the fixes.
 //! Only published test numbers (Visa 4242…) and synthetic IBAN / NIR values with valid check digits.
 
-use bipbridge::browser_mcp::{refused_address, script_card_refusal, PROVIDER_SCRIPT_REFUSED};
+use bipbridge::browser_mcp::refused_address;
 use bipbridge::card_details::{asks_for_card, hide_card_numbers, shows_card_number};
 use serde_json::{json, Value};
 
@@ -57,7 +57,7 @@ fn rv2_an_iban_or_a_social_security_number_is_no_card_number() {
 }
 
 /// R3. navigate / new_tab with a javascript: address runs a script in the page with none of the guard's checks
-/// (navigate is not in GUARDED: no look before, no catch-up after, no script_card_refusal): see the Chrome test, where
+/// (navigate is not in GUARDED: no look before, no catch-up after): see the Chrome test, where
 /// it writes a card's number into the shop's card field.
 #[test]
 fn rv3_a_javascript_address_is_refused_like_a_script() {
@@ -69,24 +69,5 @@ fn rv3_a_javascript_address_is_refused_like_a_script() {
         for tool in ["navigate", "new_tab"] {
             assert!(refused_address(tool, &dict(json!({"url": url}))).is_some(), "{tool} {url:?} not refused");
         }
-    }
-}
-
-/// R4. The author's residual risk, shown: a script of the agent's that sends the tab to a payment service's page is
-/// refused only when the provider's host is written out; built or encoded, it goes through, and the page reached
-/// that way counts as « the shop's own link » (card_fill.rs reached_from: transition « link »).
-#[test]
-fn rv4_a_script_sending_the_tab_to_a_provider_is_refused_however_written() {
-    let empty = json!({"pw": {}, "known": [], "boxes": [], "cards": {}, "cardtext": false});
-    for script in [
-        "location.href = 'https://payment.cawl-' + 'solutions.fr/hostedcheckout/PaymentMethods/Selection/x'",
-        // https://payment.cawl-solutions.fr/hostedcheckout/x
-        "location.href = atob('aHR0cHM6Ly9wYXltZW50LmNhd2wtc29sdXRpb25zLmZyL2hvc3RlZGNoZWNrb3V0L3g=')",
-        "const a = document.createElement('a'); a.href = ['https://secure', 'payzen', 'eu/vads-payment/'].join('.'); \
-         document.body.append(a); a.click()",
-        // the host written out in full, as a link the agent then clicks with click_element (« link »)
-        "document.body.insertAdjacentHTML('beforeend', '<a id=\"z\" href=\"https://payment.cawl-solutions.fr/hostedcheckout/x\">Payer</a>')",
-    ] {
-        assert_eq!(script_card_refusal(script, Some(&empty)), Some(PROVIDER_SCRIPT_REFUSED), "{script}");
     }
 }

@@ -1,7 +1,6 @@
 """Relecture 4 of fix-pay-total-check (19/11, on 0b9d8ca94). d1, d2: pages that charge more and are pressed (fail on
 0b9d8ca94); d3, d5: good payments handed over (product side; fail on 0b9d8ca94); d4: the hand-over leaves the browser and
 the card clean (control, plus the « Panier prêt » amount).
-The « agent » gives confirm_payment the total the bridge told it (« its total is 27.97 EUR »).
 Same harness as test_pay_total_chrome.py (real Chromium, BIP_CHROME). Test card only (4242…), never a real shop."""
 import json
 
@@ -28,7 +27,7 @@ def carts(bridge):
 def pressed_if_typed(bridge, browser, result):
     said = result["content"][0]["text"]
     if result["isError"] is False:
-        confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer", "total": "27,97 €"})["content"][0]["text"]
+        confirmed = c.tool(bridge, "confirm_payment", {"button": "Payer"})["content"][0]["text"]
         pages = [u.split("/")[-1].split("?")[0] for u in browser.pages()]
         assert "moved on" not in confirmed and "done.html" not in pages, (
             f"approved 27.97 EUR, the page asks 32,87 €, « Payer » was pressed.\npay: {said}\nconfirm: {confirmed}")
