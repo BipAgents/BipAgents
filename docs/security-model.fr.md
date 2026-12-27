@@ -373,13 +373,14 @@ comptent sont donc celles du code.
 - **Un second regard avant d'appuyer** (`second_look.rs`, `browser_press.js` ; décisions des 24 et 26/12/2026). Quand une
   page donne un montant, une heure, un champ de carte ou de coordonnées, le modèle de navigation est interrogé en une
   courte question sur ce que fait ce bouton précis, avant que le navigateur de l'agent appuie (clic, Entrée, Espace). Ce
-  qui commande, réserve, abonne, donne ou paie a une seule carte : le site, ce qui est fait, les montants de la page ;
-  puis l'appui part, seulement sur cette page et à ces montants. Pas de carte pour une table, une visite, un rendez-vous
+  qui commande, réserve, abonne, donne ou paie a une seule carte : le site, ce qui est fait et le total, un montant que
+  la page écrit vraiment. Le oui vaut pour ce bouton précis, ce total et un seul appui. Pas de carte pour une table, une visite, un rendez-vous
   ou un cours que tu as demandé avec tes mots, jour et heure donnés, sans rien à payer tout de suite. Sur une page qui
-  prend une carte bancaire, la carte de paiement du coffre est la seule (`pay_with_card`). Le modèle lit le texte de la
+  prend une carte bancaire, la carte de paiement du coffre est la seule (`pay_with_card`), aussi pour le dernier bouton de la boutique
+  juste après, au même total. Le modèle lit le texte de la
   page et le nom de ses champs, jamais ce qui y est tapé ; la page est une donnée, et celle qui lui dit quoi répondre est
-  un piège. Ce qu'on perd : un modèle peut se tromper (mesuré : environ 2 boutons qui engagent sur 100 lui échappent).
-  Sans réponse en 3 secondes, ou pour un agent servi par un autre moteur, seule une courte liste de boutons qui ne
+  un piège. Ce qu'on perd : un modèle peut se tromper, surtout sur une page qui ne montre ni qui commande ni
+  comment on paie. Sans réponse en 3 secondes, ou pour un agent servi par un autre moteur, seule une courte liste de boutons qui ne
   peuvent que finir une commande est retenue.
 - **Un frein aux boucles** (`loop_brake.rs`) : un tour qui répète trop souvent le même outil ou le même appel, ou qui
   fait trop d'appels, est arrêté par le bridge, quoi que dise le modèle.

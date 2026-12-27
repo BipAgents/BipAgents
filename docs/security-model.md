@@ -371,12 +371,12 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 - **A second look before a press** (`second_look.rs`, `browser_press.js`; owner decisions 24 and 26/12/2026). Where a page
   names an amount, an hour, a card field or a contact field, the browsing model is asked in one short call what pressing
   this very button does, before the agent's browser presses it (a click, Enter, Space). What orders, books, subscribes,
-  gives or pays has one card: the site, what is made, the amounts the page shows; then it is pressed, only on that page
-  and at those amounts. No card for a table, a visit, an appointment or a class the person asked for in their own words,
+  gives or pays has one card: the site, what is made and its total, one the page really writes. The yes is for that very
+  button, that total and one press. No card for a table, a visit, an appointment or a class the person asked for in their own words,
   day and hour given, with nothing to pay now. On a page that takes a card, the vault's payment card is the only one
-  (`pay_with_card`). The model reads the page's text and the names of its fields, never what was typed in them; the page
-  is data for it, and one that tells it what to answer is a trap. Given up: a model can be wrong (measured: about 2 in
-  100 committing buttons missed). With no answer in 3 seconds, or an agent on another engine, only a short list of
+  (`pay_with_card`), also for the shop's last button right after it, at the same total. The model reads the page's text and the names of its fields, never what was typed in them; the page
+  is data for it, and one that tells it what to answer is a trap. Given up: a model can be wrong, most on a page
+  that shows neither who orders nor how it is paid. With no answer in 3 seconds, or an agent on another engine, only a short list of
   buttons that can only end an order is held.
 - **A brake on loops** (`loop_brake.rs`): a turn that repeats the same tool or call too often, or makes too many calls,
   is stopped by the bridge, whatever the model says.
