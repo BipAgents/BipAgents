@@ -67,6 +67,10 @@ fn place() -> tempfile::TempDir {
     ] {
         put(home, name, WITNESS);
     }
+    // as a disk's own: a folder this account can't move elsewhere
+    let own = home.join("lost+found");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::set_permissions(&own, std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
     dir
 }
 
