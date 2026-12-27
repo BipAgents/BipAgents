@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import pwd
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -208,6 +209,23 @@ def test_an_update_brings_the_seat_scripts_from_root_s_checkout(tmp_path):
     agent.refresh_tools(str(repo), str(lib))
     assert (lib / "seat-agent.py").read_text() == "new agent" and (lib / "add-seat.sh").read_text() == "same"
     assert not (lib / "place-move.py").exists() and os.access(lib / "seat-agent.py", os.X_OK)
+
+
+def test_an_update_brings_every_script_the_agent_runs(tmp_path):
+    """27/12: the servers of October kept their first space-hardening.sh, which can't bring the swap back on Debian 13
+    (its systemd-cryptsetup is a package apart, 19/11): the first vault sealed on one of them was refused."""
+    agent = _seat_agent()
+    source = (ROOT / "installer" / "cloud" / "seat-agent.py").read_text(encoding="utf-8")
+    run = set(re.findall(r'os\.path\.join\((?:LIB|lib), "([\w.-]+\.(?:py|sh))"\)', source))
+    assert "space-hardening.sh" in run and run <= set(agent.TOOLS), run - set(agent.TOOLS)
+    # brought by an older agent, this one takes the checkout's before it hardens the server
+    repo, lib = tmp_path / "repo", tmp_path / "lib"
+    (repo / "installer" / "cloud").mkdir(parents=True)
+    lib.mkdir()
+    agent.HARDENED = str(tmp_path / "hardened")
+    (lib / "space-hardening.sh").write_text("exit 5")
+    (repo / "installer" / "cloud" / "space-hardening.sh").write_text("touch '%s'" % agent.HARDENED)
+    assert agent.harden_server(str(lib), str(repo), str(tmp_path / "log"))
 
 
 def test_new_places_get_their_own_disk_before_their_install():

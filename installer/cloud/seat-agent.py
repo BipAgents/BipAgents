@@ -461,7 +461,7 @@ def prepare_shared(commit, repo=None):
         log("shared search not ensured: %s" % exc)
 
 
-TOOLS = ("seat-agent.py", "add-seat.sh", "place-move.py", "place_check.py")
+TOOLS = ("seat-agent.py", "add-seat.sh", "place-move.py", "place_check.py", "space-hardening.sh")
 
 
 def refresh_tools(repo=SHARED_REPO, lib=LIB):
@@ -1392,9 +1392,11 @@ def note_vault_failed(home, why):
     write_json(_agent_notes_path(), notes)
 
 
-def harden_server(lib=LIB):
-    """space-hardening.sh, as root (done once: it marks HARDENED)."""
-    with open("/var/log/bipagents-space-hardening.log", "a") as out:
+def harden_server(lib=LIB, repo=SHARED_REPO, log_path="/var/log/bipagents-space-hardening.log"):
+    """space-hardening.sh, as root (done once: it marks HARDENED), the one of root's checkout first: this agent came with
+    an update whose older one didn't bring it (27/12)."""
+    refresh_tools(repo, lib)
+    with open(log_path, "a") as out:
         done = subprocess.run(["bash", os.path.join(lib, "space-hardening.sh")], stdout=out, stderr=out, timeout=1800)
     return done.returncode == 0 and os.path.exists(HARDENED)
 
