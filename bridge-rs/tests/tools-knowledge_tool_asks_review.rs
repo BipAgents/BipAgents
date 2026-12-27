@@ -258,12 +258,11 @@ async fn review_r10_a_connectors_card_never_wears_the_name_of_a_tool_of_the_regi
     ask(&app, "connector:c1", "Pour tes rappels").await;
     let card = cards(&app).await.into_iter().next().expect("a card");
     let label = card["bip_tool"]["label"].as_str().unwrap().to_string();
-    let line = card["bip_tool"]["line"].as_str().unwrap().to_string();
     assert!(
         !bipbridge::tool_asks::REGISTRY.iter().any(|e| e.label == label),
         "a connector's card named as the registry's « {label} »"
     );
-    assert_ne!(line, "Lire, ajouter et cocher tes rappels", "the agent's own words as the card's line");
+    assert!(!card["bip_tool"].to_string().contains("Lire, ajouter et cocher tes rappels"), "the agent's own words on the card");
 }
 
 /// Shared memory, review 2 (C3): a Carnet card shown while Wellness ran on the person's own model, answered « Oui » once
