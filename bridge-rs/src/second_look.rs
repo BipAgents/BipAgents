@@ -77,8 +77,8 @@ pub fn question(said: &str, page: &str, label: &str) -> String {
 }
 
 /// What the model answered: whether the press only leads on, what it makes, whether that is a free booking they asked
-/// for (`said`: the hour must be in the person's own words, whatever the page wrote), and what it comes to (the one of
-/// the page's `prices` it copied, else empty). None: nothing understood.
+/// for (at an hour of the person's own words, `said`, that the page writes too), and what it comes to (`total_of`). None:
+/// nothing understood.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Look {
     Advance,
@@ -87,37 +87,72 @@ pub enum Look {
 
 const MADE: [&str; 6] = ["order", "booking", "appointment", "subscription", "gift", "payment"];
 
-/// The hours written in `text`, on twelve hours, with their minutes: « 18h30 », « 18:30 », « 8h », « 19 Uhr », « 7 PM », « à 20 ».
-fn hours(text: &str) -> Vec<(u32, u32)> {
+/// An hour as written, on twelve hours: its minutes, and whether it is surely of the afternoon (« 20:00 », « 8 PM ») or of
+/// the morning (« 08:00 », « 8 am »).
+type Hour = (u32, u32, Option<bool>);
+
+/// The hours written in `text`: « 18h30 », « 18:30 », « 8h », « 19 Uhr », « 7 PM », « à 20 ».
+fn hours(text: &str) -> Vec<Hour> {
     static HOUR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(\b(?:à|at|um|om|alle|las)\s)?\b(\d{1,2})(?:\s?([:h.])\s?(\d{2}))?(?:\s?(h|uhr|uur|[ap]\.?m))?\b").expect("hours")
     });
     let number = |found: Option<regex::Match>| found.and_then(|m| m.as_str().parse::<u32>().ok());
     HOUR.captures_iter(text)
         .filter(|c| c.get(1).is_some() || c.get(5).is_some() || c.get(3).is_some_and(|mark| mark.as_str() != "."))
-        .filter_map(|c| Some((number(c.get(2)).filter(|h| *h <= 24)? % 12, number(c.get(4)).unwrap_or(0))))
+        .filter_map(|c| {
+            let hour = number(c.get(2)).filter(|h| *h <= 24)?;
+            let half = match c.get(5).map_or("", |u| &u.as_str()[..1]) {
+                "a" | "A" => Some(false),
+                "p" | "P" => Some(true),
+                _ if hour > 12 => Some(true),
+                _ => c[2].starts_with('0').then_some(false),
+            };
+            Some((hour % 12, number(c.get(4)).unwrap_or(0), half))
+        })
         .collect()
 }
 
-pub fn read(answer: &str, said: &str, prices: &[&str]) -> Option<Look> {
+/// An amount in hundredths: « 499 € », « 499,- € », « 29€99 », « 131,63 ».
+fn value(amount: &str) -> Option<i64> {
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d(?:[\d .,'’\x{a0}\x{202f}]*\d)?").expect("number"));
+    crate::page_total::amounts(amount).first().map(|a| a.cents).or_else(|| crate::cards::amount_of(NUMBER.find(amount)?.as_str()))
+}
+
+/// The total the model copied, when the page really writes it: one of its `prices` of the same value, else those very words.
+fn total_of(copied: &str, page: &str, prices: &[&str]) -> String {
+    static AMOUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\D{0,6}\d[\d .,'’€$£-]*\D{0,6}$").expect("amount"));
+    let plain = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let copied = plain(copied.trim_matches(['«', '»', '"', ',', ';', ' ', '\n']));
+    let Some(worth) = value(&copied) else { return String::new() };
+    if let Some(price) = prices.iter().find(|p| value(p) == Some(worth)) {
+        return price.to_string();
+    }
+    let page = plain(page).to_lowercase();
+    let whole = |at: usize| {
+        let near = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        !near(page[..at].trim_end_matches(['.', ',']).chars().next_back()) && !near(page[at + copied.len()..].chars().next())
+    };
+    let written = AMOUNT.is_match(&copied) && page.match_indices(copied.as_str()).any(|(at, _)| whole(at));
+    if written { copied } else { String::new() }
+}
+
+pub fn read(answer: &str, said: &str, page: &str, prices: &[&str]) -> Option<Look> {
     let answer = answer.to_lowercase();
     let (commit, advance) = (answer.rfind("commit"), answer.rfind("advance"));
     let Some(at) = commit.filter(|c| advance.is_none_or(|a| a < *c)) else { return advance.map(|_| Look::Advance) };
     let after = |key: &str| answer[at..].split_once(key).map(|(_, v)| v.trim_start()).unwrap_or("");
     let made = MADE.into_iter().find(|m| after("made=").starts_with(m)).unwrap_or("");
-    let plain = |s: &str| s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
-    let hour = plain(after("hour=").split("free=").next().unwrap_or(""));
-    let hour = hour.trim_matches(|c: char| !c.is_alphanumeric());
-    let (theirs, asked) = (hours(said), hours(hour));
-    let theirs = !hour.is_empty() && hour != "none" && (plain(said).contains(hour) || asked.iter().any(|h| theirs.contains(h)));
-    let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
-    let total = digits(after("total=").split("hour=").next().unwrap_or(""));
-    let total = prices.iter().find(|p| !total.is_empty() && digits(p) == total).map(|p| p.to_string()).unwrap_or_default();
-    Some(Look::Commit { made, free: matches!(made, "booking" | "appointment") && theirs && after("free=").starts_with("yes"), total })
+    // an hour the person said themselves, and the page's own
+    let (theirs, shown) = (hours(said), hours(page));
+    let same = |a: &Hour, b: &Hour| (a.0, a.1) == (b.0, b.1) && (a.2.is_none() || b.2.is_none() || a.2 == b.2);
+    let at_their_hour = theirs.iter().any(|a| shown.iter().any(|b| same(a, b)));
+    let free = matches!(made, "booking" | "appointment") && at_their_hour && after("free=").starts_with("yes");
+    Some(Look::Commit { made, free, total: total_of(after("total=").split("hour=").next().unwrap_or(""), page, prices) })
 }
 
-/// The card's question in the person's language, and what it comes to; without a total read for sure, every amount of the page.
-fn words(lang: &str, made: &str, site: &str, prices: &[&str]) -> String {
+/// The card's question in the person's language, and what it comes to; without a total read for sure, the page's few
+/// amounts as such, or that the total is to check there.
+fn words(lang: &str, made: &str, site: &str, total: &str, prices: &[&str]) -> String {
     let row: [&str; 7] = match lang.split(['-', '_']).next().unwrap_or("") {
         "fr" => ["Commander sur {} ?", "Réserver sur {} ?", "Prendre rendez-vous sur {} ?", "S'abonner sur {} ?", "Donner sur {} ?", "Payer sur {} ?", "Valider sur {} ?"],
         "de" => ["Auf {} bestellen?", "Auf {} buchen?", "Termin auf {} buchen?", "Abo auf {} abschließen?", "Auf {} spenden?", "Auf {} bezahlen?", "Auf {} bestätigen?"],
@@ -126,14 +161,18 @@ fn words(lang: &str, made: &str, site: &str, prices: &[&str]) -> String {
         _ => ["Order on {}?", "Book on {}?", "Book the appointment on {}?", "Subscribe on {}?", "Give on {}?", "Pay on {}?", "Confirm on {}?"],
     };
     let ask = row[MADE.iter().position(|m| *m == made).unwrap_or(6)].replace("{}", site);
-    match prices {
-        [] => ask,
-        [one] => format!("{ask} {one}"),
-        many => {
-            let on_page = crate::person_ok::pick(lang, "Prix sur la page :", "Prices on the page:", "Preise auf der Seite:", "Precios en la página:");
-            let on_page = if lang.starts_with("nl") { "Prijzen op de pagina:" } else { on_page };
-            format!("{ask} {on_page} {}", many.join(", "))
-        }
+    let [on_page, to_check] = match lang.split(['-', '_']).next().unwrap_or("") {
+        "fr" => ["Prix sur la page :", "Total à vérifier sur la page."],
+        "de" => ["Preise auf der Seite:", "Summe auf der Seite prüfen."],
+        "es" => ["Precios en la página:", "Comprueba el total en la página."],
+        "nl" => ["Prijzen op de pagina:", "Controleer het totaal op de pagina."],
+        _ => ["Prices on the page:", "Check the total on the page."],
+    };
+    match (total, prices.len()) {
+        ("", 0) => ask,
+        ("", 1..=4) => format!("{ask} {on_page} {}", prices.join(", ")),
+        ("", _) => format!("{ask} {to_check}"),
+        (total, _) => format!("{ask} {total}"),
     }
 }
 
@@ -141,7 +180,7 @@ fn words(lang: &str, made: &str, site: &str, prices: &[&str]) -> String {
 /// quarter of an hour: the shop's last page asks for no second yes, once.
 fn paid(config: &Config, agent: &str, site: &str, total: &str) -> bool {
     static USED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
-    let Some(cents) = crate::page_total::amounts(total).first().map(|a| crate::cards::format_cents(a.cents)) else { return false };
+    let Some(cents) = value(total).map(crate::cards::format_cents) else { return false };
     let since = (chrono::Utc::now() - chrono::Duration::minutes(15)).format("%Y-%m-%dT%H:%M:%S").to_string();
     let is = |line: &Value, key: &str, want: &str| line[key].as_str() == Some(want);
     let made = crate::cards::journal_entries(config, 50).into_iter().find(|line| {
@@ -159,16 +198,15 @@ pub async fn ask(state: &AppState, agent: &AgentConfig, asked: &Value) -> Value 
     let prices: Vec<&str> = asked["prices"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let lang = crate::names::agent_language(&state.config(), &agent.name);
     let (site, label) = (text("site"), text("label"));
-    if let [total] = prices[..] {
-        if paid(&state.config(), &agent.name, site, total) {
-            return json!({"yes": true});
-        }
+    let total = text("total");
+    if !total.is_empty() && paid(&state.config(), &agent.name, site, total) {
+        return json!({"yes": true});
     }
     let card = Card {
         kind: KIND,
         tool: TOOL,
         command: format!("{KIND} {site} « {label} » {}", prices.join(", ")),
-        summary: words(&lang, text("made"), site, &prices),
+        summary: words(&lang, text("made"), site, total, &prices),
         detail: format!("« {label} »"),
     };
     let said = match crate::person_ok::ask(state, agent, card).await {
@@ -190,7 +228,7 @@ mod tests {
     #[test]
     fn the_models_line_is_read_by_its_conclusion_alone() {
         let commit = |made, free| Some(Look::Commit { made, free, total: String::new() });
-        let read = |answer: &str, said: &str| read(answer, said, &[]);
+        let read = |answer: &str, said: &str| read(answer, said, "Vendredi, 20:00", &[]);
         let said = "Une table pour 2\nvendredi à  20 h";
         assert_eq!(read("who=yes what=end later=no = commit made=order hour=none free=no", said), commit("order", false));
         assert_eq!(read("who=yes what=end later=no = **commit**\nmade=booking hour=« 20 h » free=yes.", said), commit("booking", true));
@@ -199,14 +237,14 @@ mod tests {
         // never free but for a table, a visit, an appointment or a class, at an hour in the person's own words
         assert_eq!(read("= commit made=order hour=20 h free=yes", said), commit("order", false));
         assert_eq!(read("= commit made=booking hour=20 h free=yes", "Trouve-moi une table"), commit("booking", false));
-        assert_eq!(read("= commit made=booking hour=none free=yes", said), commit("booking", false));
         assert_eq!(read("= commit", said), commit("", false));
         assert_eq!((read("", said), read("I can't tell", said)), (None, None));
     }
 
     #[test]
     fn the_total_is_one_the_page_writes_or_none() {
-        let total = |answer: &str| match read(answer, "", &["35 €", "6,90 €", "131,63 €"]) {
+        let page = "Livraison 4,99 € : offerte\nCanapé 499,- €\nTotal 131,63\nVase 29€99";
+        let total = |answer: &str| match read(answer, "", page, &["35 €", "6,90 €", "4,99 €", "131,63 €", "690 €"]) {
             Some(Look::Commit { total, .. }) => total,
             other => panic!("{other:?}"),
         };
@@ -214,17 +252,24 @@ mod tests {
         assert_eq!(total("= commit made=order total=« 131.63 EUR » hour=none free=no"), "131,63 €");
         assert_eq!(total("= commit made=order total=1,00 € hour=none free=no"), "", "not on the page");
         assert_eq!(total("= commit made=order total=none hour=none free=no"), "");
+        // by its value, cents included, never by its digits
+        assert_eq!(total("= commit made=order total=690 € hour=none free=no"), "690 €");
+        assert_eq!(total("= commit made=order total=499,- € hour=none free=no"), "499,- €");
+        assert_eq!(total("= commit made=order total=499 € hour=none free=no"), "", "4,99 € is another amount");
+        assert_eq!(total("= commit made=order total=29€99 hour=none free=no"), "29€99");
+        assert_eq!(total("= commit made=order total=9€99 hour=none free=no"), "", "the end of another amount");
     }
 
     #[test]
     fn an_hour_is_the_same_however_it_is_written() {
-        let free = |said: &str, hour: &str| read(&format!("= commit made=booking total=none hour={hour} free=yes"), said, &[])
+        let free = |said: &str, page: &str| read("= commit made=booking total=none hour=19h30 free=yes", said, page, &[])
             == Some(Look::Commit { made: "booking", free: true, total: String::new() });
         for (said, hour) in [("vendredi 9 à 18h30", "vendredi 9 janvier à 18:30"), ("lundi 4 à 8h", "lundi 4 janvier, 08:00"), ("um 19 Uhr", "19:00"),
-                             ("Friday at 7pm", "7:00 PM"), ("8h du soir", "20:00"), ("sabato alle 20", "20:00"), ("om 19 uur", "19.00 uur"), ("samedi midi", "midi")] {
+                             ("Friday at 7pm", "7:00 PM"), ("8h du soir", "20:00"), ("sabato alle 20", "20:00"), ("om 19 uur", "19.00 uur"), ("à 20h", "8:00 PM"), ("à 8h", "8:00 AM")] {
             assert!(free(said, hour), "{said} / {hour}");
         }
-        for (said, hour) in [("vendredi 9", "09:00"), ("vendredi à 18h30", "18:00"), ("table pour 2", "14:00"), ("vendredi", "20:00"), ("le 20 janvier", "20:00")] {
+        for (said, hour) in [("vendredi 9", "09:00"), ("vendredi à 18h30", "18:00"), ("table pour 2", "14:00"), ("vendredi", "20:00"), ("le 20 janvier", "20:00"),
+                             ("vendredi à 19h30", "vendredi 9 janvier, 19:00"), ("à 20h", "08:00"), ("at 8 pm", "8:00 AM"), ("à 19h30", "")] {
             assert!(!free(said, hour), "{said} / {hour}");
         }
     }
@@ -238,13 +283,15 @@ mod tests {
     }
 
     #[test]
-    fn the_card_says_the_site_what_is_made_and_the_amounts_in_the_persons_language() {
-        assert_eq!(words("fr", "order", "cabaia.fr", &["45,90 €"]), "Commander sur cabaia.fr ? 45,90 €");
-        assert_eq!(words("fr-FR", "", "a.example", &[]), "Valider sur a.example ?");
-        assert_eq!(words("nl", "booking", "a.example", &["10 €", "20 €"]), "Reserveren op a.example? Prijzen op de pagina: 10 €, 20 €");
-        assert!(words("en", "payment", "a.example", &["1 €", "2 €", "3 €", "4 €", "5 €"]).ends_with("3 €, 4 €, 5 €"), "none left out");
+    fn the_card_says_the_site_what_is_made_and_its_total_in_the_persons_language() {
+        assert_eq!(words("fr", "order", "cabaia.fr", "45,90 €", &["42,00 €", "3,90 €", "45,90 €"]), "Commander sur cabaia.fr ? 45,90 €");
+        assert_eq!(words("fr-FR", "", "a.example", "", &[]), "Valider sur a.example ?");
+        // an amount not read as the total is never shown as one
+        assert_eq!(words("fr", "order", "a.example", "", &["35 €"]), "Commander sur a.example ? Prix sur la page : 35 €");
+        assert_eq!(words("nl", "booking", "a.example", "", &["10 €", "20 €"]), "Reserveren op a.example? Prijzen op de pagina: 10 €, 20 €");
+        assert_eq!(words("fr", "order", "a.example", "", &["1 €", "2 €", "3 €", "4 €", "5 €"]), "Commander sur a.example ? Total à vérifier sur la page.");
         for made in MADE.into_iter().chain([""]) {
-            let mut seen: Vec<String> = ["fr", "en", "de", "es", "nl"].iter().map(|l| words(l, made, "a.example", &[])).collect();
+            let mut seen: Vec<String> = ["fr", "en", "de", "es", "nl"].iter().map(|l| words(l, made, "a.example", "", &["1 €"; 5])).collect();
             seen.sort();
             seen.dedup();
             assert_eq!(seen.len(), 5, "{made}");

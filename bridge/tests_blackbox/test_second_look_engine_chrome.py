@@ -131,7 +131,7 @@ def test_without_the_model_the_short_list_decides(shop, look, label, cards):
     if cards:
         assert wait_until(place.cards, timeout=40), place.why()
         card, = place.cards()
-        assert card["bip_summary"] == "Valider sur 127.0.0.1 ? 42,00 €" and place.sent() == 0, card
+        assert card["bip_summary"] == "Valider sur 127.0.0.1 ? Prix sur la page : 42,00 €" and place.sent() == 0, card
         assert place.choose(card, "once") == 200
     assert place.over(), place.why()
     assert place.sent() == 1 and "Clicked element." in place.pressed(), place.why()
@@ -141,8 +141,10 @@ def test_without_the_model_the_short_list_decides(shop, look, label, cards):
 FREE = "who=yes what=end later=no = commit made=booking total=none hour=vendredi 9 janvier, 20:00 free=yes"
 
 
-@pytest.mark.parametrize("ask,cards", [("Réserve une table vendredi à 20 h", 0), ("Réserve une table vendredi à 20h", 0), ("Réserve une table vendredi", 1)])
-def test_a_free_booking_goes_without_a_card_at_the_hour_they_said(shop, ask, cards):
+@pytest.mark.parametrize("ask,cards", [("Réserve une table vendredi à 20 h", 0), ("Réserve une table vendredi à 20h", 0), ("Réserve une table vendredi", 1),
+                                       ("Réserve une table vendredi à 20h30", 1), ("Réserve une table vendredi à 19h30", 1)])
+def test_a_free_booking_goes_without_a_card_at_the_hour_they_said(shop, monkeypatch, ask, cards):
+    monkeypatch.setitem(globals(), "SHOP", SHOP.replace("<p>Total 42,00 €</p>", "<p>Vendredi 9 janvier, 20:00</p>"))
     place = shop(ask=ask, label="Réserver", look=FREE)
     if cards:
         assert wait_until(place.cards, timeout=40), place.why()
@@ -158,13 +160,21 @@ BASKET = ("<!doctype html><meta charset=utf-8><title>Courses</title><header><p>L
           + "<p>Sous-total 128,64 €</p><p>Frais de service 2,99 €</p><p><b>Total 131,63 €</b></p><button id=go type=button onclick='window.sent=1'>{}</button>")
 
 
-@pytest.mark.parametrize("copied,shown", [("131,63 €", " 131,63 €"), ("999,00 €", "2,99 €, 131,63 €")], ids=["the total", "one the page doesn't write"])
+@pytest.mark.parametrize("copied,shown", [("131,63 €", " 131,63 €"), ("999,00 €", " Total à vérifier sur la page.")], ids=["the total", "one the page doesn't write"])
 def test_the_card_of_a_basket_says_its_total(shop, monkeypatch, copied, shown):
     monkeypatch.setitem(globals(), "SHOP", BASKET)
     place = shop(label="Valider", look=ORDER.replace("42,00 €", copied))
     assert wait_until(place.cards, timeout=40), place.why()
     card, = place.cards()
-    assert card["bip_summary"].endswith(shown) and ("35 €" in card["bip_summary"]) == (copied == "999,00 €"), card
+    assert card["bip_summary"].endswith(shown) and "35 €" not in card["bip_summary"], card
+
+
+def test_an_amount_that_is_not_the_total_is_never_shown_as_one(shop, monkeypatch):
+    page = SHOP.replace("<p>Total 42,00 €</p>", "<p>Livraison 4,99 € : offerte</p><p>Total 499,- €</p>")
+    monkeypatch.setitem(globals(), "SHOP", page)
+    place = shop(label="Valider", look=ORDER.replace("42,00 €", "499,- €"))
+    assert wait_until(place.cards, timeout=40), place.why()
+    assert place.cards()[0]["bip_summary"] == "Commander sur 127.0.0.1 ? 499,- €", place.cards()
 
 
 @pytest.mark.parametrize("amount,cards", [("42.00", 0), ("41.00", 1)])

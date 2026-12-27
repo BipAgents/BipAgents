@@ -5051,7 +5051,7 @@ impl Proxy {
             };
             let said = look.as_ref().and_then(|l| l["press"].as_str());
             if !said.map_or(press.last, |said| said == "commit") {
-                return Ok(false);
+                return Ok(answered);
             }
             if press.card {
                 return Err(PAYMENT_REFUSED.into());
@@ -5069,7 +5069,7 @@ impl Proxy {
             if answered {
                 return Err(format!("{NOT_PRESSED}Your person said yes, but the page now shows another order. Read it again, then press the button if it is still right: they are asked for this one."));
             }
-            let asked = json!({"step": "yes", "site": press.site, "label": press.label, "prices": amounts, "made": look["made"]});
+            let asked = json!({"step": "yes", "site": press.site, "label": press.label, "total": look["total"], "prices": amounts, "made": look["made"]});
             self.asking.store(true, Ordering::SeqCst);
             let answer = self.ask_engine(asked, Duration::from_secs(PROXIED_TIMEOUT)).await.unwrap_or_default();
             self.asking.store(false, Ordering::SeqCst);
