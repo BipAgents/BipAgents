@@ -85,8 +85,17 @@ def test_the_clear_disk_goes_once_the_encrypted_one_is_open_and_not_before(disk,
     disk.tidy("bip2")
     assert Path(disk.image("bip2", "img")).exists(), "closed: its files are nowhere else to be seen"
     monkeypatch.setattr(disk, "is_open", lambda home: True)
+    heard = []
+
+    def started(*a):   # cut right after the change: its bridge still says it moves, and refuses what is sent
+        heard.append(len(disk.leftovers("bip2")))
+        if len(heard) == 1:
+            raise disk.DiskError("its bridge does not answer")
+    monkeypatch.setattr(disk, "started", started)
     disk.tidy("bip2")
-    assert disk.leftovers("bip2") == [] and disk.state("bip2", disk.home) == "encrypted"
+    assert disk.state("bip2", disk.home) == "cleanup_pending", "nothing goes before its bridge is heard"
+    disk.tidy("bip2")
+    assert heard == [2, 2] and disk.leftovers("bip2") == [] and disk.state("bip2", disk.home) == "encrypted"
 
 
 def test_erasing_overwrites_the_data_and_leaves_the_holes(disk, tmp_path, monkeypatch):

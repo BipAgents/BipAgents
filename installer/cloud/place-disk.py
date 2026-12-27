@@ -450,8 +450,6 @@ def encrypt(user, url, token):
         back(user, entry, pm, stopped, str(exc) or type(exc).__name__)
         return False
     log("place %s: on its encrypted disk, %.0f s without its agents" % (user, time.time() - began))
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(key_file(user, "failed"))
     tidy(user)
     return True
 
@@ -512,6 +510,10 @@ def tidy(user):
         with alone(user, wait=False):
             if encrypted(user, entry.pw_dir):
                 left = leftovers(user) if is_open(entry.pw_dir) else []
+                if left:   # cut right after the change, its bridge still says it moves; heard first, then the clear one goes
+                    started(user, entry, moves())
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(key_file(user, "failed"))
                 for path in left:
                     erase(path)
                     log("place %s: %s overwritten and removed" % (user, os.path.basename(path)))
@@ -525,8 +527,8 @@ def tidy(user):
             elif os.path.exists(key_file(user)):
                 log("place %s: its encryption was cut off: as it was" % user)
                 back(user, entry, moves(), True, "cut off")
-    except DiskError:
-        pass
+    except DiskError as exc:   # one runs, or its bridge isn't up yet: next round
+        log("place %s: %s" % (user, exc))
 
 
 # -- locked: the door meanwhile -----------------------------------------------------------------------------------------
