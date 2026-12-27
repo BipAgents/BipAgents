@@ -308,6 +308,7 @@ pub fn end_in(store: &mut Store, id: &str, why: &str) -> Option<Session> {
     session.state = "ended".into();
     session.ended = Some(why.into());
     session.ended_at = Some(py::time_time());
+    session.told = why == "replaced"; // its person just said « Oui » again: no « ton téléphone ne s'est pas connecté » then
     store.journal.push(session.clone());
     if store.journal.len() > JOURNAL_MAX {
         let extra = store.journal.len() - JOURNAL_MAX;

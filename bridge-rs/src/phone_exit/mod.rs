@@ -507,6 +507,19 @@ fn end_sessions_where(config: &Config, why: &str, f: impl Fn(&Session) -> bool) 
     ids.iter().filter(|id| end_session(config, id, why).is_some()).count()
 }
 
+/// No phone came to carry this session, or came back, in the time one is waited for: only its person can start it again
+/// (agent.rs `ask` makes the card). A phone that said why it paused (Wi-Fi only, put away) is not lost.
+fn stalled(config: &Config, s: &Session) -> bool {
+    let wait = config.phone_exit.start_wait_seconds;
+    let lost_just_now = hub().live(&s.id).is_some_and(|live| {
+        live.paused_since.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|p| p.elapsed().as_secs_f64() < wait)
+    });
+    s.paused_why.is_none()
+        && !lost_just_now
+        && py::time_time() - s.accepted_at >= wait
+        && hub().carrier(&s.id).is_none()
+}
+
 fn refused_line(host: &str, agent: &str, reason: &str) {
     tracing::info!(target: "bipbridge::phone_exit", host = %host, agent = %agent, reason = %reason, "phone exit refused");
 }
