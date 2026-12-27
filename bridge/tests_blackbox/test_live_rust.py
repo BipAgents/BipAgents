@@ -185,6 +185,8 @@ def test_live_failure_is_safe_to_read_aloud(bridges, failure):
     requests = []
 
     def respond(body):
+        if "About to be shown:" in str(body["messages"][-1]["content"]):   # an English promise to French words, checked
+            return {"content": "KEEP"}
         requests.append(body["messages"])
         if len(requests) == 1:
             if failure == "provider":

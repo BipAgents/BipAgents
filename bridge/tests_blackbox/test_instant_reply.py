@@ -87,7 +87,8 @@ def test_words_steered_into_a_turn_get_the_agents_sentence_at_once_and_the_turn_
     assert chat["authorization"] == "Bearer sk-test-key"
     assert "tools" not in chat["body"] and "Coach" in chat["body"]["messages"][0]["content"]
     prompt = chat["body"]["messages"][1]["content"]
-    assert "Person: Bonjour" in prompt and prompt.endswith("Their new message: plus de langue ni de dents, le samedi")
+    assert "Person: Bonjour" in prompt and prompt.endswith(
+        "Their new message: plus de langue ni de dents, le samedi\n\nWhat you say to them now is in French.")
     # Hermes stores the steered words (with the note): the person's row never shows it, the sentence follows that row
     gate.set()
     fakes.hermes.messages[("coach", SESSION)] += [user("Trouve-moi un dentiste à Lyon"), user(steer), agent("Fini.")]

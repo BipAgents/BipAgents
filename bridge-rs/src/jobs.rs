@@ -1855,7 +1855,9 @@ impl Jobs {
         // Both engines stop on the third identical refusal before another model call (patch 0038).
         // Rust also uses the task's model and reasoning.
         options["bip_task"] = json!(true);
-        options["bip_from"] = json!(from);
+        if let Some(from) = from {
+            options["bip_from"] = json!(from);
+        }
         if browse {
             options["bip_browse"] = json!(true);
             options[crate::agent_runtime::ATTENDED] = json!(browses_for_them(job));

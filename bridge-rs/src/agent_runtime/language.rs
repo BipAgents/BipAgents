@@ -67,7 +67,7 @@ impl Said {
 language came before, unless they ask for another. Don't speak of the language."))
     }
 
-    fn wrong(&self, text: &str) -> bool {
+    pub fn wrong(&self, text: &str) -> bool {
         self.lang.is_some_and(|lang| foreign(text, lang))
     }
 
@@ -121,7 +121,7 @@ fn find_shown<'a>(args: &'a mut Value, out: &mut Vec<&'a mut Value>) {
     }
 }
 
-/// A reply's first words wait until they tell its language: the rest streams, or waits for `Said::put`.
+/// A reply's first sentence (or 40 characters) waits to tell its language: the rest streams, or waits for `Said::put`.
 pub(super) struct Held {
     lang: Option<&'static str>,
     kept: String,
@@ -136,7 +136,8 @@ impl Held {
     pub fn more(&mut self, words: String) -> String {
         let Some(lang) = self.lang else { return words };
         self.kept.push_str(&words);
-        if self.kept.chars().count() < 40 || foreign(&self.kept, lang) {
+        let ended = self.kept.trim_end().ends_with(['.', '!', '?', '…', ':']);
+        if !ended && self.kept.chars().count() < 40 || foreign(&self.kept, lang) {
             return String::new();
         }
         self.lang = None;

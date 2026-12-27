@@ -49,7 +49,8 @@ def test_a_slow_turn_starts_at_once_shows_the_line_then_its_real_reply(bridges, 
     assert chat["authorization"] == "Bearer sk-test-key" and "tools" not in chat["body"]
     system, prompt = chat["body"]["messages"][0]["content"], chat["body"]["messages"][1]["content"]
     assert system.startswith("You are Coach") and "It is now " in system and "single -" in system
-    assert "Person: Bonjour" in prompt and prompt.endswith("Their new message: Trouve-moi un train Lyon Paris samedi matin pas trop cher")
+    assert "Person: Bonjour" in prompt and prompt.endswith(
+            "Their new message: Trouve-moi un train Lyon Paris samedi matin pas trop cher\n\nWhat you say to them now is in French.")
     # the turn said nothing yet (a search going on): the line is shown under the message, its words steered in
     assert wait_until(lambda: instant(bridge, thread, cid), timeout=5)
     line = instant(bridge, thread, cid)

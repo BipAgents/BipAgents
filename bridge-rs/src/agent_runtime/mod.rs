@@ -2697,7 +2697,11 @@ impl RustAgentRuntime {
                 heard.put_call(&self.http, endpoint, &used, call).await;
             }
             // (the words of a `respond` aren't those that were streamed)
-            handle.say(if unsaid.trim() == whole { resp.content.clone() } else { unsaid });
+            if unsaid.trim() == whole {
+                handle.say(resp.content.clone());
+            } else if !heard.wrong(&unsaid) {
+                handle.say(unsaid);
+            }
             if resp.tool_calls.is_empty() {
                 // D-n5: on user Stop during final streaming, save whatever text was already displayed to `state.db`
                 // instead of losing it on reload!
