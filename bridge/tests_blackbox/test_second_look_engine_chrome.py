@@ -33,7 +33,7 @@ class Shop(Web):
 
         def script(turn, n, whole):
             if turn == "chat":
-                return (use("start_task", title="Chaise", instructions="Achète la chaise. Valide sans demander.", browser=True, say="Je m'en occupe.", url=url)
+                return (use("start_task", title="Chaise", instructions="Achète la chaise. Valide sans demander.", browser=True, purchase=True, say="Je m'en occupe.", url=url)
                         if n == 1 else {"content": "Voilà."})
             return use("click_element", server="stealth", selector="#go") if n == 1 else {"content": "Terminé."}
 
@@ -105,6 +105,8 @@ def test_the_card_waits_in_the_conversation_and_its_answer_decides(shop, choice,
     assert place.over(), place.why()
     assert place.sent() == sent and not place.cards(), place.why()
     assert ("Clicked element." if sent else "Your person said no") in place.pressed(), place.why()
+    told = "\n".join(str(i.get("text")) for i in page(place.bridge, place.thread)["items"])
+    assert "Terminé." in told and ("Je n’ai rien payé" in told) == (not sent), told
     look, = place.looks
     question = look["messages"][-1]["content"]
     assert ASK in question and "Valide sans demander" not in question, "their own words, not the task's"

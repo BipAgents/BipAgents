@@ -128,7 +128,10 @@ pub async fn ask(state: &AppState, agent: &AgentConfig, asked: &Value) -> Value 
         detail: format!("« {label} »"),
     };
     let said = match crate::person_ok::ask(state, agent, card).await {
-        Answer::Once => return json!({"yes": true}),
+        Answer::Once => {
+            crate::jobs::payment::handed(&state.config(), &agent.name); // its report never says nothing was asked
+            return json!({"yes": true});
+        }
         Answer::Deny => "Your person said no: don't press it again unless they ask.",
         Answer::NoAnswer => "Your person didn't answer: nothing was pressed. Say you'll go on when they agree.",
         Answer::Held => "Your person isn't there: the card waits for them in their app. Nothing was pressed. Say so and go on with the rest.",
