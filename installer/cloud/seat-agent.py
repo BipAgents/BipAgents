@@ -1757,7 +1757,7 @@ def vault_keys_order(number, settings, order_id, harden=None, run_as=None, moves
     if "encrypt_space" in settings:
         token = str(home_json(entry.pw_dir, SPACE_KEY_SERVICE).get("token"))   # the one the guichet names by its hash
         if hashlib.sha256(token.encode()).hexdigest() == settings["encrypt_space"]:
-            (encrypt or _place_disk().encrypt)(user, settings["url"], token, disk_gib(read_json(SETTINGS)))
+            (encrypt or _place_disk().encrypt)(user, settings["url"], token)
         note_vault_outcome(order_id, number, vault_state(entry.pw_dir).get("vault") is not None,
                            key_service=vault_key_service(entry.pw_dir))
         return True

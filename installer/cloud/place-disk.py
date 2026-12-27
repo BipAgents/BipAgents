@@ -11,10 +11,10 @@ own token to this server's address only, once the guichet has seen it booted its
                                       its user manager waits for): the key asked for until it comes. Meanwhile the
                                       place's door answers "locked" (423), with the place's own certificate.
     new(account, keys, gib)           a new place's disk, encrypted before its install (seat-agent.py --own-disk)
-    encrypt(account, url, token)      a place in use: copied while it works onto a new encrypted disk, then, in a quiet
-                                      moment and drained as for a move (place-move.py: the apps keep what is sent),
-                                      stopped, its last changes copied, the new disk closed, opened again with a key
-                                      asked again, every file compared. Then it changes disks. About half a minute away.
+    encrypt(account, url, token)      a place in use: in a quiet moment, drained as for a move (place-move.py: the apps
+                                      keep what is sent) and stopped, its disk copied block by block onto an encrypted
+                                      one, closed, opened again with a key asked again, every byte compared. Then it
+                                      changes disks. Under a minute away.
     tidy(account)                     each round: what an interrupted `encrypt` left
 
 One instant decides which disk a place runs on: its clear disk's mount unit is there, or not (`encrypted`). Before it
@@ -47,11 +47,10 @@ LIB = os.path.dirname(os.path.abspath(__file__))
 DISKS = "/var/lib/bipagents/places"
 KEYS = "/var/lib/bipagents/disk-keys"        # root's only: <account>.json (key service, half), .door.json, .failed
 LOCKED = "/run/bipagents/disk-locked"        # <account>.json {since, reason, tries} while its key hasn't come
-WORK = "/run/bipagents"                      # disk-<account>/: where `encrypt` mounts both disks
+WORK = "/run/bipagents"                      # disk-<account>/: where a new place's disk is filled
 UNITS = "/etc/systemd/system"
 HEADER = 16 * 2 ** 20                        # LUKS2's: the place still sees its whole size
 MARGIN = 512 * 2 ** 20                       # left free on the server beside the second copy
-SMALL = 32 * 2 ** 20                         # changed between two copies: small enough to stop the place
 BACKOFF = (5, 10, 20, 40, 80, 160, 300)
 IMMUTABLE = 0x10
 UNIT = """[Unit]
@@ -232,26 +231,33 @@ def keep_keys(user, keys):
 
 # -- the volume ----------------------------------------------------------------------------------------------------------
 
-def make(user, uid, gid, gib):
-    """The empty encrypted disk, open. A 256-bit random key needs no slow derivation, which would take the server's
-    memory (Argon2). Discards pass: what the place deletes is given back to the server, as with a clear disk."""
+def make(user, size):
+    """The encrypted disk, `size` bytes seen, empty and open. A 256-bit random key needs no slow derivation, which would
+    take the server's memory (Argon2). Discards pass: what the place deletes is given back to the server, as before."""
     if "tmpfs" not in run("findmnt", "-no", "FSTYPE", "--target", "/tmp"):
         raise DiskError("the server's /tmp is on its disk, in clear")
     key = key_of(user)
     os.makedirs(DISKS, mode=0o700, exist_ok=True)
     with open(image(user), "wb") as fh:
         os.fchmod(fh.fileno(), 0o600)
-        fh.truncate(gib * 2 ** 30 + HEADER)
+        fh.truncate(size + HEADER)
     run("cryptsetup", "luksFormat", "-q", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512",
         "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000", "--key-file", "-", image(user), data=key)
     unlock(user, key)
-    run("mkfs.ext4", "-q", "-F", "-m", "0", "-i", "8192", "-E", "root_owner=%d:%d" % (uid, gid), mapper(user))
 
 
 def unlock(user, key=None):
+    """The volume open, seen through a device of a number of its own: the volume's changes at each start with the order
+    the places open in, and a bridge knows its agents' files and sandboxes by the device they are on (st_dev)."""
+    inner = os.path.basename(mapper(user)) + "_crypt"
+    if not os.path.exists("/dev/mapper/" + inner):
+        run("cryptsetup", "open", "--type", "luks2", "--allow-discards", "--key-file", "-", image(user), inner,
+            data=key or key_of(user))
     if not os.path.exists(mapper(user)):
-        run("cryptsetup", "open", "--type", "luks2", "--allow-discards", "--key-file", "-", image(user),
-            os.path.basename(mapper(user)), data=key or key_of(user))
+        sectors = run("blockdev", "--getsz", "/dev/mapper/" + inner).strip()
+        major = os.major(os.stat("/dev/mapper/" + inner).st_rdev)
+        run("dmsetup", "create", os.path.basename(mapper(user)), "--major", str(major), "--minor",
+            str(pwd.getpwnam(user).pw_uid), data=("0 %s linear /dev/mapper/%s 0\n" % (sectors, inner)).encode())
 
 
 def mount(user, where):
@@ -279,7 +285,9 @@ def shut(user, *where):
         if os.path.ismount(path):
             patiently("umount", path)
     if os.path.exists(mapper(user)):
-        patiently("cryptsetup", "close", os.path.basename(mapper(user)))
+        patiently("dmsetup", "remove", os.path.basename(mapper(user)))
+    if os.path.exists(mapper(user) + "_crypt"):
+        patiently("cryptsetup", "close", os.path.basename(mapper(user)) + "_crypt")
 
 
 def never_written(home, on):
@@ -348,7 +356,9 @@ def new(user, keys, gib):
         with alone(user):
             os.makedirs(stage, mode=0o700, exist_ok=True)
             keep_keys(user, keys)
-            make(user, entry.pw_uid, entry.pw_gid, gib)
+            make(user, gib * 2 ** 30)
+            run("mkfs.ext4", "-q", "-F", "-m", "0", "-i", "8192", "-E",
+                "root_owner=%d:%d" % (entry.pw_uid, entry.pw_gid), mapper(user))
             mount(user, stage)
             run("cp", "-a", entry.pw_dir + "/.", stage + "/")   # (a fresh account's few files)
             patiently("umount", stage)
@@ -402,73 +412,37 @@ def alone(user, wait=True):
 
 # -- a place in use ------------------------------------------------------------------------------------------------------
 
-def copy(source, target, *more):
-    """The place's files onto its new disk; what rsync lists. 24: a file went while it was copied."""
-    done = subprocess.run(["rsync", "-aHAXSx", "--numeric-ids", "--delete", "--stats", "--exclude=/lost+found",
-                           "--exclude=/.sqlite-tmp", "--exclude=/.bipagents-reserve", *more, source + "/", target + "/"], capture_output=True)
-    if done.returncode not in (0, 24):
-        raise DiskError("the copy failed: %s" % done.stderr.decode("utf-8", "replace").strip()[-200:])
-    return done.stdout.decode("utf-8", "replace")
-
-
-def sent(stats):
-    for line in stats.splitlines():
-        if line.startswith("Total transferred file size:"):
-            return int("".join(c for c in line.split(":")[1] if c.isdigit()))
-    return 0
-
-
-def differences(source, target):
-    """What still differs once every byte is read on both sides."""
-    listed = copy(source, target, "--checksum", "--dry-run", "--itemize-changes").split("\nNumber of files:")[0]
-    return [line for line in listed.splitlines() if line.strip()]
-
-
-def encrypt(user, url, token, gib):
+def encrypt(user, url, token):
     """A place in use onto an encrypted disk. True, or False: it runs on as it was (`failed` says why)."""
     entry = pwd.getpwnam(user)
     home, pm = entry.pw_dir, moves()
     if encrypted(user, home):
         return True
-    work = os.path.join(WORK, "disk-" + user)
-    old, fresh = os.path.join(work, "old"), os.path.join(work, "new")
     stopped = False
     try:
         with alone(user):
             if not (os.path.exists(clear_unit(home)) and is_open(home)):
                 raise DiskError("the place has no disk of its own yet")
+            size, server = os.path.getsize(image(user, "img")), os.statvfs(DISKS)
+            if server.f_bavail * server.f_frsize < size + MARGIN:   # all of it, the time of the copy
+                raise DiskError("not enough room on the server: %d MB needed" % (size + MARGIN >> 20))
             pm.bridge(home, "GET", "/v1/place/move")   # a bridge that doesn't answer can't be drained
-            space(home)
-            for folder in (work, old, fresh):
-                os.makedirs(folder, mode=0o700, exist_ok=True)
             keep_keys(user, {"url": url, "token": token})
-            make(user, entry.pw_uid, entry.pw_gid, gib)
-            mount(user, fresh)
-            # the place's own programs run meanwhile: root reads its files through a view no link is followed in
-            run("mount", "--bind", "-o", "ro,nosymfollow", home, old)
-            for _ in range(4):
-                if sent(copy(old, fresh)) <= SMALL:
-                    break
+            make(user, size)
             now = time.time()
-            pm.quiet_moment(home, now, now + pm.AUTO_WINDOW, lambda: copy(old, fresh))
+            pm.quiet_moment(home, now, now + pm.AUTO_WINDOW, lambda: None)
             stopped = True
             pm.bridge(home, "POST", "/v1/place/move/drain", {"until": time.time() + 900}, timeout=120)
             pm.drained(home)
             pm.bridge(home, "POST", "/v1/place/move/drain", {"switching": True}, timeout=120)
             began = time.time()
             halt(user, entry)
-            copy(old, fresh)
-            shut(user, fresh)
-            unlock(user)   # the other half asked again: this disk opens as it will at the next boot
-            mount(user, fresh)
-            if differences(old, fresh):   # a file changed within its second, its size the same
-                copy(old, fresh, "--checksum")
-                left = differences(old, fresh)
-                if left:
-                    raise DiskError("%d files differ on the new disk" % len(left))
-            for path in (old, fresh):
-                patiently("umount", path)
             patiently("systemctl", "stop", os.path.basename(clear_unit(home)))
+            # block by block: its files keep their numbers and dates, which its bridge knows them by
+            run("dd", "if=" + image(user, "img"), "of=" + mapper(user), "bs=4M", "oflag=direct", "status=none")
+            shut(user)
+            unlock(user)   # the other half asked again: this disk opens as it will at the next boot
+            run("cmp", image(user, "img"), mapper(user))
             commit(user, entry)
             started(user, entry, pm)
     except Exception as exc:   # whatever it is, the place is put back
@@ -480,14 +454,6 @@ def encrypt(user, url, token, gib):
         os.unlink(key_file(user, "failed"))
     tidy(user)
     return True
-
-
-def space(home):
-    """Its files a second time, and what an empty disk takes, beside what the server needs."""
-    fs, server = os.statvfs(home), os.statvfs(DISKS)
-    need = (fs.f_blocks - fs.f_bfree) * fs.f_frsize + fs.f_files * 256 + MARGIN
-    if server.f_bavail * server.f_frsize < need:
-        raise DiskError("not enough room on the server: %d MB needed" % (need >> 20))
 
 
 def halt(user, entry):
@@ -510,14 +476,13 @@ def started(user, entry, pm, wait=180):
 
 def back(user, entry, pm, stopped, why):
     """The place as it was: its clear disk was only read. Its bridge refused every write since the drain."""
-    home, work = entry.pw_dir, os.path.join(WORK, "disk-" + user)
+    home = entry.pw_dir
     if encrypted(user, home):
         halt(user, entry)
         subprocess.run(["systemctl", "stop", unit(user)], capture_output=True)
         shut(user, home)
         write(clear_unit(home), clear_mount(user, entry), 0o644)
-    with contextlib.suppress(DiskError):
-        shut(user, os.path.join(work, "old"), os.path.join(work, "new"))
+    shut(user)
     if not is_open(home):
         never_written(home, False)
     forget(user, entry, why)
@@ -546,10 +511,17 @@ def tidy(user):
     try:
         with alone(user, wait=False):
             if encrypted(user, entry.pw_dir):
-                if is_open(entry.pw_dir):
-                    for path in leftovers(user):
-                        erase(path)
-                        log("place %s: %s overwritten and removed" % (user, os.path.basename(path)))
+                left = leftovers(user) if is_open(entry.pw_dir) else []
+                for path in left:
+                    erase(path)
+                    log("place %s: %s overwritten and removed" % (user, os.path.basename(path)))
+                # the room the copy took and its files don't; then what its clear disk gave back over time as it
+                # deleted, never overwritten: told free to the server's storage, which reads as nothing
+                for where in (entry.pw_dir, "/") if left else ():
+                    try:
+                        run("fstrim", where)
+                    except DiskError as exc:
+                        log("free space of %s not discarded: %s" % (where, exc))
             elif os.path.exists(key_file(user)):
                 log("place %s: its encryption was cut off: as it was" % user)
                 back(user, entry, moves(), True, "cut off")
@@ -636,8 +608,10 @@ def serve(host, port, tls, path):
 
         def answer(self):
             said = read(path)
+            reason = str(said.get("reason"))   # (anyone may ask: what the disk itself says stays in the journal)
+            reason = reason if reason.startswith("key service") else "its disk does not open"
             if self.path.split("?")[0] == "/health":
-                code, body = 200, {"ok": False, "space": "locked", "reason": said.get("reason"),
+                code, body = 200, {"ok": False, "space": "locked", "reason": reason,
                                    "since": said.get("since"), "features": ["space"]}
             else:
                 code, body = 423, {"detail": "space locked", "space": "locked"}

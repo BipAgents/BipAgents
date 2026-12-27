@@ -110,6 +110,11 @@ def _one_link(found):
 
 def test_a_place_whose_step_fails_is_put_back(disk, monkeypatch):
     """The new disk differs once every byte is read: the place runs on, on its clear disk, and says why."""
+    def run(*args, data=None):
+        if args[0] == "cmp":
+            raise disk.DiskError("cmp: bip2.img differ: byte 7")
+        return "tmpfs"
+    monkeypatch.setattr(disk, "run", run)
     on_a_clear_disk(disk)
     calls = []
 
@@ -122,16 +127,14 @@ def test_a_place_whose_step_fails_is_put_back(disk, monkeypatch):
         quiet_moment = drained = staticmethod(lambda *a, **k: {})
     monkeypatch.setattr(disk, "moves", Moves)
     monkeypatch.setattr(disk, "is_open", lambda home: True)
-    monkeypatch.setattr(disk, "space", lambda home: None)
+    monkeypatch.setattr(disk, "MARGIN", 0)
     monkeypatch.setattr(disk, "key_of", lambda user: b"k" * 32)
-    monkeypatch.setattr(disk, "copy", lambda *a: "")
     monkeypatch.setattr(disk, "halt", lambda *a: calls.append("stopped"))
-    monkeypatch.setattr(disk, "differences", lambda *a: [">f.st...... conversations.db"])
-    assert disk.encrypt("bip2", "https://k", "t" * 32, 5) is False
+    assert disk.encrypt("bip2", "https://k", "t" * 32) is False
     assert calls[-2:] == ["stopped", ("/v1/place/move/resume", None)], "started again, what was drained goes on"
     assert not disk.encrypted("bip2", disk.home) and Path(disk.image("bip2", "img")).exists()
     assert not Path(disk.image("bip2")).exists()
-    assert "1 files differ" in Path(disk.key_file("bip2", "failed")).read_text()
+    assert "differ" in Path(disk.key_file("bip2", "failed")).read_text()
 
 
 def test_the_two_halves_make_the_key_and_the_reasons_are_said_plainly(disk, monkeypatch):

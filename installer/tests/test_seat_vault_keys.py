@@ -437,4 +437,4 @@ def test_a_disk_order_uses_the_place_s_own_enrolment_once_and_never_another_s(pl
         assert agent.vault_keys_order(2, {"encrypt_space": named, "url": "https://keys.example"}, order,
                                       encrypt=lambda *a: calls.append(a))
     # the key service's address is the guichet's, signed; the place's account could have written any
-    assert calls == [("bip2", "https://keys.example", token, 5)]
+    assert calls == [("bip2", "https://keys.example", token)]
