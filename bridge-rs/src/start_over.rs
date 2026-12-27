@@ -63,7 +63,8 @@ fn write(path: &Path, value: Value) -> io::Result<()> {
 }
 
 /// The guichet's order for this place, checked as the seat agent does (seat-agent.py `accepted`): its words. None: not
-/// the guichet's or another place's, no place of the offer, or the seat agent's (a space to encrypt, another layout).
+/// the guichet's or another place's, no place of the offer, or the seat agent's (another layout, a clear disk to encrypt:
+/// one encrypted already stays, opened with the half it has).
 fn ours(config: &Config, order: &Value) -> Option<Value> {
     let home = PathBuf::from(config.place_home.as_deref()?);
     let (server, seat) = crate::seat_nudge::own_doorbell(&config.nudge_dir)?;
@@ -73,7 +74,8 @@ fn ours(config: &Config, order: &Value) -> Option<Value> {
     crate::cloud_setup::decode_pair(body["setup"]["pair"].as_str()?)?;
     let here = body["action"] == "reset" && body["server"] == json!(server) && body["seat"] == json!(seat);
     let plain = config.cloud && Path::new(&config.data_dir()) == home.join(".local/share/bipagents");
-    let able = plain && config.hermes.rust_agent && !body["setup"]["keys"].is_object();
+    let disk = !body["setup"]["keys"].is_object() || crate::space::health_state() == "on";
+    let able = plain && config.hermes.rust_agent && disk;
     (signed && here && able).then_some(body)
 }
 
