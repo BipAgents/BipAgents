@@ -466,6 +466,14 @@ fn set_states(config: &Config, ids: &[String], state: &str, tunnel: Option<&Tunn
                 session.device = t.device.clone();
             }
         }
+        if state == "active" {
+            // the phone came by itself: a card still asking for its site is of no use, its agent goes on (`came_for`)
+            let store::Store { sessions, cards, .. } = s;
+            cards.retain(|c| {
+                let by = sessions.iter_mut().find(|x| ids.contains(&x.id) && x.agent == c.agent && x.covers(&c.site));
+                by.map(|x| x.card = Some(format!("{}{}", store::RUN_PREFIX, c.id))).is_none()
+            });
+        }
     });
 }
 
