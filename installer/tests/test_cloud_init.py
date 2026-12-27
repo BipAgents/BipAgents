@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import secrets
 import sys
@@ -302,13 +303,14 @@ def test_the_seat_agent_s_heartbeat_says_only_states_a_version_a_time_and_number
         monkeypatch.setattr(disk, name, str(tmp_path / name))
         (tmp_path / name).mkdir()
     monkeypatch.setattr(agent, "_place_disk", lambda: disk)
-    (tmp_path / "KEYS" / "bip2.json").write_text("{}")
+    (tmp_path / "KEYS" / "bip2.json").write_text('{"token": "its-own"}')
     (tmp_path / "LOCKED" / "bip2.json").write_text('{"since": 1790000000, "reason": "key service unreachable", "tries": 3}')
     assert agent.health() == {"1": {"up": True, "hermes": True, "asleep": False, "version": "0123456789ab",
                                     "backup": 1790000000.5, "locked": None, "space_encryption": "plain"},
                               "2": {"up": False, "hermes": False, "asleep": True, "version": None, "backup": None,
                                     "locked": "key service unreachable", "used": 1789990000,
-                                    "space_encryption": "encrypted"}}
+                                    "space_encryption": "encrypted",
+                                    "disk_key_service": hashlib.sha256(b"its-own").hexdigest()}}
     (home / agent.BACKUP_STATE).write_text('{"sqlite_raw":true,"last_error":"private directory"}')
     assert agent.health()["1"]["backup_warning"] == "sqlite_locked"
     assert "private directory" not in str(agent.health())

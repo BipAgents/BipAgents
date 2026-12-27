@@ -28,7 +28,7 @@ const UNITS: &str = "bipagents-bridge.* bipagents-backup* bipagents-hermes.* her
 /// **The one list, what stays**: programs, the door's certificates (`lan`), the server's own settings. A file nobody
 /// thought of goes. A folder of the home, the names that stay in it (`*`: any end); one listed itself is gone through.
 const STAYS: &[(&str, &str)] = &[
-    ("", "BipAgents .bipagents-reserve .bash_logout .bashrc .profile .zshrc .bipagents-erased"),
+    ("", "BipAgents .bipagents-reserve .sqlite-tmp .bash_logout .bashrc .profile .zshrc .bipagents-erased"),
     (".config", "containers environment.d fish uv"),
     (".config/bipagents", "bridge.toml bridge.toml.lock browser-image.json updates.json start-over.json"),
     (".config/systemd/user", UNITS),

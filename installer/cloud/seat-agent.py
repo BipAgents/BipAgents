@@ -1245,6 +1245,9 @@ def health():
             seats[str(number)]["vault_done"] = cited
         seats[str(number)].update(vault_state(entry.pw_dir))
         seats[str(number)]["space_encryption"] = disk.state(user, entry.pw_dir)
+        opens = disk.key_service(user, entry.pw_dir)
+        if opens:   # (its half at the key service is never forgotten while it does)
+            seats[str(number)]["disk_key_service"] = opens
         failed = vault_failed(entry.pw_dir)
         if failed:
             seats[str(number)]["vault_failed"] = failed

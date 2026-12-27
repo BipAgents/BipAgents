@@ -25,6 +25,7 @@ import base64
 import contextlib
 import fcntl
 import glob
+import hashlib
 import http.server
 import importlib.util
 import json
@@ -178,6 +179,12 @@ def locked(user, home):
         return None
     reason = read(os.path.join(LOCKED, user + ".json")).get("reason")
     return str(reason)[:120] if reason else None
+
+
+def key_service(user, home):
+    """The SHA-256 of the key-service token its disk opens with, None on a clear one. Never the token."""
+    token = read(key_file(user)).get("token") if encrypted(user, home) else None
+    return hashlib.sha256(token.encode()).hexdigest() if token else None
 
 
 def leftovers(user):
