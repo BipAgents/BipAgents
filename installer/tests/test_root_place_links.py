@@ -208,7 +208,6 @@ def _fresh_cards(path):
 READS = [
     # name, the file it reads, what root's file holds, what the reader says of it, what it must say instead
     ("used", agent.USED, "1762950000", lambda home: agent.used(str(home)), None),
-    ("locked", agent.LOCKED, json.dumps({"reason": SECRET}), lambda home: agent.locked(str(home)), None),
     ("version", "BipAgents/.git/HEAD", "c0ffee" * 7, lambda home: agent.version(str(home)), None),
     ("backup", agent.BACKUP_STATE, json.dumps({"last_ok": 1790000000.5}), lambda home: agent.last_backup("bip2"),
      None),
@@ -809,7 +808,6 @@ def _deep_cards(home):
 
 
 DEEP_READS = [
-    ("locked", agent.LOCKED, DEEP, lambda home: agent.locked(str(home))),
     ("measures", agent.MEASURES, DEEP, lambda home: agent.measures(str(home))),
     ("key service", agent.SPACE_KEY_SERVICE, DEEP, lambda home: agent.vault_key_service(str(home))),
     ("vault failed", agent.VAULT_STATE, DEEP, lambda home: agent.vault_failed(str(home))),
@@ -843,10 +841,10 @@ def test_a_file_nested_too_deep_never_stops_the_beat(place, monkeypatch, tmp_pat
     monkeypatch.setattr(agent, "VAULT_TRIED", str(tmp_path / "tried"))
     monkeypatch.setattr(agent, "MAX_SEATS", 1)
     monkeypatch.setattr(agent, "door_open", lambda port: False)
-    path = home / agent.LOCKED
+    path = home / agent.SPACE_KEY_SERVICE
     path.parent.mkdir(parents=True)
     path.write_text(DEEP)
-    assert agent.health()["1"]["locked"] is None
+    assert "vault_key_service" not in agent.health()["1"]
 
 
 def test_the_place_s_bridge_settings_nested_too_deep_are_an_error_the_move_handles(place):

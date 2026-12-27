@@ -122,6 +122,7 @@ def test_a_place_whose_step_fails_is_put_back(disk, monkeypatch):
         quiet_moment = drained = staticmethod(lambda *a, **k: {})
     monkeypatch.setattr(disk, "moves", Moves)
     monkeypatch.setattr(disk, "is_open", lambda home: True)
+    monkeypatch.setattr(disk, "space", lambda home: None)
     monkeypatch.setattr(disk, "key_of", lambda user: b"k" * 32)
     monkeypatch.setattr(disk, "copy", lambda *a: "")
     monkeypatch.setattr(disk, "halt", lambda *a: calls.append("stopped"))
@@ -221,12 +222,13 @@ def test_the_locked_door_answers_with_the_place_s_own_certificates(disk, tmp_pat
                 time.sleep(0.05)
         raw.sendall(header)
         with client.wrap_socket(raw, server_hostname=name) as tls:
+            shown = ssl.DER_cert_to_PEM_cert(tls.getpeercert(True))
             tls.sendall(b"POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}" % path)
             text = b""
             while chunk := tls.recv(4096):
                 text += chunk
             head, _, body = text.partition(b"\r\n\r\n")
-            return int(head.split()[1]), json.loads(body), ssl.DER_cert_to_PEM_cert(tls.getpeercert(True))
+            return int(head.split()[1]), json.loads(body), shown
     router = b"\r\n\r\n\0\r\nQUIT\n" + b"\x21\x11\x00\x0c" + bytes(12)   # root's router on 443 (PROXY v2)
     for header in (b"", router):
         code, body, cert = ask(b"/v1/threads", None, header)

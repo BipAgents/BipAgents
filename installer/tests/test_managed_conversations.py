@@ -6,7 +6,7 @@ import pytest
 
 from bipinstall import __main__ as installer
 from bipinstall import app_version, bridgeconf, cloud, conversations as conv, drain, hermes, migrations
-from bipinstall import rustbridge, search, shared_images, space, upgrade, vault_keys
+from bipinstall import rustbridge, search, shared_images, upgrade, vault_keys
 from bipinstall.ports import Ports
 
 
@@ -60,11 +60,11 @@ def place(tmp_path, monkeypatch):
         return ""
 
     def system(args):
-        assert args[:2] == ["systemctl", "--user"] and args[-1] == space.BRIDGE
+        assert args[:2] == ["systemctl", "--user"] and args[-1] == conv.BRIDGE
         action = args[2]
         if action == "show":
             state = ("active", "running", 345) if p.running else ("inactive", "dead", 0)
-            output = (f"Id={space.BRIDGE}\nLoadState=loaded\nJob=0\nKillMode=control-group\n"
+            output = (f"Id={conv.BRIDGE}\nLoadState=loaded\nJob=0\nKillMode=control-group\n"
                       f"ActiveState={state[0]}\nSubState={state[1]}\nControlPID=0\nMainPID={state[2]}\nDropInPaths=\n")
             return SimpleNamespace(returncode=0, stdout=output)
         if action == "reset-failed":
@@ -89,10 +89,10 @@ def place(tmp_path, monkeypatch):
     return p
 
 
-def test_new_place_after_encryption_sealing_and_engine_verification(place, monkeypatch, capsys):
+def test_new_place_after_sealing_and_engine_verification(place, monkeypatch, capsys):
     p = place
     migrations.unmark([migrations.RUST_AGENT])
-    setup = SimpleNamespace(port=443, language="en", profile="mini", backup=None, keys={"test": 1}, vault_keys=True)
+    setup = SimpleNamespace(port=443, language="en", profile="mini", backup=None, vault_keys=True)
     noop = lambda *a, **kw: None
     monkeypatch.setattr(cloud, "read", lambda _: setup)
     monkeypatch.setattr(cloud, "public_address", lambda: "192.0.2.1")
@@ -107,7 +107,6 @@ def test_new_place_after_encryption_sealing_and_engine_verification(place, monke
         monkeypatch.setattr(hermes, name, noop)
     for name in ("sandboxes_at_gateway_start", "installs_off_at_gateway"):
         monkeypatch.setattr(migrations, name, noop)
-    monkeypatch.setattr(space, "encrypt", lambda *a, **kw: p.calls.append("encrypt") or 0)
     monkeypatch.setattr(vault_keys, "enable", lambda *a, **kw: p.calls.append("seal"))
 
     def switched(runner, home, own_hermes):
@@ -119,7 +118,7 @@ def test_new_place_after_encryption_sealing_and_engine_verification(place, monke
     monkeypatch.setattr(migrations, "run_steps", switched)
     args = SimpleNamespace(cloud="ignored", ports=None, push_service="", languages="en")
     assert installer.cloud_install(args, p.runner, SimpleNamespace(cloud="test")) == 0
-    assert p.calls == ["encrypt", "seal", "verified", "drain", "stop", "activate", "start"]
+    assert p.calls == ["seal", "verified", "drain", "stop", "activate", "start"]
     assert "It's ready" in capsys.readouterr().out
     assert json.loads(p.config.with_name("setup-progress.json").read_text())["label"] == "Ready"
 

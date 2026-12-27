@@ -6,7 +6,6 @@ import pytest
 
 from bipinstall import backup
 from test_restore_family_pool_documents import Snapshot, make_home, T
-from test_space_roots import layout, restore_from
 
 
 def check_state(path):
@@ -57,18 +56,6 @@ def test_private_before_the_first_copy_and_after_settle(tmp_path, monkeypatch):
     assert seen == [check_state(new / "data/family-agent.json")]
     assert (new / "data/family-notebook.json").read_bytes() == (old / "data/family-notebook.json").read_bytes()
     assert json.loads((old / "data/family-agent.json").read_text()) == original
-
-
-def test_the_encrypted_layout_uses_the_same_private_restore(tmp_path, monkeypatch):
-    monkeypatch.delenv("BIPAGENTS_SPACE_DIR", raising=False)
-    base = tmp_path / "target"
-    monkeypatch.setenv("HOME", str(base))
-    target = layout(base, None)
-    source = layout(tmp_path / "source", None)
-    original = sample(source.data_dir)
-    restore_from(source, base)
-    check_state(target.data_dir / "family-agent.json")
-    assert json.loads((source.data_dir / "family-agent.json").read_text()) == original
 
 
 def test_legacy_and_repeated_restores_never_reuse_the_confirmation(tmp_path):

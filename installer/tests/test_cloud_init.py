@@ -1424,7 +1424,7 @@ def test_the_hardening_installs_the_swap_s_encryption_unit_where_the_distro_spli
         lines = asked.read_text().splitlines()
         assert [line.split()[0] for line in lines] == ["install", "update", "install"]   # fetched again, once
         packages = lines[-1].split()
-        assert {"gocryptfs", "fuse3", "cryptsetup-bin"} <= set(packages)
+        assert "cryptsetup-bin" in packages
         assert ("systemd-cryptsetup" in packages) == has_it
 
 
@@ -1507,7 +1507,6 @@ def test_the_seat_agent_reports_rust_engine_health_for_1_3_waves(tmp_path, monke
         monkeypatch.setattr(agent, "door_open", lambda p: True)
         monkeypatch.setattr(agent, "version", lambda h: "0123456789ab")
         monkeypatch.setattr(agent, "last_backup", lambda u: None)
-        monkeypatch.setattr(agent, "locked", lambda h: False)
         monkeypatch.setattr(agent, "used", lambda h: None)
         monkeypatch.setattr(agent, "cards_seen", lambda h, u: None)
         monkeypatch.setattr(agent, "vault_done_of", lambda n: None)
