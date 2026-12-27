@@ -53,6 +53,7 @@ A card refused (« Non ») makes no session. A session **no phone came to carry*
 own) within `start_wait_seconds` asks again: `ask_phone_exit` and the browser's `ASK` make a card as after a refusal,
 its « Oui » is a new session (the old one ends `replaced`) that starts the phone in one tap, and `STATE` no longer says
 « LIVE » for it (27/12, Alex's Android: nothing on the phone could start it again).
+The phone comes by itself meanwhile: the card goes with no answer kept, and the agent that asked goes on.
 
 **End reasons** (`ended`, also `BYE`/`END` payloads): `user_stop` (Arrêter on the phone, Settings, or the bridge's
 kill switch), `expired` (the internal time limit), `idle` (no stream for `idle_minutes`), `off` (the person

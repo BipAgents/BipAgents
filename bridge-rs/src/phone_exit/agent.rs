@@ -179,6 +179,12 @@ pub fn resume_words(config: &Config, agent: &str, card: &str, allowed: bool) -> 
     })
 }
 
+/// Card `card` gone with no answer because the phone came to carry its site by itself (mod.rs `set_states`): its agent
+/// goes on as after a « Oui ».
+pub fn came_for(config: &Config, card: &str) -> bool {
+    store::load(config).sessions.iter().any(|s| s.card.as_deref() == Some(card))
+}
+
 /// The card whose « Oui » made the session that covers the site of `raw` for `agent` (None: no such session, or one the
 /// person started from the app).
 pub fn live_card(config: &Config, agent: &str, raw: &str) -> Option<String> {

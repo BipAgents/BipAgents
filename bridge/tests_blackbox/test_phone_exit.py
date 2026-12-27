@@ -889,6 +889,22 @@ def test_yes_to_the_phone_card_resumes_the_agent_once_in_its_conversation(bridge
     assert "ALLOWED" in told and f"open {SITE} again now" in told, told
 
 
+def test_the_phone_back_by_itself_takes_its_useless_card_away_and_the_agent_goes_on(bridges, fakes):
+    """27/12 (review): a phone lost a while, a card made to start it again, the phone back by itself: the card stayed.
+    It goes, no answer is written for the person, and the agent that waited for it goes on, once."""
+    from test_cards_resume import once
+    bridge, card = phone_card_in_a_turn(bridges, fakes, "api_back", "run_back")
+    session = start_session(bridge, agent="vie")
+
+    async def steps(phone, got):
+        return await asyncio.to_thread(wait_for, lambda: not cards(bridge)), await asyncio.to_thread(once, fakes, "api_back")
+
+    gone, told = asyncio.run(with_phone(bridge, steps, [session["id"]]))
+    assert gone and f"open {SITE} again now" in told, told
+    kept = bridge.state_dir / "approvals" / "vie.jsonl"
+    assert not kept.exists() or card["run_id"] not in kept.read_text()
+
+
 def test_no_to_the_phone_card_resumes_the_agent_once_to_say_it_cannot(bridges, fakes):
     from test_cards_resume import once
     bridge, card = phone_card_in_a_turn(bridges, fakes, "api_vinted_no", "run_vinted_no")
