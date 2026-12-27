@@ -648,6 +648,7 @@ impl McpBridge {
     }
 
     /// Calls a `stealth` browser tool via lazy on-demand stdio `bip-browser-mcp` (0 MB at idle!).
+    #[allow(clippy::too_many_arguments)]
     pub async fn call_stealth(
         &self,
         profile: &LoadedProfile,

@@ -5053,7 +5053,7 @@ impl Proxy {
         }
         let asked = json!({"step": "yes", "site": press.site, "label": press.label, "prices": press.prices, "made": look["made"]});
         self.asking.store(true, Ordering::SeqCst);
-        let answer = self.ask_engine(asked, Duration::from_secs(PROXIED_TIMEOUT as u64)).await.unwrap_or_default();
+        let answer = self.ask_engine(asked, Duration::from_secs(PROXIED_TIMEOUT)).await.unwrap_or_default();
         self.asking.store(false, Ordering::SeqCst);
         if answer["yes"] != true {
             return Err(answer["said"].as_str().map_or(PRESS_THEMSELVES.into(), |said| format!("{NOT_PRESSED}{said}")));
