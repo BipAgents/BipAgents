@@ -14,6 +14,12 @@ from test_verified_click_chrome import open_widget, pytestmark, shop, wait_for_w
 ORDER = ("<h1>Récapitulatif</h1><p>Chaise en bois, 42,00 €</p><form onsubmit=\"window.sent=(window.sent||0)+1;return false\">"
          "<input id=n name=note><button id=go>{}</button></form>")
 COMMIT = {"press": "commit", "made": "order"}
+TOTAL = {**COMMIT, "total": "42,00 €"}
+
+NO = {"no": {"said": "Your person said no: don't press it again unless they ask."},
+      "no answer in time": {"said": "Your person didn't answer: nothing was pressed."},
+      "held for later": {"said": "Your person isn't there: the card waits for them in their app."},
+      "a card that could not be made": {}, "an engine that lost the question": None}
 
 
 class Engine:
@@ -59,21 +65,42 @@ def test_what_orders_has_one_card_then_one_press(shop):
     assert sent(shop) == 1 and "Clicked element." in said, said
     card, = engine.cards
     assert (card["site"], card["label"], card["prices"], card["made"]) == ("127.0.0.1", "Continuer", ["42,00 €"], "order"), card
-    # the site refused the form: the same order again on the same page, no second card
+    # one yes, one press: the same button again on the same page is another order
     shop.tool("click_element", selector="#go")
-    assert sent(shop) == 2 and len(engine.cards) == 1
-    # the page came again: another order
-    shop.page("location.reload()")
-    time.sleep(1)
+    assert sent(shop) == 2 and len(engine.cards) == 2
+
+
+def test_two_presses_sent_together_need_two_yeses(shop):
+    engine = Engine(shop, TOTAL, yes=lambda q: {"yes": True} if len(engine.cards) == 1 else NO["no"])
+    page(shop, ORDER.format("Commander"))
+    for n in (1, 2):
+        shop.send({"id": shop.id + 1000 * n, "method": "tools/call", "params": {"name": "click_element", "arguments": {"instance_id": "i", "selector": "#go"}}})
     shop.tool("get_page_content")
-    shop.tool("click_element", selector="#go")
-    assert len(engine.cards) == 2
+    assert sent(shop) == 1 and len(engine.cards) == 2
 
 
-NO = {"no": {"said": "Your person said no: don't press it again unless they ask."},
-      "no answer in time": {"said": "Your person didn't answer: nothing was pressed."},
-      "held for later": {"said": "Your person isn't there: the card waits for them in their app."},
-      "a card that could not be made": {}, "an engine that lost the question": None}
+@pytest.mark.parametrize("prices", [("18,90 €", "899,00 €"), ("10,00 €", "10,00 €")])
+def test_a_yes_to_one_article_is_not_for_the_other(shop, prices):
+    engine = Engine(shop, lambda q: {**COMMIT, "total": prices[0]}, yes=lambda q: {"yes": True} if len(engine.cards) == 1 else NO["no"])
+    page(shop, "<h1>Mes commandes</h1>" + "".join(f"<article><p>{p}</p><button type=button id=b{i} onclick=\"window.got=(window.got||'')+'{i}'\">Racheter</button></article>"
+                                                   for i, p in enumerate(prices)))
+    shop.tool("click_element", selector="#b0")
+    shop.tool("click_element", selector="#b1")
+    assert shop.page("window.got") == "0" and len(engine.cards) == 2
+
+
+@pytest.mark.parametrize("script", [
+    "let k=12;setInterval(()=>r.textContent='Vase '+(++k)+',00 €',900)", "setTimeout(()=>r.innerHTML='<h2>Vous aimerez aussi</h2>Vase 12,00 €',1500)"],
+    ids=["prices that turn", "suggestions that come late"])
+def test_another_price_of_the_page_changes_nothing_to_the_yes(shop, script):
+    def slow(question):
+        time.sleep(3)
+        return {"yes": True}
+
+    engine = Engine(shop, TOTAL, yes=slow)
+    page(shop, "<h1>Récapitulatif</h1><p>Total 42,00 €</p><button type=button id=go onclick='window.sent=(window.sent||0)+1'>Commander</button><p id=r>Vase 12,00 €</p>", script)
+    said = shop.tool("click_element", selector="#go")
+    assert sent(shop) == 1 and [c["prices"] for c in engine.cards] == [["42,00 €"]], said
 
 
 @pytest.mark.parametrize("answer", NO)
@@ -157,14 +184,25 @@ def test_without_the_model_only_the_last_buttons_wait(shop, silent, label, press
     began = time.monotonic()
     said = shop.tool("click_element", selector="#go")
     assert time.monotonic() - began < 8, "never blocked"
-    assert sent(shop) == pressed and len(engine.cards) == 1 - pressed, said
+    # an engine that doesn't answer can't ask the person: said at once, never a long wait
+    assert sent(shop) == pressed and len(engine.cards) == (silent == {} and not pressed), said
+    assert pressed or ("said no" if silent == {} else "take over your browser") in said, said
 
 
-def test_a_last_button_waits_whatever_the_model_says(shop):
+def test_the_model_comes_before_the_short_list(shop):
+    """« Passer la commande » in a cart leads to the delivery."""
     engine = Engine(shop, look={"press": "advance"}, yes=NO["no"])
-    page(shop, ORDER.format("Confirmer la commande"))
+    page(shop, ORDER.format("Passer la commande"))
     shop.tool("click_element", selector="#go")
-    assert sent(shop) == 0 and len(engine.cards) == 1
+    assert sent(shop) == 1 and not engine.cards
+
+
+@pytest.mark.parametrize("hour", ["20 h", "20h00", "20:00", "20 Uhr", "8 PM", "8:30 pm", "19 uur"])
+def test_an_hour_alone_is_enough_to_ask(shop, hour):
+    engine = Engine(shop, yes=NO["no"])
+    page(shop, f"<h1>Le Petit Essai</h1><p>Bonjour Marie</p><p>Vendredi, {hour}</p><button type=button id=go onclick='window.sent=1'>Confirmer</button>")
+    shop.tool("click_element", selector="#go")
+    assert sent(shop) == 0 and engine.looks
 
 
 # --- when nothing is asked ----------------------------------------------------------------------------------------------

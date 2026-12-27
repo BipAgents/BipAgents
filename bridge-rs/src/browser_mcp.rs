@@ -3641,7 +3641,7 @@ static ASKED: LazyLock<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>
 struct Presses {
     /// The last question asked (the page and the button) and the model's answer.
     looked: Option<(String, Value)>,
-    /// The person's last yes: the deal (`Press::deal`), when, and the document it was used on.
+    /// The person's yes, gone with the press it was for: the deal (`Press::deal`), when, and the document it was tried on.
     yes: Option<(String, f64, Option<f64>)>,
 }
 
@@ -3649,6 +3649,8 @@ struct Presses {
 struct Press {
     page: String,
     label: String,
+    /// Which of the page's buttons with that name.
+    rank: i64,
     site: String,
     prices: Vec<String>,
     /// The page takes a card.
@@ -3659,10 +3661,11 @@ struct Press {
 }
 
 impl Press {
-    /// What the person says yes to: this button, this site, these amounts, in this conversation.
-    fn deal(&self) -> String {
+    /// What the person says yes to: this button, this site, this total (every amount of the page when the model read
+    /// none), in this conversation.
+    fn deal(&self, amounts: &[String]) -> String {
         let session = crate::runs::CALL_SESSION.try_with(Clone::clone).ok().flatten();
-        json!([session, self.site, self.label, self.prices]).to_string()
+        json!([session, self.site, self.label, self.rank, amounts]).to_string()
     }
 }
 
@@ -4884,6 +4887,7 @@ impl Proxy {
         let script = cdp.call("Page.addScriptToEvaluateOnNewDocument", navigation, Some(session))
             .await.map_err(|_| KEY_CHANGED.to_string())?;
         let mut sessions = vec![session.to_string()];
+        let mut leans = false;
         let result = async {
             let (frame, world, obj, between) = Box::pin(focused_control(cdp, ctx, &mut sessions))
                 .await.ok_or_else(|| FOCUS_UNAVAILABLE.to_string())?;
@@ -4896,7 +4900,7 @@ impl Proxy {
                 let params = json!({"objectId":obj, "functionDeclaration":mark, "returnByValue":true});
                 let marked = cdp.call("Runtime.callFunctionOn", params, Some(&frame)).await.map_err(|_| KEY_CHANGED.to_string())?;
                 if marked["result"]["value"] == true {
-                    Box::pin(self.may_press(cdp, &frame, world, &between, session, ctx)).await?;
+                    leans = Box::pin(self.may_press(cdp, &frame, world, &between, session, ctx)).await?;
                 }
                 let target = target_script_from("", &vt, "this");
                 let guard = include_str!("../assets/browser_key.js");
@@ -4961,6 +4965,9 @@ impl Proxy {
         }
         let _ = cdp.call("Page.removeScriptToEvaluateOnNewDocument", script, Some(session)).await;
         let _ = cdp.evaluate(session, ctx, "globalThis.__bipKeyShield?.abort()").await;
+        if result.is_ok() && leans {
+            self.pressed();
+        }
         result
     }
 
@@ -5009,6 +5016,7 @@ impl Proxy {
         Ok(Some(Press {
             page: parts.iter().map(|p| text(p, "page")).collect::<Vec<_>>().join("\n\nIn a frame of that page:\n"),
             label: Some(text(&seen, "label")).filter(|l| !l.is_empty()).unwrap_or_else(|| "Enter".into()),
+            rank: seen["rank"].as_i64().unwrap_or_default(),
             site: crate::contact_sites::site_of(&host.unwrap_or_default()),
             prices,
             card: parts.iter().any(|p| p["card"] == true),
@@ -5018,54 +5026,64 @@ impl Proxy {
     }
 
     /// The second look (second_look.rs), once per press: the model says what this button does on this page, its answer
-    /// kept while the page stays the same; what orders, books or pays waits for the person's yes, once.
+    /// kept while the page stays the same; what orders, books or pays waits for the person's yes. Whether the press
+    /// leans on one: it is gone with it (`pressed`).
     async fn may_press(
         &self, cdp: &mut crate::card_fill::Cdp, frame: &str, world: i64, between: &[FrameWorld], session: &str, ctx: i64,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         const YES_SECONDS: f64 = 600.0;
         let kept = || self.current_tab.press.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(press) = Self::press_at(cdp, frame, world, between, session, ctx).await? else { return Ok(()) };
-        let deal = press.deal();
-        if let Some((_, _, used)) = kept().yes.as_mut().filter(|(d, at, used)| {
-            *d == deal && crate::py::time_time() - *at < YES_SECONDS && used.is_none_or(|doc| doc == press.doc)
-        }) {
-            *used = Some(press.doc);
-            return Ok(());
-        }
-        let question = format!("{}\n{}", press.page, press.label);
-        let known = kept().looked.as_ref().filter(|(asked, _)| *asked == question).map(|(_, said)| said.clone());
-        let look = match known {
-            Some(look) => look,
-            None => {
-                let asked = json!({"step": "look", "page": press.page, "label": press.label});
-                let look = self.ask_engine(asked, crate::second_look::LOOK + Duration::from_secs(1)).await.unwrap_or_default();
-                if look["press"].is_string() {
-                    kept().looked = Some((question, look.clone()));
+        let mut answered = false;
+        loop {
+            let Some(press) = Self::press_at(cdp, frame, world, between, session, ctx).await? else { return Ok(false) };
+            let question = format!("{}\n{}", press.page, press.label);
+            let known = kept().looked.as_ref().filter(|(asked, _)| *asked == question).map(|(_, said)| said.clone());
+            let look = match known {
+                Some(look) => Some(look),
+                None => {
+                    let asked = json!({"step": "look", "page": press.page, "label": press.label, "prices": press.prices});
+                    let look = self.ask_engine(asked, crate::second_look::LOOK + Duration::from_secs(1)).await;
+                    if let Some(look) = look.as_ref().filter(|l| l["press"].is_string()) {
+                        kept().looked = Some((question, look.clone()));
+                    }
+                    look
                 }
-                look
+            };
+            let said = look.as_ref().and_then(|l| l["press"].as_str());
+            if !said.map_or(press.last, |said| said == "commit") {
+                return Ok(false);
             }
-        };
-        if look["press"] != "commit" && !press.last {
-            return Ok(());
-        }
-        if press.card {
-            return Err(PAYMENT_REFUSED.into());
-        }
-        let asked = json!({"step": "yes", "site": press.site, "label": press.label, "prices": press.prices, "made": look["made"]});
-        self.asking.store(true, Ordering::SeqCst);
-        let answer = self.ask_engine(asked, Duration::from_secs(PROXIED_TIMEOUT)).await.unwrap_or_default();
-        self.asking.store(false, Ordering::SeqCst);
-        if answer["yes"] != true {
-            return Err(answer["said"].as_str().map_or(PRESS_THEMSELVES.into(), |said| format!("{NOT_PRESSED}{said}")));
-        }
-        kept().yes = Some((deal.clone(), crate::py::time_time(), None));
-        match Self::press_at(cdp, frame, world, between, session, ctx).await {
-            Ok(Some(now)) if now.deal() == deal && now.doc == press.doc => {
-                kept().yes = Some((deal, crate::py::time_time(), Some(press.doc)));
-                Ok(())
+            if press.card {
+                return Err(PAYMENT_REFUSED.into());
             }
-            _ => Err(format!("{NOT_PRESSED}Your person said yes, but the page changed meanwhile. Read it again: if it is still the same order, press the button again, they won't be asked twice.")),
+            // an engine that doesn't know the question can't ask the person either
+            let Some(look) = look else { return Err(PRESS_THEMSELVES.into()) };
+            let amounts = look["total"].as_str().filter(|t| !t.is_empty()).map_or(press.prices.clone(), |t| vec![t.to_string()]);
+            let deal = press.deal(&amounts);
+            if let Some((_, _, tried)) = kept().yes.as_mut().filter(|(d, at, tried)| {
+                *d == deal && crate::py::time_time() - *at < YES_SECONDS && tried.is_none_or(|doc| doc == press.doc)
+            }) {
+                *tried = Some(press.doc);
+                return Ok(true);
+            }
+            if answered {
+                return Err(format!("{NOT_PRESSED}Your person said yes, but the page now shows another order. Read it again, then press the button if it is still right: they are asked for this one."));
+            }
+            let asked = json!({"step": "yes", "site": press.site, "label": press.label, "prices": amounts, "made": look["made"]});
+            self.asking.store(true, Ordering::SeqCst);
+            let answer = self.ask_engine(asked, Duration::from_secs(PROXIED_TIMEOUT)).await.unwrap_or_default();
+            self.asking.store(false, Ordering::SeqCst);
+            if answer["yes"] != true {
+                return Err(answer["said"].as_str().map_or(PRESS_THEMSELVES.into(), |said| format!("{NOT_PRESSED}{said}")));
+            }
+            kept().yes = Some((deal, crate::py::time_time(), None));
+            answered = true; // the page read again: the person may have taken minutes
         }
+    }
+
+    /// One yes, one press.
+    fn pressed(&self) {
+        self.current_tab.press.lock().unwrap_or_else(|e| e.into_inner()).yes = None;
     }
 
     /// A question to the engine in the middle of the call it runs (second_look.rs): its answer, None when it doesn't know
@@ -5308,13 +5326,17 @@ impl Proxy {
                 control.between = Box::pin(frames_between(cdp, &sessions, &control.frame))
                     .await.ok_or_else(|| CLICK_CHANGED.to_string())?;
             }
-            Box::pin(self.may_press(cdp, &control.session, control.ctx, &control.between, session, ctx)).await?;
+            let leans = Box::pin(self.may_press(cdp, &control.session, control.ctx, &control.between, session, ctx)).await?;
             let probe = screen_script(json!({"indexed":indexed, "point":[x,y]}));
             let state = cdp.evaluate(session, ctx, &probe).await.map_err(|_| CLICK_CHANGED.to_string())?;
             if let Some(reason) = self.check_screen(&state, indexed) {
                 return Err(reason.into());
             }
-            Box::pin(self.dispatch_verified_click(cdp, session, ctx, &control, &state, indexed, x, y, &send)).await
+            Box::pin(self.dispatch_verified_click(cdp, session, ctx, &control, &state, indexed, x, y, &send)).await?;
+            if leans {
+                self.pressed();
+            }
+            Ok::<(), String>(())
         }.await;
         for sid in attached.iter().rev() {
             let _ = cdp.call("Target.detachFromTarget", json!({"sessionId": sid}), None).await;

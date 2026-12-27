@@ -116,7 +116,8 @@ const around = b => {
   });
   const near = b ? [...flat.slice(Math.max(0, at - 45), at), '>>> [THIS BUTTON]', ...flat.slice(at + 1, at + 14)] : flat.slice(0, 60);
   const text = flat.join(' '), prices = [...new Set(amounts(text))];
-  return {label, prices, doc:performance.timeOrigin, url:location.href, card:inputs.some(e => paymentField(e)),
-    speaks:prices.length > 0 || /[*•·]{2,} ?\d{4}\b|\b(?:visa|mastercard|amex|paypal|klarna|iban|sepa)\b/i.test(text) || /\b(?:[01]?\d|2[0-3]) ?[:h] ?[0-5]\d\b/.test(text) || inputs.some(e => paymentField(e) || isContact(e)),
+  const twins = b ? all(b.matches(buttons) ? buttons : b.localName).filter(e => said(e) === said(b) && e.value === b.value) : [];
+  return {label, rank:twins.indexOf(b), prices, doc:performance.timeOrigin, url:location.href, card:inputs.some(e => paymentField(e)),
+    speaks:prices.length > 0 || /[*•·]{2,} ?\d{4}\b|\b(?:visa|mastercard|amex|paypal|klarna|iban|sepa)\b/i.test(text) || /\b(?:[01]?\d|2[0-3]) ?(?:[:h] ?[0-5]\d|h|uhr|uur|[ap]\.?m)\b/i.test(text) || inputs.some(e => paymentField(e) || isContact(e)),
     page:`Page: ${document.title} (${location.host}${location.pathname})${step && `\nCurrent step: ${step}`}\n${near.join('\n')}\nFields:\n${fields.join('\n') || '- none'}`};
 };

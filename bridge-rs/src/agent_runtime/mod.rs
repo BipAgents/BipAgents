@@ -3552,8 +3552,9 @@ impl RustAgentRuntime {
         };
         usage.record(&model.model, &answer.usage);
         tracing::info!(agent = %profile.agent_name, answer = %answer.content.chars().take(200).collect::<String>(), "a press looked at twice");
-        match look::read(&answer.content, &said) {
-            Some(look::Look::Commit { made, free }) => json!({"press": if free { "free" } else { "commit" }, "made": made}),
+        let prices: Vec<&str> = asked["prices"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        match look::read(&answer.content, &said, &prices) {
+            Some(look::Look::Commit { made, free, total }) => json!({"press": if free { "free" } else { "commit" }, "made": made, "total": total}),
             Some(look::Look::Advance) => json!({"press": "advance"}),
             None => json!({}),
         }

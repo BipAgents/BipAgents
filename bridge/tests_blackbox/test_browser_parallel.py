@@ -230,7 +230,7 @@ def test_checkout_screen_stale_position_and_an_order_changed_never_placed():
         session.tool("select_option", selector="#count", value="1")
         session.tool("click_element", selector=target)
         assert session.page("[document.title, document.querySelector('select').value]") == ["wrong", "1"]
-        assert "pay_with_card" in session.tool("click_element", text_match="Pay now")
+        assert "Not pressed" in session.tool("click_element", text_match="Pay now")
         session.tool("navigate", url=session.base + "/cart.html", tab="other")
         session.tool("navigate", url=session.base + "/cart.html")
         assert session.page("location.pathname") == "/cart.html"

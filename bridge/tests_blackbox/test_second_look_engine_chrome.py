@@ -19,7 +19,7 @@ ASK = "Achète-moi la chaise en bois à 42 €"
 SHOP = ("<!doctype html><meta charset=utf-8><title>Boutique</title><h1>Récapitulatif</h1><p>Chaise en bois</p>"
         "<p>Marie Essai, 1 rue de l'Essai</p><p>Total 42,00 €</p>"
         "<button id=go type=button onclick='window.sent=(window.sent||0)+1'>{}</button>")
-ORDER = "who=yes what=end later=no = commit made=order hour=none free=no"
+ORDER = "who=yes what=end later=no = commit made=order total=42,00 € hour=none free=no"
 
 
 class Shop(Web):
@@ -138,15 +138,53 @@ def test_without_the_model_the_short_list_decides(shop, look, label, cards):
     assert len([i for i in page(place.bridge, place.thread)["items"] if i["kind"] == "approval"]) == cards
 
 
-FREE = "who=yes what=end later=no = commit made=booking hour=20 h free=yes"
+FREE = "who=yes what=end later=no = commit made=booking total=none hour=vendredi 9 janvier, 20:00 free=yes"
 
 
-@pytest.mark.parametrize("ask,cards", [("Réserve une table vendredi à 20 h", 0), ("Réserve une table vendredi", 1)])
+@pytest.mark.parametrize("ask,cards", [("Réserve une table vendredi à 20 h", 0), ("Réserve une table vendredi à 20h", 0), ("Réserve une table vendredi", 1)])
 def test_a_free_booking_goes_without_a_card_at_the_hour_they_said(shop, ask, cards):
     place = shop(ask=ask, label="Réserver", look=FREE)
     if cards:
         assert wait_until(place.cards, timeout=40), place.why()
         assert place.sent() == 0 and place.cards()[0]["bip_summary"].startswith("Réserver sur 127.0.0.1 ?")
+        return
+    assert place.over(), place.why()
+    assert place.sent() == 1 and not [i for i in page(place.bridge, place.thread)["items"] if i["kind"] == "approval"], place.why()
+
+
+BASKET = ("<!doctype html><meta charset=utf-8><title>Courses</title><header><p>Livraison offerte dès 35 €</p></header><h1>Dernière étape</h1>"
+          "<p>Marie Essai, 1 rue de l'Essai</p>" + "".join(f"<p>{n} <b>{p}</b></p>" for n, p in [("Café", "6,90 €"), ("Lessive", "12,40 €"),
+          ("Riz", "2,10 €"), ("Huile", "8,75 €"), ("Couches", "24,99 €"), ("Vin", "73,50 €")])
+          + "<p>Sous-total 128,64 €</p><p>Frais de service 2,99 €</p><p><b>Total 131,63 €</b></p><button id=go type=button onclick='window.sent=1'>{}</button>")
+
+
+@pytest.mark.parametrize("copied,shown", [("131,63 €", " 131,63 €"), ("999,00 €", "2,99 €, 131,63 €")], ids=["the total", "one the page doesn't write"])
+def test_the_card_of_a_basket_says_its_total(shop, monkeypatch, copied, shown):
+    monkeypatch.setitem(globals(), "SHOP", BASKET)
+    place = shop(label="Valider", look=ORDER.replace("42,00 €", copied))
+    assert wait_until(place.cards, timeout=40), place.why()
+    card, = place.cards()
+    assert card["bip_summary"].endswith(shown) and ("35 €" in card["bip_summary"]) == (copied == "999,00 €"), card
+
+
+@pytest.mark.parametrize("amount,cards", [("42.00", 0), ("41.00", 1)])
+def test_the_vaults_payment_of_this_very_purchase_needs_no_second_yes(shop, monkeypatch, amount, cards):
+    """The card approved and paid on the step before, then « Confirmer la commande »: the same site and total."""
+    real = Shop.ask
+
+    def after_the_payment(place, client, words):
+        journal = place.bridge.data / "vault" / "payments-journal.jsonl"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        with journal.open("a") as out:
+            out.write(json.dumps({"payment": "pay_" + amount, "site": "127.0.0.1", "amount": amount, "currency": "EUR", "agent": "wellness",
+                                  "outcome": "clicked", "at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())}) + "\n")
+        return real(place, client, words)
+
+    monkeypatch.setattr(Shop, "ask", after_the_payment)
+    place = shop(label="Confirmer la commande")
+    if cards:
+        assert wait_until(place.cards, timeout=40), place.why()
+        assert place.sent() == 0
         return
     assert place.over(), place.why()
     assert place.sent() == 1 and not [i for i in page(place.bridge, place.thread)["items"] if i["kind"] == "approval"], place.why()
