@@ -90,14 +90,14 @@ fn absent_or_private_evidence_never_learns() {
 fn signed(key: &Ed25519KeyPair, v: u64, text: &str) -> Vec<u8> {
     signed_by(key, v, text, 91)
 }
-fn signer(seed: u8) -> Ed25519KeyPair {
+pub(crate) fn signer(seed: u8) -> Ed25519KeyPair {
     Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
 }
 fn signed_by(key: &Ed25519KeyPair, v: u64, text: &str, delegate: u8) -> Vec<u8> {
     let text = format!("^{} 1 {}\n{text}", hex::encode(signer(delegate).public_key().as_ref()), "00".repeat(32));
     signed_text(key, v, &text)
 }
-fn signed_text(key: &Ed25519KeyPair, v: u64, text: &str) -> Vec<u8> {
+pub(crate) fn signed_text(key: &Ed25519KeyPair, v: u64, text: &str) -> Vec<u8> {
     let mut body = b"BSM1".to_vec();
     body.extend(v.to_be_bytes());
     let mut gzip = GzEncoder::new(body, Compression::fast());

@@ -3813,6 +3813,8 @@ pub struct Proxy {
     /// The sites whose bot check was handed over (their registrable name): when, and the check's kind
     /// (`check_refusal`).
     checked: Arc<Mutex<HashMap<String, (f64, String)>>>,
+    /// The site notes said since the browser started, by conversation (`site_note`).
+    noted: Arc<Mutex<std::collections::HashSet<String>>>,
     /// A call waits for the person to pass a bot check now (`hand_over`): the others are told so (`BUSY_HAND`).
     handing: Arc<AtomicBool>,
     /// This call waits for the person's yes to a press (`may_press`): never cut meanwhile (`bounded`).
@@ -3892,6 +3894,7 @@ impl Proxy {
             sessions_path,
             tasks: Mutex::new(HashMap::new()),
             checked: Arc::new(Mutex::new(HashMap::new())),
+            noted: Arc::default(),
             handing: Arc::new(AtomicBool::new(false)),
             asking: AtomicBool::new(false),
             last_instance: Mutex::new(None),
@@ -6837,6 +6840,7 @@ impl Proxy {
         proxy.secrets = self.secrets.clone();
         proxy.handing = self.handing.clone();
         proxy.checked = self.checked.clone();
+        proxy.noted = self.noted.clone();
         proxy.switching = self.switching.clone();
         proxy.failures = self.failures.clone();
         worker
@@ -9827,10 +9831,12 @@ impl Proxy {
         }
     }
 
-    /// Kerfy's signed note on how `site` is used, when the agent opens one of its pages by address.
+    /// Kerfy's signed note on how `site` is used, the first time a conversation opens one of its pages by address.
     fn site_note(&self, tool: &str, site: &str, observation: Option<&Value>) -> Option<String> {
         observation.filter(|_| matches!(tool, "navigate" | "reload_page" | "new_tab"))?;
-        self.site_memory()?.lock().unwrap_or_else(|e| e.into_inner()).note(site)
+        let note = self.site_memory()?.lock().unwrap_or_else(|e| e.into_inner()).note(site)?;
+        let session = crate::runs::CALL_SESSION.try_with(Clone::clone).ok().flatten();
+        self.noted.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{session:?} {note}")).then_some(note)
     }
 
     fn site_memory(&self) -> Option<&Mutex<crate::site_memory::Memory>> {
@@ -10268,6 +10274,7 @@ impl Proxy {
     }
 
     async fn start_server(self: &Arc<Self>) -> Result<(), String> {
+        self.noted.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // The MCP server owns its instance ids. Its replacement attaches to the still-running
         // Chrome and cannot resolve an id minted by a previous process.
         if self.managed_chrome() {
@@ -10813,6 +10820,26 @@ mod tests {
         assert_eq!(proxy.route_of(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})), None);
         std::fs::remove_file(task.join("mcp.json")).unwrap();
         assert_eq!(proxy.route_of(&call(Some("api_task"))), None, "its task ended");
+    }
+
+    /// A site's note is said once, and again when Kerfy's list changed it.
+    #[test]
+    fn a_site_note_said_once_comes_back_with_a_new_list() {
+        use crate::site_memory::{catalog, publication_tests as list};
+        let dir = tempfile::tempdir().unwrap();
+        let key = list::signer(44);
+        let pin = hex::encode(ring::signature::KeyPair::public_key(&key).as_ref());
+        let feed = json!({"url": "https://example.net/list", "public_key": pin});
+        std::fs::write(dir.path().join("feed.json"), feed.to_string()).unwrap();
+        let config = json!({"site_memory": dir.path().to_string_lossy()}).as_object().cloned().unwrap();
+        let proxy = Proxy::new(config, Box::new(std::io::sink()));
+        for (version, words) in [(1, "One."), (2, "Two.")] {
+            let bytes = list::signed_text(&key, version, &format!("@example.net\n*example.org {words}\n"));
+            assert!(catalog::install(dir.path(), &bytes, &pin).unwrap());
+            let note = || proxy.site_note("navigate", "example.org", Some(&Value::Null));
+            assert_eq!(note(), Some(format!("Site note (example.org): {words}")));
+            assert_eq!(note(), None, "{words}");
+        }
     }
 
     #[test]
