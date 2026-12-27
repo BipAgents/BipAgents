@@ -6,24 +6,17 @@
   const enter = key === 'Enter';
   const implicit = () => enter ? defaultSubmitter(el) : null;
   const submitter = implicit();
-  const button = submitter || paymentButton(el);
+  const button = submitter || buttonOf(el);
   const target = readTarget();
   if (submitter) target.enter = sendHost(form, submitter);
-  const editable = () => !paymentButton(el) && (el.isContentEditable || el.tagName === 'TEXTAREA' ||
+  const editable = () => !buttonOf(el) && (el.isContentEditable || el.tagName === 'TEXTAREA' ||
     (el.tagName === 'INPUT' && ['text','search','email','tel','url','password'].includes(el.type)));
   const textSpace = !enter && editable();
   const screen = () => readScreen({element:el, submitter});
   const initial = textSpace ? null : screen();
-  if (initial && (finalPayment(button, initial.paymentStep) || (['pay','open'].includes(initial.paymentStep) && enter && form && !button))) target.payment = true;
   if (typed && el !== globalThis.__bipTyped?.deref()) target.moved = true;
-  if (target.moved || target.payment || (enter && target.enterPayment)) return target;
+  if (target.moved) return target;
 
-  // Enter can activate an implicit submitter. Space in an editor is
-  // text, and a key handler may suppress native activation altogether.
-  if (window !== top && !textSpace && (finalPayment(button, 'pay') || (enter && form && !button))) {
-    target.parentGuard = true;
-  }
-  const activation = frameActivation(receipt);
   const stamp = () => JSON.stringify([clickStamp(el), submitter && clickStamp(submitter),
     form?.action, form?.method, button?.formAction, button?.formMethod]);
   const checkbox = el.matches('input[type=checkbox]');
@@ -40,13 +33,13 @@
     // Typing may update both the editor contents and the search URL. It
     // never authorizes a click or submission, even from a key listener.
     if (textSpace) return type !== 'click' && type !== 'submit' && editable();
-    if (el.form !== form || implicit() !== submitter || paymentButton(el) !== (submitter ? null : button) ||
-        stamp() !== start || finalPayment(button) || JSON.stringify(screen()) !== expected) return false;
+    if (el.form !== form || implicit() !== submitter || buttonOf(el) !== (submitter ? null : button) ||
+        stamp() !== start || JSON.stringify(screen()) !== expected) return false;
     const now = readTarget();
     // Chrome toggles the box before firing its trusted click.
     if (checkbox && el.checked !== (type === 'click' ? !checked : checked)) return false;
     if (submitter) now.enter = sendHost(form, submitter);
-    return now.found && !now.payment && (!enter || (!now.enterPayment && !now.card)) &&
+    return now.found && (!enter || !now.card) &&
       now.send === target.send && (!enter || now.enter === target.enter);
   };
   globalThis.__bipKey?.dispose();
@@ -87,7 +80,6 @@
       if (type === 'click' || type === 'submit') {
         // A single activation can be observed at the window, shadow
         // root and form. Only the first delivery starts the handoff.
-        if (!activated && target.parentGuard && !activation.check()) return;
         activated = true;
         globalThis.__bipClickReceipt(receipt);
       }
@@ -106,7 +98,7 @@
     if (root !== doc) root.addEventListener(type, guard, options);
   }
   globalThis.__bipKey = {
-    button, dispose, approve:activation.approve,
+    button, dispose,
     ready:() => !blocked && valid(),
     release:() => down && !blocked && valid(),
     result:() => !blocked && down && (up || activated),

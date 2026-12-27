@@ -3476,7 +3476,10 @@ impl RustAgentRuntime {
                     toolset.by_name.contains_key(LOGIN) && closed.refusal_for(LOGIN).is_none()
                         && config.agents.get(&profile.agent_name).is_some_and(|a| browser_vault::keeps_login(&config, a, page))
                 };
-                let (text, failed, image) = self.mcp.call_stealth(profile, tool_name, Value::Object(args_map), session_id, vision, keeps_login)
+                let asked = |question: Value| -> futures::future::BoxFuture<'_, Value> {
+                    Box::pin(self.second_look(profile, db, session_id, usage_tracker, question))
+                };
+                let (text, failed, image) = self.mcp.call_stealth(profile, tool_name, Value::Object(args_map), session_id, vision, keeps_login, &asked)
                     .await.unwrap_or_else(|error| (error, true, None));
                 if let Some(search) = &mut handle.state.lock().unwrap_or_else(|e| e.into_inner()).search {
                     search.observe(tool_name, &tab, url.as_deref(), &text, failed);
@@ -3513,6 +3516,40 @@ impl RustAgentRuntime {
                     Err(e) => (e, true, None),
                 }
             }
+        }
+    }
+
+    /// The browser's question before a press (second_look.rs): what the turn's own model says it does, or the person's yes.
+    async fn second_look(
+        &self, profile: &LoadedProfile, db: &StateDb, session_id: &str, usage: &RunUsageTracker, asked: Value,
+    ) -> Value {
+        use crate::second_look as look;
+        let text = |key: &str| asked[key].as_str().unwrap_or_default();
+        if asked["step"] == "yes" {
+            let bridge = self.bridge.get().and_then(std::sync::Weak::upgrade).map(crate::app::AppState);
+            let agent = self.config.get().agents.get(&profile.agent_name).cloned();
+            let (Some(bridge), Some(agent)) = (bridge, agent) else { return json!({}) };
+            return crate::runs::CALL_SESSION.scope(Some(session_id.to_owned()), look::ask(&bridge, &agent, &asked)).await;
+        }
+        let rows = db.load_active_messages(session_id).unwrap_or_default();
+        let said = look::their_words(rows.iter().filter(|m| m.role == "user").filter_map(|m| m.content.as_deref()));
+        let secrets = browser_vault::collect_all_vault_secrets(&self.config.get(), profile);
+        let question = scrub_vault_secrets(&look::question(&said, text("page"), text("label")), &secrets);
+        let mut model = profile.model.clone();
+        if llm::is_deepseek_flash(&model.model) {
+            model.extra_body.insert("temperature".into(), json!(0)); // as measured
+        }
+        let answer = tokio::time::timeout(look::LOOK, llm::short_answer(&self.http, &model, true, look::RULES, &question)).await;
+        let Ok(Ok(answer)) = answer else {
+            tracing::info!(agent = %profile.agent_name, "a press: no second look in time");
+            return json!({});
+        };
+        usage.record(&model.model, &answer.usage);
+        tracing::info!(agent = %profile.agent_name, answer = %answer.content.trim(), "a press looked at twice");
+        match look::read(&answer.content) {
+            Some(look::Look::Commit { made, free }) => json!({"press": if free { "free" } else { "commit" }, "made": made}),
+            Some(look::Look::Advance) => json!({"press": "advance"}),
+            None => json!({}),
         }
     }
 

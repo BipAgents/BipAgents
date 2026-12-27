@@ -596,20 +596,16 @@ on their phone or by taking over your browser in the app. Nothing was typed.";
 
 const MISSED_CONTROL: &str = "Not clicked: no visible control matched. Use the current controls below.";
 
-/// What tells a payment's button, and a booking's with nothing to pay now (browser_payment.js).
-fn payment_js() -> String {
-    let (total, to_pay) = (json!(crate::page_total::TOTAL_WORDS), json!(crate::page_total::TO_PAY_WORDS));
-    format!("const totalWords = {total}, toPayWords = {to_pay};\n{}", include_str!("../assets/browser_payment.js"))
-}
-
+/// The control a gesture presses and what the second look reads around it (second_look.rs).
+const PRESS_JS: &str = include_str!("../assets/browser_press.js");
 const SCREEN_JS: &str = include_str!("../assets/browser_screen.js");
 const KEY_CHANGED: &str = "Key interrupted: the page, focus or form changed. Do not retry automatically. Read the page again with get_page_content.";
 const CLICK_CHANGED: &str = "Click interrupted: the page changed during the gesture and may have acted already. Read the page again with get_page_content before deciding what to do.";
 const STALE_SCREEN: &str = "Not done: the page or its controls changed. Read the page again with get_page_content and choose a current target.";
 
 fn screen_script(probe: Value) -> String {
-    let (fields, payment) = (field_checks_js(), payment_js());
-    format!("(() => {{ {fields}{payment} return ({SCREEN_JS})({probe}); }})()")
+    let fields = field_checks_js();
+    format!("(() => {{ {fields}{PRESS_JS} return ({SCREEN_JS})({probe}); }})()")
 }
 
 fn positional(selector: &str) -> bool {
@@ -625,20 +621,15 @@ fn screen_refusal(previous: Option<&Value>, now: &Value, indexed: bool) -> Optio
 }
 
 /// What has no amount can't be handed over with one (review of 23/12: a free order went round in circles).
-macro_rules! nothing_to_pay {
-    () => {
-        "If there is nothing to pay now (a free order, a contract), give no amount and call \
-no payment tool: ask your person to take over your browser in the app and press it themselves, \
-then stop until they answer."
-    };
-}
-pub const NOTHING_TO_PAY: &str = nothing_to_pay!();
-const PAYMENT_REFUSED: &str = concat!("Not done: this control confirms a payment or an order. Stop here. Only pay_with_card \
-with the person's confirmation or hand_over_payment can finish checkout. ", nothing_to_pay!());
-
-/// A booking's button, once for what its page has chosen and its prices (`Proxy::told`): the agent reads them first (the lab
-/// of 24/12 booked tonight for one, name typed and button pressed at once; a hotel's price is nowhere called a total).
-const READ_FIRST_START: &str = "Not pressed yet: ";
+pub const NOTHING_TO_PAY: &str = "Nothing to pay now: give no amount and call no payment tool. Press its button: the app asks your person.";
+/// A button that orders or pays on a page that takes a card: the vault's own approval, never a second one.
+const PAYMENT_REFUSED: &str = "Not pressed: this orders or pays, and this page takes a card. Fill in the rest, then call \
+pay_with_card (the app asks your person); hand_over_payment when it can't.";
+/// The same where nobody can be asked from here (an engine that doesn't know the question, second_look.rs).
+const PRESS_THEMSELVES: &str = "Not pressed: this orders, books or pays, and your person can't be asked from here. Ask them \
+to take over your browser in the app and press it themselves, then stop until they answer.";
+/// How what the person answered to a press starts (second_look.rs `ask`).
+const NOT_PRESSED: &str = "Not pressed. ";
 
 /// What the agent reads when the check after its call erased a card's details.
 pub const CARD_UNDONE: &str = "Not done: that put a payment card's details into the page, and you never type them \
@@ -1130,7 +1121,7 @@ pub(crate) fn browser_guidance(text: &str) -> bool {
 
 fn own_refusal_text(text: &str) -> bool {
     [PASSWORD_REFUSED, PASSWORD_SHOWN, RESCUE_REFUSED,
-     CARD_REFUSED, PAYMENT_REFUSED, STALE_SCREEN, CLICK_CHANGED, KEY_CHANGED, FOCUS_UNAVAILABLE,
+     CARD_REFUSED, PAYMENT_REFUSED, PRESS_THEMSELVES, STALE_SCREEN, CLICK_CHANGED, KEY_CHANGED, FOCUS_UNAVAILABLE,
      // the hotfix's (15/11): what a script may do, said to the agent, not a step the page failed
      SCRIPT_CHANGES_PAGE_REFUSED, SCRIPT_UNCHECKED_REFUSED, SCRIPT_ON_CARDS_REFUSED,
      // vault-no-readback (16/11)
@@ -1144,7 +1135,7 @@ fn own_refusal_text(text: &str) -> bool {
         || text.starts_with(crate::send_check::TYPING_REFUSED_START)
         // the person's own contact details to a new site, their card first (contact_sites.rs)
         || text.starts_with(crate::contact_sites::REFUSED_START)
-        || text.starts_with(READ_FIRST_START)
+        || text.starts_with(NOT_PRESSED)
         // a site whose bot check was handed over (antibot-guard), a form whose captcha is the person's
         || text.starts_with(CHECK_REFUSED_START)
         || text.starts_with(CHECK_FORM_START)
@@ -1160,22 +1151,8 @@ async fn isolated_world(cdp: &mut crate::card_fill::Cdp, session: &str, frame: &
     created.get("executionContextId").and_then(Value::as_i64)
 }
 
-fn frame_activation_script(token: &str) -> String {
-    include_str!("../assets/browser_frame_activation.js").replace("_TOKEN", &format!("_{token}"))
-}
-
 /// A frame's session and its isolated world there.
 type FrameWorld = (String, i64);
-
-#[derive(Clone, Copy)]
-struct FrameActivation<'a> {
-    frame: &'a str,
-    world: i64,
-    between: &'a [FrameWorld],
-    token: &'a str,
-    parent_safe: &'a str,
-    keyboard: bool,
-}
 
 struct PointerControl {
     info: Value,
@@ -1205,17 +1182,6 @@ async fn frames_between(cdp: &mut crate::card_fill::Cdp, sessions: &[&str], leaf
         at = parent;
     }
     Some(frames)
-}
-
-/// Whether one of these frames shows a checkout, or can't be read.
-async fn checkout_in(cdp: &mut crate::card_fill::Cdp, frames: &[FrameWorld]) -> bool {
-    for (session, ctx) in frames {
-        let state = cdp.evaluate(session, *ctx, &screen_script(json!({}))).await;
-        if state.map_or(true, |s| s["checkout"] != false) {
-            return true;
-        }
-    }
-    false
 }
 
 /// A closed shadow root is invisible to elementFromPoint. Ask Chrome for the innermost node
@@ -1291,43 +1257,13 @@ async fn pointer_control(
 
 const FOCUS_UNAVAILABLE: &str = "Key not sent: the focused control could not be checked.";
 
-/// Use Chrome's computed name, including slotted content and native labels.
-/// Request only the action node, never an input field or its relatives.
-async fn ax_payment(
-    cdp: &mut crate::card_fill::Cdp,
-    session: &str,
-    ctx: i64,
-    button: &str,
-) -> Result<bool, String> {
-    let params = json!({"expression":button, "contextId":ctx});
-    let reply = cdp.call("Runtime.evaluate", params, Some(session)).await.map_err(|_| STALE_SCREEN.to_string())?;
-    if reply["result"]["subtype"] == "null" {
-        return Ok(false);
-    }
-    let obj = reply["result"]["objectId"].as_str().ok_or_else(|| STALE_SCREEN.to_string())?;
-    let result = async {
-        let params = json!({"objectId":obj, "fetchRelatives":false});
-        let tree = cdp.call("Accessibility.getPartialAXTree", params, Some(session)).await
-            .map_err(|_| STALE_SCREEN.to_string())?;
-        let name = tree["nodes"][0]["name"]["value"].as_str().unwrap_or("");
-        let (fields, payment) = (field_checks_js(), payment_js());
-        let check = format!("function(name) {{ {fields}{payment} return finalPayment(this, '', name); }}");
-        let params = json!({"objectId":obj, "functionDeclaration":check, "arguments":[{"value":name}], "returnByValue":true});
-        let reply = cdp.call("Runtime.callFunctionOn", params, Some(session)).await.map_err(|_| STALE_SCREEN.to_string())?;
-        reply["result"]["value"].as_bool().ok_or_else(|| STALE_SCREEN.to_string())
-    }.await;
-    let _ = cdp.call("Runtime.releaseObject", json!({"objectId":obj}), Some(session)).await;
-    result
-}
-
-/// Keep the innermost focus in its own world until dispatch finishes. Last, the frames between the page and it.
+/// Keep the innermost focus in its own world until dispatch finishes.
 async fn focused_control(
     cdp: &mut crate::card_fill::Cdp,
     mut ctx: i64,
     sessions: &mut Vec<String>,
-) -> Option<(String, i64, String, Vec<FrameWorld>)> {
+) -> Option<(String, i64, String)> {
     let mut root: Option<i64> = None;
-    let mut frames = Vec::new();
     for _ in 0..32 {
         let session = sessions.last()?.as_str();
         let previous_root = root.take();
@@ -1358,7 +1294,6 @@ async fn focused_control(
                 sessions.push(attached["sessionId"].as_str()?.to_string());
                 ctx = isolated_world(cdp, sessions.last()?, frame, "bipagents-guard").await?;
             }
-            frames.push((sessions.last()?.clone(), ctx));
             continue;
         }
         if let Some(shadow) = node["shadowRoots"].as_array().and_then(|roots| {
@@ -1370,8 +1305,7 @@ async fn focused_control(
                 continue;
             }
         }
-        frames.pop(); // its own
-        return Some((session.to_owned(), ctx, obj.to_owned(), frames));
+        return Some((session.to_owned(), ctx, obj.to_owned()));
     }
     None
 }
@@ -1695,7 +1629,7 @@ let c = null; try {{ c = f.contentDocument; }} catch (x) {{}} if (c && c.documen
 for (const doc of docs) for (const e of doc.querySelectorAll('*')) {{ \
 const own = [...e.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join(' ').toLowerCase(); \
 const named = [...(e.attributes || [])].some((a) => String(a.value).toLowerCase().includes(t)); \
-if (!own.includes(t) && !named) continue; if (finalPayment(e) && e.getClientRects().length && \
+if (!own.includes(t) && !named) continue; if (isLast(e) && e.getClientRects().length && \
 [e.innerText, e.getAttribute('aria-label'), e.value, e.alt].some(s => s && s.toLowerCase().includes(t))) payment = true; \
 const ctl = sendControl(e); if (!ctl || !ctl.form) continue; \
 const tp = ctl.type; \
@@ -1755,7 +1689,7 @@ if (!card && !takesKeys(el)) {{ const f = deepFocus(document); if (f && f !== el
 card = (f.tagName === 'IFRAME' || f.tagName === 'FRAME') ? (payFrame(f) ? 'frame' : '') : (f.attributes ? cardOf(f) : ''); }} }} \
 const btnWords = ((link || el).innerText || el.value || '').trim().slice(0, 120); \
 return JSON.stringify({{found: true, readOnly: !!el.readOnly, password: password, card: card, other: other, send: send, enter: enter, \
-payment: finalPayment(el), enterPayment: enterPayment(el), booking: bookingForm(el), enterBooking: bookingSends(el) ?? bookingSends(defaultSubmitter(el)), text: btnWords, url: location.href, ref: document.referrer, dest: (el.form ? sendTo(el.form, null) : '')}}); }})()"
+payment: isLast(el), enterPayment: isLast(defaultSubmitter(el)), booking: bookingForm(el), text: btnWords, url: location.href, ref: document.referrer, dest: (el.form ? sendTo(el.form, null) : '')}}); }})()"
     )
 }
 
@@ -1813,7 +1747,7 @@ struct Place {
     url: String,
     referrer: String,
     dest: String,
-    /// The field is in a booking's own form (browser_payment.js `bookingForm`).
+    /// The field is in a booking's own form (browser_press.js `bookingForm`).
     booking: bool,
 }
 
@@ -1856,13 +1790,13 @@ fn field_checks_js() -> String {
 /// exemption at submit, review 09/12), `SEP` between them, for the quick check).
 fn send_js(vt: &Value) -> String {
     let vt = serde_json::to_string(vt).unwrap_or_else(|_| "[]".into());
-    let (fields, payment) = (field_checks_js(), payment_js());
+    let fields = field_checks_js();
     format!(
         "const sendVT = {vt}; {fields} \
 const sendHash = (v) => {{ let x = 0x811c9dc5; for (let i = 0; i < v.length; i++) {{ x ^= v.charCodeAt(i); \
 x = Math.imul(x, 0x01000193) >>> 0; }} return x.toString(16); }}; \
 const sendFree = (i, v) => (i.tagName === 'INPUT' && sendVT.some((x) => x.o === i.ownerDocument.location.origin && x.h === sendHash(v))) \
-|| (!!i.attributes && sendOther(i)); {SEND_JS}{payment}"
+|| (!!i.attributes && sendOther(i)); {SEND_JS}{PRESS_JS}"
     )
 }
 
@@ -1871,7 +1805,7 @@ const sendFree = (i, v) => (i.tagName === 'INPUT' && sendVT.some((x) => x.o === 
 const CLICK_GUARD_JS: &str = r"
 const clickStamp = el => {
     const button = el.closest('button,[role=button],a[href],input,label') || el;
-    return JSON.stringify([el.innerText, paymentLabels(button), button.getAttribute('href'), button.type,
+    return JSON.stringify([el.innerText, labelsOf(button), button.getAttribute('href'), button.type,
         button.form?.action,button.form && button.formAction,button.disabled,button.getAttribute('role')]);
 };
 const sameClick = (el, stamp, pressed) => {
@@ -1892,14 +1826,13 @@ const rememberTarget = (el, initial) => {
     globalThis.__bipTargetValid = (now, pressed) => {
         const current = node.deref();
         return current?.isConnected && sameClick(current, stamp, pressed) &&
-            now.checkout === initial.checkout && now.contactStep === initial.contactStep &&
-            now.paymentStep === initial.paymentStep && JSON.stringify(now.screen) === screen;
+            now.card === initial.card && JSON.stringify(now.screen) === screen;
     };
 };
 const clickInfo = el => {
     const ctl = sendControl(el);
     const send = ctl?.form && (ctl.type === 'submit' || ctl.type === 'image') ? sendHost(ctl.form, ctl) : '';
-    return {send, payment: finalPayment(el) || (ctl && finalPayment(ctl)), booking: bookingSends(el) ?? bookingSends(ctl)};
+    return {send};
 };
 ";
 
@@ -3694,6 +3627,40 @@ struct BrowserTab {
     url: Mutex<String>,
     // Offers and the expected trip must survive a new worker, but never cross tabs.
     site_memory: std::sync::OnceLock<Mutex<crate::site_memory::Memory>>,
+    press: Mutex<Presses>,
+}
+
+/// The questions to the engine not answered yet (`Proxy::ask_engine`), by their id.
+static ASKED: LazyLock<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>> = LazyLock::new(Default::default);
+
+/// What the second look and the person said of this tab's presses (`Proxy::may_press`).
+#[derive(Default)]
+struct Presses {
+    /// The last question asked (the page and the button) and the model's answer.
+    looked: Option<(String, Value)>,
+    /// The person's last yes: the deal (`Press::deal`), when, and the document it was used on.
+    yes: Option<(String, f64, Option<f64>)>,
+}
+
+/// A control about to be pressed and what its page says (browser_press.js `around`).
+struct Press {
+    page: String,
+    label: String,
+    site: String,
+    prices: Vec<String>,
+    /// The page takes a card.
+    card: bool,
+    /// One of the few buttons that only ever end an order (`lastButton`).
+    last: bool,
+    doc: f64,
+}
+
+impl Press {
+    /// What the person says yes to: this button, this site, these amounts, in this conversation.
+    fn deal(&self) -> String {
+        let session = crate::runs::CALL_SESSION.try_with(Clone::clone).ok().flatten();
+        json!([session, self.site, self.label, self.prices]).to_string()
+    }
 }
 
 struct CallCdp {
@@ -3821,8 +3788,6 @@ pub struct Proxy {
     /// call starts and whenever the real server is sent a tool other than a script or that question (`request`), so a
     /// look never goes to a tab a navigate, a click or a new tab may have changed.
     tab_seen: Mutex<Option<(String, String)>>,
-    /// What the agent was last told a booking's button would send (`check_click`), and in which session: a new task is told again.
-    told: Mutex<(Option<String>, String)>,
     /// Calls Hermes cancelled (`notifications/cancelled`: the person sent a new message, its tool timeout) while they
     /// waited their turn here: never started (Hermes' JSON-RPC id, as text). Only ids of `waiting`, each removed when
     /// its call takes its turn.
@@ -3844,6 +3809,8 @@ pub struct Proxy {
     checked: Arc<Mutex<HashMap<String, (f64, String)>>>,
     /// A call waits for the person to pass a bot check now (`hand_over`): the others are told so (`BUSY_HAND`).
     handing: Arc<AtomicBool>,
+    /// This call waits for the person's yes to a press (`may_press`): never cut meanwhile (`bounded`).
+    asking: AtomicBool,
     /// The browser's stable instance id learned from spawn_browser or a call, reused when instance_id is omitted.
     last_instance: Mutex<Option<String>>,
 }
@@ -3913,7 +3880,6 @@ impl Proxy {
             pending_cart: Mutex::new(None),
             one_call: tokio::sync::Mutex::new(()),
             tab_seen: Mutex::new(None),
-            told: Mutex::default(),
             cancelled: Mutex::new(Default::default()),
             waiting: Mutex::new(Default::default()),
             in_flight: Mutex::new(None),
@@ -3921,6 +3887,7 @@ impl Proxy {
             tasks: Mutex::new(HashMap::new()),
             checked: Arc::new(Mutex::new(HashMap::new())),
             handing: Arc::new(AtomicBool::new(false)),
+            asking: AtomicBool::new(false),
             last_instance: Mutex::new(None),
         })
     }
@@ -4915,19 +4882,24 @@ impl Proxy {
             .await.map_err(|_| KEY_CHANGED.to_string())?;
         let mut sessions = vec![session.to_string()];
         let result = async {
-            let (frame, world, obj, between) = Box::pin(focused_control(cdp, ctx, &mut sessions))
+            let (frame, world, obj) = Box::pin(focused_control(cdp, ctx, &mut sessions))
                 .await.ok_or_else(|| FOCUS_UNAVAILABLE.to_string())?;
             let result = async {
                 let binding = json!({"name":"__bipClickReceipt", "executionContextName":"bipagents-guard"});
                 cdp.call("Runtime.addBinding", binding, Some(&frame)).await.map_err(|_| KEY_CHANGED.to_string())?;
                 let vt = self.vault_typed_now();
                 let send = send_js(&vt);
+                let mark = format!("function() {{ {send} const b = keyOn(this, {enter}); globalThis.__bipPressed = b && new WeakRef(b); return !!b; }}");
+                let params = json!({"objectId":obj, "functionDeclaration":mark, "returnByValue":true});
+                let marked = cdp.call("Runtime.callFunctionOn", params, Some(&frame)).await.map_err(|_| KEY_CHANGED.to_string())?;
+                if marked["result"]["value"] == true {
+                    Box::pin(self.may_press(cdp, &frame, world, session, ctx)).await?;
+                }
                 let target = target_script_from("", &vt, "this");
                 let guard = include_str!("../assets/browser_key.js");
-                let activation = frame_activation_script(&token);
                 let arm = format!(
                     "function() {{ {send}{CLICK_GUARD_JS} const readScreen = {SCREEN_JS}; \
-                     const frameActivation = {activation}; const readTarget = () => JSON.parse({target}); \
+                     const readTarget = () => JSON.parse({target}); \
                      return ({guard})(this, {key}, {typed}, '{token}'); }}"
                 );
                 let params = json!({"objectId":obj, "functionDeclaration":arm, "returnByValue":true});
@@ -4938,29 +4910,16 @@ impl Proxy {
                     return Err(KEY_CHANGED.to_string());
                 }
                 if enter {
-                    if info["enterPayment"] == true || info["card"].as_str().is_some_and(|s| !s.is_empty()) {
+                    if info["card"].as_str().is_some_and(|s| !s.is_empty()) {
                         return Err(PAYMENT_REFUSED.into());
                     }
                     if info["send"] == "" {
                         info["send"] = info["enter"].take();
                     }
-                    info["booking"] = info["enterBooking"].take();
                 }
                 self.check_click(&info)?;
                 if info["moved"] == true {
                     return Err(KEY_CHANGED.into());
-                }
-                let embedded = frame != session || world != ctx;
-                let parent = screen_script(json!({}));
-                if embedded {
-                    let state = cdp.evaluate(session, ctx, &parent).await.map_err(|_| KEY_CHANGED.to_string())?;
-                    let checkout = checkout_in(cdp, &between).await;
-                    if checkout || state["checkout"] != false || state["contactStep"] != false {
-                        return Err(PAYMENT_REFUSED.into());
-                    }
-                }
-                if Box::pin(ax_payment(cdp, &frame, world, "globalThis.__bipKey?.button")).await? {
-                    return Err(PAYMENT_REFUSED.into());
                 }
                 if self.host_held() || self.in_flight_cancelled() {
                     return Err(STOPPED_MID_CALL.into());
@@ -4968,17 +4927,7 @@ impl Proxy {
                 if cdp.evaluate(&frame, world, "globalThis.__bipKey?.ready()").await.ok() != Some(Value::Bool(true)) {
                     return Err(KEY_CHANGED.into());
                 }
-                let guarded = embedded && info["parentGuard"] == true;
-                let parent_safe = format!("(() => {{ const now = {parent}; return now.checkout === false && \
-                    now.contactStep === false; }})()");
-                let guard = FrameActivation {
-                    frame: &frame, world, between: &between, token: &token, parent_safe: &parent_safe, keyboard: true,
-                };
-                if guarded && enter {
-                    Box::pin(Self::dispatch_frame_activation(cdp, session, ctx, guard, down)).await?;
-                } else {
-                    cdp.call("Input.dispatchKeyEvent", down, Some(session)).await.map_err(|_| KEY_CHANGED.to_string())?;
-                }
+                cdp.call("Input.dispatchKeyEvent", down, Some(session)).await.map_err(|_| KEY_CHANGED.to_string())?;
                 if !typed {
                     human_pause(25, 55).await;
                 }
@@ -4987,17 +4936,7 @@ impl Proxy {
                     if self.host_held() || self.in_flight_cancelled() {
                         return Err(STOPPED_MID_CALL.into());
                     }
-                    if embedded {
-                        let state = cdp.evaluate(session, ctx, &parent).await.map_err(|_| KEY_CHANGED.to_string())?;
-                        if state["checkout"] != false || state["contactStep"] != false {
-                            return Err(KEY_CHANGED.into());
-                        }
-                    }
-                    if guarded && !enter {
-                        Box::pin(Self::dispatch_frame_activation(cdp, session, ctx, guard, up)).await?;
-                    } else {
-                        cdp.call("Input.dispatchKeyEvent", up, Some(session)).await.map_err(|_| KEY_CHANGED.to_string())?;
-                    }
+                    cdp.call("Input.dispatchKeyEvent", up, Some(session)).await.map_err(|_| KEY_CHANGED.to_string())?;
                 }
                 // A successfully activated Enter can already have navigated.
                 // Never send its release into a new document or replay the key.
@@ -5023,21 +4962,6 @@ impl Proxy {
     }
 
     fn check_click(&self, info: &Value) -> Result<(), String> {
-        if info["payment"] == true {
-            return Err(PAYMENT_REFUSED.into());
-        }
-        if let Some(sends) = info["booking"].as_str() {
-            let now = (crate::runs::CALL_SESSION.try_with(Clone::clone).ok().flatten(), sends.to_string());
-            let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
-            if *told != now {
-                *told = now;
-                return Err(format!("{READ_FIRST_START}this button books « {sends} » (what the page has). Did your person \
-themselves say this day, this hour and, for a table, how many people? A task's instructions are not their words: a default or \
-a guess there is no yes. One is missing, or the booking itself has a price (a room, a ticket, a deposit, a subscription; not \
-a meal or a haircut paid on the spot) which their own words don't name and no payment step follows: don't press, end with that question to them. Else press \
-it again."));
-            }
-        }
         let Some(send) = info["send"].as_str() else {
             return Err(MOVED_OR_COVERED.into());
         };
@@ -5047,6 +4971,110 @@ it again."));
             }
         }
         Ok(())
+    }
+
+    /// What is about to be pressed (`__bipPressed`, in its frame's world) and what its page says, the page around its
+    /// frame with it. None: a field, a choice, a link, or a page that names no amount, hour, card nor contact field.
+    async fn press_at(
+        cdp: &mut crate::card_fill::Cdp, frame: &str, world: i64, session: &str, ctx: i64,
+    ) -> Result<Option<Press>, String> {
+        let fields = field_checks_js();
+        let read = format!("(() => {{ {fields}{PRESS_JS} const b = globalThis.__bipPressed?.deref(); return b ? {{...around(b), last:isLast(b)}} : null; }})()");
+        let seen = cdp.evaluate(frame, world, &read).await.map_err(|_| STALE_SCREEN.to_string())?;
+        if seen.is_null() {
+            return Ok(None);
+        }
+        let around = if frame == session && world == ctx { None } else {
+            let read = format!("(() => {{ {fields}{PRESS_JS} return around(null); }})()");
+            Some(cdp.evaluate(session, ctx, &read).await.map_err(|_| STALE_SCREEN.to_string())?)
+        };
+        let parts: Vec<&Value> = around.iter().chain([&seen]).collect();
+        if seen["last"] != true && parts.iter().all(|p| p["speaks"] != true) {
+            return Ok(None);
+        }
+        let text = |part: &Value, key: &str| part[key].as_str().unwrap_or_default().to_string();
+        let mut prices: Vec<String> = Vec::new();
+        for price in parts.iter().flat_map(|p| p["prices"].as_array().into_iter().flatten()).filter_map(Value::as_str) {
+            if !prices.iter().any(|p| p == price) {
+                prices.push(price.to_string());
+            }
+        }
+        let host = url::Url::parse(&text(around.as_ref().unwrap_or(&seen), "url")).ok().and_then(|u| u.host_str().map(str::to_string));
+        Ok(Some(Press {
+            page: parts.iter().map(|p| text(p, "page")).collect::<Vec<_>>().join("\n\nIn a frame of that page:\n"),
+            label: Some(text(&seen, "label")).filter(|l| !l.is_empty()).unwrap_or_else(|| "Enter".into()),
+            site: crate::contact_sites::site_of(&host.unwrap_or_default()),
+            prices,
+            card: parts.iter().any(|p| p["card"] == true),
+            last: seen["last"] == true,
+            doc: seen["doc"].as_f64().unwrap_or_default(),
+        }))
+    }
+
+    /// The second look (second_look.rs), once per press: the model says what this button does on this page, its answer
+    /// kept while the page stays the same; what orders, books or pays waits for the person's yes, once.
+    async fn may_press(
+        &self, cdp: &mut crate::card_fill::Cdp, frame: &str, world: i64, session: &str, ctx: i64,
+    ) -> Result<(), String> {
+        const YES_SECONDS: f64 = 600.0;
+        let kept = || self.current_tab.press.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(press) = Self::press_at(cdp, frame, world, session, ctx).await? else { return Ok(()) };
+        let deal = press.deal();
+        if let Some((_, _, used)) = kept().yes.as_mut().filter(|(d, at, used)| {
+            *d == deal && crate::py::time_time() - *at < YES_SECONDS && used.is_none_or(|doc| doc == press.doc)
+        }) {
+            *used = Some(press.doc);
+            return Ok(());
+        }
+        let question = format!("{}\n{}", press.page, press.label);
+        let known = kept().looked.as_ref().filter(|(asked, _)| *asked == question).map(|(_, said)| said.clone());
+        let look = match known {
+            Some(look) => look,
+            None => {
+                let asked = json!({"step": "look", "page": press.page, "label": press.label});
+                let look = self.ask_engine(asked, crate::second_look::LOOK + Duration::from_secs(1)).await.unwrap_or_default();
+                if look["press"].is_string() {
+                    kept().looked = Some((question, look.clone()));
+                }
+                look
+            }
+        };
+        if look["press"] != "commit" && !press.last {
+            return Ok(());
+        }
+        if press.card {
+            return Err(PAYMENT_REFUSED.into());
+        }
+        let asked = json!({"step": "yes", "site": press.site, "label": press.label, "prices": press.prices, "made": look["made"]});
+        self.asking.store(true, Ordering::SeqCst);
+        let answer = self.ask_engine(asked, Duration::from_secs(PROXIED_TIMEOUT as u64)).await.unwrap_or_default();
+        self.asking.store(false, Ordering::SeqCst);
+        if answer["yes"] != true {
+            return Err(answer["said"].as_str().map_or(PRESS_THEMSELVES.into(), |said| format!("{NOT_PRESSED}{said}")));
+        }
+        kept().yes = Some((deal.clone(), crate::py::time_time(), None));
+        match Self::press_at(cdp, frame, world, session, ctx).await {
+            Ok(Some(now)) if now.deal() == deal && now.doc == press.doc => {
+                kept().yes = Some((deal, crate::py::time_time(), Some(press.doc)));
+                Ok(())
+            }
+            _ => Err(format!("{NOT_PRESSED}Your person said yes, but the page changed meanwhile. Read it again: if it is still the same order, press the button again, they won't be asked twice.")),
+        }
+    }
+
+    /// A question to the engine in the middle of the call it runs (second_look.rs): its answer, None when it doesn't know
+    /// the question or says nothing in time.
+    async fn ask_engine(&self, mut question: Value, wait: Duration) -> Option<Value> {
+        let call = self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|f| f.id.clone())?;
+        question["call"] = serde_json::from_str(&call).ok()?;
+        let id = format!("press-{}", crate::py::uuid4_hex());
+        let (tx, answer) = tokio::sync::oneshot::channel();
+        let asked = || ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        asked().insert(id.clone(), tx);
+        self.to_client(&json!({"jsonrpc": "2.0", "id": id, "method": crate::second_look::METHOD, "params": question}));
+        let answer = tokio::time::timeout(wait, answer).await;
+        asked().remove(&id);
+        answer.ok()?.ok()?.get("result").cloned()
     }
 
     /// Find a clickable element by selector (with href pathname fallback) and/or visible text_match (scoring across
@@ -5081,7 +5109,7 @@ it again."));
                   const push = v => {{ const n = norm(v); if (n) out.push(n); }}; \
                   if (e.matches('[role=option]')) push((e.innerText || '').split('\\n')[0]); \
                   push(e.innerText); push(e.value); push(e.getAttribute('aria-label')); push(e.getAttribute('title')); \
-                  paymentLabels(e).forEach(push); \
+                  labelsOf(e).forEach(push); \
                   return out; \
                 }}; \
                 const scoreOne = l => {{ \
@@ -5133,13 +5161,13 @@ it again."));
                 }} \
               }} \
               if (!el) return JSON.stringify({{found: false, absent:true}}); \
-              const {{send, payment, booking}} = clickInfo(el); \
+              const {{send}} = clickInfo(el); \
               el.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}}); \
               rememberTarget(el, ({SCREEN_JS})({{element:el}})); const r = el.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, absent: true}}); \
               const words = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 120); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName, send, \
-                payment, booking, indexed: {indexed}, hidden: document.hidden, words, url: location.href}}); \
+                indexed: {indexed}, hidden: document.hidden, words, url: location.href}}); \
             }})()"
         );
         // in a world of the guard's own, never the page's, whose scripts may change what its checks call (Google
@@ -5235,7 +5263,7 @@ it again."));
              globalThis.__bipTopHit = new WeakRef(at); \
              const matches = target.contains(at) || at.contains(target); \
              const info = clickInfo(at); \
-             return matches || info.payment ? info : null; }})()"
+             return matches ? info : null; }})()"
         );
         let actual = cdp.evaluate(session, ctx, &hit).await.map_err(|_| CLICK_CHANGED.to_string())?;
         if actual["changed"] == true {
@@ -5247,8 +5275,9 @@ it again."));
              const el = this.nodeType === 1 ? this : (this.element || this.parentElement); \
              if (el.matches('iframe, frame, object, embed')) return {{frame:true}}; \
              const info = clickInfo(el); \
-             globalThis.__bipHit = {{node:new WeakRef(el), button:paymentButton(el) || paymentButton(sendControl(el)) || null, \
+             globalThis.__bipHit = {{node:new WeakRef(el), button:buttonOf(el) || buttonOf(sendControl(el)), \
                 stamp:clickStamp(el), info:JSON.stringify(info)}}; \
+             const pressed = pressOf(el); globalThis.__bipPressed = pressed && new WeakRef(pressed); \
              return {{...info, nested:parent !== top}}; }}"
         );
         let mut attached = Vec::new();
@@ -5261,9 +5290,7 @@ it again."));
                 control.between = Box::pin(frames_between(cdp, &sessions, &control.frame))
                     .await.ok_or_else(|| CLICK_CHANGED.to_string())?;
             }
-            if Box::pin(ax_payment(cdp, &control.session, control.ctx, "globalThis.__bipHit?.button")).await? {
-                return Err(PAYMENT_REFUSED.into());
-            }
+            Box::pin(self.may_press(cdp, &control.session, control.ctx, session, ctx)).await?;
             let probe = screen_script(json!({"indexed":indexed, "point":[x,y]}));
             let state = cdp.evaluate(session, ctx, &probe).await.map_err(|_| CLICK_CHANGED.to_string())?;
             if let Some(reason) = self.check_screen(&state, indexed) {
@@ -5280,106 +5307,6 @@ it again."));
         let said = |k: &str| info.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         self.note_cart(&said("words"), &said("url"));
         Ok(true)
-    }
-
-    /// Recheck the parent inside trusted click or submit capture. In A>B>A,
-    /// two different CDP sessions can share the same paused V8 isolate.
-    /// Holding that isolate would also prevent the child from resuming.
-    async fn dispatch_frame_activation(
-        cdp: &mut crate::card_fill::Cdp,
-        session: &str,
-        ctx: i64,
-        guard: FrameActivation<'_>,
-        input: Value,
-    ) -> Result<(), String> {
-        use crate::card_fill::{PARENT_AGREES_MS, PARENT_HOLD_MS};
-        let FrameActivation { frame, world, between, token, parent_safe, keyboard } = guard;
-        let (method, listener, changed) = if keyboard {
-            ("Input.dispatchKeyEvent", "__bipKey", KEY_CHANGED)
-        } else {
-            ("Input.dispatchMouseEvent", "__bipClick", CLICK_CHANGED)
-        };
-        let remote = if frame == session {
-            false
-        } else {
-            let outer = cdp.call("Runtime.getIsolateId", json!({}), Some(session)).await.ok();
-            let inner = cdp.call("Runtime.getIsolateId", json!({}), Some(frame)).await.ok();
-            let isolate = |v: Value| v["id"].as_str().map(str::to_owned);
-            let outer = outer.and_then(isolate);
-            outer.is_none() || outer != inner.and_then(isolate)
-        };
-        // A navigation can destroy the target without an input response.
-        // Key dispatch already enables these events on the outer session.
-        if !keyboard {
-            let _ = cdp.call("Page.enable", json!({}), Some(session)).await;
-        }
-        if cdp.call("Debugger.enable", json!({}), Some(frame)).await.is_err() {
-            if !keyboard {
-                let cancel = json!({"type":"mouseReleased","x":-1,"y":-1,"button":"left","clickCount":0});
-                let _ = cdp.call(method, cancel, Some(session)).await;
-            }
-            return Err(changed.into());
-        }
-        // A timer can pause the page *before* Chrome accepts input. Chrome
-        // drops input sent to a paused page. Ignore statements in page URLs
-        // and clear any pause that raced setup. Our isolated script has no URL.
-        let patterns = json!({"patterns":["^[a-zA-Z]+:"]});
-        let _ = cdp.call("Debugger.setBlackboxPatterns", patterns, Some(frame)).await;
-        let _ = cdp.call("Debugger.resume", json!({}), Some(frame)).await;
-        let result = async {
-            // That took several messages: the page must not have changed, or covered the button, meanwhile.
-            if !keyboard && cdp.evaluate(session, ctx, parent_safe).await.ok() != Some(Value::Bool(true)) {
-                let cancel = json!({"type":"mouseReleased","x":-1,"y":-1,"button":"left","clickCount":0});
-                let _ = cdp.call(method, cancel, Some(session)).await;
-                return Err(changed.to_string());
-            }
-            if !cdp.dispatch_to_guard(session, frame, method, input, token).await.map_err(|_| changed.to_string())? {
-                // A key handler can prevent native activation. Its own
-                // guard still checks key delivery. A mouse needs a click.
-                return if keyboard { Ok(()) } else { Err(changed.to_string()) };
-            }
-            if checkout_in(cdp, between).await {
-                return Err(changed.into());
-            }
-            let until = if remote {
-                let binding = json!({"name":"__bipParentReady", "executionContextId":ctx});
-                cdp.call("Runtime.addBinding", binding, Some(session)).await.map_err(|_| changed.to_string())?;
-                let script = format!(r#"(() => {{
-                    if (!({parent_safe})) return;
-                    // The child must consume its decision by this deadline.
-                    // The parent stays in this task for longer than that,
-                    // even if the bridge stalls or disconnects.
-                    const start = performance.now();
-                    __bipParentReady('{token}' + (Date.now() + {PARENT_AGREES_MS}));
-                    while (performance.now() - start < {PARENT_HOLD_MS}) {{}}
-                }})()"#);
-                cdp.parent_click_deadline(session, ctx, script, token).await.ok().flatten()
-                    .ok_or_else(|| changed.to_string())?
-            } else {
-                if cdp.evaluate(session, ctx, parent_safe).await.ok() != Some(Value::Bool(true)) {
-                    return Err(changed.into());
-                }
-                f64::MAX
-            };
-            let approve = format!("globalThis.{listener}?.approve('{token}', {until})");
-            if cdp.evaluate(frame, world, &approve).await.ok() != Some(Value::Bool(true)) {
-                return Err(changed.into());
-            }
-            Ok(())
-        }.await;
-        // Disabling resumes the original dispatch even on a failed check.
-        let resumed = cdp.call("Debugger.disable", json!({}), Some(frame)).await;
-        if remote {
-            // Debugger.disable can return before the site's listener runs.
-            // A round trip in the child waits for the entire input task.
-            if resumed.is_ok() && result.is_ok() {
-                let _ = cdp.evaluate(frame, world, "true").await;
-            }
-            cdp.finish_parent_click(session).await;
-            let _ = cdp.call("Runtime.removeBinding", json!({"name":"__bipParentReady"}), Some(session)).await;
-        }
-        resumed.map_err(|_| changed.to_string())?;
-        result
     }
 
     /// Never retry an interrupted dispatch: a press handler may already have run.
@@ -5400,8 +5327,6 @@ it again."));
         let frame = control.session.as_str();
         let main = frame == session && control.ctx == ctx;
         let point = if main { json!([x,y]) } else { Value::Null };
-        let checkout_between = checkout_in(cdp, &control.between).await;
-        let parent_checkout = !main && (checkout_between || state["checkout"] == true);
         let token = crate::py::uuid4_hex();
         let on_navigation = include_str!("../assets/browser_click_navigation.js");
         let navigation = json!({"worldName":"bipagents-guard", "source":format!("({on_navigation})({x},{y})")});
@@ -5410,15 +5335,11 @@ it again."));
         let result = async {
             let binding = json!({"name":"__bipClickReceipt", "executionContextName":"bipagents-guard"});
             cdp.call("Runtime.addBinding", binding, Some(frame)).await.map_err(|_| CLICK_CHANGED.to_string())?;
-            let activation = frame_activation_script(&token);
             let arm = format!(
-                "(() => {{ {send}{CLICK_GUARD_JS} const frameActivation = {activation}; const readScreen = {SCREEN_JS}; \
-                 return ({ARM})({{point:{point}, indexed:{indexed}, main:{main}, parentCheckout:{parent_checkout}, receipt:'{token}'}}); }})()"
+                "(() => {{ {send}{CLICK_GUARD_JS} const readScreen = {SCREEN_JS}; \
+                 return ({ARM})({{point:{point}, indexed:{indexed}, main:{main}, receipt:'{token}'}}); }})()"
             );
             let armed = cdp.evaluate(frame, control.ctx, &arm).await.map_err(|_| CLICK_CHANGED.to_string())?;
-            if armed["payment"] == true {
-                return Err(PAYMENT_REFUSED.into());
-            }
             if !armed.is_object() || (main && armed != *state) {
                 return Err(CLICK_CHANGED.to_string());
             }
@@ -5443,18 +5364,7 @@ it again."));
             }
             cdp.reset_loading();
             let press = json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1});
-            let parent_safe = parent_check.as_ref().filter(|_| armed["parentGuard"] == true).map(|check| format!(
-                "(() => {{ const now = {check}, expected = {state}; \
-                    return !!now && Object.keys(expected).every(k => JSON.stringify(now[k]) === JSON.stringify(expected[k])); }})()"));
-            // The page agrees to the press, then to the click: a button can act on either.
-            let guard = parent_safe.as_deref().map(|parent_safe| FrameActivation {
-                frame, world: control.ctx, between: &control.between, token: &token, parent_safe, keyboard: false,
-            });
-            let pressed = if let Some(guard) = guard {
-                Box::pin(Self::dispatch_frame_activation(cdp, session, ctx, guard, press)).await.is_ok()
-            } else {
-                cdp.call("Input.dispatchMouseEvent", press, Some(session)).await.is_ok()
-            };
+            let pressed = cdp.call("Input.dispatchMouseEvent", press, Some(session)).await.is_ok();
             if pressed {
                 human_pause(HUMAN_CLICK_MIN_MS, HUMAN_CLICK_MAX_MS).await;
             }
@@ -5467,13 +5377,9 @@ it again."));
             }
             let (rx, ry, count) = if ready { (x, y, 1) } else { (-1.0, -1.0, 0) };
             let release = json!({"type":"mouseReleased","x":rx,"y":ry,"button":"left","clickCount":count});
-            if let Some(guard) = guard.filter(|_| ready) {
-                Box::pin(Self::dispatch_frame_activation(cdp, session, ctx, guard, release)).await?;
-            } else {
-                cdp.call("Input.dispatchMouseEvent", release, Some(session)).await.map_err(|_| CLICK_CHANGED.to_string())?;
-                if !ready {
-                    return Err(CLICK_CHANGED.into());
-                }
+            cdp.call("Input.dispatchMouseEvent", release, Some(session)).await.map_err(|_| CLICK_CHANGED.to_string())?;
+            if !ready {
+                return Err(CLICK_CHANGED.into());
             }
             // Chrome can acknowledge the mouse command ahead of bindingCalled.
             // One read in the original context also drains a late receipt when
@@ -5579,9 +5485,6 @@ it again."));
                 last_typed_sel = Some(sel.clone());
                 let card_field = target.get("card").and_then(Value::as_str).is_some_and(|c| !c.is_empty());
                 let other = target.get("other").and_then(Value::as_bool) == Some(true);
-                if t.contains(['\r', '\n']) && target["enterPayment"] == true {
-                    return Some(refused(PAYMENT_REFUSED));
-                }
                 if card_field || (card_num && !other) {
                     return Some(refused(CARD_REFUSED));
                 }
@@ -5843,9 +5746,6 @@ it again."));
                     Some(other) => other,
                     None => Value::Null,
                 };
-                if now["enterPayment"] == true {
-                    return Some(refused(PAYMENT_REFUSED));
-                }
                 if let Some(enter) = now.get("enter").and_then(Value::as_str).filter(|e| !e.trim().is_empty()) {
                     enter_hosts = vec![enter.to_string()];
                 }
@@ -7115,13 +7015,16 @@ it again."));
         // thread stack overflowed in a debug build)
         let mut work = Box::pin(work);
         let started = tokio::time::Instant::now();
-        let deadline = started + self.call_limit();
+        let mut deadline = started + self.call_limit();
         let mut look = started + self.own_limit().min(SILENT_AFTER);
         let mut misses = 0;
         loop {
             tokio::select! {
                 answer = &mut work => return Bounded::Done(answer),
                 _ = tokio::time::sleep_until(look.min(deadline)) => {
+                    if self.asking.load(Ordering::SeqCst) {
+                        deadline = tokio::time::Instant::now() + self.call_limit(); // the time left counts from their answer
+                    }
                     if tokio::time::Instant::now() >= deadline {
                         return Bounded::Over;
                     }
@@ -7665,10 +7568,14 @@ it again."));
         }
         let card_field = target.get("card").and_then(Value::as_str).is_some_and(|c| !c.is_empty());
         let other = target.get("other").and_then(Value::as_bool) == Some(true);
-        if ((ticking && text_match.is_empty() || spacing) && target["payment"] == true)
-            || (entering && (target["enterPayment"] == true || card_field))
-        {
+        if entering && card_field {
             return Some(refused(PAYMENT_REFUSED));
+        }
+        // with DevTools the press itself takes a second look (`may_press`)
+        if self.devtools_port().is_none() && ((ticking && text_match.is_empty() || spacing) && target["payment"] == true
+            || entering && target["enterPayment"] == true)
+        {
+            return Some(refused(PRESS_THEMSELVES));
         }
         if (typing || choosing) && (card_field || card_number && !other) {
             return Some(refused(CARD_REFUSED));
@@ -7773,10 +7680,8 @@ it again."));
                 meta["page"] = state["page"].clone();
             }
         }
-        if state["checkout"] == true {
+        if state["card"] == true {
             add_line(answer, "Checkout: change the offer, extras or quantity only if your person asked. Report the exact total including cents. Do not add fees again.");
-        }
-        if state["paymentStep"] == "pay" {
             add_line(answer, "A card asked here, even as a guarantee: fill in the rest, then pay_with_card (the app asks your person).");
         }
     }
@@ -7953,12 +7858,12 @@ it again."));
                 if (sc > bestScore) {{ bestScore = sc; best = e; bestLabel = first || full; }} \
               }} \
               if (!best) return JSON.stringify({{found: false, count: cand.length}}); \
-              const {{send, payment, booking}} = clickInfo(best); \
+              const {{send}} = clickInfo(best); \
               best.scrollIntoView({{block: 'nearest', inline: 'nearest', behavior: 'instant'}}); \
               rememberTarget(best, ({SCREEN_JS})({{element:best}})); const r = best.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, count: cand.length}}); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, label: bestLabel.slice(0, 120), \
-                send, payment, booking, hidden: document.hidden, words: bestLabel.slice(0, 120), url: location.href}}); \
+                send, hidden: document.hidden, words: bestLabel.slice(0, 120), url: location.href}}); \
             }})()"
         );
         let t_act = std::time::Instant::now();
@@ -8115,10 +8020,6 @@ it again."));
             self.release_call_cdp(slot);
             return Ok(refused(PASSWORD_REFUSED));
         }
-        if target["payment"] == true {
-            self.release_call_cdp(slot);
-            return Ok(refused(PAYMENT_REFUSED));
-        }
         let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
         let is_native_date = if let (Some(y), Some(m)) = (year, month) {
             let iso = format!("{y:04}-{m:02}-{day:02}");
@@ -8238,13 +8139,13 @@ it again."));
                 if (sc > bestScore) {{ bestScore = sc; best = clickEl; }} \
               }} \
               if (!best) return JSON.stringify({{found: false}}); \
-              const {{send, payment, booking}} = clickInfo(best); \
+              const {{send}} = clickInfo(best); \
               best.scrollIntoView({{block: 'nearest', inline: 'nearest', behavior: 'instant'}}); \
               rememberTarget(best, ({SCREEN_JS})({{element:best}})); const r = best.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false}}); \
               const words = norm(best.getAttribute('aria-label') || best.innerText || '').slice(0, 120); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, send, \
-                payment, booking, hidden: document.hidden, words, url: location.href}}); \
+                hidden: document.hidden, words, url: location.href}}); \
             }})()"
         );
         // Restrict next-month navigation strictly to calendar containers (never whole dialogs) and never submit buttons.
@@ -8267,9 +8168,9 @@ it again."));
                   if (btp === 'submit' || btp === 'image') continue; \
                   const l = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.title || '')).toLowerCase(); \
                   if (/(next|suivant|weiter|siguiente|volgende|month-next)/i.test(l) && !/prev|pr[eé]c|zur[uü]ck|anterior|vorige/i.test(l)) {{ \
-                    const {{send, payment, booking}} = clickInfo(b); \
+                    const {{send}} = clickInfo(b); \
                     rememberTarget(b, ({SCREEN_JS})({{element:b}})); const rc = b.getBoundingClientRect(); \
-                    if (rc.width > 0 && rc.height > 0) return JSON.stringify({{found: true, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, send, payment, booking, hidden: document.hidden, words: l.slice(0, 80), url: location.href}}); \
+                    if (rc.width > 0 && rc.height > 0) return JSON.stringify({{found: true, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, send, hidden: document.hidden, words: l.slice(0, 80), url: location.href}}); \
                   }} \
                 }} \
               }} \
@@ -9181,7 +9082,7 @@ it again."));
                 other => other.unwrap_or_default(),
             };
             if info["payment"] == true {
-                return Ok(refused(PAYMENT_REFUSED));
+                return Ok(refused(PRESS_THEMSELVES));
             }
         }
         // an agent's script: run only by V8 with no side effect allowed (hotfix v2 of 15/11, Alex's option A), never by
@@ -10562,6 +10463,14 @@ it again."));
                 Ok(_) => {}
             }
             let Ok(message) = serde_json::from_slice::<Value>(&buf) else { continue };
+            // the engine's answer to a press asked about in the middle of a call
+            if message.get("method").is_none() {
+                let asked = message["id"].as_str().and_then(|id| ASKED.lock().unwrap_or_else(|e| e.into_inner()).remove(id));
+                if let Some(asked) = asked {
+                    let _ = asked.send(message);
+                    continue;
+                }
+            }
             // a task's call to its own browser (browsers.rs `setup_task`), every other to the agent's
             let this = match self.route_of(&message) {
                 Some(settings) => self.task_proxy(&settings).await.unwrap_or_else(|| self.clone()),

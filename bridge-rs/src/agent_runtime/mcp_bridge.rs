@@ -55,20 +55,22 @@ pub fn internal_mcp_path(url: &str) -> Option<String> {
     }
 }
 
-type Replies = Arc<Mutex<Option<HashMap<u64, tokio::sync::oneshot::Sender<Value>>>>>;
+type Replies = Arc<Mutex<Option<HashMap<u64, tokio::sync::mpsc::UnboundedSender<Value>>>>>;
+/// The browser's question in the middle of a call (second_look.rs), and its answer.
+pub type Asked<'a> = &'a (dyn Fn(Value) -> futures::future::BoxFuture<'a, Value> + Send + Sync);
 
 struct Reply {
     id: u64,
     replies: Replies,
-    receiver: tokio::sync::oneshot::Receiver<Value>,
+    receiver: tokio::sync::mpsc::UnboundedReceiver<Value>,
 }
 
 impl Reply {
-    async fn wait(mut self, timeout: Duration) -> Result<Value, String> {
-        tokio::time::timeout(timeout, &mut self.receiver)
+    async fn wait(&mut self, timeout: Duration) -> Result<Value, String> {
+        tokio::time::timeout(timeout, self.receiver.recv())
             .await
             .map_err(|_| format!("stdio MCP timeout after {}s", timeout.as_secs()))?
-            .map_err(|_| "stdio MCP server exited".into())
+            .ok_or_else(|| "stdio MCP server exited".into())
     }
 }
 
@@ -85,8 +87,11 @@ async fn route_replies(reader: impl tokio::io::AsyncBufRead + Unpin, replies: Re
     let mut lines = reader.lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
-        let Some(id) = value.get("id").and_then(Value::as_u64) else { continue };
-        let tx = replies.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|map| map.remove(&id));
+        // the browser's question goes to the call it is asked in; that call's answer still comes after
+        let asks = value["method"] == crate::second_look::METHOD;
+        let Some(id) = (if asks { &value["params"]["call"] } else { &value["id"] }).as_u64() else { continue };
+        let tx = replies.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            .and_then(|map| if asks { map.get(&id).cloned() } else { map.remove(&id) });
         if let Some(tx) = tx {
             let _ = tx.send(value);
         }
@@ -149,7 +154,7 @@ impl LazyStdioClient {
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         line.push('\n');
-        let (tx, receiver) = tokio::sync::oneshot::channel();
+        let (tx, receiver) = tokio::sync::mpsc::unbounded_channel();
         self.replies
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -164,11 +169,30 @@ impl LazyStdioClient {
     }
 }
 
+/// The answer to the browser's question, « no » when the call is dropped first (Stop): its browser never waits for nobody.
+struct Answering {
+    slot: Arc<AsyncMutex<Option<LazyStdioClient>>>,
+    answer: Value,
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        let (slot, line) = (self.slot.clone(), format!("{}\n", self.answer));
+        tokio::spawn(async move {
+            if let Some(client) = slot.lock().await.as_mut() {
+                let _ = client.stdin.write_all(line.as_bytes()).await;
+                let _ = client.stdin.flush().await;
+            }
+        });
+    }
+}
+
 async fn browser_rpc(
-    slot: &AsyncMutex<Option<LazyStdioClient>>,
+    slot: &Arc<AsyncMutex<Option<LazyStdioClient>>>,
     spec: &McpServerSpec,
     params: Value,
     timeout: Duration,
+    asked: Asked<'_>,
 ) -> Result<Value, String> {
     let mut guard = slot.lock().await;
     if guard.is_none() {
@@ -180,7 +204,15 @@ async fn browser_rpc(
     drop(guard);
     let request_id = reply.as_ref().ok().map(|r| r.id);
     let result = match reply {
-        Ok(reply) => reply.wait(timeout).await,
+        Ok(mut reply) => loop {
+            match reply.wait(timeout).await {
+                Ok(question) if question["method"] == crate::second_look::METHOD => {
+                    let mut answering = Answering { slot: slot.clone(), answer: json!({"jsonrpc": "2.0", "id": question["id"], "result": {}}) };
+                    answering.answer["result"] = asked(question["params"].clone()).await;
+                }
+                other => break other,
+            }
+        },
         Err(e) => Err(e),
     };
     if result.is_err() {
@@ -624,6 +656,7 @@ impl McpBridge {
         session_id_meta: &str,
         vision: bool,
         keeps_login: impl Fn(&str) -> bool,
+        asked: Asked<'_>,
     ) -> Result<(String, bool, Option<String>), String> {
         let spec = profile
             .mcp_servers
@@ -637,7 +670,7 @@ impl McpBridge {
         if spec.call_context {
             params["_meta"] = json!({ crate::agent_tools::CALL_SESSION_META: session_id_meta });
         }
-        let mut v = browser_rpc(&slot, spec, params, timeout).await?;
+        let mut v = browser_rpc(&slot, spec, params, timeout, asked).await?;
         sign_in_kept(&mut v, keeps_login);
         if std::env::var_os("BIP_BROWSER_TIMING").is_some() {
             let span = &v["result"]["_meta"]["execution_us"];
@@ -987,14 +1020,15 @@ mod tests {
     async fn navigation_routes_out_of_order_replies_and_releases_waiters_on_eof() {
         let replies: Replies = Arc::new(Mutex::new(Some(HashMap::new())));
         let make = |id| {
-            let (tx, receiver) = tokio::sync::oneshot::channel();
+            let (tx, receiver) = tokio::sync::mpsc::unbounded_channel();
             replies.lock().unwrap().as_mut().unwrap().insert(id, tx);
             Reply { id, receiver, replies: replies.clone() }
         };
-        let (first, second, third) = (make(1), make(2), make(3));
-        let input = b"{\"id\":2,\"result\":\"b\"}\n{\"id\":99}\n{\"id\":1,\"result\":\"a\"}\n";
+        let (mut first, mut second, mut third) = (make(1), make(2), make(3));
+        let input = b"{\"id\":2,\"result\":\"b\"}\n{\"id\":99}\n{\"id\":\"q\",\"method\":\"bipagents/press\",\"params\":{\"call\":1}}\n{\"id\":1,\"result\":\"a\"}\n";
         route_replies(&input[..], replies.clone()).await;
         let timeout = Duration::from_secs(1);
+        assert_eq!(first.wait(timeout).await.unwrap()["id"], "q", "the browser's question comes before its call's answer");
         assert_eq!(first.wait(timeout).await.unwrap()["result"], "a");
         assert_eq!(second.wait(timeout).await.unwrap()["result"], "b");
         assert!(third.wait(timeout).await.unwrap_err().contains("exited"));
@@ -1023,9 +1057,9 @@ case "$cancel" in *'notifications/cancelled'*'"requestId":3'*) echo '{"id":2,"re
             untrusted: false,
         };
         let mut client = LazyStdioClient::spawn(&spec).await.unwrap();
-        let other = client.begin("tools/call", json!({"tab":"other"})).await.unwrap();
-        let slot = AsyncMutex::new(Some(client));
-        let result = browser_rpc(&slot, &spec, json!({"tab":"slow"}), Duration::from_millis(25)).await;
+        let mut other = client.begin("tools/call", json!({"tab":"other"})).await.unwrap();
+        let slot = Arc::new(AsyncMutex::new(Some(client)));
+        let result = browser_rpc(&slot, &spec, json!({"tab":"slow"}), Duration::from_millis(25), &|_| Box::pin(async { json!({}) })).await;
         assert!(result.unwrap_err().contains("timeout"));
         assert_eq!(other.wait(Duration::from_secs(3)).await.unwrap()["result"], "ready");
     }

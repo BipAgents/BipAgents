@@ -1925,32 +1925,31 @@ pub async fn generate_title(
         return (None, None);
     };
     let snippet: String = clean.chars().take(400).collect();
-    let msgs = vec![
-        json!({
-            "role": "system",
-            "content": "Give a very short conversation title (3 to 6 words, same language as the message, no quotes, no trailing period). You are a title generator: never answer the message, never converse, never say OK or acknowledge."
-        }),
-        json!({
-            "role": "user",
-            "content": format!("Write a short 3-to-6-word topic title for a conversation starting with the message below. Do NOT answer it:\n<message>\n{snippet}\n</message>")
-        }),
-    ];
+    let system = "Give a very short conversation title (3 to 6 words, same language as the message, no quotes, no trailing period). You are a title generator: never answer the message, never converse, never say OK or acknowledge.";
+    let user = format!("Write a short 3-to-6-word topic title for a conversation starting with the message below. Do NOT answer it:\n<message>\n{snippet}\n</message>");
+    match short_answer(http, endpoint, false, system, &user).await {
+        Ok(resp) => (sanitize_generated_title(&resp.content, &clean), Some(resp.usage)),
+        Err(_) => (fallback_title_from_message(&clean), None),
+    }
+}
+
+/// One short answer with no tool nor thinking (`low` for GLM, patch 0011).
+pub async fn short_answer(
+    http: &reqwest::Client, endpoint: &ModelEndpoint, once: bool, system: &str, user: &str,
+) -> Result<LlmResponse, String> {
+    let msgs = [json!({"role": "system", "content": system}), json!({"role": "user", "content": user})];
     let opts = CallOptions {
-        no_retry: false,
+        no_retry: once,
         reasoning: None,
         stream: false,
-        disable_thinking_for_recovery: true, // automatically floors GLM to `low` (patch 0011)!
+        disable_thinking_for_recovery: true,
         drop_tools: true,
         extra_user_hint: None,
         dump_sessions_dir: None,
         dump_session_id: None,
         stream_interrupt: None,
     };
-    let empty_set = HashSet::new();
-    match chat_once(http, endpoint, &msgs, &[], &opts, &empty_set, |_| {}).await {
-        Ok(resp) => (sanitize_generated_title(&resp.content, &clean), Some(resp.usage)),
-        Err(_) => (fallback_title_from_message(&clean), None),
-    }
+    chat_once(http, endpoint, &msgs, &[], &opts, &HashSet::new(), |_| {}).await
 }
 
 #[test]
