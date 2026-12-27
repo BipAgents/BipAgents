@@ -424,6 +424,32 @@ def test_a_click_on_a_container_ticks_the_box_under_the_pointer(devtools_browser
     assert b.page("document.getElementById('cgu').checked") is True, said
 
 
+TERMS_LINK = '<a href="/sent.html" style="{}">conditions générales de vente</a>'
+LABELS = {
+    # (page, how it is asked): the middle of the label is the link
+    "box inside": f"<label id=l><input type=checkbox id=cgu> J'accepte les {TERMS_LINK.format('padding:0 9em')}</label>",
+    "box before": f"<input type=checkbox id=cgu><label id=l for=cgu>J'accepte les {TERMS_LINK.format('padding:0 9em')}</label>",
+    "box hidden": f"<input type=checkbox id=cgu style='position:absolute;left:-999px'><label id=l for=cgu>J'accepte les {TERMS_LINK.format('padding:0 9em')}</label>",
+    "a choice": f"<label id=l><input type=radio id=cgu> J'accepte les {TERMS_LINK.format('padding:0 9em')}</label>",
+}
+
+
+@pytest.mark.parametrize("asked", [{"selector": "#l"}, {"text_match": "J'accepte les conditions générales de vente"}], ids=["selector", "text"])
+@pytest.mark.parametrize("kind", LABELS)
+def test_a_click_on_a_boxs_label_ticks_the_box_and_never_follows_its_link(devtools_browser, kind, asked):
+    b = devtools_browser
+    (b.dir / "site" / "label.html").write_text('<!doctype html><meta charset="utf-8"><title>Inscription</title><form>'
+                                               f'<input id=name value=Camille><p>{LABELS[kind]}</p></form>')
+    b.tool("navigate", url=f"{b.base}/label.html")
+    said = b.tool("click_element", **asked)
+    time.sleep(.3)
+    assert b.page("[location.pathname, document.getElementById('cgu')?.checked]") == ["/label.html", True], said
+    # the link itself, asked by its own words, still opens the terms
+    b.tool("click_element", text_match="conditions générales de vente")
+    time.sleep(.3)
+    assert b.page("location.pathname") == "/sent.html"
+
+
 # Each local form records native submission and cancels it, including in child frames.
 GUARDED_FORM = """<form action="http://localhost:{port}/sent.html"
     onsubmit="event.preventDefault(); if (parent === window) window.events.push('submitted');

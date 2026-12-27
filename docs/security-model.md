@@ -422,8 +422,8 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 >   what a page's own scripts send (beacons, telemetry) is never looked at. What stays against it is the personality
 >   rule above and the cards for payments, passwords and sending in the person's name.
 > - **What we gave up on 09/12/2026**, for « one card per purchase, at the payment »: a steered agent can tick a site's
->   terms or consent box and create an account on a site with a vault password, with no card; the person reads it
->   afterwards in « Ce que tes agents font tout seuls » (see [approvals](#-approvals)).
+>   terms or consent box and create an account on a site with a vault password, with no card; the person reads the
+>   account afterwards in « Ce que tes agents font tout seuls », not the box (see [approvals](#-approvals)).
 > - **An approved action can still be the wrong one.** If the person approves a card, the action happens. Cards say
 >   what is done, in plain words, so the person can judge it; a misleading but accurate request (« send this form to
 >   shop.example ») can still be approved.
