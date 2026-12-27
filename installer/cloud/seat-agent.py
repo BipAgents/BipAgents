@@ -3387,6 +3387,17 @@ def own_disk(user, settings=None, folder=PLACES_DISKS, units="/etc/systemd/syste
     return True
 
 
+def encrypted_disks():
+    """Each round, before the beat: what a cut-off encryption left put right, and what each encrypted place's door needs
+    while its disk is closed kept beside it (place-disk.py)."""
+    disk = _place_disk()
+    for home, _, _ in place_homes().values():
+        user = os.path.basename(home)
+        disk.tidy(user)
+        if disk.encrypted(user, home) and disk.is_open(home):
+            disk.remember(user, home)
+
+
 def drop_disk(user, folder=PLACES_DISKS, units="/etc/systemd/system", runner=None):
     """The place's own disk goes with its account (`wipe`): unmounted, its units and its image removed."""
     runner = runner or quietly
@@ -4847,6 +4858,10 @@ def main(argv=()):
         backup_lock()
     except OSError as exc:
         log("backup lock not made: %s" % exc)
+    try:
+        encrypted_disks()
+    except Exception as exc:   # never the round's loss
+        log("encrypted disks not looked at: %s" % exc)
     server = vitals()
     memory_settled(server)
     disk = disk_settled()
