@@ -3477,7 +3477,13 @@ impl RustAgentRuntime {
                         && config.agents.get(&profile.agent_name).is_some_and(|a| browser_vault::keeps_login(&config, a, page))
                 };
                 let asked = |question: Value| -> futures::future::BoxFuture<'_, Value> {
-                    Box::pin(self.second_look(profile, db, session_id, usage_tracker, question))
+                    Box::pin(async move {
+                        // Stop takes the card away: a yes that comes after it presses nothing
+                        tokio::select! {
+                            _ = handle.wait_for_stop() => json!({"said": "Your person stopped this."}),
+                            answer = self.second_look(profile, db, session_id, usage_tracker, question) => answer,
+                        }
+                    })
                 };
                 let (text, failed, image) = self.mcp.call_stealth(profile, tool_name, Value::Object(args_map), session_id, vision, keeps_login, &asked)
                     .await.unwrap_or_else(|error| (error, true, None));
@@ -3545,8 +3551,8 @@ impl RustAgentRuntime {
             return json!({});
         };
         usage.record(&model.model, &answer.usage);
-        tracing::info!(agent = %profile.agent_name, answer = %answer.content.trim(), "a press looked at twice");
-        match look::read(&answer.content) {
+        tracing::info!(agent = %profile.agent_name, answer = %answer.content.chars().take(200).collect::<String>(), "a press looked at twice");
+        match look::read(&answer.content, &said) {
             Some(look::Look::Commit { made, free }) => json!({"press": if free { "free" } else { "commit" }, "made": made}),
             Some(look::Look::Advance) => json!({"press": "advance"}),
             None => json!({}),

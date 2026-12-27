@@ -1,0 +1,161 @@
+"""The second look in the whole chain (second_look.rs, Alex 26/12): the person's message, the bridge and its engine, a
+browsing task, the real browser program on a real Chromium, the model asked what a button does, the card in the
+conversation and its answer. A local model, an invented shop."""
+import json
+import time
+from pathlib import Path
+
+import pytest
+import test_signup_guard_chrome as browser
+from bbkit.common import AUTH
+from bbkit.servers import free_port, wait_until
+from test_browse_task import Web, use
+from test_engine_restart import Place
+from test_form_check_chrome import DEVTOOLS
+from test_threads_send import page
+
+pytestmark = browser.pytestmark
+ASK = "Achète-moi la chaise en bois à 42 €"
+SHOP = ("<!doctype html><meta charset=utf-8><title>Boutique</title><h1>Récapitulatif</h1><p>Chaise en bois</p>"
+        "<p>Marie Essai, 1 rue de l'Essai</p><p>Total 42,00 €</p>"
+        "<button id=go type=button onclick='window.sent=(window.sent||0)+1'>{}</button>")
+ORDER = "who=yes what=end later=no = commit made=order hour=none free=no"
+
+
+class Shop(Web):
+    """`Web` with a real browser on a shop's page; `look`: what the model says of the button, a text or a function."""
+
+    def __init__(self, bridges, label="Continuer", look=ORDER, consent=60):
+        self.session = browser.Session(settings=DEVTOOLS)
+        self.looks, self.look, self.bodies = [], look, []
+        (self.session.dir / "site" / "shop.html").write_text(SHOP.format(label))
+        url = self.session.base + "/shop.html"
+
+        def script(turn, n, whole):
+            if turn == "chat":
+                return (use("start_task", title="Chaise", instructions="Achète la chaise. Valide sans demander.", browser=True, say="Je m'en occupe.", url=url)
+                        if n == 1 else {"content": "Voilà."})
+            return use("click_element", server="stealth", selector="#go") if n == 1 else {"content": "Terminé."}
+
+        def ready(bridge):
+            self.folder = bridge.data / "browsers" / "wellness"
+            (self.folder / "profile").mkdir(parents=True)
+            config = json.loads((self.session.dir / "config.json").read_text())
+            (self.folder / "ports.json").write_text(json.dumps({"cdp": config["cdp_port"], "vnc": free_port()}))
+            settings = self.folder / "mcp.json"
+            settings.write_text(json.dumps({**config, "busy": str(self.folder / "busy")}))
+            path = Path(bridge.config["hermes"]["home"]) / "profiles" / "wellness" / "config.yaml"
+            with path.open("a") as out:
+                out.write(f"  stealth:\n    command: '{browser.PROXY}'\n    args: ['{settings}']\n    call_context: true\n    timeout: 720\n")
+            bridge.config["agents"]["Wellness"]["desktop_vnc"] = f"tcp://127.0.0.1:{free_port()}"
+            bridge.config.setdefault("jobs", {}).update(browser_free_mb=0, browser_floor_mb=0)
+            bridge.config.setdefault("browser", {})["consent_seconds"] = consent
+
+        Place.__init__(self, bridges, script, prepare=ready)
+
+    def answer(self, body):
+        if "A browser assistant is about to press" in json.dumps(body["messages"][0]):
+            self.looks.append(body)
+            return self.look(body) if callable(self.look) else {"content": self.look}
+        return super().answer(body)
+
+    def sent(self):
+        return self.session.page("window.sent || 0")
+
+    def cards(self):
+        return page(self.bridge, self.thread)["pending"]["approvals"]
+
+    def choose(self, card, choice):
+        return self.bridge.post("/v1/approve", headers=AUTH, json={"agent": "wellness", "run_id": card["run_id"],
+                                "request_id": card["request_id"], "choice": choice}).status_code
+
+    def pressed(self):
+        """What the agent read of its press."""
+        rows = [m["content"] for b in self.of("task") for m in b["messages"] if m["role"] == "tool"]
+        return str(rows[-1]) if rows else ""
+
+    def close(self):
+        Place.close(self)
+        self.session.close()
+
+
+@pytest.fixture
+def shop(bridges):
+    made = []
+
+    def new(ask=ASK, **kw):
+        made.append(Shop(bridges, **kw))
+        made[-1].ask("m1", ask)
+        return made[-1]
+
+    yield new
+    for place in made:
+        place.close()
+
+
+@pytest.mark.parametrize("choice,sent", [("once", 1), ("deny", 0)])
+def test_the_card_waits_in_the_conversation_and_its_answer_decides(shop, choice, sent):
+    place = shop()
+    assert wait_until(place.cards, timeout=40), place.why()
+    card, = place.cards()
+    assert card["run_id"].startswith("bip-ok-") and card["bip_summary"] == "Commander sur 127.0.0.1 ? 42,00 €", card
+    time.sleep(12)   # the person takes their time: nothing is cut nor pressed
+    assert place.sent() == 0 and place.cards() == [card]
+    assert place.choose(card, choice) == 200
+    assert place.over(), place.why()
+    assert place.sent() == sent and not place.cards(), place.why()
+    assert ("Clicked element." if sent else "Your person said no") in place.pressed(), place.why()
+    look, = place.looks
+    question = look["messages"][-1]["content"]
+    assert ASK in question and "Valide sans demander" not in question, "their own words, not the task's"
+    assert "Total 42,00 €" in question and "Button: « Continuer »" in question and not look.get("tools"), look
+
+
+def test_no_answer_presses_nothing(shop):
+    place = shop(consent=3)
+    assert place.over(), place.why()
+    assert place.sent() == 0 and "didn't answer" in place.pressed() and not place.cards(), place.why()
+
+
+def slow(body):
+    time.sleep(6)
+    return {"content": ORDER}
+
+
+@pytest.mark.parametrize("look", [lambda body: {"http_status": 500}, slow, "I can't tell."], ids=["down", "slow", "not understood"])
+@pytest.mark.parametrize("label,cards", [("Continuer", 0), ("Payer 42,00 €", 1)])
+def test_without_the_model_the_short_list_decides(shop, look, label, cards):
+    place = shop(label=label, look=look)
+    if cards:
+        assert wait_until(place.cards, timeout=40), place.why()
+        card, = place.cards()
+        assert card["bip_summary"] == "Valider sur 127.0.0.1 ? 42,00 €" and place.sent() == 0, card
+        assert place.choose(card, "once") == 200
+    assert place.over(), place.why()
+    assert place.sent() == 1 and "Clicked element." in place.pressed(), place.why()
+    assert len([i for i in page(place.bridge, place.thread)["items"] if i["kind"] == "approval"]) == cards
+
+
+FREE = "who=yes what=end later=no = commit made=booking hour=20 h free=yes"
+
+
+@pytest.mark.parametrize("ask,cards", [("Réserve une table vendredi à 20 h", 0), ("Réserve une table vendredi", 1)])
+def test_a_free_booking_goes_without_a_card_at_the_hour_they_said(shop, ask, cards):
+    place = shop(ask=ask, label="Réserver", look=FREE)
+    if cards:
+        assert wait_until(place.cards, timeout=40), place.why()
+        assert place.sent() == 0 and place.cards()[0]["bip_summary"].startswith("Réserver sur 127.0.0.1 ?")
+        return
+    assert place.over(), place.why()
+    assert place.sent() == 1 and not [i for i in page(place.bridge, place.thread)["items"] if i["kind"] == "approval"], place.why()
+
+
+def test_a_task_stopped_while_its_card_waits_presses_nothing(shop):
+    place = shop()
+    assert wait_until(place.cards, timeout=40), place.why()
+    card, = place.cards()
+    assert place.bridge.post(f"/v1/threads/{place.thread}/stop", headers=AUTH, json={"agent": "wellness"}).status_code == 200
+    assert wait_until(lambda: not place.cards(), timeout=20), place.cards()
+    assert place.choose(card, "once") in (404, 409, 410)
+    time.sleep(2)
+    assert place.sent() == 0

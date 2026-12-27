@@ -1257,13 +1257,14 @@ async fn pointer_control(
 
 const FOCUS_UNAVAILABLE: &str = "Key not sent: the focused control could not be checked.";
 
-/// Keep the innermost focus in its own world until dispatch finishes.
+/// Keep the innermost focus in its own world until dispatch finishes. Last, the frames between the page and it.
 async fn focused_control(
     cdp: &mut crate::card_fill::Cdp,
     mut ctx: i64,
     sessions: &mut Vec<String>,
-) -> Option<(String, i64, String)> {
+) -> Option<(String, i64, String, Vec<FrameWorld>)> {
     let mut root: Option<i64> = None;
+    let mut frames = Vec::new();
     for _ in 0..32 {
         let session = sessions.last()?.as_str();
         let previous_root = root.take();
@@ -1294,6 +1295,7 @@ async fn focused_control(
                 sessions.push(attached["sessionId"].as_str()?.to_string());
                 ctx = isolated_world(cdp, sessions.last()?, frame, "bipagents-guard").await?;
             }
+            frames.push((sessions.last()?.clone(), ctx));
             continue;
         }
         if let Some(shadow) = node["shadowRoots"].as_array().and_then(|roots| {
@@ -1305,7 +1307,8 @@ async fn focused_control(
                 continue;
             }
         }
-        return Some((session.to_owned(), ctx, obj.to_owned()));
+        frames.pop(); // its own
+        return Some((session.to_owned(), ctx, obj.to_owned(), frames));
     }
     None
 }
@@ -4882,7 +4885,7 @@ impl Proxy {
             .await.map_err(|_| KEY_CHANGED.to_string())?;
         let mut sessions = vec![session.to_string()];
         let result = async {
-            let (frame, world, obj) = Box::pin(focused_control(cdp, ctx, &mut sessions))
+            let (frame, world, obj, between) = Box::pin(focused_control(cdp, ctx, &mut sessions))
                 .await.ok_or_else(|| FOCUS_UNAVAILABLE.to_string())?;
             let result = async {
                 let binding = json!({"name":"__bipClickReceipt", "executionContextName":"bipagents-guard"});
@@ -4893,7 +4896,7 @@ impl Proxy {
                 let params = json!({"objectId":obj, "functionDeclaration":mark, "returnByValue":true});
                 let marked = cdp.call("Runtime.callFunctionOn", params, Some(&frame)).await.map_err(|_| KEY_CHANGED.to_string())?;
                 if marked["result"]["value"] == true {
-                    Box::pin(self.may_press(cdp, &frame, world, session, ctx)).await?;
+                    Box::pin(self.may_press(cdp, &frame, world, &between, session, ctx)).await?;
                 }
                 let target = target_script_from("", &vt, "this");
                 let guard = include_str!("../assets/browser_key.js");
@@ -4973,10 +4976,10 @@ impl Proxy {
         Ok(())
     }
 
-    /// What is about to be pressed (`__bipPressed`, in its frame's world) and what its page says, the page around its
+    /// What is about to be pressed (`__bipPressed`, in its frame's world) and what its page says, the pages around its
     /// frame with it. None: a field, a choice, a link, or a page that names no amount, hour, card nor contact field.
     async fn press_at(
-        cdp: &mut crate::card_fill::Cdp, frame: &str, world: i64, session: &str, ctx: i64,
+        cdp: &mut crate::card_fill::Cdp, frame: &str, world: i64, between: &[FrameWorld], session: &str, ctx: i64,
     ) -> Result<Option<Press>, String> {
         let fields = field_checks_js();
         let read = format!("(() => {{ {fields}{PRESS_JS} const b = globalThis.__bipPressed?.deref(); return b ? {{...around(b), last:isLast(b)}} : null; }})()");
@@ -4984,11 +4987,14 @@ impl Proxy {
         if seen.is_null() {
             return Ok(None);
         }
-        let around = if frame == session && world == ctx { None } else {
+        let mut parts = Vec::new();
+        if frame != session || world != ctx {
             let read = format!("(() => {{ {fields}{PRESS_JS} return around(null); }})()");
-            Some(cdp.evaluate(session, ctx, &read).await.map_err(|_| STALE_SCREEN.to_string())?)
-        };
-        let parts: Vec<&Value> = around.iter().chain([&seen]).collect();
+            for (at, world) in [(session, ctx)].into_iter().chain(between.iter().rev().map(|(s, w)| (s.as_str(), *w))) {
+                parts.push(cdp.evaluate(at, world, &read).await.map_err(|_| STALE_SCREEN.to_string())?);
+            }
+        }
+        parts.push(seen.clone());
         if seen["last"] != true && parts.iter().all(|p| p["speaks"] != true) {
             return Ok(None);
         }
@@ -4999,7 +5005,7 @@ impl Proxy {
                 prices.push(price.to_string());
             }
         }
-        let host = url::Url::parse(&text(around.as_ref().unwrap_or(&seen), "url")).ok().and_then(|u| u.host_str().map(str::to_string));
+        let host = url::Url::parse(&text(&parts[0], "url")).ok().and_then(|u| u.host_str().map(str::to_string));
         Ok(Some(Press {
             page: parts.iter().map(|p| text(p, "page")).collect::<Vec<_>>().join("\n\nIn a frame of that page:\n"),
             label: Some(text(&seen, "label")).filter(|l| !l.is_empty()).unwrap_or_else(|| "Enter".into()),
@@ -5014,11 +5020,11 @@ impl Proxy {
     /// The second look (second_look.rs), once per press: the model says what this button does on this page, its answer
     /// kept while the page stays the same; what orders, books or pays waits for the person's yes, once.
     async fn may_press(
-        &self, cdp: &mut crate::card_fill::Cdp, frame: &str, world: i64, session: &str, ctx: i64,
+        &self, cdp: &mut crate::card_fill::Cdp, frame: &str, world: i64, between: &[FrameWorld], session: &str, ctx: i64,
     ) -> Result<(), String> {
         const YES_SECONDS: f64 = 600.0;
         let kept = || self.current_tab.press.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(press) = Self::press_at(cdp, frame, world, session, ctx).await? else { return Ok(()) };
+        let Some(press) = Self::press_at(cdp, frame, world, between, session, ctx).await? else { return Ok(()) };
         let deal = press.deal();
         if let Some((_, _, used)) = kept().yes.as_mut().filter(|(d, at, used)| {
             *d == deal && crate::py::time_time() - *at < YES_SECONDS && used.is_none_or(|doc| doc == press.doc)
@@ -5053,7 +5059,7 @@ impl Proxy {
             return Err(answer["said"].as_str().map_or(PRESS_THEMSELVES.into(), |said| format!("{NOT_PRESSED}{said}")));
         }
         kept().yes = Some((deal.clone(), crate::py::time_time(), None));
-        match Self::press_at(cdp, frame, world, session, ctx).await {
+        match Self::press_at(cdp, frame, world, between, session, ctx).await {
             Ok(Some(now)) if now.deal() == deal && now.doc == press.doc => {
                 kept().yes = Some((deal, crate::py::time_time(), Some(press.doc)));
                 Ok(())
@@ -5104,7 +5110,7 @@ impl Proxy {
               if (txt) {{ \
                 const low = txt.toLowerCase(); \
                 const main = document.querySelector('main, [role=main], article'); \
-                const labelsOf = e => {{ \
+                const namesOf = e => {{ \
                   const out = []; \
                   const push = v => {{ const n = norm(v); if (n) out.push(n); }}; \
                   if (e.matches('[role=option]')) push((e.innerText || '').split('\\n')[0]); \
@@ -5121,7 +5127,7 @@ impl Proxy {
                 }}; \
                 const score = e => {{ \
                   let base = 0; \
-                  for (const l of labelsOf(e)) {{ const s = scoreOne(l); if (s > base) base = s; }} \
+                  for (const l of namesOf(e)) {{ const s = scoreOne(l); if (s > base) base = s; }} \
                   if (!base) return 0; \
                   if (main && main.contains(e)) base += 15; \
                   if (e.closest('[role=option],[role=listbox],[role=gridcell]')) base += 120; \
@@ -5290,7 +5296,7 @@ impl Proxy {
                 control.between = Box::pin(frames_between(cdp, &sessions, &control.frame))
                     .await.ok_or_else(|| CLICK_CHANGED.to_string())?;
             }
-            Box::pin(self.may_press(cdp, &control.session, control.ctx, session, ctx)).await?;
+            Box::pin(self.may_press(cdp, &control.session, control.ctx, &control.between, session, ctx)).await?;
             let probe = screen_script(json!({"indexed":indexed, "point":[x,y]}));
             let state = cdp.evaluate(session, ctx, &probe).await.map_err(|_| CLICK_CHANGED.to_string())?;
             if let Some(reason) = self.check_screen(&state, indexed) {

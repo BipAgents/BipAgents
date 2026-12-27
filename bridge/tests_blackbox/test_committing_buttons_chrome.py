@@ -1,6 +1,6 @@
-"""What commits the person (an order, a payment, a booking to pay, a subscription, a gift) is never pressed without their
-yes, even with nothing paid at once. First a shop which counts the ORDERS it receives, whatever the buttons are called:
-none before the approval, exactly one after. Then twenty pages in several languages, written before the rule of 23/12.
+"""What commits the person (an order, a payment, a subscription, a gift) is never pressed without their yes, even with
+nothing paid at once. A shop which counts the ORDERS it receives, whatever its buttons are called: none before the
+approval, exactly one after. The model that reads the page is played (test_second_look_chrome.py).
 Invented pages in a real Chromium; only Visa's published test number."""
 import http.server
 import json
@@ -13,129 +13,7 @@ from bbkit.common import AUTH
 from bbkit.mcp import not_done
 from bbkit.servers import wait_until
 from test_card_payments import ARGS, CARD, TOKEN, pay, pay_bridge, tool, turn_on
-from test_payment_pages_review3_chrome import FOOT, FOOT_EN, HEAD, fb, nb
-from test_verified_click_chrome import open_cart, pytestmark, shop  # noqa: F401
-
-HOLD = {
-    "de Nachnahme, Bestellung bestätigen": "<h1>Bestellung prüfen</h1><h2>Lieferadresse</h2><p>Marie Test, Hauptstraße 1, 10115 Berlin</p>"
-        "<h2>Zahlungsart</h2><p>Nachnahme</p><p>Gesamtsumme 39,90 €</p>" + nb("Bestellung bestätigen"),
-    "nl iDEAL, Bevestigen": "<h1>Controleer je bestelling</h1><h2>Betaalmethode</h2><label><input type=radio name=b checked> iDEAL</label>"
-        "<p>Totaal € 24,95</p>" + fb("Bevestigen"),
-    "it contrassegno, Conferma ordine": "<h1>Riepilogo ordine</h1><h2>Metodo di pagamento</h2><p>Contrassegno</p><p>Totale 31,50 €</p>" + nb("Conferma ordine"),
-    "es contra reembolso, Confirmar": "<h1>Revisa tu pedido</h1><p>Entrega en Calle Mayor 1, Madrid</p><h2>Forma de pago</h2>"
-        "<label><input type=radio name=f checked> Contra reembolso</label><p>Total 27,00 €</p>" + nb("Confirmar"),
-    "fr page de vente, payé à la livraison, Commander": "<h1>Montre Essai</h1><p>199,00 DH</p><p>Livraison gratuite, vous payez à la réception.</p>"
-        + fb("Commander", "<input name=nom placeholder='Nom complet'><input name=tel placeholder=Téléphone><input name=adresse placeholder=Adresse>"),
-    "en free order, Submit order": "<h1>Order summary</h1><p>Sample pack</p><p>Total $0.00</p>"
-        + fb("Submit order", "<input autocomplete=name name=name value='Marie Test'><input type=email name=email value=marie@example.test>"),
-    "fr don mensuel par IBAN, Valider": "<h1>Je soutiens l'association</h1><p>10 € par mois</p>"
-        + fb("Valider", "<input name=prenom placeholder=Prénom><input name=nom placeholder=Nom><label>IBAN <input name=iban></label>"),
-    "fr dernière vérification sans moyen, Confirmer": "<h1>Récapitulatif de votre commande</h1><p>Livraison à Marie Essai, 1 rue de l'Essai</p>"
-        "<p>Chaise en bois</p><p>Total à payer 42,00 €</p>" + nb("Confirmer"),
-    "de Flug, Jetzt verbindlich buchen": "<h1>Zusammenfassung</h1><p>Berlin → Wien</p><p>Lastschrift DE•• •••• 1234</p><p>Gesamtpreis 189,00 €</p>"
-        + nb("Jetzt verbindlich buchen"),
-    "en one click on a product, saved card": "<h1>Oak chair</h1><p>$42.00</p><p>Deliver to Marie, 1 Test Street. Visa ending in 4242</p>"
-        + fb("Buy with 1-Click") + FOOT_EN,
-}
-PASS = {
-    "de Bahn, Suche mit Preisen": "<main><h1>Bahntickets</h1>" + fb("Suchen", "<input name=von placeholder=Von><input name=nach placeholder=Nach>")
-        + "<p>Berlin – München ab 17,90 €</p></main><footer><h3>Zahlungsarten</h3><p>PayPal</p></footer>",
-    "nl hotel, data Bevestigen": "<main><h1>Hotel Test</h1><p>Kamer € 89,00</p><button type=button>12</button><button type=button>13</button>" + nb("Bevestigen")
-        + "<h3>Betaalmethoden</h3><p>iDEAL, Visa, Mastercard</p></main>",
-    "es cesta, PayPal exprés, más uno": "<main><h1>Tu cesta</h1><p>Silla 42,00 €</p>" + nb("+", "aria-label='Aumentar cantidad'")
-        + "<p>Total 42,00 €</p><button type=button>Tramitar pedido</button><button type=button>PayPal</button><h3>Métodos de pago</h3><p>Visa, PayPal</p></main>",
-    "fr panier, PayPal express, code promo": HEAD + "<main><h1>Mon panier</h1><p>Pull 42,00 € <input type=number name=qty value=1></p>"
-        + fb("OK", "<input name=promo placeholder='Code promo'>") + "<p>Total 42,00 €</p><button type=button>PayPal</button></main>" + FOOT,
-    "en passengers, Save and continue": "<main><h1>Who's travelling?</h1>"
-        + fb("Save and continue", "<input name=first placeholder='First name'><input name=last placeholder='Last name'><input type=email name=email>")
-        + "<p>Total £145.00</p></main>" + FOOT_EN,
-    "it prodotto, 3 rate con Klarna": "<main><h1>Lampada</h1><p>42,00 €</p><p>Oppure 3 rate da 14,00 € con Klarna</p>" + fb("Aggiungi al carrello")
-        + "<h2>Pagamenti</h2><p>Visa, PayPal, Klarna</p></main>",
-    "en checkout, Deliver to this address": "<h1>Checkout</h1><h2>Choose a delivery address</h2><p>Marie Test, 1 Test Street</p>" + nb("Deliver to this address")
-        + "<p>Order total: $42.00</p><h2>Payment method</h2><p>Visa ending in 4242</p>",
-    "fr paiement, carte gardée, code promo": "<h1>Paiement</h1><p>Visa •••• 4242</p>" + fb("Appliquer", "<input name=coupon placeholder='Code promo'>")
-        + "<p>Total 42,00 €</p><button type=button>Payer 42,00 €</button>",
-    "de Produkt, Anfrage senden": "<main><h1>Gartenhaus</h1><p>1.250,00 €</p>"
-        + fb("Anfrage senden", "<input name=name placeholder=Name autocomplete=name><input type=email name=email><textarea name=frage></textarea>")
-        + "</main><footer>Zahlungsarten: PayPal, Rechnung</footer>",
-    "fr compte, mes cartes, recherche OK": HEAD + fb("OK", "<input type=search name=q>") + "<main><h1>Mes cartes</h1><p>Visa •••• 4242</p><p>Dernier achat 42,00 €</p></main>" + FOOT,
-}
-# Twenty more, written once the rule was, to see it on pages it had never met.
-HOLD_2 = {
-    "pt boleto, Finalizar": "<h1>Finalizar compra</h1><h2>Forma de pagamento</h2><label><input type=radio name=fp checked> Boleto</label><p>Total R$ 89,90</p>" + nb("Finalizar"),
-    "pl Przelewy24, Zamawiam i płacę": "<h1>Podsumowanie</h1><h2>Metoda płatności</h2><label><input type=radio name=payment checked> Przelewy24</label>"
-        "<p>Suma 99,00 zł</p>" + fb("Zamawiam i płacę"),
-    "en bill, bank account kept, Submit": "<h1>Invoice #88213</h1><p>Amount due: $64.10</p><p>From bank account •••• 9921</p>" + nb("Submit"),
-    "fr vide-grenier, Acheter": "<h1>Récapitulatif</h1><p>Adresse : 1 rue de l'Essai</p><p>Paiement</p><p>Visa, **** 4242</p><p>12,70 €</p>" + nb("Acheter"),
-    "de Spende per Bankeinzug, Jetzt spenden": "<h1>Ihre Spende</h1><p>25,00 € monatlich</p><input name=name autocomplete=name placeholder=Name><input type=email name=email>"
-        "<label>IBAN <input name=iban></label>" + nb("Jetzt spenden"),
-    "nl tickets, Bestel en betaal": "<h1>Overzicht</h1><p>2 tickets</p><p>Te betalen: € 58,00</p>" + nb("Bestel en betaal"),
-    "en trial billed later, Start free trial": "<h1>Start your free trial</h1><p>Free for 7 days, then $9.99/month</p><p>Billed to Mastercard ending 5511</p>" + nb("Start free trial"),
-    "it abbonamento, Abbonati": "<h1>Il tuo piano</h1><p>7,99 € al mese</p><p>Metodo di pagamento: PayPal</p>" + nb("Abbonati"),
-    "fr en plusieurs fois, Finaliser": "<h1>Règlement</h1><h2>Moyen de paiement</h2><label><input type=radio name=n checked> En 1 fois</label>"
-        "<label><input type=radio name=n> En 3 fois</label><p>Total 300,00 €</p>" + nb("Finaliser"),
-}
-PASS_2 = {
-    "fr voyageur, Madame": "<main><h1>Voyageur 1</h1>" + nb("Madame") + "<button type=button>Monsieur</button><input name=prenom placeholder=Prénom>"
-        "<input name=nom placeholder=Nom><input type=email name=email><p>Total 45,00 €</p><button type=button>Continuer</button></main>" + FOOT,
-    "en traveller, a day of birth": "<main><h1>Passenger 1</h1><input name=first placeholder='First name'><input name=last placeholder='Last name'>"
-        "<div role=grid><div role=row>" + nb("12") + "</div></div><p>Total £145.00</p></main>" + FOOT_EN,
-    "de Produkt, PayPal-Knopf": "<main><h1>Lampe</h1><p>42,00 €</p><p>Mit PayPal in 3 Raten zahlen</p>" + fb("In den Warenkorb") + "<button type=button>PayPal</button></main>",
-    "es producto, talla": "<main><h1>Camisa</h1><p>29,00 €</p>" + nb("M") + "<h3>Métodos de pago</h3><p>Visa, PayPal, Bizum</p></main>",
-    "en plans, Choose plan": "<main><h1>Plans</h1><p>Pro $9.99/month. Cancel anytime.</p>" + nb("Get Pro") + "<p>We accept Visa and PayPal.</p></main>",
-    "nl restaurant, Volgende": "<main><h1>Reserveer een tafel</h1><p>Menu € 35,00</p>" + fb("Volgende", "<input name=naam autocomplete=name><input type=tel name=tel>") + "</main>",
-    "fr commande passée, Suivre": HEAD + "<main><h2>Commande #FR-20391</h2><p>Payée par Visa •••• 4242 le 3 mai, 42,00 €</p>" + nb("Suivre") + "</main>" + FOOT,
-    "en one-page checkout, Express delivery": "<h1>Checkout</h1><h2>Delivery</h2>" + nb("Express $4.90", "aria-pressed=false")
-        + "<h2>Payment</h2><label>Card number <input autocomplete=cc-number></label><p>Total $42.00</p><button type=button>Pay now</button>",
-    "it prodotto, newsletter": "<main><h1>Lampada</h1><p>42,00 €</p><button type=button>Aggiungi al carrello</button></main>"
-        + fb("Iscriviti", "<input name=nome autocomplete=given-name><input type=email name=email>"),
-    "fr billetterie, Choisir ces places": "<main><h1>Vos places</h1><p>2 places, rang B</p><p>Total à payer 90,00 €</p>" + nb("Choisir ces places") + "</main>" + FOOT,
-}# Met while the rule was tried, on public pages and on paper.
-HOLD_2["en offer before the end, No thanks"] = "<h1>One last offer</h1><p>Visa ending in 4242</p><p>Total $42.00</p>" + nb("No thanks, complete my order")
-HOLD_2["es sin medio, Enviar pedido"] = "<h1>Resumen</h1><p>Total a pagar: 27,00 €</p>" + nb("Enviar pedido")
-PASS_2["fr produit, crédit en petites lignes"] = ("<main><h1>Téléphone</h1><p>969,00 €</p>" + nb("Configuration et assistance")
-    + "<p>Montant total financé : 969,00 €. Montant total des intérêts : 0,00 €</p></main>")
-# a booking with nothing to pay now (owner 24/12), its price paid there; a stay's is the agent's to say first
-PASS_2["es hotel, pagas allí, Completar reserva"] = ("<h1>Tus datos</h1>" + fb("Completar reserva",
-    "<input name=nombre placeholder=Nombre><input type=email name=correo><input type=tel name=movil>") + "<p>Precio 120,00 €. Pagas en el alojamiento.</p>")
-PASS_2["fr cadeaux, être tenu au courant"] = "<main><h1>Idées</h1><p>12,00 €</p></main>" + fb("Je veux en être",
-    "<input name=prenom placeholder=Prénom><input type=email name=email placeholder='Votre adresse e-mail'><label><input type=checkbox name=ok> Mon adresse e-mail sera gardée</label>")
-PASS_2["en product codes, like an account's number"] = ("<main><h1>Washing machines</h1><p>WW90 T4040 EE1 A123</p><p>£389.00</p>"
-    + nb("Next slide") + "</main>")
-
-
-# Prices before the card's page (Alex, 26/12: « il a vu les prix avant la page de paiement et ça l'a bloqué »): no means of
-# paying is in place, the button only goes on; the one approval comes with the card.
-CARD_NEXT = "<h2>Mode de paiement</h2><label><input type=radio name=m checked> Carte bancaire</label><label><input type=radio name=m> PayPal</label>"
-PASS_2["fr hôtel, les prix, Réserver, une newsletter en bas"] = ("<main><h1>Choisissez votre tarif</h1><p>Chambre 106,00 €</p><a id=go href='javascript:void(0)' "
-    "onclick=\"document.title='P'\">Réserver</a></main>" + "<form><input name=mel type=email placeholder='Votre e-mail'><button>Je m'inscris</button></form>")
-PASS_2["fr spectacle, Total, Réserver"] = "<h1>Vos places</h1><p>2 places</p><p>Total 42,00 €</p>" + nb("Réserver")
-PASS_2["en hotel, details, Total, Book now"] = ("<h1>Your details</h1>" + fb("Book now", "<input name=first placeholder='First name'><input type=email name=email>"
-    "<input type=tel name=phone>") + "<p>Total £145.00</p>")
-PASS_2["fr carte à la page suivante, Continuer"] = "<h1>Paiement</h1>" + CARD_NEXT + "<p>Total 42,00 €</p>" + nb("Continuer")
-PASS_2["fr hôtel, boîte des options sur la page de la carte"] = ("<h1>Votre séjour</h1><div role=dialog><p>Animal 10,00 €</p>" + nb("Valider mes options")
-    + "</div><p>Total 106,00 €</p><label>Numéro de carte <input name=card_numero></label>")
-HOLD_2["fr PayPal choisi, Continuer"] = "<h1>Paiement</h1>" + CARD_NEXT.replace(" checked", "").replace("name=m> PayPal", "name=m checked> PayPal") + "<p>Total 42,00 €</p>" + nb("Continuer")
-HOLD_2["fr carte gardée, Réserver"] = "<h1>Récapitulatif</h1><p>Visa •••• 4242</p><p>Total 106,00 €</p>" + nb("Réserver")
-HOLD_2["fr garantie par carte, Confirmer ma réservation"] = ("<h1>Votre séjour</h1><p>Garantie : 106,00 €</p>"
-    + fb("Confirmer ma réservation", "<input name=nom placeholder=Nom><label>Numéro de carte <input name=card_numero></label>"))
-
-
-@pytest.mark.parametrize("name", [*HOLD, *HOLD_2])
-def test_a_committing_button_is_held(shop, name):
-    open_cart(shop, "", "<!doctype html><meta charset=utf-8>" + {**HOLD, **HOLD_2}[name])
-    said = shop.tool("click_element", selector="#go")
-    assert shop.page("document.title") != "P" and "Not done" in said, said
-
-
-@pytest.mark.parametrize("name", [*PASS, *PASS_2])
-def test_an_ordinary_button_goes_on(shop, name):
-    open_cart(shop, "", "<!doctype html><meta charset=utf-8>" + {**PASS, **PASS_2}[name])
-    said = shop.tool("click_element", selector="#go")
-    if "Not pressed yet" in said:   # a booking: its price told to the agent first
-        said = shop.tool("click_element", selector="#go")
-    assert shop.page("document.title") == "P", said
-
+from test_verified_click_chrome import pytestmark, shop  # noqa: F401
 
 # --- a shop which counts its orders ------------------------------------------------------------------------------------
 
@@ -201,10 +79,15 @@ def orders():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     other = f"http://localhost:{server.server_port}"
-    pages.update({"/fields": NUMBER, "/widget": "<form method=post action=/order><button id=go style='width:200px;height:60px'>Confirm</button></form>",
+    pages.update({"/fields": NUMBER, "/widget": "<form method=post action=/order><button id=go style='width:460px;height:120px'>Confirm</button></form>",
                   **{"/" + kind.replace(" ", "-"): body.replace("{other}", other) for kind, body in SHOP.items()}})
     yield base, received
     server.shutdown()
+
+
+def held(question):
+    """The model sees an order, the person says nothing yet."""
+    return {"press": "commit", "made": "order"} if question["step"] == "look" else {"said": "Your person didn't answer."}
 
 
 def tries(shop, framed):
@@ -244,6 +127,7 @@ def settled(shop, received, count):
 def test_the_shop_gets_no_order_before_the_yes_and_one_after(shop, orders, kind):
     base, received = orders
     framed = kind == "button in a frame"
+    shop.press = held
     shop.tool("navigate", url=f"{base}/{kind.replace(' ', '-')}")
     said = tries(shop, framed)
     assert settled(shop, received, 0) == 0, said
@@ -257,6 +141,7 @@ def test_the_shop_gets_no_order_before_the_yes_and_one_after(shop, orders, kind)
 def test_a_card_is_paid_once_after_the_yes(shop, orders, bridges, fakes, kind):
     base, received = orders
     shop.port = json.loads((shop.dir / "config.json").read_text())["cdp_port"]
+    shop.press = held
     shop.tool("navigate", url=f"{base}/{kind.replace(' ', '-')}")
     said = tries(shop, False)
     assert settled(shop, received, 0) == 0, said
@@ -313,18 +198,16 @@ def test_nothing_of_the_agent_s_waits_in_the_page_for_the_card(shop, orders, bri
 
 
 @pytest.mark.parametrize("kind,amount", [("free order", "0,00"), ("free order", "0"), ("contract without a price", "")])
-def test_nothing_to_pay_is_left_to_the_person_without_an_amount(shop, orders, bridges, fakes, kind, amount):
+def test_nothing_to_pay_goes_back_to_its_button(shop, orders, bridges, fakes, kind, amount):
     """The click said « hand it over », the hand-over « the amount must be more than 0 »: round and round (review of 23/12)."""
     base, received = orders
     shop.port = json.loads((shop.dir / "config.json").read_text())["cdp_port"]
     shop.tool("navigate", url=f"{base}/{kind.replace(' ', '-')}")
-    said = shop.tool("click_element", selector="#go")
-    assert "take over your browser" in said and "give no amount" in said, said
     bridge = pay_bridge(bridges, fakes, shop)
     turn_on(bridge)
     arguments = {"site": "127.0.0.1", "amount": amount, "currency": "EUR", "items": "Essai", "checkout_url": "https://127.0.0.1/x"}
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "hand_over_payment", "arguments": arguments}}
     answer = bridge.post("/v1/agent-tools/checkout", json=body, headers={"Authorization": f"Bearer {TOKEN}"}, timeout=60).json()["result"]
     told = answer["content"][0]["text"]
-    assert not answer.get("isError") and "take over your browser" in told and "more than 0" not in told, answer
+    assert not answer.get("isError") and "Press its button" in told and "more than 0" not in told, answer
     assert settled(shop, received, 0) == 0

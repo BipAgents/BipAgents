@@ -76,6 +76,9 @@ class Session:
         self.answers = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
         self.id = 0
+        # the engine's side of a press looked at twice (second_look.rs): `press(question)` gives its answer; none, an
+        # engine that doesn't know the question, as Hermes' own
+        self.press = None
         self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "hermes"}})
         self.ask("tools/list", {})
 
@@ -85,13 +88,20 @@ class Session:
 
     def ask(self, method, params):
         self.id += 1
-        self.proxy.stdin.write((json.dumps({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params})
-                                + "\n").encode())
-        self.proxy.stdin.flush()
+        self.send({"id": self.id, "method": method, "params": params})
         while True:
             answer = self.answers.get(timeout=60)
-            if answer.get("id") == self.id:
+            if answer.get("method") == "bipagents/press":
+                said = self.press(answer["params"]) if self.press else None
+                if said is ...:   # it never answers
+                    continue
+                self.send({"id": answer["id"], **({"error": {"code": -32601, "message": "Method not found"}} if said is None else {"result": said})})
+            elif answer.get("id") == self.id:
                 return answer
+
+    def send(self, message):
+        self.proxy.stdin.write((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
+        self.proxy.stdin.flush()
 
     def tool(self, name, **arguments):
         answer = self.ask("tools/call", {"name": name, "arguments": {"instance_id": "i", **arguments}})

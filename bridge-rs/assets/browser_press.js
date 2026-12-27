@@ -91,7 +91,7 @@ const keyOn = (e, enter) => {
   return b ? pressOf(b) : enter && e.form && e.localName === 'input' ? e : null;
 };
 // The page for the second look, around the button `b` when it is here: the lines before and after it, the fields' names
-// and whether each is filled. `speaks`: it names an amount, an hour, a card or who the person is; else no question at all.
+// and whether each is filled. `speaks`: it names an amount, a means of paying, an hour or who the person is; else no question at all.
 const around = b => {
   const {roots, texts} = readAll(b?.getRootNode()), all = selector => roots.flatMap(r => [...r.querySelectorAll(selector)]);
   const said = e => line(e?.innerText || e?.getAttribute?.('aria-label') || e?.title || e?.querySelector?.('img')?.alt || '');
@@ -117,6 +117,6 @@ const around = b => {
   const near = b ? [...flat.slice(Math.max(0, at - 45), at), '>>> [THIS BUTTON]', ...flat.slice(at + 1, at + 14)] : flat.slice(0, 60);
   const text = flat.join(' '), prices = [...new Set(amounts(text))];
   return {label, prices, doc:performance.timeOrigin, url:location.href, card:inputs.some(e => paymentField(e)),
-    speaks:prices.length > 0 || /\b(?:[01]?\d|2[0-3]) ?[:h] ?[0-5]\d\b/.test(text) || inputs.some(e => paymentField(e) || isContact(e)),
+    speaks:prices.length > 0 || /[*•·]{2,} ?\d{4}\b|\b(?:visa|mastercard|amex|paypal|klarna|iban|sepa)\b/i.test(text) || /\b(?:[01]?\d|2[0-3]) ?[:h] ?[0-5]\d\b/.test(text) || inputs.some(e => paymentField(e) || isContact(e)),
     page:`Page: ${document.title} (${location.host}${location.pathname})${step && `\nCurrent step: ${step}`}\n${near.join('\n')}\nFields:\n${fields.join('\n') || '- none'}`};
 };
