@@ -1191,6 +1191,10 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict, run: 
         let ids: Vec<String> = askable(&config, agent).into_iter().map(|i| i.id).collect();
         return tool_text(&format!("tool: one of {}.", ids.join(", ")), true);
     };
+    // on the offer, « Santé » closed to its model: said now, never a card whose « Oui » would open nothing
+    if let Some(why) = (item.id == "health").then(|| crate::health::eu_refusal(&config, agent)).flatten() {
+        return tool_text(&why, true);
+    }
     let reason = crate::cards::quoted(arguments.get("why").and_then(Value::as_str).unwrap_or(""), REASON_MAX);
     if reason.is_empty() {
         return tool_text("why: one short sentence in their language, what you'll do with it for them.", true);
