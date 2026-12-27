@@ -549,26 +549,20 @@ def test_the_wave_s_update_gives_a_place_s_backup_units_the_start_timeout(tmp_pa
     assert migrations.BACKUP_START_TIMEOUT in json.loads((tmp_path / "migrations.json").read_text())["done"]
 
 
-def test_the_start_timeout_migration_keeps_an_encrypted_space_s_gate_and_skips_a_place_without_backups(tmp_path,
-                                                                                                        monkeypatch):
-    from bipinstall import hermes, migrations, space
+def test_the_start_timeout_migration_writes_the_units_and_skips_a_place_without_backups(tmp_path, monkeypatch):
+    from bipinstall import hermes, migrations
     units = tmp_path / ".config" / "systemd" / "user"
     units.mkdir(parents=True)
     (units / "bipagents-backup.service").write_text("[Service]\nType=oneshot\n")
-    (units / "bipagents-backup.service.d").mkdir()
-    (units / "bipagents-backup.service.d" / space.DROP_IN).write_text(space.drop_in(tmp_path / "space"))
     ran = []
     runner = hermes.Runner()
     monkeypatch.setattr(runner, "run", lambda args, **kw: ran.append(list(args)))
     assert "3 hours" in migrations.backup_start_timeout(runner, tmp_path)
     for name in ("bipagents-backup.service", "bipagents-backup-check.service"):
         assert "TimeoutStartSec=3h\n" in (units / name).read_text()
-    assert (units / "bipagents-backup-check.service.d" / space.DROP_IN).read_text() == \
-        space.drop_in(tmp_path / "space")
     timers = ["bipagents-backup.timer", "bipagents-backup-thin.timer"]
     assert ran == [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", *timers],
                    ["systemctl", "--user", "restart", *timers]]
-    assert (units / "bipagents-backup-thin.service.d" / space.DROP_IN).read_text() == space.drop_in(tmp_path / "space")
     assert migrations.BACKUP_CLEANUP in migrations.BRIDGE_ONLY
     assert dict(migrations.MIGRATIONS)[migrations.BACKUP_CLEANUP] == migrations.backup_cleanup
     backup.write_private(tmp_path / backup.STATE, {"last_ok": 123, "thin_started_at": 123})

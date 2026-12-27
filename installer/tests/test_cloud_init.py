@@ -296,14 +296,19 @@ def test_the_seat_agent_s_heartbeat_says_only_states_a_version_a_time_and_number
     (tmp_path / "bip2" / ".local" / "state" / "bipagents" / "asleep").write_text("1790000000")
     # its last person action (bridge-rs/src/used.rs): in the beat; place 1's bridge never wrote one, nothing said
     (tmp_path / "bip2" / ".local" / "state" / "bipagents" / "used").write_text("1789990000\n")
-    # place 2's encrypted space waits for its key (bridge-rs/src/space.rs): locked, not down
-    (tmp_path / "bip2" / ".local" / "share" / "bipagents" / "space").mkdir(parents=True)
-    (tmp_path / "bip2" / ".local" / "share" / "bipagents" / "space" / "locked.json").write_text(
-        '{"since": 1790000000, "reason": "key service unreachable", "tries": 3}')
+    # place 2's encrypted disk waits for its key (place-disk.py): locked, not down
+    disk = agent._place_disk()
+    for name in ("KEYS", "LOCKED"):
+        monkeypatch.setattr(disk, name, str(tmp_path / name))
+        (tmp_path / name).mkdir()
+    monkeypatch.setattr(agent, "_place_disk", lambda: disk)
+    (tmp_path / "KEYS" / "bip2.json").write_text("{}")
+    (tmp_path / "LOCKED" / "bip2.json").write_text('{"since": 1790000000, "reason": "key service unreachable", "tries": 3}')
     assert agent.health() == {"1": {"up": True, "hermes": True, "asleep": False, "version": "0123456789ab",
                                     "backup": 1790000000.5, "locked": None, "space_encryption": "plain"},
                               "2": {"up": False, "hermes": False, "asleep": True, "version": None, "backup": None,
-                                    "locked": "key service unreachable", "used": 1789990000, "space_encryption": "plain"}}
+                                    "locked": "key service unreachable", "used": 1789990000,
+                                    "space_encryption": "encrypted"}}
     (home / agent.BACKUP_STATE).write_text('{"sqlite_raw":true,"last_error":"private directory"}')
     assert agent.health()["1"]["backup_warning"] == "sqlite_locked"
     assert "private directory" not in str(agent.health())

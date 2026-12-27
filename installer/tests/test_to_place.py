@@ -757,31 +757,6 @@ def test_send_omits_links_without_losing_the_profile(place, tmp_path):
     assert not (profile / "alias").is_symlink()
 
 
-def test_send_uses_the_places_verified_encrypted_folders(place, tmp_path, monkeypatch):
-    from bipinstall import space
-    monkeypatch.delenv("BIPAGENTS_SPACE_DIR", raising=False)
-    new, config = place
-    mount = new / space.SPACE / "open"
-    (mount / "state").mkdir(parents=True)
-    (mount / "data").mkdir()
-    (mount / space.MARKER).touch()
-    (mount.parent / "space.json").write_text('{"enabled":true}')
-    state = new / to_place.FOLDER.parent
-    state.parent.mkdir(parents=True)
-    state.symlink_to(mount / "state")
-    config.write_text(config.read_text().replace(str(new / ".local/share/bipagents"), str(mount / "data")))
-    for name, folder in (("config", config.parent), ("hermes", new / ".hermes")):
-        folder.rename(mount / name)
-        folder.symlink_to(mount / name)
-    alone = tmp_path / "computer"
-    write(alone / ".hermes/config.yaml", "{}")
-    write(alone / ".hermes/SOUL.md", "Hello")
-    _, out = export(to_place.LoneHermes(alone / ".hermes", alone), tmp_path, lone=True)
-    to_place.bring_in(out, CODE, hermes.Runner(dry=True), base=new, repo=tmp_path / "repo")
-    assert (mount / "hermes/profiles/perso/SOUL.md").read_text() == "Hello"
-    assert not (mount / "state/import/in").exists()
-
-
 @pytest.mark.parametrize("rel", [".hermes", ".local/share/bipagents"])
 def test_send_refuses_a_redirected_destination(place, tmp_path, rel):
     new, _ = place

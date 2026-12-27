@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -27,8 +27,6 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::config::Config;
-use crate::private_temp::Folder;
-use crate::sealed_keys::Place;
 
 /// The script the checked copy carries first in its head.
 pub const SCRIPT: &str = include_str!("../assets/page_check.js");
@@ -214,7 +212,8 @@ fn chrome_flags(profile: &Path, url: &str) -> Vec<String> {
     .collect()
 }
 
-fn browser_command(runner: &Runner, dir: &Path, name: &str, protected: bool) -> Command {
+/// The command for `runner`, the check's folder `dir` (the frame and the page in `dir/c`, the profile `dir`).
+pub fn command(runner: &Runner, dir: &Path, name: &str) -> Command {
     let url = format!("file://{}/c/f.html", dir.display());
     match runner {
         Runner::Binary(binary) => {
@@ -231,10 +230,6 @@ fn browser_command(runner: &Runner, dir: &Path, name: &str, protected: bool) -> 
             // Chromium (places install it: installer/cloud/user-data.yaml, Hermes' sandboxes need it too)
             c.args(["run", "--rm", "--init", "--pull=never", "--name", name, "--network", "none", "--cap-drop", "ALL"]);
             c.args(["--security-opt", "no-new-privileges", "--memory", "1g", "--shm-size", "256m", "-e", "HOME=/tmp"]);
-            if protected {
-                // Keep the profile out of the image's writable layer, separate from the read-only pages.
-                c.args(["--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777"]);
-            }
             if podman {
                 // the image runs as its user bip (1000): the host user is them (as browsers.rs)
                 c.args(["--userns", "keep-id:uid=1000,gid=1000", "--timeout", &hard]);
@@ -355,36 +350,41 @@ impl Drop for Slot {
     }
 }
 
+/// The check's own folder, gone when dropped: a new random name made by this call alone (never one that exists: another
+/// account on the same server could have made it in the shared temporary folder), readable by the bridge's account only
+/// (review 20/11). The bridge's pid first: what a check left running says which bridge or test it is of (30/11).
+struct Folder {
+    path: PathBuf,
+    name: String,
+}
+
+impl Folder {
+    fn new() -> std::io::Result<Folder> {
+        use std::os::unix::fs::DirBuilderExt;
+        let name = format!("bip-page-check-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
+        let path = std::env::temp_dir().join(&name);
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Folder { path, name })
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 fn write_pages(folder: &Folder, locked: &str) -> std::io::Result<()> {
     use std::io::Write;
     let token = uuid::Uuid::new_v4().simple().to_string();
-    if !folder.protected() {
-        // Keep the original umask and container permissions on unencrypted installations.
-        let pages = folder.path.join("c");
-        std::fs::create_dir(&pages)?;
-        std::fs::create_dir(folder.path.join("empty"))?;
-        let write = |name, text: String| {
-            std::fs::OpenOptions::new().write(true).create_new(true).open(pages.join(name))?.write_all(text.as_bytes())
-        };
-        write("p.html", checked_copy(locked, &token))?;
-        return write("f.html", frame(&token));
-    }
-    folder.dir.mkdir("c".as_ref(), 0o700)?;
-    folder.dir.mkdir("empty".as_ref(), 0o700)?;
-    let pages = folder.dir.sub(Path::new("c"))?;
-    pages.write_file("p.html".as_ref(), 0o600, None, |f| f.write_all(checked_copy(locked, &token).as_bytes()))?;
-    pages.write_file("f.html".as_ref(), 0o600, None, |f| f.write_all(frame(&token).as_bytes()))
-}
-
-fn launch(runner: &Runner, folder: &Folder) -> Command {
-    let mut c = guarded(&browser_command(runner, &folder.path, &folder.name, folder.protected()));
-    if folder.protected() && matches!(runner, Runner::Binary(_)) {
-        // Set these on the guard itself, which forwards argv only. Never change the bridge's environment.
-        for key in ["HOME", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"] {
-            c.env(key, &folder.path);
-        }
-    }
-    c
+    let pages = folder.path.join("c");
+    std::fs::create_dir(&pages)?;
+    std::fs::create_dir(folder.path.join("empty"))?;
+    let write = |name, text: String| {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(pages.join(name))?.write_all(text.as_bytes())
+    };
+    write("p.html", checked_copy(locked, &token))?;
+    write("f.html", frame(&token))
 }
 
 /// The check of a page as kept (`locked`). None: not checked (no Chromium, busy, too slow, the page broke it).
@@ -399,8 +399,7 @@ pub fn check(config: &Config, locked: &str) -> Option<Vec<Found>> {
         return None;
     };
     let started = Instant::now();
-    let place = Place::of(config);
-    let folder = Folder::page(&place).ok()?;
+    let folder = Folder::new().ok()?;
     let result = run_within(&runner, &folder, locked, DEADLINE);
     drop(folder);
     let ms = started.elapsed().as_millis() as u64;
@@ -420,7 +419,7 @@ pub fn check(config: &Config, locked: &str) -> Option<Vec<Found>> {
             // each page waiting for nothing)? A page with nothing in it tells, in the background: only a slow browser
             // pauses the check
             tracing::info!(ms = ms, "page layout check: too slow, skipped");
-            probe(runner.clone(), key.clone(), place);
+            probe(runner.clone(), key.clone());
             None
         }
         Err(Skip::Page) => {
@@ -437,7 +436,7 @@ pub fn check(config: &Config, locked: &str) -> Option<Vec<Found>> {
 
 /// After a check too slow: the browser checked on an empty page, off the person's turn; late or silent there too, the
 /// check pauses for every page a while.
-fn probe(runner: Runner, key: String, place: Place) {
+fn probe(runner: Runner, key: String) {
     use std::sync::atomic::Ordering;
     if PROBING.swap(true, Ordering::SeqCst) {
         return;
@@ -445,7 +444,7 @@ fn probe(runner: Runner, key: String, place: Place) {
     std::thread::spawn(move || {
         // one of the browsers at once too (relecture 3, f2): none free, no probe this time
         let Some(_slot) = Slot::take() else { return PROBING.store(false, Ordering::SeqCst) };
-        let late = match Folder::page(&place) {
+        let late = match Folder::new() {
             Ok(folder) => {
                 // twice the time a page gets: a busy moment is not a slow browser
                 let result = run_within(&runner, &folder, PROBE_PAGE, DEADLINE * 2);
@@ -474,7 +473,7 @@ enum Skip {
 fn run_within(runner: &Runner, folder: &Folder, locked: &str, deadline: Duration) -> Result<Vec<Found>, Skip> {
     let name = folder.name.as_str();
     write_pages(folder, locked).map_err(|_| Skip::Broken)?;
-    let mut child = launch(runner, folder)
+    let mut child = guarded(&command(runner, &folder.path, &folder.name))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -679,30 +678,6 @@ each: @media (prefers-color-scheme:dark), or the kit's variables, which follow)"
 mod tests {
     use super::*;
 
-    #[test]
-    fn private_temp_page_and_profile_are_isolated_without_launching_a_browser() {
-        use std::os::unix::fs::PermissionsExt;
-        crate::private_temp::tests::isolated(|place| {
-            let folder = Folder::page(&place).unwrap();
-            let path = folder.path.clone();
-            assert!(path.starts_with(place.space.join("open/.bridge-tmp")));
-            write_pages(&folder, "<html><head></head><body>test-page</body></html>").unwrap();
-            assert!(std::fs::read_to_string(path.join("c/p.html")).unwrap().contains("test-page"));
-            for file in ["c/p.html", "c/f.html"] {
-                assert_eq!(path.join(file).metadata().unwrap().permissions().mode() & 0o777, 0o600);
-            }
-            let host = launch(&Runner::Binary("fake".into()), &folder);
-            for key in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"] {
-                assert!(host.get_envs().any(|(k, v)| k == key && v == Some(path.as_os_str())));
-            }
-            let image = launch(&Runner::Image { engine: "podman".into(), image: "fake".into() }, &folder);
-            let args = image.get_args().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
-            assert!(args.contains("--tmpfs /tmp:") && args.contains("/c:ro,Z") && args.contains("--network none"));
-            drop(folder);
-            assert!(!path.exists());
-        });
-    }
-
     fn found(width: u32) -> Found {
         Found { width, page: width, ..Default::default() }
     }
@@ -775,7 +750,7 @@ mod tests {
     fn the_container_has_no_network_and_no_file_policy() {
         let dir = Path::new("/tmp/bip-page-check-1-0");
         let c =
-            browser_command(&Runner::Image { engine: "/usr/bin/podman".into(), image: "bipagents-browser".into() }, dir, "n", false);
+            command(&Runner::Image { engine: "/usr/bin/podman".into(), image: "bipagents-browser".into() }, dir, "n");
         let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let joined = args.join(" ");
         assert!(joined.contains("--network none"), "{joined}");
@@ -791,7 +766,7 @@ mod tests {
     fn the_container_stops_by_itself_and_says_whose_it_is() {
         let dir = Path::new("/tmp/bip-page-check-7-x");
         for engine in ["/usr/bin/podman", "/usr/bin/docker"] {
-            let c = browser_command(&Runner::Image { engine: engine.into(), image: "img".into() }, dir, "bip-page-check-7-x", false);
+            let c = command(&Runner::Image { engine: engine.into(), image: "img".into() }, dir, "bip-page-check-7-x");
             let joined = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
             assert!(joined.starts_with("run --rm --init "), "{joined}");
             assert_eq!(joined.contains("--timeout 30"), engine.ends_with("podman"), "{joined}");
@@ -803,7 +778,7 @@ mod tests {
     /// The browser runs in a group of its own behind the guard, as given (the guard's shell becomes it).
     #[test]
     fn the_browser_runs_as_given_behind_its_guard() {
-        let browser = browser_command(&Runner::Binary("/usr/bin/chromium".into()), Path::new("/tmp/x"), "n", false);
+        let browser = command(&Runner::Binary("/usr/bin/chromium".into()), Path::new("/tmp/x"), "n");
         let c = guarded(&browser);
         assert_eq!(c.get_program(), "/bin/sh");
         let args: Vec<_> = c.get_args().collect();
@@ -823,7 +798,7 @@ mod tests {
     fn review_the_container_profile_holds_no_mount() {
         let dir = Path::new("/tmp/bip-page-check-7-x");
         for engine in ["/usr/bin/podman", "/usr/bin/docker"] {
-            let c = browser_command(&Runner::Image { engine: engine.into(), image: "img".into() }, dir, "bip-page-check-7-x", false);
+            let c = command(&Runner::Image { engine: engine.into(), image: "img".into() }, dir, "bip-page-check-7-x");
             let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
             let profile = args.iter().find_map(|a| a.strip_prefix("--user-data-dir=")).expect("a profile").to_string();
             for (flag, spec) in args.iter().zip(args.iter().skip(1)) {
@@ -1106,7 +1081,7 @@ textContent=\"<div class='row'>Sam doit 12 €</div>\";Bip.store.add(\"depenses\
     fn review_a_host_browser_keeps_its_sandbox() {
         let dir = Path::new("/tmp/x");
         for binary in ["/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"] {
-            let c = browser_command(&Runner::Binary(binary.into()), dir, "n", false);
+            let c = command(&Runner::Binary(binary.into()), dir, "n");
             let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
             assert!(!args.iter().any(|a| a == "--no-sandbox"), "{binary} runs the page unsandboxed: {args:?}");
         }
@@ -1141,7 +1116,7 @@ textContent=\"<div class='row'>Sam doit 12 €</div>\";Bip.store.add(\"depenses\
         let runner = runner(&config).expect("a browser");
         let timed = |html: &str| {
             let (locked, _) = crate::pages::lock_with(html, "Accueil", None);
-            let folder = Folder::page(&Place::of(&config)).unwrap();
+            let folder = Folder::new().unwrap();
             let started = Instant::now();
             let result = run_within(&runner, &folder, &locked, DEADLINE * 6);
             let took = started.elapsed();
@@ -1277,7 +1252,7 @@ border:1px solid #999\">✓</span> Payé</p>";
         // twice a plain page's time, or more) or no report still fails.
         let runner = runner(&config).expect("a browser");
         let timed = |locked: &str| {
-            let folder = Folder::page(&Place::of(&config)).unwrap();
+            let folder = Folder::new().unwrap();
             let started = Instant::now();
             let result = run_within(&runner, &folder, locked, DEADLINE * 6);
             let took = started.elapsed();

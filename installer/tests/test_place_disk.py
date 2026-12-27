@@ -1,0 +1,236 @@
+"""A place's encrypted disk (installer/cloud/place-disk.py), what needs neither root nor a real volume: which disk a
+place runs on at each instant, its key, its locked door, the clear disk's end, a place put back when a step fails. The
+volumes themselves, the reboots and the cuts were played on rented servers (passation-pro/briefs/chiffrement-disque-2712)."""
+import base64
+import importlib.util
+import json
+import os
+import pwd
+import socket
+import ssl
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+CLOUD = Path(__file__).resolve().parents[1] / "cloud"
+pytestmark = pytest.mark.linux
+
+
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+@pytest.fixture
+def disk(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("place_disk", CLOUD / "place-disk.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    for name in ("DISKS", "KEYS", "LOCKED", "WORK", "UNITS"):
+        folder = tmp_path / name.lower()
+        folder.mkdir()
+        monkeypatch.setattr(module, name, str(folder))
+    home = tmp_path / "home" / "bip2"
+    home.mkdir(parents=True)
+    entry = pwd.struct_passwd(("bip2", "x", os.getuid(), os.getgid(), "", str(home), "/bin/bash"))
+    monkeypatch.setattr(module.pwd, "getpwnam", lambda name: entry)
+    module.home, module.entry, module.ran = str(home), entry, []
+    monkeypatch.setattr(module, "run", lambda *args, data=None: module.ran.append(args) or "tmpfs")
+    monkeypatch.setattr(module, "never_written", lambda home, on: None)
+    monkeypatch.setattr(module, "shut", lambda user, *where: module.ran.append(("shut", *where)))
+    return module
+
+
+def on_a_clear_disk(disk):
+    Path(disk.image("bip2", "img")).write_bytes(b"conversation" * 1000)
+    Path(disk.clear_unit(disk.home)).write_text("[Mount]\n")
+
+
+def test_the_clear_disk_s_unit_alone_says_which_disk_a_place_runs_on(disk):
+    on_a_clear_disk(disk)
+    assert disk.state("bip2", disk.home) == "plain"
+    disk.keep_keys("bip2", {"url": "https://k", "token": "t" * 32})
+    assert not disk.encrypted("bip2", disk.home), "its half made, its copy under way: still on the clear one"
+    disk.commit("bip2", disk.entry)
+    assert disk.encrypted("bip2", disk.home) and disk.state("bip2", disk.home) == "cleanup_pending"
+    drop_in = Path(disk.drop_in(disk.entry.pw_uid)).read_text()
+    assert "Requires=bipagents-disk@bip2.service\nAfter=bipagents-disk@bip2.service\n" in drop_in
+    assert ("systemctl", "start", "bipagents-disk@bip2.service") in disk.ran
+
+
+def test_what_an_interrupted_encryption_left_goes_and_the_place_goes_on(disk, monkeypatch):
+    on_a_clear_disk(disk)
+    disk.keep_keys("bip2", {"url": "https://k", "token": "t" * 32})
+    Path(disk.image("bip2")).write_bytes(b"half made")
+    resumed = []
+    monkeypatch.setattr(disk, "started", lambda *a: resumed.append(a[0]))
+    with disk.alone("bip2"):
+        disk.tidy("bip2")   # one runs: nothing touched
+    assert Path(disk.image("bip2")).exists() and not resumed
+    disk.tidy("bip2")
+    assert not Path(disk.image("bip2")).exists() and not Path(disk.key_file("bip2")).exists()
+    assert Path(disk.image("bip2", "img")).exists() and resumed == ["bip2"]
+    assert disk.state("bip2", disk.home) == "failed", "the guichet tells Kerfy Studio"
+
+
+def test_the_clear_disk_goes_once_the_encrypted_one_is_open_and_not_before(disk, monkeypatch):
+    on_a_clear_disk(disk)
+    before = Path(disk.image("bip2", "before-1700000000"))
+    (before / "a").mkdir(parents=True)
+    (before / "a" / "b").write_text("conversation")
+    disk.keep_keys("bip2", {"url": "https://k", "token": "t" * 32})
+    disk.commit("bip2", disk.entry)
+    disk.tidy("bip2")
+    assert Path(disk.image("bip2", "img")).exists(), "closed: its files are nowhere else to be seen"
+    monkeypatch.setattr(disk, "is_open", lambda home: True)
+    disk.tidy("bip2")
+    assert disk.leftovers("bip2") == [] and disk.state("bip2", disk.home) == "encrypted"
+
+
+def test_erasing_overwrites_the_data_and_leaves_the_holes(disk, tmp_path, monkeypatch):
+    path = tmp_path / "x.img"
+    with open(path, "wb") as fh:
+        fh.write(b"conversation" * 5000)
+        fh.truncate(1 << 30)
+    os.link(path, tmp_path / "kept")   # to see what the removed file held
+    kept = os.lstat(path).st_blocks
+    monkeypatch.setattr(disk.os, "lstat", lambda p, real=os.lstat: _one_link(real(p)))
+    disk.erase(str(path))
+    assert not path.exists()
+    with open(tmp_path / "kept", "rb") as fh:
+        assert fh.read(60000) == b"\0" * 60000
+    assert os.stat(tmp_path / "kept").st_blocks <= kept + 8, "the image's holes were filled"
+
+
+def _one_link(found):
+    return os.stat_result([1 if i == 3 else v for i, v in enumerate(found)])
+
+
+def test_a_place_whose_step_fails_is_put_back(disk, monkeypatch):
+    """The new disk differs once every byte is read: the place runs on, on its clear disk, and says why."""
+    on_a_clear_disk(disk)
+    calls = []
+
+    class Moves:
+        AUTO_WINDOW = 1800
+
+        def bridge(self, home, method, path, body=None, timeout=30):
+            calls.append((path, (body or {}).get("switching")))
+            return {}
+        quiet_moment = drained = staticmethod(lambda *a, **k: {})
+    monkeypatch.setattr(disk, "moves", Moves)
+    monkeypatch.setattr(disk, "is_open", lambda home: True)
+    monkeypatch.setattr(disk, "key_of", lambda user: b"k" * 32)
+    monkeypatch.setattr(disk, "copy", lambda *a: "")
+    monkeypatch.setattr(disk, "halt", lambda *a: calls.append("stopped"))
+    monkeypatch.setattr(disk, "differences", lambda *a: [">f.st...... conversations.db"])
+    assert disk.encrypt("bip2", "https://k", "t" * 32, 5) is False
+    assert calls[-2:] == ["stopped", ("/v1/place/move/resume", None)], "started again, what was drained goes on"
+    assert not disk.encrypted("bip2", disk.home) and Path(disk.image("bip2", "img")).exists()
+    assert not Path(disk.image("bip2")).exists()
+    assert "1 files differ" in Path(disk.key_file("bip2", "failed")).read_text()
+
+
+def test_the_two_halves_make_the_key_and_the_reasons_are_said_plainly(disk, monkeypatch):
+    disk.keep_keys("bip2", {"url": "https://k", "token": "t" * 32, "grant": "g", "signature": "s"})
+    ours = disk.unb64(disk.read(disk.key_file("bip2"))["share"])
+    monkeypatch.setattr(disk, "other_half", lambda keys: bytes(32))
+    assert disk.key_of("bip2") == ours and len(ours) == 32
+    assert oct(os.stat(disk.key_file("bip2")).st_mode & 0o777) == "0o600"
+    monkeypatch.setattr(disk, "other_half", lambda keys: b"short")
+    with pytest.raises(disk.DiskError):
+        disk.key_of("bip2")
+
+
+def test_an_answer_that_is_no_half_never_ends_the_wait(disk, monkeypatch):
+    import io
+    import urllib.error
+    keys, said = {"url": "https://k", "token": "t" * 32}, []
+    answers = [OSError("no route"), urllib.error.HTTPError("u", 502, "", {}, io.BytesIO(b"")),
+               urllib.error.HTTPError("u", 403, "", {}, io.BytesIO(b'{"detail": "held: rescue"}')), io.BytesIO(b"{}")]
+
+    def urlopen(request, timeout):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    monkeypatch.setattr(disk.urllib.request, "urlopen", urlopen)
+    for _ in range(4):
+        with pytest.raises(disk.DiskError) as failed:
+            disk.other_half(keys)
+        said.append(str(failed.value))
+    assert said == ["key service unreachable", "key service unreachable", "key service refused: HTTP 403: held: rescue",
+                    "key service refused: the answer holds no share"]
+
+
+def test_a_locked_place_opens_by_itself_and_says_why_meanwhile(disk, monkeypatch):
+    disk.keep_keys("bip2", {"url": "https://k", "token": "t" * 32})
+    seen, waits = [], []
+    answers = [disk.DiskError("key service unreachable"), disk.DiskError("key service unreachable"), None]
+
+    def unlock(user):
+        answer = answers.pop(0)
+        if answer:
+            raise answer
+    monkeypatch.setattr(disk, "unlock", unlock)
+    monkeypatch.setattr(disk, "mount", lambda *a: None)
+    monkeypatch.setattr(disk, "door", lambda *a: None)
+
+    def wait(seconds):
+        waits.append(seconds)
+        seen.append(disk.locked("bip2", disk.home))
+    assert disk.boot("bip2", wait) == 0
+    assert waits == [5, 10] and seen == ["key service unreachable"] * 2
+    assert disk.locked("bip2", disk.home) is None
+
+
+@pytest.fixture
+def certificate(tmp_path):
+    def made(name):
+        cert, key = tmp_path / (name + ".pem"), tmp_path / (name + ".key")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                        "-keyout", str(key), "-out", str(cert), "-subj", "/CN=" + name, "-days", "2"], check=True,
+                       capture_output=True)
+        return cert.read_text(), key.read_text()
+    return made
+
+
+def test_the_locked_door_answers_with_the_place_s_own_certificates(disk, tmp_path, certificate):
+    own, named = certificate("own"), certificate("a.p.example")
+    kept = {"files": {**dict(zip(disk.LAN[:2], own)), **dict(zip(disk.LAN[2:4], named)),
+                      disk.LAN[4]: json.dumps({"host": "a.p.example", "expires": 1})}}
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"since": 1, "reason": "key service unreachable"}))
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    threading.Thread(target=disk.serve, args=("127.0.0.1", port, disk.certificates("bip2", kept), str(state)),
+                     daemon=True).start()
+    assert os.listdir(disk.LOCKED) == [], "no key left in the clear, not even in memory's folder"
+
+    def ask(path, name, header=b""):
+        client = ssl.create_default_context()
+        client.check_hostname, client.verify_mode = False, ssl.CERT_NONE
+        for _ in range(50):
+            try:
+                raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+                break
+            except OSError:
+                time.sleep(0.05)
+        raw.sendall(header)
+        with client.wrap_socket(raw, server_hostname=name) as tls:
+            tls.sendall(b"POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}" % path)
+            text = b""
+            while chunk := tls.recv(4096):
+                text += chunk
+            head, _, body = text.partition(b"\r\n\r\n")
+            return int(head.split()[1]), json.loads(body), ssl.DER_cert_to_PEM_cert(tls.getpeercert(True))
+    router = b"\r\n\r\n\0\r\nQUIT\n" + b"\x21\x11\x00\x0c" + bytes(12)   # root's router on 443 (PROXY v2)
+    for header in (b"", router):
+        code, body, cert = ask(b"/v1/threads", None, header)
+        assert (code, body["space"], cert.strip()) == (423, "locked", own[0].strip())
+    code, body, cert = ask(b"/health", "a.p.example", router)
+    assert (code, body["ok"], body["space"], body["reason"]) == (200, False, "locked", "key service unreachable")
+    assert cert.strip() == named[0].strip()

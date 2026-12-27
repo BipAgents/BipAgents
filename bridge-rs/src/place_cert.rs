@@ -20,7 +20,7 @@
 //! and CSR are made and kept on disk while the guichet works on it (`place-pending.*`), so a restart asks again with
 //! the same CSR instead of starting a second order. Self-installs have no guichet token: nothing is asked there.
 //!
-//!     <lan.cert_dir>/   (next to bridge-lan.pem / bridge-lan.key, outside the encrypted space: the locked door uses it)
+//!     <lan.cert_dir>/   (next to bridge-lan.pem / bridge-lan.key; the locked door of an encrypted place serves root's copy)
 //!         place-cert.pem          the chain, leaf first
 //!         place-key.pem           its P-256 key (0600)
 //!         place-cert.json         {"host", "expires"} (unix seconds)

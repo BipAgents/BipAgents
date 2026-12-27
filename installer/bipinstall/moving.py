@@ -218,24 +218,13 @@ class Inventory:
                 found[extra.name] = extra
         loose = sorted({Path(v).expanduser() for v in _file_settings(self.toml)
                         if Path(v).expanduser().is_file() and not _inside(Path(v).expanduser(), list(found.values()))})
-        # A migration leaves aliases for the old browser profiles. Their
-        # VNC files are already in the encrypted data tree. Archiving them
-        # twice adds overlapping restore roots on real hosted places.
         space = vault_keys.space_dir(self.home)
-        if self.data_dir == space / "open/data":
-            alias = space.parent / "browsers"
-            actual = self.data_dir / "browsers"
-            if alias.is_symlink() and alias.resolve() == actual:
-                loose = [p for p in loose if not (p.is_relative_to(alias)
-                         and p.resolve() == actual / p.relative_to(alias))]
         for i, path in enumerate(loose):
             found[f"file-{i}"] = path
         # The vault's sealed keys (vault_keys.py): this server's half and the key service's settings, in the space's
         # folder; inside the data folder on a place of the offer, else here (never the place key, kept in memory).
         for name in vault_keys.SPACE_FILES:
             path = space / name
-            if name == "keyservice.json" and (space / "vault-service.json").is_file():
-                path = space / "vault-service.json"
             if path.is_file() and not path.is_symlink() and not _inside(path, list(found.values())):
                 found[f"space-{path.stem.replace('.', '-')}"] = path
         return found
@@ -708,7 +697,7 @@ def add_tree(tar: tarfile.TarFile, inv: Inventory, name: str, root: Path, tally:
 
 def _sealed_left_out(inv: Inventory) -> Callable[[Path], bool]:
     """What an export never carries of the vault's sealed keys: the space's own folder (this server's half, the key
-    service's settings and token; an encrypted space's open folder excepted) and keys.sealed.json, of no use without
+    service's settings and token) and keys.sealed.json, of no use without
     them. The import goes back to today's layout from the keys the export carries."""
     space = vault_keys.space_dir(inv.home)
     sealed_file = inv.data_dir / vault_keys.SEALED
@@ -716,8 +705,7 @@ def _sealed_left_out(inv: Inventory) -> Callable[[Path], bool]:
     def left_out(path: Path) -> bool:
         if path == sealed_file or path == inv.config.parent / "keys.json":
             return True
-        parts = _relative(path, space)
-        return parts is not None and not (parts and parts[0] == "open")
+        return _relative(path, space) is not None
     return left_out
 
 
@@ -913,14 +901,11 @@ def rehome(path: str, info: Dict[str, Any], target: Target) -> Path:
 
 
 def place_work(home: Path) -> Path:
-    """Use the verified encrypted state directory directly where the bridge installed a state link."""
-    from . import backup
     try:
-        mount = backup._check_staging(home, PLACE_IMPORT)
-        work = mount / "state" / PLACE_IMPORT.name if mount else home / PLACE_IMPORT
+        work = home / PLACE_IMPORT
         with safe_archive.checking(str(work)), safe_archive.directory(home, work.relative_to(home).parts):
             return work
-    except (backup.BackupError, OSError, ValueError):
+    except (OSError, ValueError):
         raise SealedError(safe_archive.REFUSED) from None
 
 

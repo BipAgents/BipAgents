@@ -175,25 +175,6 @@ def test_bounded_metadata(tmp_path, monkeypatch, name):
         restore(tmp_path, (name, tarfile.SYMTYPE, b""))
 
 
-def test_encrypted_state_uses_only_the_verified_mount(tmp_path, monkeypatch):
-    from bipinstall import space
-    monkeypatch.delenv("BIPAGENTS_SPACE_DIR", raising=False)
-    mount = tmp_path / space.SPACE / "open"
-    (mount / "state").mkdir(parents=True)
-    (mount / space.MARKER).touch()
-    (mount.parent / "space.json").write_text('{"enabled":true}')
-    state = tmp_path / to_place.FOLDER.parent
-    state.parent.mkdir(parents=True)
-    state.symlink_to(mount / "state")
-    restore(tmp_path, ("hermes/file", tarfile.REGTYPE, b"hello"))
-    assert (mount / "state/import/in/hermes/file").read_bytes() == b"hello"
-    state.unlink()
-    state.symlink_to(tmp_path)
-    with pytest.raises(moving.SealedError):
-        restore(tmp_path, ("hermes/other", tarfile.REGTYPE, b"marker"))
-    assert not (tmp_path / "import").exists()
-
-
 def test_no_link_in_the_live_media_tree(tmp_path):
     source, media, other = tmp_path / "source", tmp_path / "media", tmp_path / "other"
     (source / "photos").mkdir(parents=True)

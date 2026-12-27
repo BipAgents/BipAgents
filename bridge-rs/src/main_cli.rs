@@ -224,10 +224,6 @@ pub fn main(argv: Vec<String>) -> i32 {
     if argv.first().map(String::as_str) == Some(crate::beneath::CLI) {
         return crate::beneath::cli(&argv[1..]);
     }
-    // `bipbridge space …`: the encrypted space (space.rs), its own command line.
-    if argv.first().map(String::as_str) == Some("space") {
-        return crate::space::cli(&argv[1..]);
-    }
     // `bipbridge vault-keys …`: the vault's keys sealed (sealed_keys.rs), a command line of its own.
     if argv.first().map(String::as_str) == Some("vault-keys") {
         return crate::sealed_keys::cli(&argv[1..]);
@@ -293,12 +289,6 @@ pub fn main(argv: Vec<String>) -> i32 {
     if args.command == "genkey" {
         println!("{}", py::token_urlsafe(32));
         return 0;
-    }
-    // An encrypted space not open yet (after a reboot): the locked door until it opens, then this bridge again.
-    if args.command == "serve" {
-        if let Some(code) = crate::space::serve_if_locked() {
-            return code;
-        }
     }
     setup_logging("info");
     if args.command == "serve" {
@@ -1038,8 +1028,8 @@ pub fn serve_door_on(
 }
 
 /// The door's TLS: its self-signed certificate (`cert` / `key`), and the place's bipagents.com one beside it when it
-/// holds one, picked per connection by the name the client asks for (place_cert.rs). The locked door (space.rs)
-/// serves both too: the files live outside the encrypted folder.
+/// holds one, picked per connection by the name the client asks for (place_cert.rs). The locked door of an
+/// encrypted place (installer/cloud/place-disk.py) serves both too, from root's copy.
 pub fn tls_acceptor(cert: &str, key: &str) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
     door_acceptor(crate::place_cert::DoorCerts::load(cert, key)?)
 }

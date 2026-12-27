@@ -548,22 +548,6 @@ def _a_move_out(tmp_path, monkeypatch, drain=True):
     return str(order), str(tmp_path / "moves"), home, steps
 
 
-@pytest.mark.parametrize("name", ["cipher", "rollback", "space.json"])
-def test_direct_move_refuses_encryption_on_either_end(tmp_path, monkeypatch, name):
-    order, root, home, steps = _a_move_out(tmp_path, monkeypatch)
-    control = home / ".local/share/bipagents/space"
-    control.mkdir(parents=True)
-    (control / name).write_text('{"enabled":true}')
-    with pytest.raises(pm.MoveError, match="protected restore"):
-        pm.move_out(order, root)
-    incoming = {"seat": 2, "action": "move_in", "move": {
-        "id": "m-0123456", "key": KEY, "source": {"address": "198.51.100.4"}}}
-    Path(order).write_text(json.dumps(incoming))
-    with pytest.raises(pm.MoveError, match="protected restore"):
-        pm.listen(order, root)
-    assert not steps
-
-
 def test_a_bridge_down_at_the_drain_ends_the_move_in_failed_and_the_place_resumed(tmp_path, monkeypatch):
     """The drain's call raised urllib's error (not a MoveError): the move used to stay « draining » until the guichet
     gave up 20 minutes later. Now: rolled back (the target's copy stopped, the bridge resumed), `failed`, exit 1."""

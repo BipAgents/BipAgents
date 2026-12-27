@@ -273,10 +273,6 @@ fn smaller(config: &Config, agent: &AgentConfig, dir: &Path, hold: Sender<Interr
     if !NIGHT.contains(&hour) && test_interval().is_none() {
         return Ok(false);
     }
-    // an encrypted place's words never go to the system's own temporary folder
-    if crate::private_temp::verified_mount(&crate::sealed_keys::Place::of(config))?.is_some() {
-        return Ok(false);
-    }
     let free = |at: &Path| crate::heavy_work::free_bytes(at);
     let Some(room) = free(dir).zip(free(&copies())).map(|(store, copy)| store.min(copy)) else { return Ok(false) };
     let Some(db) = store_of(config, agent, dir)? else { return Ok(false) };

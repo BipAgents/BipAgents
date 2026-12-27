@@ -41,9 +41,7 @@ def test_the_setup_carries_vault_keys_like_keys_and_never_the_backups_token(tmp_
     assert cloud.read(path).vault_keys is None   # off unless the guichet asks
     path.write_text(json.dumps({**base, "vault_keys": SETTINGS}))
     found = cloud.read(path)
-    assert found.vault_keys == SETTINGS and found.keys is None   # the vault only: the space is not encrypted
-    path.write_text(json.dumps({**base, "keys": SETTINGS, "vault_keys": SETTINGS}))
-    assert cloud.read(path).keys == cloud.read(path).vault_keys == SETTINGS   # both: one grant, one token
+    assert found.vault_keys == SETTINGS
     for wrong in ({**SETTINGS, "url": "http://keys.example"}, {"url": "https://k"}, "x", True,
                   {k: v for k, v in SETTINGS.items() if k != "token"}, {**SETTINGS, "token": "short"},
                   {**SETTINGS, "token": "t" * 32}):   # the backups' token: never at the key service
@@ -52,10 +50,9 @@ def test_the_setup_carries_vault_keys_like_keys_and_never_the_backups_token(tmp_
             cloud.read(path)
 
 
-def test_the_cloud_install_seals_the_vault_once_after_the_space_and_keeps_its_status():
+def test_the_cloud_install_seals_the_vault_once_and_keeps_its_status():
     text = (ROOT / "installer" / "bipinstall" / "__main__.py").read_text(encoding="utf-8")
     assert "setup.vault_keys" in text and "vault_keys.enable(" in text
-    assert text.index("space.offered(") < text.index("vault_keys.enable(")
     line = next(line for line in text.splitlines() if "vault_keys.enable(" in line)
     assert "status =" not in line, "a failed sealing leaves today's layout: the install itself worked"
 
@@ -437,20 +434,6 @@ def test_enable_on_a_place_already_sealed_does_nothing(tmp_path, monkeypatch):
 
 
 # -- nothing left holding the vault's keys from before the enrolment (review of lot 2, pass 2: « hors du pont ») ------
-
-def test_enable_refuses_while_the_encrypted_space_keeps_its_rollback_and_can_be_tried_once_it_is_gone(
-        tmp_path, monkeypatch):
-    rollback = tmp_path / ".local" / "share" / "bipagents" / "space" / "rollback"
-    write(rollback / "data" / "vault" / "vault.key", b"the-key-before-the-space")
-    status, calls, said = _enrolling(tmp_path, monkeypatch, 0)
-    assert status == 1 and calls == [], "nothing stopped, the key service not asked"
-    state = vault_keys.read_state(tmp_path)
-    assert state["state"] == "failed" and "rollback" in state["error"] and state["tried"] is False
-    import shutil
-    shutil.rmtree(rollback)   # `bipagents encrypt finish`
-    status, calls, said = _enrolling(tmp_path, monkeypatch, 0)
-    assert status == 0, "a refusal that asked nothing is no try: it never blocks the next one"
-
 
 def _pre_update_zip(path: Path, members: dict):
     import zipfile

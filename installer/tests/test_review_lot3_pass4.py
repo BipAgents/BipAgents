@@ -10,18 +10,6 @@ def _space(tmp_path):
     return tmp_path / ".local" / "share" / "bipagents" / "space"
 
 
-def test_an_encrypted_space_whose_settings_can_t_be_read_keeps_its_own_key_service(tmp_path, monkeypatch):
-    """space.json there but unreadable (half written, a disk error): the space may be level 1, its keyservice.json
-    opens it. Never replaced on a doubt."""
-    space = _space(tmp_path)
-    own = {**SETTINGS, "token": "the-space-s-own-token-0123456"}
-    write(space / "keyservice.json", json.dumps(own).encode())
-    write(space / "space.json", b'{"enabled": tru')          # cut off
-    (space / "cipher").mkdir(parents=True)
-    _enrolling(tmp_path, monkeypatch, 0)
-    assert json.loads((space / "keyservice.json").read_text())["token"] == own["token"], "level 1's token replaced"
-
-
 def test_an_order_on_a_sealed_place_never_touches_its_key_service(tmp_path, monkeypatch):
     space = _space(tmp_path)
     own = {**SETTINGS, "token": "the-place-s-live-token-012345"}

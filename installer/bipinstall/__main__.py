@@ -341,9 +341,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     if argv and argv[0] == "vault-keys":   # vault_keys.py: the vault's keys sealed with the key service
         from .vault_keys import main as vault_keys_main
         return vault_keys_main(argv[1:])
-    if argv and argv[0] == "encrypt":   # space.py: this account's space encrypted at rest
-        from .space import main as space_main
-        return space_main(argv[1:])
     if argv and argv[0] == "voice":
         from .voice_server import main as voice_main
         return voice_main(argv[1:])
@@ -563,17 +560,10 @@ def cloud_install(args, runner: hermes.Runner, machine: Machine) -> int:
     status = finish(inst, machine, runner, args, steps, total, sandbox)
     if status == 0 and not runner.dry:
         (hermes.hermes_home() / hermes.UNFINISHED).unlink(missing_ok=True)
-    if status == 0 and setup.keys:   # encrypted from the start: nothing of anyone is here yet (space.py)
-        from . import space
-        runner.log.append(f"write {Path.home() / space.KEYS}")
-        if not runner.dry:
-            cloud._write_private(Path.home() / space.KEYS, setup.keys)
-            if space.offered(say=say) == "incomplete":
-                return 1  # never start writers over an uncertain switch
     if status == 0 and setup.vault_keys and not runner.dry:   # vault_keys.py: sealed once; a failure is noted, not fatal
         from . import vault_keys
         vault_keys.enable(setup.vault_keys, say=say)
-    # B2: switch to Rust ONLY AFTER space encryption and vault sealing so a switch issue can never leave a place unencrypted.
+    # B2: switch to Rust ONLY AFTER vault sealing so a switch issue can never leave a vault unsealed.
     if status == 0 and not runner.dry:
         from . import conversations
         try:

@@ -424,47 +424,17 @@ def test_a_non_http_answer_never_stops_the_seat_agent(tmp_path):
         server.close()
 
 
-def test_space_order_uses_existing_grant_once_and_never_uses_another_install(place, monkeypatch):
+def test_a_disk_order_uses_the_place_s_own_enrolment_once_and_never_another_s(place):
+    import hashlib
     agent, home, tmp = place
     Path(agent.HARDENED).touch()
-    calls = []
-    monkeypatch.setattr(agent, "vault_key_service", lambda _: "a" * 64)
-    monkeypatch.setattr(agent, "vault_state", lambda _: {"vault": "open"})
-    run_as = lambda entry, args, timeout: calls.append(args)
-    for order, expected in [(40, "b"), (41, "a"), (41, "a")]:
-        assert agent.vault_keys_order(2, {"encrypt_space": expected * 64}, order, run_as=run_as)
-    assert calls == [["encrypt", "--enrolled", "a" * 64]]
-    assert agent.vault_outcome(41)["sealed"]
-
-
-def test_seat_reads_fixed_encrypted_roots_and_never_follows_the_home_link(place):
-    agent, home, tmp = place
-    root = home / agent.SPACE_ROOT
-    (root / "open/config").mkdir(parents=True)
-    (root / "space.json").write_text('{"enabled":true}')
-    fake = tmp / "outside"
-    fake.mkdir()
-    (fake / "bridge.toml").write_text("port=1")
-    (home / ".config").mkdir()
-    (home / ".config/bipagents").symlink_to(fake)
-    (root / "open/config/bridge.toml").write_text("port=2")
-    assert agent.home_read(str(home), agent.BRIDGE_TOML) is None
-    (root / "open/.bipagents-space").touch()
-    assert agent.home_toml(str(home), agent.BRIDGE_TOML)["port"] == 2
-    assert agent.space_encryption(str(home)) == "encrypted"
-    (root / "open/data/spaces/member/profiles").mkdir(parents=True)
-    assert agent.own_spaces(str(home)) == 1
-    (root / "open/.bipagents-space").unlink()
-    assert agent.own_spaces(str(home)) == 0
-
-
-def test_seat_distinguishes_cleanup_and_service_recovery_from_a_partial_switch(place):
-    agent, home, _ = place
-    root = home / agent.SPACE_ROOT
-    (root / "rollback").mkdir(parents=True)
-    (root / "space.json").write_text('{"enabled":true}')
-    assert agent.space_encryption(str(home)) == "incomplete"
-    (root / "space.json").write_text('{"enabled":true,"reopen_proof":{"originals":"test","binding":"test"}}')
-    assert agent.space_encryption(str(home)) == "cleanup_pending"
-    (root / "encryption-services-failed").touch()
-    assert agent.space_encryption(str(home)) == "service_failed"
+    token = "the-place-s-own-token-0123456789"
+    service = home / agent.SPACE_KEY_SERVICE
+    service.parent.mkdir(parents=True)
+    service.write_text(json.dumps({"url": "https://of-the-place.example", "token": token}))
+    ours, calls = hashlib.sha256(token.encode()).hexdigest(), []
+    for order, named in [(40, "b" * 64), (41, ours), (41, ours)]:
+        assert agent.vault_keys_order(2, {"encrypt_space": named, "url": "https://keys.example"}, order,
+                                      encrypt=lambda *a: calls.append(a))
+    # the key service's address is the guichet's, signed; the place's account could have written any
+    assert calls == [("bip2", "https://keys.example", token, 5)]

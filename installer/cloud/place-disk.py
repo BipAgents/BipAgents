@@ -1,0 +1,724 @@
+#!/usr/bin/env python3
+"""BipAgents: a place's own disk encrypted at rest (27/12/2026; internal/space-encryption.md).
+
+Each place's home is a disk of its own, an image mounted at /home/<account> (seat-agent.py `own_disk`). An encrypted
+place's image is a LUKS volume: everything the place writes (conversations, Carnet, files, logs, containers) is in it,
+names and sizes included, and nothing inside knows. Its key is never on this server: two halves put together (XOR),
+one here (KEYS, root's only), the other at Kerfy's key service at another provider (keys-rs), given with the place's
+own token to this server's address only, once the guichet has seen it booted its own disk.
+
+    place-disk.py open <account>      at boot, before the account's services (bipagents-disk@<account>.service, which
+                                      its user manager waits for): the key asked for until it comes. Meanwhile the
+                                      place's door answers "locked" (423), with the place's own certificate.
+    new(account, keys, gib)           a new place's disk, encrypted before its install (seat-agent.py --own-disk)
+    encrypt(account, url, token)      a place in use: copied while it works onto a new encrypted disk, then, in a quiet
+                                      moment and drained as for a move (place-move.py: the apps keep what is sent),
+                                      stopped, its last changes copied, the new disk closed, opened again with a key
+                                      asked again, every file compared. Then it changes disks. About half a minute away.
+    tidy(account)                     each round: what an interrupted `encrypt` left
+
+One instant decides which disk a place runs on: its clear disk's mount unit is there, or not (`encrypted`). Before it
+goes, the clear disk is whole and used at the next boot; after, the encrypted one, compared, is. The clear image is
+then overwritten and removed. ASCII only, as seat-agent.py.
+"""
+import base64
+import contextlib
+import fcntl
+import glob
+import http.server
+import importlib.util
+import json
+import os
+import pwd
+import shutil
+import signal
+import socket
+import ssl
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+LIB = os.path.dirname(os.path.abspath(__file__))
+DISKS = "/var/lib/bipagents/places"
+KEYS = "/var/lib/bipagents/disk-keys"        # root's only: <account>.json (key service, half), .door.json, .failed
+LOCKED = "/run/bipagents/disk-locked"        # <account>.json {since, reason, tries} while its key hasn't come
+WORK = "/run/bipagents"                      # disk-<account>/: where `encrypt` mounts both disks
+UNITS = "/etc/systemd/system"
+HEADER = 16 * 2 ** 20                        # LUKS2's: the place still sees its whole size
+MARGIN = 512 * 2 ** 20                       # left free on the server beside the second copy
+SMALL = 32 * 2 ** 20                         # changed between two copies: small enough to stop the place
+BACKOFF = (5, 10, 20, 40, 80, 160, 300)
+IMMUTABLE = 0x10
+UNIT = """[Unit]
+Description=BipAgents: the encrypted disk of the place %i
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=infinity
+ExecStart=/usr/bin/python3 /usr/local/lib/bipagents/place-disk.py open %i
+ExecStop=/usr/bin/python3 /usr/local/lib/bipagents/place-disk.py close %i
+"""
+# SQLite puts what doesn't fit in memory (a sort, a VACUUM: whole conversations) in /var/tmp, on the server's own disk.
+USER_DROP_IN = """[Unit]
+Requires=%(unit)s
+After=%(unit)s
+RequiresMountsFor=%(home)s
+
+[Service]
+Environment=SQLITE_TMPDIR=%(home)s/.sqlite-tmp
+"""
+LAN = ("bridge-lan.pem", "bridge-lan.key", "place-cert.pem", "place-key.pem", "place-cert.json")
+
+
+class DiskError(Exception):
+    pass
+
+
+def log(text):
+    print("disk: " + text, flush=True)
+
+
+def run(*args, data=None):
+    """The command's output; DiskError with its last words when it failed."""
+    done = subprocess.run(args, input=data, capture_output=True, timeout=6 * 3600)
+    if done.returncode:
+        raise DiskError("%s: %s" % (args[0], done.stderr.decode("utf-8", "replace").strip()[-200:] or done.returncode))
+    return done.stdout.decode("utf-8", "replace")
+
+
+def moves():
+    """place-move.py, beside: the bridge's quiet moment and drain, the place's files read without following a link."""
+    spec = importlib.util.spec_from_file_location("place_move", os.path.join(LIB, "place-move.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# -- where things are ----------------------------------------------------------------------------------------------------
+
+def key_file(user, kind="json"):
+    return os.path.join(KEYS, "%s.%s" % (user, kind))
+
+
+def image(user, kind="luks"):
+    return os.path.join(DISKS, "%s.%s" % (user, kind))
+
+
+def mapper(user):
+    return "/dev/mapper/bipagents_" + user
+
+
+def unit(user):
+    return "bipagents-disk@%s.service" % user
+
+
+def clear_unit(home):
+    return os.path.join(UNITS, home.strip("/").replace("/", "-") + ".mount")
+
+
+def drop_in(uid):
+    return os.path.join(UNITS, "user@%d.service.d" % uid, "50-bipagents-disk.conf")
+
+
+def read(path):
+    try:
+        with open(path) as fh:
+            value = json.load(fh)
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write(path, text, mode=0o600):
+    """In one step, and on the disk before this returns."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(path + ".tmp", path)
+    synced(os.path.dirname(path))
+
+
+def synced(folder):
+    fd = os.open(folder, os.O_RDONLY)
+    os.fsync(fd)
+    os.close(fd)
+
+
+def encrypted(user, home=None):
+    """The place runs on its encrypted disk: it has one, and its clear disk's mount unit is gone."""
+    return os.path.exists(key_file(user)) and not os.path.exists(clear_unit(home or pwd.getpwnam(user).pw_dir))
+
+
+is_open = os.path.ismount
+
+
+def state(user, home):
+    """What the beat says of the place (the guichet's words)."""
+    if encrypted(user, home):
+        return "cleanup_pending" if leftovers(user) else "encrypted"
+    return "failed" if os.path.exists(key_file(user, "failed")) else "plain"
+
+
+def locked(user, home):
+    """Why the place's disk is not open yet, else None (open, clear, or never asked for: a copy a move left)."""
+    if is_open(home):
+        return None
+    reason = read(os.path.join(LOCKED, user + ".json")).get("reason")
+    return str(reason)[:120] if reason else None
+
+
+def leftovers(user):
+    """The clear disk an encrypted place was on, and its homes from before it had one."""
+    return [p for p in [image(user, "img")] + glob.glob(image(user, "before-*")) if os.path.lexists(p)]
+
+
+# -- the key -------------------------------------------------------------------------------------------------------------
+
+def other_half(keys):
+    """The key service's half. DiskError with why the place waits ("key service ...", as the guichet tells it)."""
+    url = str(keys["url"]).rstrip("/")
+    if not url.startswith("https://"):
+        raise DiskError("the key service has no https address")
+    body = json.dumps({"grant": keys.get("grant"), "signature": keys.get("signature")}).encode()
+    request = urllib.request.Request(url + "/v1/share", data=body, headers={
+        "Authorization": "Bearer " + keys["token"], "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as answer:
+            half = unb64(json.loads(answer.read())["share"])
+    except urllib.error.HTTPError as exc:
+        if exc.code >= 500:
+            raise DiskError("key service unreachable")
+        try:
+            why = str(json.loads(exc.read()).get("detail"))[:80]
+        except (ValueError, AttributeError):
+            why = "no reason given"
+        raise DiskError("key service refused: HTTP %d: %s" % (exc.code, why))
+    except OSError:
+        raise DiskError("key service unreachable")
+    except (ValueError, KeyError, TypeError):
+        raise DiskError("key service refused: the answer holds no share")
+    return half
+
+
+def unb64(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def key_of(user):
+    keys = read(key_file(user))
+    if not keys:
+        raise DiskError("this server's half is missing")
+    ours, theirs = unb64(keys["share"]), other_half(keys)
+    if len(ours) != 32 or len(theirs) != 32:
+        raise DiskError("a half has the wrong length")
+    return bytes(a ^ b for a, b in zip(ours, theirs))
+
+
+def keep_keys(user, keys):
+    """This server's half made, beside where the other one is."""
+    share = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
+    write(key_file(user), json.dumps({**{k: keys.get(k) for k in ("url", "token", "grant", "signature")}, "share": share}))
+
+
+# -- the volume ----------------------------------------------------------------------------------------------------------
+
+def make(user, uid, gid, gib):
+    """The empty encrypted disk, open. A 256-bit random key needs no slow derivation, which would take the server's
+    memory (Argon2). Discards pass: what the place deletes is given back to the server, as with a clear disk."""
+    if "tmpfs" not in run("findmnt", "-no", "FSTYPE", "--target", "/tmp"):
+        raise DiskError("the server's /tmp is on its disk, in clear")
+    key = key_of(user)
+    os.makedirs(DISKS, mode=0o700, exist_ok=True)
+    with open(image(user), "wb") as fh:
+        os.fchmod(fh.fileno(), 0o600)
+        fh.truncate(gib * 2 ** 30 + HEADER)
+    run("cryptsetup", "luksFormat", "-q", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512",
+        "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000", "--key-file", "-", image(user), data=key)
+    unlock(user, key)
+    run("mkfs.ext4", "-q", "-F", "-m", "0", "-i", "8192", "-E", "root_owner=%d:%d" % (uid, gid), mapper(user))
+
+
+def unlock(user, key=None):
+    if not os.path.exists(mapper(user)):
+        run("cryptsetup", "open", "--type", "luks2", "--allow-discards", "--key-file", "-", image(user),
+            os.path.basename(mapper(user)), data=key or key_of(user))
+
+
+def mount(user, where):
+    if not os.path.ismount(where):
+        run("mount", "-o", "discard,nosuid,nodev", mapper(user), where)
+    entry = pwd.getpwnam(user)
+    with contextlib.suppress(FileExistsError):   # (before any program of the place runs)
+        os.mkdir(os.path.join(where, ".sqlite-tmp"), 0o700)
+        os.chown(os.path.join(where, ".sqlite-tmp"), entry.pw_uid, entry.pw_gid)
+
+
+def patiently(*args):
+    """Closing waits for what still ends (a killed program's last write, udev's look)."""
+    for left in range(20, -1, -1):
+        try:
+            return run(*args)
+        except DiskError:
+            if not left:
+                raise
+            time.sleep(0.5)
+
+
+def shut(user, *where):
+    for path in where:
+        if os.path.ismount(path):
+            patiently("umount", path)
+    if os.path.exists(mapper(user)):
+        patiently("cryptsetup", "close", os.path.basename(mapper(user)))
+
+
+def never_written(home, on):
+    """The empty folder the disk is mounted on: nothing lands in it, in clear, while the disk is closed."""
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        flags = struct.unpack("i", fcntl.ioctl(fd, 0x80086601, b"\0" * 4))[0]
+        fcntl.ioctl(fd, 0x40086602, struct.pack("i", flags | IMMUTABLE if on else flags & ~IMMUTABLE))
+    finally:
+        os.close(fd)
+
+
+def erase(path):
+    """A clear disk image, or an old home: what it holds overwritten once, then removed. Only its data: the holes of
+    a sparse image stay holes."""
+    paths = [path] if not os.path.isdir(path) or os.path.islink(path) else [
+        os.path.join(folder, name) for folder, _, names in os.walk(path) for name in names]
+    zeros = b"\0" * 2 ** 20
+    for name in paths:
+        found = os.lstat(name)
+        if not stat.S_ISREG(found.st_mode) or found.st_nlink > 1:
+            continue
+        fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            at = 0
+            while at < found.st_size:
+                try:
+                    at = os.lseek(fd, at, os.SEEK_DATA)
+                except OSError:   # no data any more
+                    break
+                end = os.lseek(fd, at, os.SEEK_HOLE)
+                while at < end:
+                    at += os.pwrite(fd, zeros[:end - at], at)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    if len(paths) == 1 and paths[0] == path:
+        os.unlink(path)
+    else:
+        shutil.rmtree(path)
+
+
+# -- a new place ---------------------------------------------------------------------------------------------------------
+
+def commit(user, entry):
+    """From here on the place runs on its encrypted disk (`encrypted`)."""
+    write(os.path.join(UNITS, "bipagents-disk@.service"), UNIT, 0o644)
+    write(drop_in(entry.pw_uid), USER_DROP_IN % {"unit": unit(user), "home": entry.pw_dir}, 0o644)
+    os.chmod(os.path.dirname(drop_in(entry.pw_uid)), 0o755)
+    never_written(entry.pw_dir, True)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(clear_unit(entry.pw_dir))
+        synced(UNITS)
+    with contextlib.suppress(OSError):
+        os.unlink(os.path.join(UNITS, "local-fs.target.wants", os.path.basename(clear_unit(entry.pw_dir))))
+    run("systemctl", "daemon-reload")
+    run("systemctl", "start", unit(user))
+
+
+def new(user, keys, gib):
+    """A new place's disk, before anything of anyone is on it. True, or False: it installs on a clear one, and says
+    `failed` (the guichet tells Kerfy Studio)."""
+    entry = pwd.getpwnam(user)
+    stage = os.path.join(WORK, "disk-" + user)
+    try:
+        with alone(user):
+            os.makedirs(stage, mode=0o700, exist_ok=True)
+            keep_keys(user, keys)
+            make(user, entry.pw_uid, entry.pw_gid, gib)
+            mount(user, stage)
+            run("cp", "-a", entry.pw_dir + "/.", stage + "/")   # (a fresh account's few files)
+            patiently("umount", stage)
+            commit(user, entry)
+    except (DiskError, OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
+        log("place %s: its disk is not encrypted: %s" % (user, exc))
+        subprocess.run(["systemctl", "stop", unit(user)], capture_output=True)
+        shut(user, stage, entry.pw_dir)
+        never_written(entry.pw_dir, False)
+        forget(user, entry, str(exc))
+        return False
+    log("place %s: on an encrypted disk (%d GB)" % (user, gib))
+    return True
+
+
+def forget(user, entry, why=None):
+    """No encrypted disk (any more): its half overwritten, its volume and units gone. `why`: it failed."""
+    for path in (image(user), drop_in(entry.pw_uid), key_file(user, "door.json"), key_file(user, "failed")):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+    if os.path.exists(key_file(user)):
+        erase(key_file(user))
+    if why:
+        write(key_file(user, "failed"), why[:300])
+    run("systemctl", "daemon-reload")
+
+
+def drop(user):
+    """The place's account goes (seat-agent.py `wipe`, its services stopped): without its half, nothing opens what
+    was on its disk."""
+    entry = pwd.getpwnam(user)
+    if encrypted(user, entry.pw_dir):
+        subprocess.run(["systemctl", "stop", unit(user)], capture_output=True)
+        shut(user, entry.pw_dir)
+        never_written(entry.pw_dir, False)
+        for path in leftovers(user):
+            erase(path)
+    forget(user, entry)
+
+
+@contextlib.contextmanager
+def alone(user, wait=True):
+    os.makedirs(KEYS, mode=0o700, exist_ok=True)
+    with open(key_file(user, "lock"), "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise DiskError("busy")
+        yield
+
+
+# -- a place in use ------------------------------------------------------------------------------------------------------
+
+def copy(source, target, *more):
+    """The place's files onto its new disk; what rsync lists. 24: a file went while it was copied."""
+    done = subprocess.run(["rsync", "-aHAXSx", "--numeric-ids", "--delete", "--stats", "--exclude=/lost+found",
+                           "--exclude=/.sqlite-tmp", "--exclude=/.bipagents-reserve", *more, source + "/", target + "/"], capture_output=True)
+    if done.returncode not in (0, 24):
+        raise DiskError("the copy failed: %s" % done.stderr.decode("utf-8", "replace").strip()[-200:])
+    return done.stdout.decode("utf-8", "replace")
+
+
+def sent(stats):
+    for line in stats.splitlines():
+        if line.startswith("Total transferred file size:"):
+            return int("".join(c for c in line.split(":")[1] if c.isdigit()))
+    return 0
+
+
+def differences(source, target):
+    """What still differs once every byte is read on both sides."""
+    listed = copy(source, target, "--checksum", "--dry-run", "--itemize-changes").split("\nNumber of files:")[0]
+    return [line for line in listed.splitlines() if line.strip()]
+
+
+def encrypt(user, url, token, gib):
+    """A place in use onto an encrypted disk. True, or False: it runs on as it was (`failed` says why)."""
+    entry = pwd.getpwnam(user)
+    home, pm = entry.pw_dir, moves()
+    if encrypted(user, home):
+        return True
+    work = os.path.join(WORK, "disk-" + user)
+    old, fresh = os.path.join(work, "old"), os.path.join(work, "new")
+    stopped = False
+    try:
+        with alone(user):
+            if not (os.path.exists(clear_unit(home)) and is_open(home)):
+                raise DiskError("the place has no disk of its own yet")
+            pm.bridge(home, "GET", "/v1/place/move")   # a bridge that doesn't answer can't be drained
+            space(home)
+            for folder in (work, old, fresh):
+                os.makedirs(folder, mode=0o700, exist_ok=True)
+            keep_keys(user, {"url": url, "token": token})
+            make(user, entry.pw_uid, entry.pw_gid, gib)
+            mount(user, fresh)
+            # the place's own programs run meanwhile: root reads its files through a view no link is followed in
+            run("mount", "--bind", "-o", "ro,nosymfollow", home, old)
+            for _ in range(4):
+                if sent(copy(old, fresh)) <= SMALL:
+                    break
+            now = time.time()
+            pm.quiet_moment(home, now, now + pm.AUTO_WINDOW, lambda: copy(old, fresh))
+            stopped = True
+            pm.bridge(home, "POST", "/v1/place/move/drain", {"until": time.time() + 900}, timeout=120)
+            pm.drained(home)
+            pm.bridge(home, "POST", "/v1/place/move/drain", {"switching": True}, timeout=120)
+            began = time.time()
+            halt(user, entry)
+            copy(old, fresh)
+            shut(user, fresh)
+            unlock(user)   # the other half asked again: this disk opens as it will at the next boot
+            mount(user, fresh)
+            if differences(old, fresh):   # a file changed within its second, its size the same
+                copy(old, fresh, "--checksum")
+                left = differences(old, fresh)
+                if left:
+                    raise DiskError("%d files differ on the new disk" % len(left))
+            for path in (old, fresh):
+                patiently("umount", path)
+            patiently("systemctl", "stop", os.path.basename(clear_unit(home)))
+            commit(user, entry)
+            started(user, entry, pm)
+    except Exception as exc:   # whatever it is, the place is put back
+        log("place %s: not encrypted: %s: %s" % (user, type(exc).__name__, exc))
+        back(user, entry, pm, stopped, str(exc) or type(exc).__name__)
+        return False
+    log("place %s: on its encrypted disk, %.0f s without its agents" % (user, time.time() - began))
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(key_file(user, "failed"))
+    tidy(user)
+    return True
+
+
+def space(home):
+    """Its files a second time, and what an empty disk takes, beside what the server needs."""
+    fs, server = os.statvfs(home), os.statvfs(DISKS)
+    need = (fs.f_blocks - fs.f_bfree) * fs.f_frsize + fs.f_files * 256 + MARGIN
+    if server.f_bavail * server.f_frsize < need:
+        raise DiskError("not enough room on the server: %d MB needed" % (need >> 20))
+
+
+def halt(user, entry):
+    run("systemctl", "stop", "user@%d.service" % entry.pw_uid)
+    subprocess.run(["pkill", "-KILL", "-u", user], capture_output=True)
+
+
+def started(user, entry, pm, wait=180):
+    """Its services again, its bridge heard, what was drained goes on."""
+    run("systemctl", "start", "user@%d.service" % entry.pw_uid)
+    until = time.time() + wait
+    while True:
+        try:
+            return pm.bridge(entry.pw_dir, "POST", "/v1/place/move/resume", {}, timeout=120)
+        except (OSError, ValueError):
+            if time.time() > until:
+                raise DiskError("its bridge does not answer")
+            time.sleep(2)
+
+
+def back(user, entry, pm, stopped, why):
+    """The place as it was: its clear disk was only read. Its bridge refused every write since the drain."""
+    home, work = entry.pw_dir, os.path.join(WORK, "disk-" + user)
+    if encrypted(user, home):
+        halt(user, entry)
+        subprocess.run(["systemctl", "stop", unit(user)], capture_output=True)
+        shut(user, home)
+        write(clear_unit(home), clear_mount(user, entry), 0o644)
+    with contextlib.suppress(DiskError):
+        shut(user, os.path.join(work, "old"), os.path.join(work, "new"))
+    if not is_open(home):
+        never_written(home, False)
+    forget(user, entry, why)
+    if not os.path.exists(clear_unit(home)):
+        return   # it had no disk of its own: nothing was touched
+    write(drop_in(entry.pw_uid), "[Unit]\nRequiresMountsFor=%s\n" % home, 0o644)
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "--now", os.path.basename(clear_unit(home)))
+    if stopped:
+        with contextlib.suppress(DiskError):
+            started(user, entry, pm)
+
+
+def clear_mount(user, entry):
+    """The clear disk's mount unit, as seat-agent.py `own_disk` writes it."""
+    spec = importlib.util.spec_from_file_location("seat_agent", os.path.join(LIB, "seat-agent.py"))
+    agent = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agent)
+    return agent.MOUNT_UNIT % {"user": user, "uid": entry.pw_uid, "image": image(user, "img"), "home": entry.pw_dir}
+
+
+def tidy(user):
+    """An `encrypt` cut off (the power, the memory): before the change, its half-made disk goes and the place goes on;
+    after, the clear disk goes. Nothing while one runs."""
+    entry = pwd.getpwnam(user)
+    try:
+        with alone(user, wait=False):
+            if encrypted(user, entry.pw_dir):
+                if is_open(entry.pw_dir):
+                    for path in leftovers(user):
+                        erase(path)
+                        log("place %s: %s overwritten and removed" % (user, os.path.basename(path)))
+            elif os.path.exists(key_file(user)):
+                log("place %s: its encryption was cut off: as it was" % user)
+                back(user, entry, moves(), True, "cut off")
+    except DiskError:
+        pass
+
+
+# -- locked: the door meanwhile -----------------------------------------------------------------------------------------
+
+def remember(user, home):
+    """What the door needs while the disk is closed, kept outside it (the seat agent, each round): its port, its
+    certificates and their keys."""
+    try:
+        pm = moves()
+        lan = pm.bridge_settings(home).get("lan") or {}
+    except (OSError, ValueError):
+        return
+    rel = pm.home_rel(home, lan.get("cert_dir") or os.path.join(home, ".local/share/bipagents/lan"))
+    files = {name: pm.home_read(home, os.path.join(rel, name), 1 << 16) for name in LAN} if rel else {}
+    if lan.get("enabled") is not True or not files.get(LAN[0]) or not files.get(LAN[1]):
+        return
+    kept = {"host": lan.get("host") or "0.0.0.0", "port": int(lan.get("port") or 443),
+            "files": {name: raw.decode("ascii", "replace") for name, raw in files.items() if raw}}
+    if read(key_file(user, "door.json")) != kept:
+        write(key_file(user, "door.json"), json.dumps(kept))
+
+
+def certificates(user, kept):
+    """The TLS the bridge itself serves (place_cert.rs): the place's name gets its real certificate, else its own."""
+    def context(cert, key):
+        paths = []
+        for name in (cert, key):
+            paths.append(os.path.join(LOCKED, "%s-%s" % (user, name)))
+            write(paths[-1], kept["files"][name])
+        made = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        try:
+            made.load_cert_chain(*paths)
+        finally:
+            for path in paths:
+                os.unlink(path)
+        return made
+    own = context(LAN[0], LAN[1])
+    with contextlib.suppress(KeyError, OSError, ValueError):   # (ssl's errors are OSError)
+        named, host = context(LAN[2], LAN[3]), json.loads(kept["files"][LAN[4]])["host"].lower()
+
+        def pick(connection, name, _):
+            if (name or "").lower() == host:
+                connection.context = named
+        own.sni_callback = pick
+    return own
+
+
+def door(user, path):
+    """The place's door, as the place's account, until it is killed. None: it can't be served."""
+    kept, entry = read(key_file(user, "door.json")), pwd.getpwnam(user)
+    if not kept:
+        return None
+    tls = certificates(user, kept)
+    pid = os.fork()
+    if pid:
+        return pid
+    try:
+        os.setgroups([])
+        os.setgid(entry.pw_gid)
+        os.setuid(entry.pw_uid)
+        serve(kept["host"], kept["port"], tls, path)
+    except Exception as exc:
+        log("place %s: its locked door does not answer: %s" % (user, exc))
+    finally:
+        os._exit(1)
+
+
+def proxied(sock):
+    """Root's router on 443 says the client's address first (PROXY v2, bridge-rs/src/proxy_header.rs): dropped."""
+    magic = b"\r\n\r\n\0\r\nQUIT\n"
+    if sock.recv(12, socket.MSG_PEEK | socket.MSG_WAITALL) == magic:
+        head = sock.recv(16, socket.MSG_WAITALL)
+        sock.recv(struct.unpack("!H", head[14:16])[0], socket.MSG_WAITALL)
+
+
+def serve(host, port, tls, path):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        timeout = 15
+
+        def answer(self):
+            said = read(path)
+            if self.path.split("?")[0] == "/health":
+                code, body = 200, {"ok": False, "space": "locked", "reason": said.get("reason"),
+                                   "since": said.get("since"), "features": ["space"]}
+            else:
+                code, body = 423, {"detail": "space locked", "space": "locked"}
+            raw = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+        do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = answer
+
+        def log_message(self, *_):
+            pass
+
+    class Door(http.server.ThreadingHTTPServer):
+        room = threading.BoundedSemaphore(32)
+
+        def process_request(self, request, address):
+            if self.room.acquire(blocking=False):
+                super().process_request(request, address)
+            else:
+                self.shutdown_request(request)
+
+        def process_request_thread(self, request, address):
+            try:
+                request.settimeout(15)
+                if address[0] == "127.0.0.1":
+                    proxied(request)
+                request = tls.wrap_socket(request, server_side=True)
+                super().process_request_thread(request, address)
+            except OSError:
+                self.shutdown_request(request)
+            finally:
+                self.room.release()
+
+        def handle_error(self, *_):
+            pass
+    Door((host, port), Handler).serve_forever()
+
+
+def boot(user, wait=time.sleep):
+    """Until the disk is open. The key service may be away for hours, or refuse until an operator has looked at the
+    server (a rescue boot): asked again, at the latest every five minutes, nobody having anything to do."""
+    entry = pwd.getpwnam(user)
+    if not encrypted(user, entry.pw_dir):
+        return 0
+    os.makedirs(LOCKED, mode=0o755, exist_ok=True)
+    path, since, tries, served = os.path.join(LOCKED, user + ".json"), time.time(), 0, None
+    while True:
+        try:
+            unlock(user)
+            mount(user, entry.pw_dir)
+            break
+        except Exception as exc:   # never a place left closed by an error it could have outlived
+            reason = str(exc) or type(exc).__name__
+            write(path, json.dumps({"since": since, "reason": reason[:200], "tries": tries + 1}), 0o644)
+            log("place %s: still locked (%s)" % (user, reason))
+            if served is None:
+                with contextlib.suppress(OSError, ValueError, KeyError):
+                    served = door(user, path)
+        wait(BACKOFF[min(tries, len(BACKOFF) - 1)])
+        tries += 1
+    if served:
+        os.kill(served, signal.SIGKILL)
+        os.waitpid(served, 0)
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+    log("place %s: open after %d s" % (user, time.time() - since))
+    return 0
+
+
+def main(argv):
+    if len(argv) == 2 and argv[0] == "open":
+        return boot(argv[1])
+    if len(argv) == 2 and argv[0] == "close":
+        shut(argv[1], pwd.getpwnam(argv[1]).pw_dir)
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

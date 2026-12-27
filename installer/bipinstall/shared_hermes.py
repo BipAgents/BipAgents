@@ -883,15 +883,8 @@ def running_versions(base: Path, proc: Path = Path("/proc")) -> Dict[str, int]:
     return found
 
 
-SPACE_VIEW = Path(".local") / "share" / "bipagents" / "space" / "open"   # a place's encrypted space, open (space.rs)
-SPACE_CIPHER = Path(".local") / "share" / "bipagents" / "space" / "cipher"
 AGENT_SPACES = Path(".local") / "share" / "bipagents" / "spaces"           # its agents' own HERMES_HOMEs
 MOUNTINFO = Path("/proc/self/mountinfo")
-FUSECTL = Path("/sys/fs/fuse/connections")          # each FUSE connection's `abort` (the kernel's fusectl)
-VIEW_KILL_S = 10.0     # a place's reading not done by then (its open space slow or stuck): killed, the place unknown
-VIEW_ABORT_S = 60.0    # still there by then (its space's daemon read root's request and never answers): aborted
-STUCK = Path("/var/lib/bipagents/shared-hermes-stuck.json")   # root's: the places found stuck, when
-STUCK_S = 3600.0       # a place found stuck is left alone (unknown, all kept) this long, then read again
 LINK_HOPS = 8          # a place's own links followed inside its home, at most
 O_PATH = getattr(os, "O_PATH", 0)
 DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -899,16 +892,11 @@ DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLL
 OPENAT2 = 437                                       # openat2(2), kernel >= 5.6: the same number on every architecture
 RESOLVE_NO_XDEV, RESOLVE_NO_SYMLINKS = 0x01, 0x04   # never cross a mount, never follow a link (the last one: itself)
 
-# Reading a place's pointers as root enters nothing of the place's: a FUSE daemon of its own (allow_other is on for
-# every place of a server: its encrypted space needs it) that reads root's request and never answers keeps root in
-# state D for good, SIGKILL included: the gc, then the seat agent's round waiting on it (2026-11-14, the disk
-# breakdown's reviews). Each name is looked at from its folder's descriptor with openat2 (RESOLVE_NO_XDEV: a mount
-# point is refused before any request reaches it; RESOLVE_NO_SYMLINKS: a link is the link itself), a folder opened
-# as "." from that descriptor; a place's links are followed only inside its home. The one mount entered is the
-# place's own open space (a gocryptfs of its uid at its view, its cipher folder its source): its pointers live there
-# while it is open. A place is read in a child of the gc, which never waits for it past VIEW_KILL_S (then the place
-# is unknown and everything is kept that time), and only aborts the space's connection when the child is still there
-# at VIEW_ABORT_S (aborting closes the person's open space: a slow one is never cut).
+# Reading a place's pointers as root enters no mount of the place's: a FUSE daemon of its own that reads root's request
+# and never answers keeps root in state D for good, SIGKILL included: the gc, then the seat agent's round waiting on it
+# (2026-11-14). Each name is looked at from its folder's descriptor with openat2 (RESOLVE_NO_XDEV: a mount point is
+# refused before any request reaches it; RESOLVE_NO_SYMLINKS: a link is the link itself), a folder opened as "." from
+# that descriptor; a place's links are followed only inside its home. So nothing here can wait on the place.
 
 
 class _How(ctypes.Structure):
@@ -996,18 +984,11 @@ class _Unknown(Exception):
     """Something of the place's can't be read without entering it (a mount): which version it runs is unknown."""
 
 
-class _Locked(_Unknown):
-    """A link of the place's into its own encrypted space's view leads nowhere: its space is locked."""
-
-
 class _Place(object):
-    """A place's home as root reads it, in the gc's child (`_read_aside`): opened once, entered nowhere but its own
-    open space; `crumb` (shared with the gc) gets that space's connection number before the child enters it."""
+    """A place's home as root reads it: opened once, no mount in it entered."""
 
-    def __init__(self, home: Path, crumb):
-        self.home, self.crumb = os.path.normpath(str(home)), crumb
-        self.view = os.path.join(self.home, str(SPACE_VIEW))
-        self.view_at: Optional[int] = None
+    def __init__(self, home: Path):
+        self.home = os.path.normpath(str(home))
         self.points = None if has_openat2() else {m[0] for m in _mounts().values()}
         at = os.open(self.home, O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)   # no request, even there
         try:
@@ -1038,32 +1019,12 @@ class _Place(object):
             os.close(fd)
             raise
 
-    def open_view(self, dir_fd: int) -> int:
-        """The place's own open space, entered: only a gocryptfs FUSE of the place's uid at its view, its cipher folder
-        its source (seen from an O_PATH descriptor's mount: nothing asked of it); its connection's number in the
-        crumb first. Anything else mounted there: _Unknown."""
-        if self.view_at is None:
-            at = os.open("open", O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
-            mount = _mount_of(at)
-            cipher = os.path.join(self.home, str(SPACE_CIPHER))
-            if (mount is None or mount[0] != self.view or mount[1] != "fuse.gocryptfs" or not mount[4]
-                    or os.path.normpath(mount[2]) != cipher or "user_id=%d" % self.uid not in mount[3].split(",")):
-                os.close(at)
-                raise _Unknown()
-            self.crumb[:16] = mount[4].encode().ljust(16, b"\0")
-            self.view_at = at
-        fd = _open_folder(".", dir_fd=self.view_at)   # its first request to the space's daemon
-        if fd is None:
-            raise _Unknown()
-        return fd
-
     def resolve(self, relative: str) -> Optional[int]:
         """The folder `relative` under the home, a name at a time from its descriptor: None when it is not there (a
         link of the place's inside its home leading nowhere: it can't run anything through it either); _Unknown
-        behind a mount but its open space, through a link out of the home (never followed as root, but a version it
-        runs may be there: never counted as nothing) or past LINK_HOPS links, or unreadable; _Locked missing behind a
-        link into its own space's view."""
-        parts, done, hops, into_view = [p for p in relative.split("/") if p not in ("", ".")], [], 0, False
+        behind a mount, through a link out of the home (never followed as root, but a version it runs may be there:
+        never counted as nothing) or past LINK_HOPS links, or unreadable."""
+        parts, done, hops = [p for p in relative.split("/") if p not in ("", ".")], [], 0
         fd = _open_folder(".", dir_fd=self.fd)
         if fd is None:
             raise _Unknown()
@@ -1074,23 +1035,14 @@ class _Place(object):
                 path = os.path.join(here, name)
                 if name == "..":
                     raise _Unknown()
-                if path == self.view and self.view_at is not None:
-                    found, at = None, None
-                    child = self.open_view(fd)
-                else:
-                    try:
-                        found, at = self.look(fd, name, path)
-                    except FileNotFoundError:
-                        if into_view:
-                            raise _Locked()
-                        return None
-                    except OSError as exc:
-                        if exc.errno == 18 and path == self.view:      # EXDEV: its open space, a mount
-                            found, at, child = None, None, self.open_view(fd)
-                        else:
-                            raise _Unknown()
                 try:
-                    if found is not None and stat.S_ISLNK(found.st_mode):
+                    found, at = self.look(fd, name, path)
+                except FileNotFoundError:
+                    return None
+                except OSError:   # EXDEV: a mount
+                    raise _Unknown()
+                try:
+                    if stat.S_ISLNK(found.st_mode):
                         hops += 1
                         try:
                             text = os.readlink("", dir_fd=at) if at is not None else os.readlink(name, dir_fd=fd)
@@ -1099,7 +1051,6 @@ class _Place(object):
                         target = os.path.normpath(os.path.join(here, text))
                         if hops > LINK_HOPS or (target != self.home and not target.startswith(self.home + os.sep)):
                             raise _Unknown()
-                        into_view = into_view or target == self.view or target.startswith(self.view + os.sep)
                         parts = [p for p in target[len(self.home):].split("/") if p] + parts   # from the home again
                         done = []
                         os.close(fd)
@@ -1107,13 +1058,12 @@ class _Place(object):
                         if fd is None:
                             raise _Unknown()
                         continue
-                    if found is not None:
-                        if not stat.S_ISDIR(found.st_mode):
-                            return None
-                        child = (_open_folder(".", (found.st_dev, found.st_ino), dir_fd=at) if at is not None
-                                 else _open_folder(name, (found.st_dev, found.st_ino), dir_fd=fd))
-                        if child is None:
-                            raise _Unknown()
+                    if not stat.S_ISDIR(found.st_mode):
+                        return None
+                    child = (_open_folder(".", (found.st_dev, found.st_ino), dir_fd=at) if at is not None
+                             else _open_folder(name, (found.st_dev, found.st_ino), dir_fd=fd))
+                    if child is None:
+                        raise _Unknown()
                 finally:
                     if at is not None:
                         os.close(at)
@@ -1170,131 +1120,21 @@ class _Place(object):
         return found
 
 
-def _read_place(base: Path, home: Path, crumb) -> Dict[str, object]:
-    """In the gc's child: {"versions": what the place's pointers lead to in `base`} or {"unknown": why}."""
+DISK_KEYS = Path("/var/lib/bipagents/disk-keys")   # an encrypted place's (installer/cloud/place-disk.py)
+
+
+def _versions(base: Path, home: Path) -> Optional[List[str]]:
+    """The versions a place's pointers lead to in `base`, None when unknown: its encrypted disk not open yet, a mount
+    of its own in the way, a link out of its home."""
+    if (DISK_KEYS / (home.name + ".json")).exists() and not os.path.ismount(home):
+        return None
     try:
-        place = _Place(home, crumb)
+        targets = _Place(home).pointers()
     except FileNotFoundError:
-        return {"versions": []}
+        return []
     except (_Unknown, OSError):
-        return {"unknown": "unreadable"}
-    try:
-        targets = place.pointers()
-    except _Locked:
-        return {"unknown": "locked"}
-    except (_Unknown, OSError):
-        return {"unknown": "unreadable"}
-    return {"versions": sorted({Path(t).name for t in targets if Path(t).parent == base})}
-
-
-def _abort(minor: str) -> bool:
-    try:
-        with open(FUSECTL / minor / "abort", "w") as fh:
-            fh.write("1")
-        return True
-    except OSError:
-        return False
-
-
-def _read_aside(base: Path, home: Path) -> Tuple[Optional[List[str]], bool]:
-    """(the versions a place's pointers lead to, or None when unknown: unreadable, locked, or not done within
-    VIEW_KILL_S; whether it was found stuck), read in a child of the gc (`_Place`). The child's output goes nowhere
-    (the seat agent reads the gc's to its end: a child it can't kill must not hold it); the gc waits for it to go
-    until VIEW_ABORT_S, then aborts its space's connection (the one it entered, whatever was mounted or unmounted
-    there since) and leaves it: found stuck."""
-    import mmap
-    import select
-    import signal
-    crumb = mmap.mmap(-1, 16)
-    reader, writer = os.pipe()
-    pid = os.fork()
-    if pid == 0:   # the child: its result, then out (never back into the gc)
-        code = 1
-        try:
-            os.close(reader)
-            null = os.open(os.devnull, os.O_RDWR)
-            for n in (0, 1, 2):
-                os.dup2(null, n)
-            data = json.dumps(_read_place(base, home, crumb)).encode()
-            while data:
-                data = data[os.write(writer, data):]
-            code = 0
-        except BaseException:
-            pass
-        os._exit(code)
-    os.close(writer)
-    started, chunks, done = time.monotonic(), [], False
-    try:
-        while not done:
-            left = started + VIEW_KILL_S - time.monotonic()
-            if left <= 0 or not select.select([reader], [], [], min(left, 1.0))[0]:
-                if left <= 0:
-                    break
-                continue
-            chunk = os.read(reader, 65536)
-            done = not chunk
-            chunks.append(chunk)
-    finally:
-        os.close(reader)
-    if not done:
-        try:
-            os.kill(pid, signal.SIGKILL)   # a request its space's daemon has not read yet is dropped with it
-        except OSError:
-            pass
-    status = None
-    while status is None:
-        finished, code = os.waitpid(pid, os.WNOHANG)
-        if finished:
-            status = code
-        elif time.monotonic() >= started + VIEW_ABORT_S:
-            break
-        else:
-            time.sleep(0.05)
-    if status is None:
-        minor = bytes(crumb[:16]).rstrip(b"\0").decode()
-        aborted = bool(minor) and _abort(minor)
-        if aborted:
-            end = time.monotonic() + 2
-            while time.monotonic() < end and not os.waitpid(pid, os.WNOHANG)[0]:
-                time.sleep(0.05)
-        if aborted:
-            say(f"Space stuck: place {_number(home)}'s open encrypted space did not answer root's gc in "
-                f"{VIEW_ABORT_S:.0f} s: its connection aborted (the place must open it again).")
-        else:
-            say(f"Space stuck: place {_number(home)} could not be read in {VIEW_ABORT_S:.0f} s: left waiting.")
-        return None, True
-    if not done or not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
-        return None, False
-    try:
-        result = json.loads(b"".join(chunks))
-    except ValueError:
-        return None, False
-    return (result.get("versions") if "unknown" not in result else None), False
-
-
-def _stuck() -> Dict[str, float]:
-    """Root's record: each home found stuck -> when (time.time())."""
-    try:
-        data = json.loads(STUCK.read_text())
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return {k: float(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, (int, float))}
-
-
-def _keep_stuck(found: Dict[str, float]) -> None:
-    """Written whole, root's alone (0600)."""
-    try:
-        STUCK.parent.mkdir(parents=True, exist_ok=True)
-        temp = STUCK.with_name(STUCK.name + ".new")
-        fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(json.dumps(found, sort_keys=True))
-        os.chmod(temp, 0o600)
-        os.replace(temp, STUCK)
-    except OSError:
-        pass
+        return None
+    return sorted({Path(t).name for t in targets if Path(t).parent == base})
 
 
 def _number(home: Path) -> str:
@@ -1309,40 +1149,22 @@ def gc(runner: hermes.Runner, base: Path, homes: Iterable[Path], keep: Iterable[
        proc: Path = Path("/proc")) -> List[str]:
     """The versions nothing uses any more, deleted: no place points at them, no process runs them, and not the one
     this BipAgents pins (the next place to update needs it). Unfinished builds too, unless one is under way. Nothing
-    is deleted while a place's pointers can't be read (`_read_aside`: its encrypted space locked, a mount of its own
-    in the way, a link out of its home, its open space not answering): it may run any of them, and no process shows it
-    (2026-11-14: a locked place's version was deleted). A place found stuck (`_read_aside`: its space's daemon never
-    answered) is left alone STUCK_S (root's record, STUCK): each gc would wait VIEW_ABORT_S for it again, and the
-    seat agent runs one after each place it updates; then it is read again."""
+    is deleted while a place's pointers can't be read (`_versions`): it may run any of them, and no process shows it
+    (2026-11-14: a locked place's version was deleted)."""
     if not base.is_dir():
         return []
     held, places, used = [], set(), set()
-    now, stuck = time.time(), _stuck()
-    before = dict(stuck)
     for home in homes:   # place by place: one that can't be read keeps everything, and nothing names it but its number
         key = str(home)
-        at = stuck.get(key)
-        if at is not None and now - STUCK_S < at <= now + 60:   # found stuck less than an hour ago: not entered
-            say(f"Space stuck: place {_number(Path(home))} left alone (found stuck less than "
-                f"{STUCK_S / 3600:.0f} h ago), everything kept.")
-            versions = None
-        else:
-            versions, found_stuck = _read_aside(base, Path(home))
-            if found_stuck:
-                stuck[key] = now
-            else:
-                stuck.pop(key, None)
+        versions = _versions(base, Path(home))
         if versions is None:
             held.append(key)
             places.add(_number(Path(home)))
         else:
             used |= set(versions)
-    stuck = {k: v for k, v in stuck.items() if now - STUCK_S < v <= now + 60}
-    if stuck != before:
-        _keep_stuck(stuck)
     if held:
         numbers = ", ".join(sorted(places, key=lambda n: (not n.isdigit(), int(n) if n.isdigit() else 0)))
-        say(f"All kept: {len(held)} place folder(s) behind a locked encrypted space or unreadable (place {numbers}), "
+        say(f"All kept: {len(held)} place folder(s) locked or unreadable (place {numbers}), "
             "their Hermes version unknown.")
         return []
     used |= set(running_versions(base, proc)) | set(keep)

@@ -646,20 +646,12 @@ def _step(runner: hermes.Runner, args: List[str], cause: str, **kwargs: Any) -> 
 
 
 def _check_destination(base: Path, work: Path, place: moving.Inventory) -> None:
-    """Only links installed by the bridge to the verified encrypted space can stand for a live root."""
-    from . import backup
+    """No link stands for a live root of the place."""
     try:
-        hub, config = place.hermes_home, place.config.parent
-        if work != base / FOLDER:
-            mount = work.parent.parent
-            hub = backup._space_folder(mount, "hermes", hub)
-            config = backup._space_folder(mount, "config", config)
-            if place.data_dir != mount / "data":
-                raise PlaceError(safe_archive.REFUSED)
-        for root in (config, hub, place.data_dir):
+        for root in (place.config.parent, place.hermes_home, place.data_dir):
             with safe_archive.checking(str(root)), safe_archive.directory(base, root.relative_to(base).parts, make=False):
                 pass
-    except (backup.BackupError, OSError, ValueError):
+    except (OSError, ValueError):
         raise PlaceError(safe_archive.REFUSED) from None
 
 
@@ -740,7 +732,7 @@ def bring_in(archive: Path, passphrase: str, runner: hermes.Runner, base: Option
             own = PLACE_DATA | ({cert_dir.name} if cert_dir.parent == place.data_dir else set())
             space = vault_keys.space_dir(base)
             if space.parent == place.data_dir:
-                # the space's folder is the place's (its key service, its encrypted space): kept, but for a half that
+                # the space's folder is the place's (its key service): kept, but for a half that
                 # opens none of the person's stores (put back if the import fails)
                 own |= {space.name}
                 aside.take(space / vault_keys.SPACE_FILES[0])
