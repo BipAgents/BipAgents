@@ -295,3 +295,21 @@ def test_a_place_whose_setup_carries_keys_gets_its_disk_encrypted_at_first_boot_
     Disk.works = False   # the key service away: a clear one, which says it failed
     assert agent.main(["--own-disk", "1", str(again)]) == 0 and asked[-1] == "clear"
     assert '--own-disk "$n" "$setup"' in (CLOUD / "add-seat.sh").read_text()
+
+
+def test_an_order_that_needs_the_place_s_files_waits_while_its_disk_is_closed(tmp_path, monkeypatch):
+    """Lab, 27/12: an update ran on the empty folder of a locked place, failed, and was told done."""
+    spec = importlib.util.spec_from_file_location("seat_agent_held", CLOUD / "seat-agent.py")
+    agent = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agent)
+    monkeypatch.setattr(agent.pwd, "getpwnam", lambda name: pwd.struct_passwd((name, "x", 1, 1, "", "/home/" + name, "")))
+
+    class Disk:
+        encrypted, is_open = staticmethod(lambda user, home: user == "bip2"), staticmethod(lambda home: False)
+    monkeypatch.setattr(agent, "_place_disk", Disk)
+    held = {a: agent.waits_for_its_disk({"action": a, "seat": 2})
+            for a in ("update", "vault_keys", "reopen", "move_out", "move_in", "reset", "remove", "move_cancel")}
+    assert [a for a, yes in held.items() if yes] == ["update", "vault_keys", "reopen", "move_out", "move_in"]
+    assert not agent.waits_for_its_disk({"action": "update", "seat": 1})
+    Disk.is_open = staticmethod(lambda home: True)
+    assert not agent.waits_for_its_disk({"action": "update", "seat": 2})

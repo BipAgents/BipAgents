@@ -3390,6 +3390,22 @@ def own_disk(user, settings=None, folder=PLACES_DISKS, units="/etc/systemd/syste
     return True
 
 
+def waits_for_its_disk(body):
+    """An order that needs what is on the place, while its encrypted disk waits for its key: held (the guichet serves it
+    again). Never one that takes the place away, nor the end of a move."""
+    if body["action"] not in ("update", "vault_keys", "reopen", "move_out", "move_in"):
+        return False
+    disk, user = _place_disk(), account(int(body["seat"]))
+    try:
+        home = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        return False
+    if not disk.encrypted(user, home) or disk.is_open(home):
+        return False
+    log("order %s of place %s held: its disk waits for its key" % (body["action"], body["seat"]))
+    return True
+
+
 def encrypted_disks():
     """Each round, before the beat: what a cut-off encryption left put right, and what each encrypted place's door needs
     while its disk is closed kept beside it (place-disk.py)."""
@@ -4903,6 +4919,8 @@ def main(argv=()):
                 body = accepted(order, conf["server"], done, time.time())
                 if body is None:
                     continue
+                if waits_for_its_disk(body):
+                    continue   # held: neither noted nor told done
                 if body["action"] == "update":
                     where = {"repo": body["repo"]} if body.get("repo") else {}
                     if body.get("pretest") is True:
