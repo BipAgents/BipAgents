@@ -381,7 +381,7 @@ mod tests {
         let pin = PUBLISHER_PIN;
         let bytes = SEED;
         let (version, index) = verified(bytes, pin).unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         let mut text = String::new();
         GzDecoder::new(&bytes[76..]).read_to_string(&mut text).unwrap();
         let rows: Vec<_> = text.lines().filter(|l| l.starts_with('>')).collect();
