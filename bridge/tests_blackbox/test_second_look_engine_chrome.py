@@ -209,3 +209,17 @@ def test_a_task_stopped_while_its_card_waits_presses_nothing(shop):
     assert place.choose(card, "once") in (404, 409, 410)
     time.sleep(2)
     assert place.sent() == 0
+
+
+@pytest.mark.parametrize("label", ["Continuer", "Payer 42,00 €"])
+def test_stop_while_the_model_looks_presses_nothing(shop, label):
+    """Review 27/12: « Arrêter » during the look was read as a model that says nothing, and the button was pressed."""
+    def look(body):
+        time.sleep(4)
+        return {"content": ORDER}
+    place = shop(label=label, look=look)
+    assert wait_until(lambda: place.looks, timeout=60), place.why()
+    time.sleep(.5)
+    assert place.bridge.post(f"/v1/threads/{place.thread}/stop", headers=AUTH, json={"agent": "wellness"}).status_code == 200
+    time.sleep(8)
+    assert place.sent() == 0 and not place.cards(), place.why()

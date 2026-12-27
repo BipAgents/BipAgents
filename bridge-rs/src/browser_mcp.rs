@@ -5049,6 +5049,10 @@ impl Proxy {
                     look
                 }
             };
+            // stopped by the person meanwhile: said, never taken for a model that says nothing
+            if let Some(said) = look.as_ref().and_then(|l| l["said"].as_str()) {
+                return Err(format!("{NOT_PRESSED}{said}"));
+            }
             let said = look.as_ref().and_then(|l| l["press"].as_str());
             if !said.map_or(press.last, |said| said == "commit") {
                 return Ok(answered);
