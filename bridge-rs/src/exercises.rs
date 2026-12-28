@@ -256,6 +256,9 @@ static PLACE: LazyLock<Regex> = LazyLock::new(|| {
 /// conversation before the first touch, a card's picture). And the doors of the pictures put in.
 pub fn show(config: &Config, locked: &str, asked: &Asked) -> (String, HashSet<String>) {
     let (mut shown, mut room) = (HashSet::new(), STILLS);
+    if asked.names.iter().all(|(_, exercise)| exercise.is_none()) {
+        return (locked.to_string(), shown); // most pages: nothing to look for
+    }
     let html = PLACE.replace_all(locked, |c: &regex::Captures| {
         let tag = c[0].to_string();
         let Some(name) = c.get(1).or(c.get(2)).map(|m| tk::squeeze(m.as_str()).to_lowercase()) else { return tag };
