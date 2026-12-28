@@ -2,7 +2,7 @@
 
 # Politique de confidentialité de BipAgents
 
-> Dernière mise à jour : 23 décembre 2026.
+> Dernière mise à jour : 29 décembre 2026.
 
 ## En bref
 
@@ -192,8 +192,8 @@ fenêtre « Partager ta santé avec … ? », qui dit où vont tes données, com
 les lit, puis en autorisant les catégories dans Apple Santé ou Health Connect ; ton téléphone garde la date de cet
 accord. **Arrêter** : désactive « Santé » pour l'agent, ce qui retire ton accord pour lui (la fenêtre revient si tu le
 réactives) ; quand plus aucun agent ne l'a, les journées gardées sur ton serveur sont effacées. Elles le sont aussi
-avec l'agent, avec ta place, ou en retirant l'autorisation dans Apple Santé ou Health Connect (plus rien n'est
-envoyé).
+avec l'agent ou avec ta place. Si tu retires l'autorisation dans Apple Santé ou Health Connect, plus rien n'est envoyé ;
+les journées déjà gardées s'effacent quand tu désactives « Santé ».
 
 **Ton agenda, si tu le partages (« Calendrier »).** Pour chaque agent, tu peux activer « Calendrier » dans ses
 outils. Avec ton autorisation (Calendriers sur l'iPhone, Agenda sur Android), l'app lit les agendas de ton téléphone,
@@ -508,10 +508,11 @@ l'économie numérique, article 6, II ; décret n° 2021-1362, articles 2, 3 et 
 (section 5.3) est gardée à part de ton compte : elle n'est pas effacée avec lui et reste jusqu'à la fin de ses 24 mois,
 pour empêcher d'enchaîner les semaines gratuites. Codes à usage unique : le temps de leur validité. Invitation non
 acceptée : 30 jours ; invitation d'un lien famille : 7 jours, ou jusqu'à la réponse. Partage en lecture : effacé à sa
-date de fin, quand tu l'arrêtes ou avec ton compte.
+date de fin, quand tu l'arrêtes, quand tu supprimes la conversation ou avec ton compte.
 **Supprimer ton compte.** Dans l'app, Réglages › Compte › Supprimer mon compte, ou, si tu n'as plus l'app, sur la page
-https://guichet.bipagents.com/account/delete avec un code envoyé à ton adresse e-mail. Les personnes avec qui tu
-partages ton forfait sont prévenues par e-mail : leurs places s'arrêtent le jour où ton compte est effacé.
+https://guichet.bipagents.com/account/delete avec un code envoyé à ton adresse e-mail et, si tu as ajouté une appli
+d'authentification, son code ou un code de secours. Les personnes avec qui tu partages ton forfait sont prévenues par
+e-mail : leurs places s'arrêtent le jour où ton compte est effacé.
 
 ### 5.3 Ton abonnement, tes achats et la semaine gratuite
 
@@ -557,22 +558,23 @@ serveurs (pour une carte confiée à tes agents, voir la section 5.10).
 **Une seule semaine gratuite par appareil.**
 
 - **Sur iPhone**, l'app utilise DeviceCheck d'Apple : Apple garde deux bits par appareil pour Kerfy Studio (« a déjà eu
-  une semaine gratuite », « a déjà utilisé un code bêta »). Kerfy Studio ne reçoit aucun identifiant de l'appareil : l'app lui donne un jeton à usage
+  une semaine gratuite », « a déjà rejoint la bêta »). Kerfy Studio ne reçoit aucun identifiant de l'appareil : l'app lui donne un jeton à usage
   unique qu'il transmet à Apple.
 - **Sur Android**, l'app envoie un jeton Google Play Integrity (Google confirme que l'app est authentique et tourne sur
   un vrai appareil) et une empreinte de l'identifiant Android de l'appareil, calculée sur le téléphone (SHA-256), puis
   hachée à nouveau par le guichet avec une clé secrète avant d'être enregistrée. Kerfy Studio ne garde que cette
-  seconde empreinte, seulement pour cette limite et pour celle des codes bêta (ci-dessous).
+  seconde empreinte, seulement pour cette limite et pour celle de la bêta (ci-dessous).
 - **L'adresse IP** de ton téléphone n'est jamais enregistrée en clair. Pour limiter le nombre de réservations par
   adresse, le guichet n'en garde qu'une empreinte calculée avec une clé secrète, en mémoire seulement, le temps de la
-  réservation d'une place d'essai (15 minutes au plus) ; elle est perdue au redémarrage. Pour limiter les essais de
-  codes bêta, sur la page de résiliation du site et pour les signalements d'agents partagés comme modèle, il en garde
+  réservation d'une place d'essai (15 minutes au plus) ; elle est perdue au redémarrage. Pour limiter les entrées
+  dans la bêta et les essais de codes, sur la page de résiliation du site et pour les signalements d'agents partagés comme modèle, il en garde
   de même une empreinte, jamais l'adresse, 2 jours au plus.
 
-**Les codes bêta.** Un code bêta utilisé devient l'identifiant de ton abonnement bêta, gardé avec ton compte comme tout
-abonnement (ci-dessous), et le journal du guichet note « code utilisé » avec ton compte (12 mois). Un seul code par
+**Rejoindre la bêta.** Tu entres dans la bêta sans code (le guichet en crée alors un pour toi) ou avec un code
+d'invitation. Ce code devient l'identifiant de ton abonnement bêta, gardé avec ton compte comme tout abonnement
+(ci-dessous), et le journal du guichet note « code utilisé » avec ton compte (12 mois). Une seule entrée par
 téléphone : sur iPhone, Apple garde pour cela le second bit DeviceCheck ; sur Android, le guichet garde une
-empreinte de l'appareil, à part de ton code et de ton compte, tant que des codes peuvent encore servir. Un code
+empreinte de l'appareil, à part de ton code et de ton compte, tant qu'on peut encore rejoindre la bêta. Un code
 jamais utilisé est effacé dès qu'il ne peut plus servir ; un code utilisé, avec son lien à ton compte, quand ta place
 bêta prend fin ou passe à un abonnement payant.
 
@@ -589,7 +591,7 @@ en archive, pour la preuve du contrat (article 2224 du Code civil). Factures et 
 (article L123-22 du Code de commerce) ; Stripe garde les factures. Empreinte de l'appareil Android : 24 mois à compter du premier marquage du téléphone (sa
 semaine gratuite, ou le premier abonnement pris depuis lui), gardée à part de ton compte. Adresse IP : jamais enregistrée en clair ; son empreinte, en
 mémoire, 15 minutes au plus pour la semaine gratuite, 2 jours au plus pour les autres limites. L'empreinte gardée 2 jours, celle d'un téléphone Android qui a
-utilisé un code bêta et les mesures de chaque place (section 5.12) restent ensuite un peu plus de 32 jours dans les copies chiffrées de la base (section 5.5). Les bits de DeviceCheck sont gardés par Apple.
+rejoint la bêta et les mesures de chaque place (section 5.12) restent ensuite un peu plus de 32 jours dans les copies chiffrées de la base (section 5.5). Les bits de DeviceCheck sont gardés par Apple.
 
 ### 5.4 Ta place et le modèle d'IA
 
@@ -602,15 +604,16 @@ que ton téléphone s'y connecte et pour la déplacer en cas de panne.
 
 **Le modèle d'IA.** Les messages que tes agents envoient au modèle (avec les fichiers et les photos qu'ils lui
 montrent) passent par un routeur d'IA, **EUrouter** (EUrouter B.V., Amsterdam, Pays-Bas), pour toutes les personnes de
-l'offre, puis par l'hébergeur qui fait tourner le modèle. Aujourd'hui, l'offre utilise un seul modèle, GLM-5.3 Flash
-(fabricant : Z.ai) ; s'il était retiré, le modèle de remplacement prévu est DeepSeek V4.1 Flash (fabricant :
-DeepSeek). EUrouter indique les faire tourner uniquement chez ses hébergeurs partenaires établis dans l'Union
+l'offre, puis par l'hébergeur qui fait tourner le modèle. Aujourd'hui, l'offre utilise deux modèles
+d'IA : GLM-5.3 Flash (fabricant : Z.ai) pour la conversation et DeepSeek V4.1 Flash (fabricant : DeepSeek) pour
+naviguer sur le web ; si l'un était retiré, l'autre le remplacerait. Ils tournent chez des hébergeurs européens, jamais
+chez leur fabricant : EUrouter indique les faire tourner uniquement chez ses hébergeurs partenaires établis dans l'Union
 européenne, sur des serveurs dans l'Union ; les fabricants de ces modèles ne reçoivent pas tes messages. Nous ne
 proposerons pas d'autre modèle sur l'offre sans avoir d'abord mis à jour cette section. EUrouter indique ne garder par défaut ni les requêtes ni les réponses, et garder leurs
 métadonnées (heure, modèle, nombre de jetons, coût, adresse IP) jusqu'à 12 mois. Sur chaque requête de l'offre, ta place
 demande en plus à EUrouter **aucun entraînement** d'un modèle avec tes messages et **aucune conservation** de ceux-ci :
 EUrouter ne la confie alors qu'à un hébergeur qu'il indique conforme à ces deux règles. Ils agissent pour le compte de Kerfy
-Studio. **Avant le premier message, l'app nomme le routeur et le fabricant du modèle et te demande ton accord**. **Pour « Santé »**, seulement un modèle qui tourne dans l'Union
+Studio. **Avant le premier message, l'app nomme le routeur et les fabricants des modèles et te demande ton accord**. **Pour « Santé »**, seulement un modèle qui tourne dans l'Union
 européenne : ta place refuse de donner tes données de santé à un agent dont le modèle n'est pas marqué comme tel, même
 si le modèle a changé après que tu as activé « Santé » (section 3).
 
@@ -734,7 +737,7 @@ BipAgents n'y efface rien et Kerfy Studio n'en garde rien.
 | OVHcloud (OVH SAS, Roubaix, France) | Héberge les serveurs des places ; image quotidienne de chaque serveur | Contenu des places | Union européenne |
 | Hetzner Online GmbH (Gunzenhausen, Allemagne) | Héberge des serveurs de places et le serveur de messagerie des agents | Contenu des places ; boîtes e-mail des agents et journaux de sécurité du serveur de messagerie | Allemagne, Finlande |
 | EUrouter B.V. (Amsterdam, Pays-Bas) | Routeur d'IA | Messages envoyés au modèle, métadonnées | Union européenne |
-| Hébergeurs des modèles, partenaires d'EUrouter | Font tourner le modèle (aujourd'hui GLM-5.3 Flash) | Messages envoyés au modèle, avec les fichiers et les photos qu'il voit | Union européenne, selon EUrouter |
+| Hébergeurs des modèles, partenaires d'EUrouter | Font tourner les modèles (aujourd'hui GLM-5.3 Flash et DeepSeek V4.1 Flash) | Messages envoyés aux modèles, avec les fichiers et les photos qu'ils voient | Union européenne, selon EUrouter |
 | Scaleway SAS (Paris, France) | Stockage objet des sauvegardes (région fr-par, Paris) | Sauvegardes chiffrées des places, illisibles pour lui et pour Kerfy Studio ; copies chiffrées de la base du guichet ; une version remplacée ou effacée est gardée 1 jour | Union européenne (France) |
 | Scaleway SAS (Paris, France) | Service de clés du coffre (keys.bipagents.com) : garde une moitié de la clé du coffre de chaque place dont le coffre est scellé ; l'autre moitié reste sur la place, et aucune des deux n'ouvre le coffre seule | Pour chaque place scellée : sa moitié de clé, une empreinte de son jeton, l'adresse IP de son serveur et le journal de ses demandes (heure, adresse, résultat), gardé 90 jours ; le nom d'une place supprimée et l'empreinte de son jeton restent, pour refuser toute nouvelle demande | Union européenne (Pays-Bas) |
 | OVHcloud (OVH SAS, Roubaix, France) | Héberge le guichet et le relais, sur un VPS en France | Compte, abonnement, signalements, données techniques, jetons scellés et journaux du relais (sections 4.1 et 5.6) | France |
@@ -804,7 +807,7 @@ message, ni nom, ni agent) : l'heure de ton premier message à l'assistant qui t
 première de ses propositions que tu acceptes et de la première routine reçue, le nombre d'équipes proposées,
 acceptées ou refusées et d'agents créés ainsi, et les heures où tu as écrit (arrondies à l'heure). Elle les envoie au guichet avec la surveillance technique (section 5.6).
 Le guichet les garde **par place** (et donc reliées à ton abonnement), sans les heures : seulement si tu as écrit le
-lendemain et une semaine après. Cela vaut pour toutes les places de l'offre (code bêta, semaine gratuite, abonnement
+lendemain et une semaine après. Cela vaut pour toutes les places de l'offre (bêta, semaine gratuite, abonnement
 payé). Avec ton propre serveur, rien de cela ne part.
 
 **Base légale.** Intérêt légitime de Kerfy Studio à améliorer les débuts dans l'app (article 6.1.f du RGPD).
@@ -821,7 +824,7 @@ a-t-il utilisé son navigateur ? As-tu validé un paiement avec le coffre ? Envo
 Live ? Envoyé ou reçu un fichier ? Ouvert une page créée par un agent ?
 
 Ces réponses partent **sans aucun contenu**. Ni nom, ni texte, ni site, ni montant, ni nombre de messages. Cela vaut
-seulement pour les places de l'offre (code bêta, semaine gratuite, abonnement payé). Avec ton propre serveur, rien de
+seulement pour les places de l'offre (bêta, semaine gratuite, abonnement payé). Avec ton propre serveur, rien de
 cela ne part.
 
 **Base légale.** Intérêt légitime de Kerfy Studio à savoir quelles fonctions sont utilisées (article 6.1.f du RGPD).
@@ -829,18 +832,22 @@ cela ne part.
 efface aussitôt si la place est réinstallée, retirée ou donnée à quelqu'un d'autre. Après le comptage, il ne garde
 que les totaux de la semaine, où personne n'apparaît, pendant 13 semaines.
 
-### 5.14 Demander un code bêta sur le site
+### 5.14 Les codes bêta donnés sur le site
 
-Sur bipagents.com, « Obtenir un code » te demande ton adresse e-mail et fait faire à ton navigateur un petit calcul
-contre les robots (ALTCHA, servi et vérifié par Kerfy Studio, qui ne dépose rien sur ton appareil : ni cookie, ni
-stockage). Une adresse reçoit un seul code, les adresses jetables sont refusées, et le nombre de codes est limité par
-jour et par réseau. Le guichet transmet ton adresse à Scaleway pour t'envoyer le code depuis bipagents.com. Les journaux d'envoi sont décrits en section 5.9. Le guichet garde seulement une empreinte de ton adresse, calculée avec une clé
-secrète, pour vérifier qu'une adresse ne reçoit qu'un code : c'est une donnée pseudonyme, donc encore une donnée personnelle. Ton code s'affiche aussi à l'écran, avec un ticket tiré au hasard que la page garde dans ton navigateur (stockage local de bipagents.com) un jour au plus. Si tu redemandes ton code depuis ce navigateur, la page renvoie ce ticket et le même code s'affiche. Pour cela, nous gardons à côté du code, un jour au plus, une seconde empreinte faite de ton adresse et de ce ticket, calculée avec une clé secrète ; elle est effacée plus tôt si le code est utilisé. Nous ne gardons pas le ticket : sans lui, cette empreinte ne permet pas de retrouver ton adresse. Ton adresse IP n'est jamais enregistrée en clair : son empreinte sert seulement à la limite par réseau, 2 jours au plus (section 5.3).
+Jusqu'en décembre 2026, bipagents.com envoyait un code bêta à l'adresse e-mail que tu lui donnais. Le site ne donne plus
+de code et ne demande plus d'adresse. De ces demandes, il reste :
 
-**Bases légales.** T'envoyer le code que tu demandes (article 6.1.b du RGPD). Un seul code par adresse, la limite par
-réseau et le calcul contre les robots : intérêt légitime de Kerfy Studio à prévenir les abus et à répartir
-équitablement les places de la bêta (article 6.1.f). **Durée.** L'empreinte de l'adresse, jusqu'à la fin de la bêta, au plus tard le 5 janvier 2027.
-Si tu crées ensuite un compte, la section 5.2 s'applique à ton compte.
+- au guichet, une empreinte de ton adresse, calculée avec une clé secrète : une donnée pseudonyme, donc encore une
+  donnée personnelle. Elle servait à ne donner qu'un code par adresse. Elle est effacée à la fin de la bêta, au plus
+  tard le 5 janvier 2027 ;
+- pour les dernières demandes, une seconde empreinte (ton adresse et un ticket gardé par ton navigateur) et une
+  empreinte de ton adresse IP, effacées en 2 jours au plus ;
+- chez Scaleway, qui a envoyé les codes, les journaux d'envoi (section 5.9).
+
+Ces empreintes restent ensuite un peu plus de 32 jours dans les copies chiffrées de la base (section 5.5).
+
+**Base légale.** Intérêt légitime de Kerfy Studio à prévenir les abus et à répartir équitablement les places de la bêta
+(article 6.1.f du RGPD).
 
 ### 5.15 Les places bêta inutilisées
 
@@ -1071,17 +1078,16 @@ l'Union. Tu peux nous demander une copie des garanties applicables.
 | Factures et pièces de paiement d'un achat sur le site | 10 ans (article L123-22 du Code de commerce) ; factures gardées par Stripe |
 | Code bêta jamais utilisé | Jusqu'à ce qu'il ne puisse plus servir |
 | Code bêta utilisé et son lien à ton compte | Jusqu'à la fin de ta place bêta ou son passage à un abonnement payant |
-| Empreinte d'un téléphone Android qui a utilisé un code bêta (gardée à part du code et du compte) | Tant que des codes bêta peuvent encore servir ; puis un peu plus de 32 jours dans les copies chiffrées de la base (section 5.5) |
+| Empreinte d'un téléphone Android qui a rejoint la bêta (gardée à part du code et du compte) | Tant qu'on peut encore rejoindre la bêta ; puis un peu plus de 32 jours dans les copies chiffrées de la base (section 5.5) |
 | Empreinte de l'appareil Android, hachée avec une clé secrète (semaine gratuite) | 24 mois après le premier marquage du téléphone ; gardée à part du compte, pas effacée avec lui |
 | Invitation d'un lien famille | 7 jours, ou jusqu'à la réponse |
-| Partage en lecture (copie chiffrée, personnes invitées) | Jusqu'à sa date de fin, son arrêt ou l'effacement du compte |
+| Partage en lecture (copie chiffrée, personnes invitées) | Jusqu'à sa date de fin, son arrêt, la suppression de la conversation ou l'effacement du compte |
 | Conversation et mémoire d'un agent de la famille | Tant que l'agent existe chez la personne qui l'a créé ; pour le texte des messages, voir la section 2 bis |
 | Fichiers envoyés à l'agent de la famille | Sur le serveur de la personne qui l'a créé, jusqu'à ce que celui qui les a envoyés les supprime, arrête d'utiliser l'agent, en est retiré ou quitte la famille, ou que l'agent soit supprimé ; au plus tard la durée choisie là-bas pour les fichiers (30 jours par défaut) |
 | Nom de campagne (section 5.11) | 13 mois après son enregistrement, ou avec le compte ou l'abonnement |
 | Adresse IP à la réservation d'une semaine gratuite | Jamais enregistrée en clair ; en mémoire, sous forme d'empreinte, 15 minutes au plus |
-| Adresse e-mail donnée pour « Obtenir un code » | Au guichet, en clair : seulement le temps d'envoyer le code ; son empreinte : jusqu'à la fin de la bêta, au plus tard le 5 janvier 2027 |
-| Empreinte de l'adresse IP (codes bêta, « Obtenir un code », page de résiliation du site, signalements d'agents partagés) | 2 jours au plus ; un peu plus de 32 jours dans les copies chiffrées de la base (section 5.5) |
-| Empreinte de l'adresse e-mail et d'un ticket gardé par ton navigateur, à côté d'un code donné sur le site (« Obtenir un code ») | Un jour au plus, effacée dès que le code est utilisé ; un peu plus de 32 jours dans les copies chiffrées de la base (section 5.5). Le ticket lui-même reste dans ton navigateur, un jour |
+| Empreinte de l'adresse e-mail donnée pour recevoir un code bêta sur le site, jusqu'en décembre 2026 (section 5.14) | Jusqu'à la fin de la bêta, au plus tard le 5 janvier 2027 ; puis un peu plus de 32 jours dans les copies chiffrées de la base (section 5.5) |
+| Empreinte de l'adresse IP (entrées dans la bêta, essais de codes, page de résiliation du site, signalements d'agents partagés) | 2 jours au plus ; un peu plus de 32 jours dans les copies chiffrées de la base (section 5.5) |
 | Résiliation sur le site : la déclaration (e-mail, numéro, motif, date de fin, date et heure) | 3 ans |
 | Résiliation sur le site : l'adresse e-mail tapée, pour limiter les essais | 2 jours au plus |
 | Contenu de ta place | Pendant l'abonnement, puis 30 jours (3 jours après une semaine gratuite non poursuivie) |

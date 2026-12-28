@@ -2,7 +2,7 @@ English · [Français](offer.fr.md) · [Deutsch](offer.de.md) · [Español](offe
 
 # Terms of sale of the all-included offer
 
-> Last updated: 22 December 2026.
+> Last updated: 29 December 2026.
 
 ## 1. Purpose
 
@@ -197,13 +197,13 @@ policy](privacy.en.md), section 5.10).
   Monday; the rest of the credit stays for the others. The person sees their limit in their app.
 - The credit is not money: it can only be used for AI model use within the offer, cannot be transferred and is not
   refunded, subject to the rights the law gives you (sections 12 and 13).
-- **The model**: Kerfy Studio picks it, the same for everyone in the offer (today GLM-5.3 Flash); you cannot pick
-  another one. If it were withdrawn, the planned replacement is DeepSeek V4.1 Flash
+- **The models**: Kerfy Studio picks them, the same for everyone in the offer (today GLM-5.3 Flash for the conversation
+  and DeepSeek V4.1 Flash for browsing the web); you cannot pick others. If one were withdrawn, the other would replace it
   ([privacy policy](privacy.en.md), section 5.4).
 - The messages your agents send to the model go through an AI router, **EUrouter** (European Union), then through the
-  provider that runs the offer's model, for everyone in the offer, wherever they live. They process them to answer
+  European hosting provider that runs the model, never its maker, for everyone in the offer, wherever they live. They process them to answer
   ([privacy policy](privacy.en.md), section 5.4). **Before the first message, the app names the router and the
-  model's maker and asks for your agreement.**
+  models' makers and asks for your agreement.**
 
 ## 7. Who can subscribe, and your account
 
@@ -228,8 +228,8 @@ policy](privacy.en.md), section 5.10).
 - You are responsible for the security of your devices, of your Apple, Google or email account, and of your recovery
   code.
 - **Deleting your account**: in the app, Settings › Account › Delete my account, or on the page
-  https://guichet.bipagents.com/account/delete, with a code sent to your email address. Your account is erased
-  **30 days** after your request. Until then, your agents are stopped, you can still get your data back and you can
+  https://guichet.bipagents.com/account/delete, with a code sent to your email address and, if you added an
+  authenticator app, its code or a backup code. Your account is erased **30 days** after your request. Until then, your agents are stopped, you can still get your data back and you can
   change your mind (Settings › Account › Keep my account). After the 30 days, your server and its backups are erased,
   then your account (the [privacy policy](privacy.en.md) says what the law requires us to keep).
 - **Deleting your account does not cancel your subscription**: cancel it in the store, or on Stripe's customer page if

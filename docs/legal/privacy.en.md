@@ -2,7 +2,7 @@ English · [Français](privacy.fr.md) · [Deutsch](privacy.de.md) · [Español](
 
 # BipAgents privacy policy
 
-> Last updated: 23 December 2026.
+> Last updated: 29 December 2026.
 
 ## In short
 
@@ -183,8 +183,8 @@ without accessing it, section 5.1); nothing is sold or used for advertising. **L
 where your data goes, how long it is kept and which AI reads it, then by allowing the categories in Apple Health or
 Health Connect; your phone keeps the date of that consent. **Stopping**: turn Health off for the agent, which
 withdraws your consent for it (the window comes back if you turn it on again); once no agent has it, the days kept on
-your server are deleted. They also go with the agent, with your server, or when you withdraw the permission in Apple
-Health or Health Connect (nothing more is sent).
+your server are deleted. They also go with the agent or with your server. If you withdraw the permission in Apple Health
+or Health Connect, nothing more is sent; the days already kept are deleted when you turn Health off.
 
 **Your calendar, if you share it (« Calendrier », Calendar).** For each agent, you can turn on Calendar in its
 tools. With your permission (Calendars on the iPhone, Calendar on Android), the app reads your phone's calendars,
@@ -473,10 +473,11 @@ contract (French law on confidence in the digital economy, article 6, II; decree
 Your Android device's fingerprint (section 5.3) is kept apart from your account: it is not erased with it and stays until
 the end of its 24 months, to prevent chaining free weeks. One-time codes: as long as they are valid. Invitation not
 accepted: 30 days; family-link invitation: 7 days, or until answered. Read-only share: erased at its end date, when you
-stop it or with your account.
+stop it, when you delete the conversation or with your account.
 **Deleting your account.** In the app, Settings › Account › Delete my account, or, if you no longer have the app, on
-the page https://guichet.bipagents.com/account/delete with a code sent to your email address. The people you share
-your plan with are told by email: their servers stop on the day your account is erased.
+the page https://guichet.bipagents.com/account/delete with a code sent to your email address and, if you added an
+authenticator app, its code or a backup code. The people you share your plan with are told by email: their servers stop
+on the day your account is erased.
 
 ### 5.3 Your subscription, your purchases and the free week
 
@@ -522,24 +523,24 @@ through our servers (for a card you give your agents, see section 5.10).
 **Only one free week per device.**
 
 - **On iPhone**, the app uses Apple's DeviceCheck: Apple keeps two bits per device for Kerfy Studio ("already had a
-  free week", "already used a beta code"). Kerfy Studio receives no identifier of the device: the app gives it a single-use token that it passes
+  free week", "already joined the beta"). Kerfy Studio receives no identifier of the device: the app gives it a single-use token that it passes
   on to Apple.
 - **On Android**, the app sends a Google Play Integrity token (Google confirms that the app is genuine and runs on a
   real device) and a fingerprint of the device's Android identifier, computed on the phone (SHA-256), then hashed again
   by the guichet with a secret key before being stored. Kerfy Studio only keeps this keyed fingerprint, only for
-  this limit and for the beta codes' one (below).
+  this limit and for the beta's one (below).
 - **The IP address** of your phone is never stored in clear. To limit the number of reservations per address, the
   guichet keeps only a fingerprint of it computed with a secret key, in memory only, for as long as a trial server is
-  reserved (15 minutes at most); it is lost when the guichet restarts. To limit tries of beta codes, on the website's
+  reserved (15 minutes at most); it is lost when the guichet restarts. To limit entries into the beta and tries of codes, on the website's
   cancellation page and for reports of agents shared as templates, it likewise keeps a fingerprint, never the address,
   2 days at most.
 
-**Beta codes.** A used beta code becomes the identifier of your beta subscription, kept with your account like any
-subscription (below), and the guichet's log notes "code used" with your account (12 months). One code per phone: on
-iPhone, Apple keeps the second DeviceCheck bit for this; on Android, the guichet keeps a fingerprint of the device
-apart from your code and your account, as long as codes can still be redeemed. A code never used is erased
-as soon as it can no longer be redeemed; a used code, with its link to your account, when your beta server ends or
-moves to a paid subscription.
+**Joining the beta.** You join the beta without a code (the guichet then creates one for you) or with an invitation code.
+This code becomes the identifier of your beta subscription, kept with your account like any subscription (below), and the
+guichet's log notes "code used" with your account (12 months). One entry per phone: on iPhone, Apple keeps the second
+DeviceCheck bit for this; on Android, the guichet keeps a fingerprint of the device apart from your code and your
+account, as long as the beta can still be joined. A code never used is erased as soon as it can no longer be redeemed; a
+used code, with its link to your account, when your beta server ends or moves to a paid subscription.
 
 **Purposes and legal bases.** Providing and managing your subscription, your servers and your credit: performance of the
 contract (GDPR article 6(1)(b)). Preventing the same person from chaining free weeks: Kerfy Studio's legitimate interest
@@ -554,7 +555,7 @@ then 5 years in archive, as proof of the contract (article 2224 of the French Ci
 10 years (article L123-22 of the French Commercial Code); Stripe keeps the invoices. Android device fingerprint:
 24 months from when the phone was first marked (its free week, or the first subscription taken from it), kept apart
 from your account. IP address: never stored in clear; its fingerprint, in memory, 15 minutes at most for the free week, 2 days at most
-for the other limits. The fingerprint kept 2 days, that of an Android phone that used a beta code and each server's
+for the other limits. The fingerprint kept 2 days, that of an Android phone that joined the beta and each server's
 measures (section 5.12) then stay a little over 32 days in the encrypted copies of the database (section 5.5). The DeviceCheck bits are kept by Apple.
 
 ### 5.4 Your server and the AI model
@@ -568,15 +569,16 @@ can connect to it and so that it can be moved in case of an outage.
 
 **The AI model.** The messages your agents send to the model (with the files and photos they show it) go through an
 AI router, **EUrouter** (EUrouter B.V., Amsterdam, Netherlands), for everyone in the offer, then through the hosting
-provider that runs the model. Today, the offer uses one model, GLM-5.3 Flash (maker: Z.ai); if it were withdrawn, the
-planned replacement is DeepSeek V4.1 Flash (maker: DeepSeek). EUrouter states that it runs them only at its partner
+provider that runs the model. Today, the offer uses two AI models: GLM-5.3 Flash (maker: Z.ai) for the conversation
+and DeepSeek V4.1 Flash (maker: DeepSeek) for browsing the web; if one were withdrawn, the other would replace it. They
+run at European hosting providers, never at their maker's: EUrouter states that it runs them only at its partner
 hosting providers established in the European Union, on servers in the Union; the makers of these models do not
 receive your messages. We will not offer any other model on the offer without first updating this section.
 EUrouter states that by default it keeps neither the requests nor the replies, and keeps their metadata (time, model,
 number of tokens, cost, IP address) for up to 12 months. On every request of the offer, your server also asks EUrouter
 for **no training** of any model on your messages and **no retention** of them: EUrouter then gives it only to a
 hosting provider it states follows both rules. They act on Kerfy Studio's behalf. **Before the first
-message, the app names the router and the model's maker and asks for your agreement**. **For Health**, only a model that runs in the European Union: your server refuses to give your health data
+message, the app names the router and the models' makers and asks for your agreement**. **For Health**, only a model that runs in the European Union: your server refuses to give your health data
 to an agent whose model is not marked as such, even if the model changed after you turned Health on (section 3).
 
 **Sleep.** Your server itself notes the app's latest request; the guichet knows that it is asleep (section 5.6).
@@ -691,7 +693,7 @@ Kerfy Studio keeps nothing of it.
 | OVHcloud (OVH SAS, Roubaix, France) | Hosts the machines of the servers; daily image of each machine | Content of the servers | European Union |
 | Hetzner Online GmbH (Gunzenhausen, Germany) | Hosts some of the machines of the servers and the agents' mail server | Content of the servers; the agents' mailboxes and the mail server's security logs | Germany, Finland |
 | EUrouter B.V. (Amsterdam, Netherlands) | AI router | Messages sent to the model, metadata | European Union |
-| Model hosting providers, EUrouter's partners | Run the model (today GLM-5.3 Flash) | Messages sent to the model, with the files and photos it is shown | European Union, according to EUrouter |
+| Model hosting providers, EUrouter's partners | Run the models (today GLM-5.3 Flash and DeepSeek V4.1 Flash) | Messages sent to the models, with the files and photos they are shown | European Union, according to EUrouter |
 | Scaleway SAS (Paris, France) | Object storage for the backups (region fr-par, Paris) | The servers' encrypted backups, unreadable for it and for Kerfy Studio; encrypted copies of the guichet's database; a replaced or deleted version is kept 1 day | European Union (France) |
 | Scaleway SAS (Paris, France) | The vault's key service (keys.bipagents.com): keeps one half of the vault key of each server whose vault is sealed; the other half stays on the server, and neither half opens the vault on its own | For each sealed server: its half of the key, a fingerprint of its token, its machine's IP address and the log of its requests (time, address, outcome), kept 90 days; a deleted server's name and its token's fingerprint stay, to refuse any new request | European Union (Netherlands) |
 | OVHcloud (OVH SAS, Roubaix, France) | Hosts the guichet and the relay, on a VPS in France | Account, subscription, reports, technical data, sealed tokens and the relay's logs (sections 4.1 and 5.6) | France |
@@ -760,7 +762,7 @@ message, no name, no agent): the time of your first message to the assistant tha
 first of its suggestions you accept and of the first routine you receive, the number of teams suggested, accepted or
 refused and of agents made that way, and the hours you wrote in (rounded to the hour). It sends them to the guichet with the technical monitoring
 (section 5.6). The guichet keeps them **per server** (and so linked to your subscription), without the hours: only
-whether you wrote the next day and a week later. This applies to every server of the offer (beta code, free week, paid
+whether you wrote the next day and a week later. This applies to every server of the offer (beta, free week, paid
 subscription). With your own server, none of this leaves.
 
 **Legal basis.** Kerfy Studio's legitimate interest in improving the first steps in the app (GDPR article 6(1)(f)).
@@ -776,24 +778,28 @@ you a suggestion? Did you accept one? Did a routine run? Did an agent use its br
 with the vault? Send a voice note or start a Live call? Send or receive a file? Open a page made by an agent?
 
 The answers are sent **without any content**. No names, text, websites, amounts or message counts. This applies only
-to servers of the offer (beta code, free week, paid subscription). With your own server, none of this leaves.
+to servers of the offer (beta, free week, paid subscription). With your own server, none of this leaves.
 
 **Legal basis.** Kerfy Studio's legitimate interest in knowing which features are used (GDPR article 6(1)(f)).
 **Retention.** The guichet keeps the answers **per server** until the weekly count (8 days at most). It erases
 them at once if the server is reinstalled, removed or given to someone else. After the count, it keeps only the
 week's totals, in which no one appears, for 13 weeks.
 
-### 5.14 Asking for a beta code on the website
+### 5.14 Beta codes given on the website
 
-On bipagents.com, "Get a code" asks for your email address and has your browser do a small calculation against bots
-(ALTCHA, served and checked by Kerfy Studio, which stores nothing on your device: no cookie, no storage). An address
-gets a single code, disposable addresses are refused, and the number of codes is limited per day and per network.
-The guichet passes your address to Scaleway to email the code from bipagents.com. Section 5.9 describes delivery logs. At the guichet, we only
-keep a fingerprint of your address, computed with a secret key, to check that an address gets only one code: it is pseudonymous data, so still personal data. Your code is also shown on the screen, with a random ticket that the page keeps in your browser (bipagents.com's local storage) for one day at most. If you ask for your code again from this browser, the page sends this ticket back and the same code is shown. For this, we keep next to the code, for one day at most, a second fingerprint made from your address and this ticket, computed with a secret key; it is erased sooner if the code is used. We don't keep the ticket: without it, this fingerprint can't lead back to your address. Your IP address is never stored in clear: its fingerprint is used only for the per-network limit, 2 days at most (section 5.3).
+Until December 2026, bipagents.com sent a beta code to the email address you gave it. The website no longer gives codes
+and no longer asks for an address. What remains of those requests:
 
-**Legal bases.** Sending you the code you ask for (GDPR article 6(1)(b)). One code per address, the per-network limit
-and the anti-bot calculation: Kerfy Studio's legitimate interest in preventing abuse and sharing the beta's spots fairly (article 6(1)(f)). **Retention.** The address's fingerprint, until the end of the beta, 5 January 2027 at the
-latest. If you then create an account, section 5.2 applies to your account.
+- at the guichet, a fingerprint of your address, computed with a secret key: pseudonymous data, so still personal data.
+  It was used to give only one code per address. It is erased at the end of the beta, 5 January 2027 at the latest;
+- for the last requests, a second fingerprint (your address and a ticket kept by your browser) and a fingerprint of your
+  IP address, erased within 2 days at most;
+- at Scaleway, which sent the codes, the delivery logs (section 5.9).
+
+These fingerprints then stay a little over 32 days in the encrypted copies of the database (section 5.5).
+
+**Legal basis.** Kerfy Studio's legitimate interest in preventing abuse and sharing the beta's spots fairly (GDPR
+article 6(1)(f)).
 
 ### 5.15 Unused beta servers
 
@@ -1008,17 +1014,16 @@ of the applicable safeguards.
 | Invoices and payment records of a purchase on the website | 10 years (article L123-22 of the French Commercial Code); invoices kept by Stripe |
 | Beta code never used | Until it can no longer be redeemed |
 | Used beta code and its link to your account | Until your beta server ends or moves to a paid subscription |
-| Fingerprint of an Android phone that used a beta code (kept apart from the code and the account) | As long as beta codes can still be redeemed; then a little over 32 days in the encrypted copies of the database (section 5.5) |
+| Fingerprint of an Android phone that joined the beta (kept apart from the code and the account) | As long as the beta can still be joined; then a little over 32 days in the encrypted copies of the database (section 5.5) |
 | Keyed fingerprint of the Android device (free week) | 24 months after the phone was first marked; kept apart from the account, not erased with it |
 | Family-link invitation | 7 days, or until answered |
-| Read-only share (encrypted copy, people invited) | Until its end date, until it is stopped, or until the account is erased |
+| Read-only share (encrypted copy, people invited) | Until its end date, until it is stopped, until the conversation is deleted, or until the account is erased |
 | Conversation and memory of a family agent | As long as the agent exists with its creator; for the text of messages, see section 2 bis |
 | Files sent to the family agent | On the server of the person who created it, until the person who sent them deletes them, stops using the agent, is removed from it or leaves the family, or the agent is deleted; at the latest the time chosen there for files (30 days by default) |
 | Campaign name (section 5.11) | 13 months after it was recorded, or with the account or the subscription |
 | IP address when a free week is reserved | Never stored in clear; in memory, as a fingerprint, 15 minutes at most |
-| Email address given for "Get a code" | At the guichet, in clear text: only while the code is sent; its fingerprint: until the end of the beta, 5 January 2027 at the latest |
-| Fingerprint of the IP address (beta codes, "Get a code", the website's cancellation page, reports of shared agents) | 2 days at most; a little over 32 days in the encrypted copies of the database (section 5.5) |
-| Fingerprint of the e-mail address and of a ticket kept by your browser, next to a code given on the website ("Get a code") | One day at most, erased as soon as the code is used; a little over 32 days in the encrypted copies of the database (section 5.5). The ticket itself stays in your browser, one day |
+| Fingerprint of the email address given to receive a beta code on the website, until December 2026 (section 5.14) | Until the end of the beta, 5 January 2027 at the latest; then a little over 32 days in the encrypted copies of the database (section 5.5) |
+| Fingerprint of the IP address (entries into the beta, tries of codes, the website's cancellation page, reports of shared agents) | 2 days at most; a little over 32 days in the encrypted copies of the database (section 5.5) |
 | Cancellation on the website: the declaration (email, number, reason, end date, date and time) | 3 years |
 | Cancellation on the website: the email address typed, to limit tries | 2 days at most |
 | Content of your server | During the subscription, then 30 days (3 days after a free week that was not continued) |
