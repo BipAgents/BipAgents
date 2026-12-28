@@ -475,10 +475,11 @@ def refresh_tools(repo=SHARED_REPO, lib=LIB):
     (`prepare_shared`): servers installed before get the new ones with their next update, as their places do. Root
     already runs that checkout's own code (shared_hermes build), so nothing new is trusted. The new agent runs from
     the next round. Never back to those from before the encrypted disks while a place here has one."""
-    if glob.glob(os.path.join(DISK_KEYS, "*.json")) and not os.path.exists(
-            os.path.join(repo, "installer", "cloud", "place-disk.py")):
-        log("BipAgents' checkout can't open this server's encrypted disks: its tools stay as they are")
-        return
+    if not os.path.exists(os.path.join(repo, "installer", "cloud", "place-disk.py")):
+        if glob.glob(os.path.join(DISK_KEYS, "*.json")):
+            log("BipAgents' checkout can't open this server's encrypted disks: its tools stay as they are")
+            return
+        _place_disk().unknown()   # (they say nothing of the clear places they wipe)
     for name in TOOLS:
         if name == "seat-agent.py" and not shared_revision_allowed():
             continue  # another seat's ordinary rollback must not replace this guard

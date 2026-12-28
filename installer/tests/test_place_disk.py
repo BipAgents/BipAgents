@@ -100,6 +100,7 @@ def test_the_clear_disk_goes_once_the_encrypted_one_is_open_and_not_before(disk,
     assert disk.state("bip2", disk.home) == "cleanup_pending", "nothing goes before its bridge is heard"
     disk.tidy("bip2")
     assert heard == [2, 2] and disk.leftovers("bip2") == [] and disk.state("bip2", disk.home) == "cleanup_pending"
+    Path(disk.image("bip2")).write_bytes(b"")
     assert disk.clean() and disk.state("bip2", disk.home) == "encrypted"
 
 
@@ -114,8 +115,9 @@ def test_no_place_is_said_encrypted_while_the_server_s_free_space_may_hold_what_
             raise OSError("no room")
     monkeypatch.setattr(disk, "sweep", sweep)
     on_a_clear_disk(disk)
-    assert disk.clean() is False and not tries, "nothing encrypted here, nobody gone: nothing owed"
+    assert disk.clean() is False and not tries
     disk.drop("bip2")   # a clear place goes, and the next one here is born encrypted
+    assert disk.clean() is False and not tries and not disk.swept(), "owed, and done once a place here is encrypted"
     Path(disk.clear_unit(disk.home)).unlink()
     Path(disk.image("bip2", "img")).unlink()
     disk.keep_keys("bip2", {"url": "https://k", "token": "t" * 32})
@@ -129,7 +131,7 @@ def test_no_place_is_said_encrypted_while_the_server_s_free_space_may_hold_what_
     monkeypatch.setattr(disk.subprocess, "run", lambda *a, **k: None)   # systemctl
     disk.drop("bip2")
     assert disk.swept(), "an encrypted place that goes leaves nothing to read"
-    os.unlink(disk.FREE)
+    disk.unknown()   # (older tools were here: they say nothing of the clear places they wiped)
     Path(disk.image("bip")).write_bytes(b"")
     assert disk.clean() is True, "a server from before: its free space is not known, its first encrypted place asks"
 
@@ -151,45 +153,65 @@ def test_two_encryptions_of_a_place_at_once_the_second_finds_it_done(disk, monke
     assert disk.encrypted("bip2", disk.home) and not Path(disk.key_file("bip2", "failed")).exists()
 
 
-def test_the_server_s_free_space_is_written_over_until_none_of_it_is_left(disk, monkeypatch):
-    """What was left to the neighbours is listed, then taken in turn: 4,642 old lines were there (lab, 28/12)."""
+@pytest.fixture
+def filled(disk, monkeypatch):
+    """The real `sweep`, on a disk said to have what a test says."""
     spec = importlib.util.spec_from_file_location("place_disk_sweep", CLOUD / "place-disk.py")
     real = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(real)
-    said = []
+    real.said = []
     monkeypatch.setattr(real, "DISKS", disk.DISKS)
-    monkeypatch.setattr(real, "log", said.append)
+    monkeypatch.setattr(real, "log", real.said.append)
     monkeypatch.setattr(real.os, "sync", lambda: None)
     monkeypatch.setattr(real.os, "O_DIRECT", 0)   # (a test's folder may be in memory)
-    free = iter([3 * 2 ** 23, 2 * 2 ** 23, 2 ** 23])
-    monkeypatch.setattr(real, "room", lambda fd: next(free))
-    path = Path(disk.DISKS) / "x"
-    path.write_bytes(b"")
-    fd = os.open(path, os.O_RDWR)
-    size = real.grown(fd, 12288, 2 ** 23, b"\0" * 2 ** 23)
-    os.close(fd)
-    assert size == 2 * (2 ** 23 // 12288) * 12288 and path.read_bytes() == b"\0" * size
-    path.unlink()
+    return real
 
-    took, wrote = [], []
-    monkeypatch.setattr(real, "grown", lambda fd, piece, floor, zeros=None: took.append(piece) or 2 ** 33)
-    monkeypatch.setattr(real, "room", lambda fd: 2 ** 33)
-    monkeypatch.setattr(real, "extents", lambda fd: [(0, 1, 2), (2, 50, 9)])   # its first piece caught blocks 1 and 2
-    monkeypatch.setattr(real.os, "pwrite", lambda fd, data, at: wrote.append((len(data), at)))
-    listed = iter([{1, 2, 3}, {3, 9}, {9}])   # (9: freed meanwhile by a neighbour; 3: taken by one)
-    monkeypatch.setattr(real, "free_blocks", lambda fd: next(listed))
-    real.sweep()
-    assert took == [2 ** 23, *real.SIZES[:2]] and "written over" in said[-1] and os.listdir(disk.DISKS) == []
-    assert wrote == [(8192, 0)], "zeros where an old block was caught, and only there"
-    monkeypatch.setattr(real, "free_blocks", lambda fd: {7})
+
+def test_the_server_s_free_space_is_written_over_until_none_of_it_is_left(disk, filled, monkeypatch):
+    """What was left to the neighbours is listed, then taken in turn: 4,642 old lines were there (lab, 28/12)."""
+    took, zeroed, whole = [], [], filled.LAST + 2 ** 34
+    monkeypatch.setattr(filled, "room", lambda fd: whole)
+
+    def grown(self, piece, zeros=False):
+        took.append(piece)
+        self.fds.append(os.open(disk.DISKS, os.O_RDONLY))
+        return self.fds[-1], 2 ** 33
+    monkeypatch.setattr(filled.Filler, "grown", grown)
+    monkeypatch.setattr(filled.Filler, "zero", lambda self, fd, began, end: zeroed.append((began, end)))
+    monkeypatch.setattr(filled.ctypes, "CDLL", lambda *a, **k: type("C", (), {"fallocate": staticmethod(lambda *a: 0)}))
+    monkeypatch.setattr(filled, "extents", lambda fd: [(0, 1, 2), (2, 50, 9)])   # its first piece caught blocks 1 and 2
+
+    def free(*blocks):
+        return sum(1 << 8 * n for n in blocks)
+    listed = iter([free(1, 2, 3), free(3, 9), free(9)])   # (9: freed meanwhile by a neighbour; 3: taken by one)
+    monkeypatch.setattr(filled, "free_blocks", lambda fd: next(listed))
+    filled.sweep()
+    assert took == [2 ** 23, *filled.SIZES[:2]] and "written over" in filled.said[-1]
+    assert zeroed == [(0, 8192)], "zeros where an old block was caught, and only there"
+    monkeypatch.setattr(filled, "free_blocks", lambda fd: free(7))
     clock = iter(range(0, 10 ** 6, 200))
-    monkeypatch.setattr(real.time, "time", lambda: next(clock))
-    with pytest.raises(real.DiskError, match="1 blocks"):
-        real.sweep()
-    monkeypatch.setattr(real, "room", lambda fd, seen=[2 ** 33]: seen.pop() if seen else 0)
-    with pytest.raises(real.DiskError, match="need the room"):
-        real.sweep()
-    assert os.listdir(disk.DISKS) == []
+    monkeypatch.setattr(filled.time, "time", lambda: next(clock))
+    with pytest.raises(filled.DiskError, match="1 blocks"):
+        filled.sweep()
+    whole = filled.LAST + 2 ** 30
+    with pytest.raises(filled.DiskError, match="too little room on the server: 1024 MB"):
+        filled.sweep()
+
+
+def test_the_room_taken_comes_back_as_soon_as_its_neighbours_need_it(disk, filled, monkeypatch):
+    """Last check of 28/12: 512 MB left, and one that wrote 3 GB at once lost its disk."""
+    left = [filled.LAST + 2 ** 25]
+    monkeypatch.setattr(filled, "room", lambda fd: left[0])
+    filled.LAST, filled.YIELD = 2 ** 24, 2 ** 23
+    with filled.Filler() as filler:
+        wrote = []
+        monkeypatch.setattr(filled.Filler, "go_on", lambda self, real=filled.Filler.go_on: (
+            real(self), wrote.append(1), left.__setitem__(0, 0) if len(wrote) == 3 else None, time.sleep(0.05)))
+        with pytest.raises(filled.DiskError, match="need the room"):
+            filler.grown(12288, zeros=True)
+            filler.go_on()
+        assert len(wrote) == 3 and filler.over and os.fstat(filler.fds[0]).st_blocks * 512 <= 2 ** 23
+        assert os.listdir(disk.DISKS) == []
 
 
 def test_the_way_back_is_taken_up_until_the_place_answers(disk, monkeypatch):
@@ -481,6 +503,11 @@ def test_the_server_s_tools_never_go_back_to_those_that_cannot_open_its_disks(ag
     cloud.mkdir(parents=True), lib.mkdir()
     monkeypatch.setattr(agent, "shared_revision_allowed", lambda: True)
     (cloud / "seat-agent.py").write_text("older")
+    (lib / "seat-agent.py").write_text("this one")
+    said = []
+    monkeypatch.setattr(agent, "_place_disk", lambda: type("Disk", (), {"unknown": staticmethod(lambda: said.append(1))}))
+    agent.refresh_tools(str(tmp_path / "repo"), str(lib))
+    assert (lib / "seat-agent.py").read_text() == "older" and said == [1], "nothing here needs these, but they say less"
     (lib / "seat-agent.py").write_text("this one")
     Path(agent.DISK_KEYS).mkdir()
     (Path(agent.DISK_KEYS) / "bip2.json").write_text("{}")
