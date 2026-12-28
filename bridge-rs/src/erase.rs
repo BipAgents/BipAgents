@@ -271,6 +271,7 @@ pub const FILES: &[(&str, Goes)] = &[
     ("phone-exit", Stays("a link's keys")),
     ("map-tiles", Stays("maps")),
     ("map-vector", Stays("maps")),
+    ("exercises", Stays("gym exercises' pictures and movements")),
     ("favicons", Stays("sites' icons")),
     ("lan", Stays("a certificate")),
     ("search", Stays("a port")),

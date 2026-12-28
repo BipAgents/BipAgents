@@ -235,6 +235,7 @@ pub mod mail_tidy;
 pub mod card_place;
 pub mod mailbox;
 pub mod map_route;
+pub mod exercises; // the real movement of a gym exercise in an agent's page
 pub mod map_tiles;
 pub mod meet;
 pub mod maps;

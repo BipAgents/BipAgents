@@ -498,18 +498,16 @@ pub fn draws_typed_link(source: &str) -> Option<&'static str> {
 }
 
 /// The kit as it goes in a page's head, in the colours of the agent's kind (`daily`, `wellness`…; else the app's). With
-/// its store when `store` (a page that uses `Bip.store`).
-pub fn kit_with(tint: Option<&str>, store: bool) -> String {
+/// its store when `store` (a page that uses `Bip.store`), the 3D exercises when `exo` (exercises.rs).
+pub fn kit_with(tint: Option<&str>, store: bool, exo: bool) -> String {
     let tint = tint.filter(|t| crate::souls::CATEGORIES.contains(t)).unwrap_or("");
     // the guard last: it wraps what store.js wraps (its fields' marks still made), then nothing can unwrap it
-    let script = if store {
-        format!("{}\n{}\n{}", kit_js(), store_js(), guard_js())
-    } else {
-        format!("{}\n{}", kit_js(), guard_js())
-    };
+    let store = if store { store_js() } else { "" };
+    let (exo_css, exo) = if exo { (crate::exercises::kit_css(), crate::exercises::kit_js()) } else { ("", String::new()) };
+    let script = [kit_js(), store, &exo, guard_js()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
     format!(
         "<style id=\"bip-kit\">{}</style><script id=\"bip-kit-js\">{}</script>",
-        kit_css().replace("</style", "<\\/style"),
+        (kit_css().to_string() + exo_css).replace("</style", "<\\/style"),
         script.replace("__BIP_TINT__", tint).replace("</script", "<\\/script")
     )
 }
@@ -525,7 +523,7 @@ pub fn refresh_kit(kept: &str) -> String {
     let Some(end) = kept[script..].find("</script>").map(|i| script + i + "</script>".len()) else { return kept.to_string() };
     let old = &kept[start..end];
     let tint = KIT_TINT.captures(old).map(|c| c[1].to_string());
-    let fresh = kit_with(tint.as_deref(), old.contains("window.Bip.store = store"));
+    let fresh = kit_with(tint.as_deref(), old.contains("window.Bip.store = store"), old.contains(crate::exercises::SEED_ID));
     if fresh == old {
         return kept.to_string();
     }
@@ -615,7 +613,7 @@ pub fn lock_with(source: &str, title: &str, tint: Option<&str>) -> (String, Vec<
     let has_store = uses_store(source);
     let controls = if has_store && !remembers_fields(source) { CONTROLS_META } else { "" };
     // A <meta> before <html> opens the head: the policy is in force before the agent's first tag.
-    (format!("{doctype}\n{}{controls}{}{named}\n{rest}", *HEAD, kit_with(tint, has_store)), outside)
+    (format!("{doctype}\n{}{controls}{}{named}\n{rest}", *HEAD, kit_with(tint, has_store, source.contains("data-exo"))), outside)
 }
 
 static MAP_SRC: LazyLock<Regex> =
@@ -794,6 +792,19 @@ pub fn save_marked(
     page: Option<&str>,
     mark: Option<&Mark>,
 ) -> anyhow::Result<Dict> {
+    save_asked(config, agent, html, title, page, mark, &crate::exercises::asked(html))
+}
+
+/// [`save_marked`], its exercises read already (create_page fetches their pictures first).
+pub fn save_asked(
+    config: &Config,
+    agent: &str,
+    html: &str,
+    title: &str,
+    page: Option<&str>,
+    mark: Option<&Mark>,
+    exercises: &crate::exercises::Asked,
+) -> anyhow::Result<Dict> {
     let html = tk::strip(html);
     if html.is_empty() {
         return Err(ValueError("the page is empty: give its whole HTML".into()).into());
@@ -854,6 +865,8 @@ pub fn save_marked(
     let with_maps = expand_maps(config, agent, html)?;
     let (locked, outside) = lock_with(&with_maps, &title, tint.as_deref());
     let locked = inline_maps(config, agent, &locked);
+    let (locked, shown) = crate::exercises::show(config, &locked, exercises);
+    let locked = locked.replacen("<style id=\"bip-kit\">", &(crate::exercises::seed(config, exercises, &shown) + "<style id=\"bip-kit\">"), 1);
     // the mark it had stays; a new one adds to it
     let kept = Mark {
         group: known.get("group").map(py::truthy).unwrap_or(false) || mark.is_some_and(|m| m.group),
@@ -1197,7 +1210,7 @@ mod tests {
         let tags = Regex::new(r"(?i)<(?:link|iframe|frame|object|embed|base)").expect("valid regex");
         let words = Regex::new(r#"(?i)[\s/"'](?:srcdoc|http-equiv|ping)\s*="#).expect("valid regex");
         for store in [false, true] {
-            let kit = kit_with(Some("health"), store);
+            let kit = kit_with(Some("health"), store, true);
             assert!(tags.find(&kit).is_none(), "{:?}", tags.find(&kit).map(|m| &kit[m.start().saturating_sub(60)..m.end() + 20]));
             assert!(words.find(&kit).is_none(), "{:?}", words.find(&kit).map(|m| &kit[m.start().saturating_sub(60)..m.end() + 20]));
         }

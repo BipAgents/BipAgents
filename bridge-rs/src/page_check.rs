@@ -94,6 +94,9 @@ pub struct Found {
     /// Text that can't be read on its ground (contrast under 2:1), with its colours.
     #[serde(default)]
     pub low: Vec<String>,
+    /// Exercises (`data-exo`) the page asks for that there are not (exercises.rs).
+    #[serde(default)]
+    pub exo: Vec<String>,
     /// Measured in dark mode (`prefers-color-scheme: dark` held in the page).
     #[serde(default)]
     pub dark: bool,

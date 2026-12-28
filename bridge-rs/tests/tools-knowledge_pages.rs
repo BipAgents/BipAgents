@@ -273,7 +273,7 @@ fn a_page_that_remembers_may_build_html_from_strings_but_never_links() {
     }
     // nothing in the kit's script reads as a tag the bridge looks for in a page (03/12: a literal body tag in kit.js
     // put the « asked by » mark inside the script), nor closes it
-    for (name, js) in [("kit.js", pages::kit_js()), ("store.js", pages::store_js()), ("guard.js", pages::guard_js())] {
+    for (name, js) in [("kit.js", pages::kit_js()), ("store.js", pages::store_js()), ("guard.js", pages::guard_js()), ("exo.js", &bipbridge::exercises::kit_js())] {
         let low = js.to_ascii_lowercase();
         for tag in ["<body", "</body", "<head", "</head", "<html", "</script", "<!--"] {
             assert!(!low.contains(tag), "{name} holds {tag}");
@@ -289,6 +289,27 @@ fn a_page_that_remembers_may_build_html_from_strings_but_never_links() {
             assert!(at("window.Bip.store = store") < at("__bipGuard"));
         }
     }
+}
+
+#[test]
+fn a_page_with_exercises_carries_them_and_only_it() {
+    // exercises.rs (28/12): the names an agent writes, in its HTML or in its script's data, found before the kit runs
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &Urls::default());
+    let kept = |html: &str| {
+        let made = pages::save(&config, "wellness", html, "Séance", Some("seance")).unwrap();
+        std::fs::read_to_string(pages::root(&config).join("wellness").join(format!("{}.html", s(&made["page"])))).unwrap()
+    };
+    let page = kept("<div data-exo=\"Front  plank\"></div><script>const S=[{n:'Pompes',exo:'push-ups'}];S.map(e=>`<div data-exo=\"${e.exo}\"></div>`)</script>");
+    let at = |t: &str| page.find(t).unwrap_or_else(|| panic!("{t} missing"));
+    assert!(at("id=\"bip-exo-seed\"") < at("<style id=\"bip-kit\">") && at("tiles/exo/0/") < at("__bipGuard"));
+    assert!(page.contains("\"front plank\":[\"Front Plank on Elbows\"") && page.contains("\"push-ups\":[\"Push Up\""));
+    assert!(!page.contains("Pompes\":") && !page.contains("__BIP_EXO_PLAYER__"));
+    assert_eq!(pages::refresh_kit(&page), page, "served as kept");
+    let plain = kept("<p>Une planche</p>");
+    assert!(!plain.contains("bip-exo") && !plain.contains("tiles/exo"));
+    // the policy is every page's
+    assert_eq!(page.matches(pages::POLICY).count(), 1);
 }
 
 #[test]

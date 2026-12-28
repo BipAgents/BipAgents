@@ -82,8 +82,8 @@ TEXT_NAMES = {".env"}
 # And the bridge's own binaries (rustbridge.py BINARIES, ~/.local/share/bipagents/bridge/<key>/: the data folder of a
 # place of the offer): each machine has its own from its install, for its processor; written over a running bridge,
 # a restore failed « Text file busy » (lab round trip 19/11), and a planned move left the target's bridge unable to
-# start (26/10: placemove.py's rule).
-DATA_SKIP = {"archive-index", "bridge"}
+# start (26/10: placemove.py's rule). And the 3D exercises read from their release (bridge-rs/src/exercises.rs).
+DATA_SKIP = {"archive-index", "bridge", "exercises"}
 # A file being written by a restore beside its place (backup._copy) or by an import (`restore` here), renamed over it
 # once whole: left there only by a killed run, never backed up, removed by the next restore or backup.
 PARTIAL_PREFIX = ".bip-restoring-"

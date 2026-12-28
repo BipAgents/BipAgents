@@ -183,8 +183,8 @@
     draw(c.svg, '<path d="' + path + '" style="fill:none;stroke:' + paint(spec.color, "var(--accent)") + ';stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round"/>');
   }
 
-  // Diagram: lines « A -> B » (or « A -> B: label »), top-down layers of boxes, each label whole on up to 3 lines
-  // (20/11: « Bas… » on a phone); too many side by side: steps one under the other, each with where it leads.
+  // Diagram: lines « A -> B » (« A -> B: label »), layers of boxes; too wide: steps one under the other. A drawing in
+  // characters stays as it is (28/12).
   function diagram(target, text) {
     var host = $(target);
     if (!host) return;
@@ -206,6 +206,10 @@
         edges.push({ from: node(parts[i]), to: node(to), label: label });
       }
     });
+    if (nodes.some(function (n) { return /^[^\p{L}\p{N}]*[\\/|_\u2500-\u257f][^\p{L}\p{N}]*$/u.test(n.name); })) {
+      host.textContent = source;
+      return void (host.className = "drawn");
+    }
     for (var pass = 0; pass < nodes.length; pass++)
       edges.forEach(function (e) { if (e.from !== e.to && nodes[e.to].layer <= nodes[e.from].layer && nodes[e.from].layer < nodes.length) nodes[e.to].layer = nodes[e.from].layer + 1; });
     var layers = [];
@@ -408,8 +412,8 @@
     });
   }
 
-  // A map card (map_image): its picture, a tap on a line rings its marker. In the app, a live map (MapLibre, shipped
-  // by the app, its files through the bridge) and « Open in Maps » links (bipmaps:); elsewhere the picture stays.
+  // A map card (map_image): its picture, a tap on a line rings its marker. In the app, a live map (MapLibre) and
+  // « Open in Maps » links (bipmaps:).
   var ANDROID = /Android/i.test(navigator.userAgent || "");
   var MAP_BASE = ANDROID ? "https://bipmap.invalid/" : "bipmap://map/";
   var MAP_WORDS = {
