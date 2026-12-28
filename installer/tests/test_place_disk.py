@@ -151,20 +151,40 @@ def test_two_encryptions_of_a_place_at_once_the_second_finds_it_done(disk, monke
     assert disk.encrypted("bip2", disk.home) and not Path(disk.key_file("bip2", "failed")).exists()
 
 
-def test_the_server_s_free_space_is_written_over_but_the_last_of_it(disk, monkeypatch):
+def test_the_server_s_free_space_is_written_over_until_none_of_it_is_left(disk, monkeypatch):
+    """What was left to the neighbours is listed, then taken in turn: 4,642 old lines were there (lab, 28/12)."""
     spec = importlib.util.spec_from_file_location("place_disk_sweep", CLOUD / "place-disk.py")
     real = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(real)
-    said, wrote = [], []
+    said = []
     monkeypatch.setattr(real, "DISKS", disk.DISKS)
     monkeypatch.setattr(real, "log", said.append)
-    room = iter([4 * real.LAST, 2 * real.LAST, real.LAST])
-    monkeypatch.setattr(real.subprocess, "run", lambda *a, **k: None)   # fstrim
-    monkeypatch.setattr(real.os, "fstatvfs", lambda fd: type("Free", (), {"f_bfree": next(room), "f_frsize": 1}))
-    monkeypatch.setattr(real.os, "write", lambda fd, data: wrote.append(bytes(data[:4])))
+    monkeypatch.setattr(real.os, "sync", lambda: None)
     monkeypatch.setattr(real.os, "O_DIRECT", 0)   # (a test's folder may be in memory)
+    free = iter([3 * 2 ** 23, 2 * 2 ** 23, 2 ** 23])
+    monkeypatch.setattr(real, "room", lambda fd: next(free))
+    path = Path(disk.DISKS) / "x"
+    path.write_bytes(b"")
+    fd = os.open(path, os.O_RDWR)
+    size = real.taken(fd, 12288, 2 ** 23)
+    os.close(fd)
+    assert size == 2 * (2 ** 23 // 12288) * 12288 and path.read_bytes() == b"\0" * size
+    path.unlink()
+
+    took = []
+    monkeypatch.setattr(real, "taken", lambda fd, piece, floor: took.append(piece) or 2 ** 33)
+    monkeypatch.setattr(real, "room", lambda fd: 2 ** 33)
+    listed = iter([{1, 2, 3}, {3, 9}, {9}])   # (9: freed meanwhile by a neighbour)
+    monkeypatch.setattr(real, "free_blocks", lambda fd: next(listed))
     real.sweep()
-    assert wrote == [b"\0" * 4] * 2 and "written over" in said[-1] and os.listdir(disk.DISKS) == []
+    assert took == [2 ** 23, *real.SIZES[:2]] and "written over" in said[-1] and os.listdir(disk.DISKS) == []
+    monkeypatch.setattr(real, "free_blocks", lambda fd: {7})
+    with pytest.raises(real.DiskError, match="1 blocks"):
+        real.sweep()
+    monkeypatch.setattr(real, "room", lambda fd, seen=[2 ** 33]: seen.pop() if seen else 0)
+    with pytest.raises(real.DiskError, match="need the room"):
+        real.sweep()
+    assert os.listdir(disk.DISKS) == []
 
 
 def test_the_way_back_is_taken_up_until_the_place_answers(disk, monkeypatch):
