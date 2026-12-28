@@ -8,6 +8,8 @@ import uuid
 from starlette.responses import JSONResponse
 
 from bbkit.common import AUTH
+from bbkit.servers import wait_until
+from test_threads_send import page
 
 STALE = {"error": {"message": "stale_epoch", "type": "invalid_request_error", "param": None, "code": "stale_epoch"}}
 
@@ -63,7 +65,9 @@ def test_a_space_refusing_every_turn_is_restarted_once_and_the_message_goes_thro
     done = restarts(bridge)
     assert len(done) == 1, done
     assert done[0]["hermes_home"] == str(home)   # its space's gateway, not the hub's
-    # stale again within the 10 minutes: no second restart, the error as before
+    # stale again within the 10 minutes: no second restart, the error as before (a new turn: words sent while the first
+    # one still runs are added to it, 28/12, red on the public CI)
+    assert wait_until(lambda: not page(bridge, answer.json()["thread"])["pending"].get("run"))
     stale["on"] = True
     again = send(bridge, "Et maintenant ?")
     assert again.status_code == 502, again.text
