@@ -353,54 +353,14 @@ def erase(path):
         shutil.rmtree(path)
 
 
-def raw(device, at, size):
-    """What the disk itself holds there, past the system's memory."""
-    fd, out = os.open(device, os.O_RDONLY | os.O_DIRECT), mmap.mmap(-1, size)
-    try:
-        os.preadv(fd, [out], at)
-    finally:
-        os.close(fd)
-    return out[:]
-
-
-def trimmed():
-    """The server's free space told free to its storage, and seen to read as nothing since, down to its smallest pieces:
-    blocks written alone here and there, found on the disk itself, freed, and not there any more. Not every provider's
-    does it."""
-    path, words = os.path.join(DISKS, ".witness"), os.urandom(4096)
-    try:
-        with open(path, "wb") as fh:
-            fh.write(words * 64)
-            fh.flush()
-            os.fsync(fh.fileno())
-            asked = struct.pack("QQIIII", 0, 64 * 4096, 1, 0, 1, 0) + bytes(56)   # FIEMAP: its first extent
-            _, at, size = struct.unpack("QQQ", fcntl.ioctl(fh.fileno(), 0xC020660B, asked)[32:56])
-            found = os.fstat(fh.fileno()).st_dev
-        device = "/dev/block/%d:%d" % (os.major(found), os.minor(found))
-        alone = range(4096, min(size, 64 * 4096), 8192)
-        if not alone or any(raw(device, at + n, 4096) != words for n in alone):
-            return False
-        for n in alone:
-            run("fallocate", "--punch-hole", "--offset", str(n), "--length", "4096", path)
-        os.sync()
-        run("fstrim", DISKS)
-        return all(raw(device, at + n, 4096) != words for n in alone)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(path)
-
-
 def sweep():
-    """What was deleted on the server's disk is nowhere on it: trimmed, else its free space written over once."""
-    try:
-        if trimmed():
-            return log("the server's free space trimmed")
-    except (DiskError, OSError, struct.error) as exc:
-        log("the server's free space not trimmed: %s" % exc)
+    """What was deleted on the server's disk is nowhere on it any more: its free space written over once, but the last
+    LAST. Never `fstrim` alone: a storage may keep the small pieces it is told to forget (Hetzner's, under 64 KB, seen
+    on 28/12), or all of them, and say nothing. Its room comes back as soon as this ends, however it does."""
     began, path, zeros = time.time(), os.path.join(DISKS, ".zeros"), mmap.mmap(-1, 2 ** 23)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_DIRECT, 0o600)
     try:
-        os.unlink(path)   # its room comes back as soon as this ends, however it does
+        os.unlink(path)
         while True:
             free = os.fstatvfs(fd)
             if free.f_bfree * free.f_frsize < LAST + len(zeros):
@@ -410,6 +370,7 @@ def sweep():
         done = os.fstat(fd).st_size
     finally:
         os.close(fd)
+    subprocess.run(["fstrim", "/"], capture_output=True)   # (the storage's room given back, where it can be)
     log("the server's free space written over: %d MB, %d s" % (done >> 20, time.time() - began))
 
 
@@ -611,7 +572,7 @@ def tidy(user):
                     if path != unswept:
                         erase(path)
                         log("place %s: %s overwritten and removed" % (user, os.path.basename(path)))
-                run("fstrim", entry.pw_dir)   # the room the copy took and its files don't
+                subprocess.run(["fstrim", entry.pw_dir], capture_output=True)   # the room its copy took, its files don't
                 try:
                     sweep()
                 except (DiskError, OSError) as exc:

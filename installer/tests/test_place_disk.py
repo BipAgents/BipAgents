@@ -123,18 +123,15 @@ def test_a_place_is_not_said_encrypted_while_the_server_s_free_space_may_hold_wh
     assert ("swept",) in disk.ran and disk.state("bip2", disk.home) == "encrypted"
 
 
-def test_the_free_space_is_written_over_when_its_storage_does_not_forget_it(disk, monkeypatch):
+def test_the_server_s_free_space_is_written_over_but_the_last_of_it(disk, monkeypatch):
     spec = importlib.util.spec_from_file_location("place_disk_sweep", CLOUD / "place-disk.py")
     real = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(real)
     said, wrote = [], []
     monkeypatch.setattr(real, "DISKS", disk.DISKS)
     monkeypatch.setattr(real, "log", said.append)
-    monkeypatch.setattr(real, "trimmed", lambda: True)
-    real.sweep()
-    assert said == ["the server's free space trimmed"]
     room = iter([4 * real.LAST, 2 * real.LAST, real.LAST])
-    monkeypatch.setattr(real, "trimmed", lambda: False)
+    monkeypatch.setattr(real.subprocess, "run", lambda *a, **k: None)   # fstrim
     monkeypatch.setattr(real.os, "fstatvfs", lambda fd: type("Free", (), {"f_bfree": next(room), "f_frsize": 1}))
     monkeypatch.setattr(real.os, "write", lambda fd, data: wrote.append(bytes(data[:4])))
     monkeypatch.setattr(real.os, "O_DIRECT", 0)   # (a test's folder may be in memory)
