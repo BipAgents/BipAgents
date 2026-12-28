@@ -3,6 +3,7 @@ sous-conversations », « on déplie rien »): a task keeps its own Hermes sessi
 conversation per agent. Its thread is a hidden `task` one from its start (never listed), a link to it opens the
 conversation it shows in, every push and card of its session goes there, once; the tasks' conversations adopted
 visible before are hidden when the bridge starts (no compatibility window), their notifications read."""
+import json
 import threading
 import time
 
@@ -293,6 +294,26 @@ def test_a_finished_task_told_more_is_started_again_with_the_words(bridges, fake
     assert not told["isError"] and "started again" in text_of(told), told
     again = [r for r in list(fakes.hermes.started.values())[runs:] if r["session_id"] == card["session_id"]]
     assert again and "Ajoute un petit mot pour l'anniversaire." in again[0]["input"], fakes.hermes.started
+
+
+def test_a_task_of_two_days_ago_told_more_works_since_now(bridges, fakes):
+    """28/12, Alex: « Je réfléchis… · 2 160 min » a moment after his words: they had started again a task first started
+    36 hours before, and the working line counted from that first start."""
+    bridge, card, _ = two_tasks(bridges, fakes, rounds=1)
+    assert wait_until(lambda: all(t.get("handed_back") for t in tasks(bridge)), timeout=40), tasks(bridge)
+    path = bridge.data / "jobs" / f"{card['id']}.json"
+    old = json.loads(path.read_text())
+    path.write_text(json.dumps(old | {k: old[k] - 36 * 3600 for k in ("created", "started", "finished")}))
+    fakes.hermes.rounds = 10_000
+    asked = time.time()
+    told = call(bridge, "tell_task", {"id": card["id"], "text": "À Noisy-le-Roi, pour aujourd'hui."}, session="api_main")
+    assert "started again" in text_of(told), told
+    since = lambda: [b["started"] for b in get(bridge, "/v1/threads/main/timeline", agent="wellness")["pending"]["background"]]
+    first = since()
+    assert len(first) == 1 and first[0] >= asked - 1, f"{(asked - first[0]) / 60:.0f} min"
+    # words added while it works: the same work, its clock goes on
+    assert "Sent to" in text_of(call(bridge, "tell_task", {"id": card["id"], "text": "Plutôt dehors."}, session="api_main"))
+    assert since() == first
 
 
 def test_the_persons_message_carries_the_tasks_under_way_for_the_agent_to_route(bridges, fakes):
