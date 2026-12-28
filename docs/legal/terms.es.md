@@ -2,7 +2,7 @@
 
 # Condiciones de uso de BipAgents
 
-> Última actualización: 23 de diciembre de 2026.
+> Última actualización: 28 de diciembre de 2026.
 
 La sección 9 cambia. Para quienes ya usan la app, se aplica el [fecha]. En resumen: un agente puede rellenar un
 formulario, aceptar las condiciones de un sitio, crear allí una cuenta y ejecutar comandos en su espacio aislado sin
@@ -63,7 +63,7 @@ La app es **gratuita** para descargarla y usarla con tu propio ordenador o servi
 entonces para usarla corre de tu cuenta: tu ordenador o tu servidor, su alojamiento, tu proveedor de modelos, tu acceso
 a Internet y, en su caso, tu cuenta de Tailscale.
 
-Kerfy Studio ofrece también una **oferta de pago**, la oferta todo incluido (planes Solo, Duo y Familia, y crédito de
+Kerfy Studio ofrece también una **oferta de pago**, la oferta todo incluido (planes Solo, Plus, Duo y Familia, y crédito de
 IA adicional), que se vende por suscripción en la app, en el App Store y en Google Play. Sus precios y sus reglas están
 en sus [condiciones generales de venta](offer.es.md).
 

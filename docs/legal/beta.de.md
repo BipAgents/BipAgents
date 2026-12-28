@@ -2,7 +2,7 @@
 
 # Beta-Bedingungen
 
-> Zuletzt aktualisiert: 27. Dezember 2026.
+> Zuletzt aktualisiert: 28. Dezember 2026.
 
 Mit der öffentlichen Beta von BipAgents kannst du die App und das Alles-inklusive-Angebot ausprobieren, bevor die Abos
 starten. Sie wird von Kerfy Studio angeboten, dem Herausgeber von BipAgents.
@@ -13,7 +13,8 @@ starten. Sie wird von Kerfy Studio angeboten, dem Herausgeber von BipAgents.
 - **Kostenlos.** Die Beta kostet nichts: Es wird kein Zahlungsmittel verlangt, und während der Beta ist in der App kein
   Kauf möglich. (Wenn du Zahlungen durch deine Agenten einschaltest, sind das deine eigenen Einkäufe, mit deiner Karte
   bezahlt: siehe [Datenschutzerklärung](privacy.de.md), Abschnitt 5.10.)
-- **Das geschenkte KI-Guthaben.** 1,20 € Nutzung des Modells pro Person und pro Woche. Es kommt jeden Montag um
+- **Das geschenkte KI-Guthaben.** Jede Woche, als Nutzung des Modells: 1,20 € mit Solo, 3,60 € mit Plus, 2,40 € mit Duo
+  und 4,80 € mit Familie, gemeinsam. Es kommt jeden Montag um
   4 Uhr neu, Uhrzeit deines Servers; was übrig ist, geht nicht in die nächste Woche über. Ist dieses Guthaben
   verbraucht, gehen deine Gespräche auf einem kleinen Spielraum weiter; Routinen, der Browser und Hintergrundaufgaben
   warten bis Montag. Dir wird nichts berechnet. Es kann weder verkauft noch erstattet werden.

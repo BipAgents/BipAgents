@@ -2,11 +2,11 @@ English · [Français](offer.fr.md) · [Deutsch](offer.de.md) · [Español](offe
 
 # Terms of sale of the all-included offer
 
-> Last updated: 29 December 2026.
+> Last updated: 28 December 2026.
 
 ## 1. Purpose
 
-These terms govern BipAgents' **all-included offer**: the Solo, Duo and Family plans, bought in the app or on the
+These terms govern BipAgents' **all-included offer**: the Solo, Plus, Duo and Family plans, bought in the app or on the
 bipagents.com website, and the extra AI credit, bought in the app. They supplement the app's
 [terms of use](terms.en.md), which still apply, and the [acceptable use policy](acceptable-use.en.md) is part of them.
 The [privacy policy](privacy.en.md) describes what happens to your data. For the all-included offer, these terms prevail
@@ -56,9 +56,10 @@ Using BipAgents with your own computer or your own server stays free and is not 
 
 | Plan | People | Server | Price in the app (App Store, Google Play), VAT included | Price on the bipagents.com website, in euros, VAT included |
 |---|---|---|---|---|
-| Solo | 1 | a server on a machine shared with other subscribers | €7.99 per month or €79.90 per year | €7.49 per month or €74.90 per year |
-| Duo | 2 | two servers on one machine, shared with other subscribers | €12.99 per month or €129.00 per year | €11.99 per month or €119.90 per year |
-| Family | up to 6 | a server for each person, on machines shared with other subscribers | €19.99 per month or €199.00 per year | €17.99 per month or €179.90 per year |
+| Solo | 1 | a server on a machine shared with other subscribers | €12.99 per month or €119.99 per year | €11.99 per month or €109.00 per year |
+| Plus | 1 | a server on a machine shared with other subscribers, and 3 times Solo's AI credit | €24.99 per month or €239.00 per year | €22.99 per month or €219.00 per year |
+| Duo | 2 | two servers on one machine, shared with other subscribers | €19.99 per month or €189.00 per year | €17.99 per month or €169.00 per year |
+| Family | up to 6 | a server for each person, on machines shared with other subscribers | €29.99 per month or €289.00 per year | €26.99 per month or €259.00 per year |
 
 **The yearly subscription** costs at most 10 months for 12 and is paid at once, in advance, for the 12 months. It
 renews every year at the same price, unless a price change is announced in advance (section 5), until you cancel it;
@@ -70,14 +71,14 @@ prices are lower than the stores'.
 are not conversions): the pricing page offers your country's, you can choose another one, and Stripe's payment page
 shows the price, the currency and the total you pay.
 
-| Currency | Country | Solo, per month / per year | Duo, per month / per year | Family, per month / per year | Taxes |
-|---|---|---|---|---|---|
-| Euro (EUR) | European Union | €7.49 / €74.90 | €11.99 / €119.90 | €17.99 / €179.90 | VAT included |
-| US dollar (USD) | United States | US$7.49 / US$74.90 | US$11.99 / US$119.90 | US$17.99 / US$179.90 | before tax: your state's sales tax is added at checkout |
-| Canadian dollar (CAD) | Canada | CA$9.49 / CA$94.90 | CA$15.99 / CA$159.90 | CA$22.99 / CA$229.90 | before tax: GST/HST and, depending on your province, PST or QST are added at checkout |
-| Pound sterling (GBP) | United Kingdom | £6.49 / £64.90 | £10.49 / £104.90 | £15.49 / £154.90 | VAT included |
-| Singapore dollar (SGD) | Singapore | S$9.99 / S$99.90 | S$15.99 / S$159.90 | S$24.99 / S$249.90 | GST included |
-| Shekel (ILS) | Israel | ₪28.90 / ₪289.00 | ₪46.90 / ₪469.00 | ₪69.90 / ₪699.00 | VAT included |
+| Currency | Country | Solo, per month / per year | Plus, per month / per year | Duo, per month / per year | Family, per month / per year | Taxes |
+|---|---|---|---|---|---|---|
+| Euro (EUR) | European Union | €11.99 / €109.00 | €22.99 / €219.00 | €17.99 / €169.00 | €26.99 / €259.00 | VAT included |
+| US dollar (USD) | United States | US$11.99 / US$109.00 | US$22.99 / US$219.00 | US$17.99 / US$169.00 | US$26.99 / US$259.00 | before tax: your state's sales tax is added at checkout |
+| Canadian dollar (CAD) | Canada | CA$13.99 / CA$119.00 | CA$27.99 / CA$229.00 | CA$22.99 / CA$209.00 | CA$32.99 / CA$319.00 | before tax: GST/HST and, depending on your province, PST or QST are added at checkout |
+| Pound sterling (GBP) | United Kingdom | £9.49 / £92.00 | £19.99 / £185.00 | £15.49 / £149.00 | £23.49 / £225.00 | VAT included |
+| Singapore dollar (SGD) | Singapore | S$15.99 / S$139.00 | S$30.99 / S$279.00 | S$22.99 / S$229.00 | S$32.99 / S$319.00 | GST included |
+| Shekel (ILS) | Israel | ₪36.90 / ₪275.00 | ₪64.90 / ₪549.00 | ₪45.90 / ₪459.00 | ₪73.90 / ₪729.00 | VAT included |
 
 For each person in the plan:
 
@@ -88,9 +89,9 @@ For each person in the plan:
 - **The Bips' voices**, on their phone when it can, otherwise from their server.
 - **An encrypted backup a few minutes after each activity, and at least once a day** (section 9).
 
-**The plan's AI credit**: €1.20 of AI model use per person and per week, so €1.20 (Solo), €2.40 (Duo) or €7.20
-(Family), shared by everyone in the plan. It comes back every Monday. The app shows it as an estimated number of
-messages: about 1,800, 3,600 or 10,800 messages a week with the offer's model (section 6).
+**The plan's AI credit**: each week, €1.20 (Solo), €3.60 (Plus), €2.40 (Duo) or €4.80 (Family) of AI model use,
+shared by everyone in the plan. It comes back every Monday. The app shows it as an estimated number of
+messages: about 1,800, 5,400, 3,600 or 7,200 messages a week with the offer's model (section 6).
 
 **Where.** The machines are rented from OVHcloud first (data centres in the European Union), then from Hetzner (Germany
 or Finland), then from OVHcloud for smaller machines, depending on what is available. They are all in the European
@@ -153,9 +154,11 @@ policy](privacy.en.md), section 5.10).
   your email address, we send you a reminder about 65 days and then 35 days before that date. It gives the renewal
   date, the deadline to stop it and how to do so. If we don't have your address, you only get Apple's or Google's
   reminders.
-- **Changing plan** (Settings › All-included plan › Change plan): to a bigger plan, at once, and the store takes into
-  account what is left of your month; to a smaller plan, at your renewal (the extra servers: section 8). For a
-  subscription bought on the website, you change plan on Stripe's customer page (section 11).
+- **Changing plan** (Settings › All-included plan › Change plan): from the smallest to the biggest, Solo, Plus,
+  Duo and Family. To a bigger plan, at once, and the store takes into account what is left of your month; to a smaller
+  plan, at your renewal (the extra servers: section 8). The week's AI credit follows the new plan; the credit you bought
+  stays. Changing
+  plan isn't offered yet for a subscription bought on the website.
 - **Price change**: a new price never applies to a period already paid. In the app, the store tells you at least 30 days
   in advance and, under its rules, asks for your agreement. On the website, Kerfy Studio only changes its prices for a
   valid reason (the cost of AI models or servers, taxes); it tells you by email and in the app at least 30 days before
@@ -166,12 +169,12 @@ policy](privacy.en.md), section 5.10).
 
 ## 6. The AI credit and the model
 
-- Each plan has an **AI credit per week: €1.20 per person in the plan, so €1.20 for Solo, €2.40 for Duo, €7.20 for
-  Family**: AI model use counted at the price the provider charges Kerfy Studio. On a Duo or a Family plan, this
+- Each plan has an **AI credit per week: €1.20 for Solo, €3.60 for Plus (3 times the usage), €2.40 for Duo,
+  €4.80 for Family**: AI model use counted at the price the provider charges Kerfy Studio. On a Duo or a Family plan, this
   credit **belongs to everyone in the plan**: their agents use it together, with no fixed share for each person.
 - **As messages**: the app shows the credit as an **estimated number of messages** with the offer's model. As a guide,
-  with the current model, €1.20 makes about 1,850 messages, rounded down here to 1,800 per person: **about 1,800
-  messages a week for Solo, 3,600 for Duo and 10,800 for the whole family**. It is an estimate, not a promise: the cost
+  with the current model, €1.20 makes about 1,850 messages, rounded down here to 1,800: **about 1,800 messages
+  a week for Solo, 5,400 for Plus, 3,600 for Duo and 7,200 for the whole family**. It is an estimate, not a promise: the cost
   of a message depends on its length, on the attached files and on the model. A message, here, is a simple exchange: a
   **task in the browser** or a **background task** chains many calls to the model and counts for much more, often as
   much as several dozen messages; the app shows what is left as you go.
@@ -315,8 +318,8 @@ under the conditions of that policy.
   store confirms the cancellation and its date to you (article L215-1-1 of the French Consumer Code).
 - **Cancelling a subscription bought on the website**: at any time, at no cost, on Stripe's customer page, through the
   link in the confirmation email or through "Manage my subscription" on bipagents.com, which emails you a link valid for
-  24 hours. The plan goes on until the end of the period already paid. On that page, you can also change plan or card
-  and find your invoices.
+  24 hours. The plan goes on until the end of the period already paid. On that page, you can also change card and
+  find your invoices.
 - **Yearly subscription and refunds**: if you cancel a yearly subscription after the 14 days to withdraw from the
   contract (section 12), it goes on until the end of the year paid and the remaining months are not refunded, except
   where the law provides for it. **In Germany**, after the first year, you can cancel it at any time with at most one

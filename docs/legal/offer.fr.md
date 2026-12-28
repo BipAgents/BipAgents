@@ -2,11 +2,11 @@
 
 # Conditions générales de vente de l'offre tout compris
 
-> Dernière mise à jour : 29 décembre 2026.
+> Dernière mise à jour : 28 décembre 2026.
 
 ## 1. Objet
 
-Ces conditions encadrent l'**offre tout compris** de BipAgents : les forfaits Solo, Duo et Famille, achetés dans l'app
+Ces conditions encadrent l'**offre tout compris** de BipAgents : les forfaits Solo, Plus, Duo et Famille, achetés dans l'app
 ou sur le site bipagents.com, et le crédit d'IA supplémentaire, acheté dans l'app. Elles complètent les
 [conditions générales d'utilisation](terms.fr.md) de l'app, qui continuent de s'appliquer, et la
 [politique d'usage acceptable](acceptable-use.fr.md) en fait partie. La [politique de confidentialité](privacy.fr.md)
@@ -59,9 +59,10 @@ conditions.
 
 | Forfait | Personnes | Serveur | Prix TTC dans l'app (App Store, Google Play) | Prix TTC sur le site bipagents.com, en euros |
 |---|---|---|---|---|
-| Solo | 1 | une place sur un serveur partagé avec d'autres abonnés | 7,99 € par mois ou 79,90 € par an | 7,49 € par mois ou 74,90 € par an |
-| Duo | 2 | deux places sur un même serveur, partagé avec d'autres abonnés | 12,99 € par mois ou 129,00 € par an | 11,99 € par mois ou 119,90 € par an |
-| Famille | jusqu'à 6 | une place pour chaque personne, sur des serveurs partagés avec d'autres abonnés | 19,99 € par mois ou 199,00 € par an | 17,99 € par mois ou 179,90 € par an |
+| Solo | 1 | une place sur un serveur partagé avec d'autres abonnés | 12,99 € par mois ou 119,99 € par an | 11,99 € par mois ou 109,00 € par an |
+| Plus | 1 | une place sur un serveur partagé avec d'autres abonnés, et 3 fois le crédit d'IA de Solo | 24,99 € par mois ou 239,00 € par an | 22,99 € par mois ou 219,00 € par an |
+| Duo | 2 | deux places sur un même serveur, partagé avec d'autres abonnés | 19,99 € par mois ou 189,00 € par an | 17,99 € par mois ou 169,00 € par an |
+| Famille | jusqu'à 6 | une place pour chaque personne, sur des serveurs partagés avec d'autres abonnés | 29,99 € par mois ou 289,00 € par an | 26,99 € par mois ou 259,00 € par an |
 
 **L'abonnement annuel** coûte au plus 10 mois pour 12 et se paie en une fois, d'avance, pour les 12 mois. Il se
 renouvelle chaque année au même prix, sauf changement de prix annoncé à l'avance (section 5), jusqu'à ce que tu le
@@ -73,14 +74,14 @@ nous connaissons ton adresse e-mail). Son crédit d'IA est donné semaine par se
 ne sont pas des conversions) : la page des prix te propose celle de ton pays, tu peux en choisir une autre, et la page
 de paiement de Stripe affiche le prix, la monnaie et le total que tu paies.
 
-| Monnaie | Pays | Solo, par mois / par an | Duo, par mois / par an | Famille, par mois / par an | Taxes |
-|---|---|---|---|---|---|
-| Euro (EUR) | Union européenne | 7,49 € / 74,90 € | 11,99 € / 119,90 € | 17,99 € / 179,90 € | TVA comprise |
-| Dollar américain (USD) | États-Unis | 7,49 US$ / 74,90 US$ | 11,99 US$ / 119,90 US$ | 17,99 US$ / 179,90 US$ | hors taxes : la taxe de vente de ton État s'ajoute au paiement |
-| Dollar canadien (CAD) | Canada | 9,49 CA$ / 94,90 CA$ | 15,99 CA$ / 159,90 CA$ | 22,99 CA$ / 229,90 CA$ | hors taxes : la TPS/TVH et, selon ta province, la TVP ou la TVQ s'ajoutent au paiement |
-| Livre sterling (GBP) | Royaume-Uni | 6,49 £ / 64,90 £ | 10,49 £ / 104,90 £ | 15,49 £ / 154,90 £ | TVA comprise |
-| Dollar de Singapour (SGD) | Singapour | 9,99 S$ / 99,90 S$ | 15,99 S$ / 159,90 S$ | 24,99 S$ / 249,90 S$ | GST comprise |
-| Shekel (ILS) | Israël | 28,90 ₪ / 289,00 ₪ | 46,90 ₪ / 469,00 ₪ | 69,90 ₪ / 699,00 ₪ | TVA comprise |
+| Monnaie | Pays | Solo, par mois / par an | Plus, par mois / par an | Duo, par mois / par an | Famille, par mois / par an | Taxes |
+|---|---|---|---|---|---|---|
+| Euro (EUR) | Union européenne | 11,99 € / 109,00 € | 22,99 € / 219,00 € | 17,99 € / 169,00 € | 26,99 € / 259,00 € | TVA comprise |
+| Dollar américain (USD) | États-Unis | 11,99 US$ / 109,00 US$ | 22,99 US$ / 219,00 US$ | 17,99 US$ / 169,00 US$ | 26,99 US$ / 259,00 US$ | hors taxes : la taxe de vente de ton État s'ajoute au paiement |
+| Dollar canadien (CAD) | Canada | 13,99 CA$ / 119,00 CA$ | 27,99 CA$ / 229,00 CA$ | 22,99 CA$ / 209,00 CA$ | 32,99 CA$ / 319,00 CA$ | hors taxes : la TPS/TVH et, selon ta province, la TVP ou la TVQ s'ajoutent au paiement |
+| Livre sterling (GBP) | Royaume-Uni | 9,49 £ / 92,00 £ | 19,99 £ / 185,00 £ | 15,49 £ / 149,00 £ | 23,49 £ / 225,00 £ | TVA comprise |
+| Dollar de Singapour (SGD) | Singapour | 15,99 S$ / 139,00 S$ | 30,99 S$ / 279,00 S$ | 22,99 S$ / 229,00 S$ | 32,99 S$ / 319,00 S$ | GST comprise |
+| Shekel (ILS) | Israël | 36,90 ₪ / 275,00 ₪ | 64,90 ₪ / 549,00 ₪ | 45,90 ₪ / 459,00 ₪ | 73,90 ₪ / 729,00 ₪ | TVA comprise |
 
 Pour chaque personne du forfait :
 
@@ -91,10 +92,10 @@ Pour chaque personne du forfait :
 - **Les voix des Bips**, sur son téléphone quand il le permet, sinon par sa place.
 - **Une sauvegarde chiffrée quelques minutes après chaque activité, et au moins une fois par jour** (section 9).
 
-**Le crédit d'IA du forfait** : 1,20 € d'utilisation du modèle d'IA par personne et par semaine, soit 1,20 € (Solo),
-2,40 € (Duo) ou 7,20 € (Famille), partagé par toutes les personnes du forfait. Il revient chaque lundi. L'app l'affiche
-en nombre estimé de messages : environ 1 800, 3 600 ou 10 800 messages par semaine avec le modèle de l'offre
-(section 6).
+**Le crédit d'IA du forfait** : chaque semaine, 1,20 € (Solo), 3,60 € (Plus), 2,40 € (Duo) ou
+4,80 € (Famille) d'utilisation du modèle d'IA, partagés par toutes les personnes du forfait. Il revient chaque lundi. L'app l'affiche
+en nombre estimé de messages : environ 1 800, 5 400, 3 600 ou 7 200 messages par semaine
+avec le modèle de l'offre (section 6).
 
 **Où.** Les serveurs sont loués à OVHcloud d'abord (centres de données dans l'Union européenne), puis à Hetzner
 (Allemagne ou Finlande), puis à OVHcloud pour des serveurs plus petits, selon ce qui est disponible. Ils sont tous
@@ -159,10 +160,11 @@ temps de le remplir, puis effacé ([politique de confidentialité](privacy.fr.md
   Google. Si nous connaissons ton adresse e-mail, nous t'envoyons un rappel environ 65 jours puis 35 jours avant cette
   date. Il t'indique la date du renouvellement, la date limite pour l'arrêter et comment faire. Si nous n'avons pas ton
   adresse, tu reçois seulement les rappels d'Apple ou de Google.
-- **Changer de forfait** (Réglages › Offre tout compris › Changer de forfait) : vers un forfait plus grand, tout de
-  suite, et le store tient compte de ce qu'il reste de ton mois ; vers un forfait plus petit, à ton renouvellement (les
-  places en trop : section 8). Pour un abonnement pris sur le site, tu changes de forfait sur la page client de Stripe
-  (section 11).
+- **Changer de forfait** (Réglages › Offre tout compris › Changer de forfait) : du plus petit au plus grand, Solo, Plus, Duo
+  et Famille. Vers un forfait plus grand, tout de suite, et le store tient compte de ce qu'il reste de ton mois ; vers un
+  forfait plus petit, à ton renouvellement (les places en trop : section 8). Le crédit d'IA de la semaine suit le nouveau
+  forfait ; le crédit acheté reste. Le changement de forfait n'est pas
+  encore proposé pour un abonnement pris sur le site.
 - **Changement de prix** : un nouveau prix ne s'applique jamais à une période déjà payée. Dans l'app, le store te
   prévient au moins 30 jours avant et, selon ses règles, te demande ton accord. Sur le site, Kerfy Studio ne change ses
   prix que pour une raison valable (coût des modèles d'IA ou des serveurs, taxes) ; il te prévient par e-mail et dans
@@ -173,13 +175,13 @@ temps de le remplir, puis effacé ([politique de confidentialité](privacy.fr.md
 
 ## 6. Le crédit d'IA et le modèle
 
-- Chaque forfait a un **crédit d'IA par semaine : 1,20 € par personne du forfait, soit 1,20 € pour Solo, 2,40 € pour
-  Duo, 7,20 € pour Famille** : de l'utilisation du modèle comptée au prix que le fournisseur facture à Kerfy Studio.
+- Chaque forfait a un **crédit d'IA par semaine : 1,20 € pour Solo, 3,60 € pour Plus (3 fois plus d'utilisation), 2,40 € pour
+  Duo, 4,80 € pour Famille** : de l'utilisation du modèle comptée au prix que le fournisseur facture à Kerfy Studio.
   Sur un Duo ou une Famille, ce crédit est **celui de toutes les personnes du forfait** : leurs agents l'utilisent
   ensemble, sans part fixe pour chacun.
 - **En messages** : l'app affiche le crédit en **nombre estimé de messages** avec le modèle de l'offre. À titre indicatif, avec le
-  modèle d'aujourd'hui, 1,20 € font environ 1 850 messages, arrondis ici vers le bas à 1 800 par personne :
-  **environ 1 800 messages par semaine pour Solo, 3 600 pour Duo et 10 800 pour toute la famille**. C'est une
+  modèle d'aujourd'hui, 1,20 € font environ 1 850 messages, arrondis ici vers le bas à 1 800 :
+  **environ 1 800 messages par semaine pour Solo, 5 400 pour Plus, 3 600 pour Duo et 7 200 pour toute la famille**. C'est une
   estimation, pas une promesse : le coût d'un message dépend de sa longueur, des fichiers joints et du modèle.
   Un message, ici, c'est un échange simple : une **tâche dans le navigateur** ou une **tâche de fond** enchaîne de
   nombreux appels au modèle et compte pour bien plus, souvent l'équivalent de plusieurs dizaines de messages ; l'app
@@ -334,7 +336,7 @@ couper la clé d'IA d'une place et la suspendre aussitôt, dans les conditions d
 - **Résilier un abonnement pris sur le site** : à tout moment, sans frais, sur la page client de Stripe, par le lien de
   l'e-mail de confirmation ou par « Gérer mon abonnement » sur bipagents.com, qui t'envoie par e-mail un lien valable
   24 heures. Le forfait continue jusqu'à la fin de la période déjà payée. Sur cette page, tu peux aussi changer de
-  forfait ou de carte et retrouver tes factures.
+  carte et retrouver tes factures.
 - **Abonnement annuel et remboursement** : si tu résilies un abonnement annuel après les 14 jours pour renoncer au
   contrat (section 12), il continue jusqu'à la fin de l'année payée et les mois restants ne sont pas remboursés, sauf
   quand la loi le prévoit. **En Allemagne**, après la première année, tu peux le résilier à tout moment avec un préavis

@@ -2,11 +2,11 @@
 
 # Allgemeine Verkaufsbedingungen des Alles-inklusive-Angebots
 
-> Zuletzt aktualisiert: 29. Dezember 2026.
+> Zuletzt aktualisiert: 28. Dezember 2026.
 
 ## 1. Gegenstand
 
-Diese Bedingungen regeln das **Alles-inklusive-Angebot** von BipAgents: die Tarife Solo, Duo und Familie, die in der App
+Diese Bedingungen regeln das **Alles-inklusive-Angebot** von BipAgents: die Tarife Solo, Plus, Duo und Familie, die in der App
 oder auf der Website bipagents.com gekauft werden, und das zusätzliche KI-Guthaben, das in der App gekauft wird. Sie
 ergänzen die [Nutzungsbedingungen](terms.de.md) der App, die weiter gelten, und die
 [Richtlinie zur zulässigen Nutzung](acceptable-use.de.md) ist Teil von ihnen. Die [Datenschutzerklärung](privacy.de.md)
@@ -61,9 +61,10 @@ diese Bedingungen.
 
 | Tarif | Personen | Server | Preis in der App (App Store, Google Play), inkl. MwSt. | Preis auf der Website bipagents.com, in Euro, inkl. MwSt. |
 |---|---|---|---|---|
-| Solo | 1 | ein Server auf einer Maschine, die du mit anderen Abonnenten teilst | 7,99 € pro Monat oder 79,90 € pro Jahr | 7,49 € pro Monat oder 74,90 € pro Jahr |
-| Duo | 2 | zwei Server auf derselben Maschine, geteilt mit anderen Abonnenten | 12,99 € pro Monat oder 129,00 € pro Jahr | 11,99 € pro Monat oder 119,90 € pro Jahr |
-| Familie | bis zu 6 | ein Server pro Person, auf Maschinen, die ihr mit anderen Abonnenten teilt | 19,99 € pro Monat oder 199,00 € pro Jahr | 17,99 € pro Monat oder 179,90 € pro Jahr |
+| Solo | 1 | ein Server auf einer Maschine, die du mit anderen Abonnenten teilst | 12,99 € pro Monat oder 119,99 € pro Jahr | 11,99 € pro Monat oder 109,00 € pro Jahr |
+| Plus | 1 | ein Server auf einer Maschine, die du mit anderen Abonnenten teilst, und das 3-fache KI-Guthaben von Solo | 24,99 € pro Monat oder 239,00 € pro Jahr | 22,99 € pro Monat oder 219,00 € pro Jahr |
+| Duo | 2 | zwei Server auf derselben Maschine, geteilt mit anderen Abonnenten | 19,99 € pro Monat oder 189,00 € pro Jahr | 17,99 € pro Monat oder 169,00 € pro Jahr |
+| Familie | bis zu 6 | ein Server pro Person, auf Maschinen, die ihr mit anderen Abonnenten teilt | 29,99 € pro Monat oder 289,00 € pro Jahr | 26,99 € pro Monat oder 259,00 € pro Jahr |
 
 **Das Jahresabo** kostet höchstens 10 Monate für 12 und wird auf einmal, im Voraus, für die 12 Monate bezahlt. Es
 verlängert sich jedes Jahr zum selben Preis, außer bei einer vorher angekündigten Preisänderung (Abschnitt 5), bis du
@@ -75,14 +76,14 @@ Preise auf der Website sind niedriger als in den Stores.
 festgelegt (keine Umrechnungen): Die Preisseite schlägt dir die deines Landes vor, du kannst eine andere wählen, und
 die Zahlungsseite von Stripe zeigt den Preis, die Währung und den Betrag, den du zahlst.
 
-| Währung | Land | Solo, pro Monat / pro Jahr | Duo, pro Monat / pro Jahr | Familie, pro Monat / pro Jahr | Steuern |
-|---|---|---|---|---|---|
-| Euro (EUR) | Europäische Union | 7,49 € / 74,90 € | 11,99 € / 119,90 € | 17,99 € / 179,90 € | inkl. MwSt. |
-| US-Dollar (USD) | Vereinigte Staaten | 7,49 US$ / 74,90 US$ | 11,99 US$ / 119,90 US$ | 17,99 US$ / 179,90 US$ | ohne Steuern: Die Umsatzsteuer deines Bundesstaats kommt beim Bezahlen dazu |
-| Kanadischer Dollar (CAD) | Kanada | 9,49 CA$ / 94,90 CA$ | 15,99 CA$ / 159,90 CA$ | 22,99 CA$ / 229,90 CA$ | ohne Steuern: GST/HST und, je nach Provinz, PST oder QST kommen beim Bezahlen dazu |
-| Pfund Sterling (GBP) | Vereinigtes Königreich | 6,49 £ / 64,90 £ | 10,49 £ / 104,90 £ | 15,49 £ / 154,90 £ | inkl. MwSt. |
-| Singapur-Dollar (SGD) | Singapur | 9,99 S$ / 99,90 S$ | 15,99 S$ / 159,90 S$ | 24,99 S$ / 249,90 S$ | inkl. GST |
-| Schekel (ILS) | Israel | 28,90 ₪ / 289,00 ₪ | 46,90 ₪ / 469,00 ₪ | 69,90 ₪ / 699,00 ₪ | inkl. MwSt. |
+| Währung | Land | Solo, pro Monat / pro Jahr | Plus, pro Monat / pro Jahr | Duo, pro Monat / pro Jahr | Familie, pro Monat / pro Jahr | Steuern |
+|---|---|---|---|---|---|---|
+| Euro (EUR) | Europäische Union | 11,99 € / 109,00 € | 22,99 € / 219,00 € | 17,99 € / 169,00 € | 26,99 € / 259,00 € | inkl. MwSt. |
+| US-Dollar (USD) | Vereinigte Staaten | 11,99 US$ / 109,00 US$ | 22,99 US$ / 219,00 US$ | 17,99 US$ / 169,00 US$ | 26,99 US$ / 259,00 US$ | ohne Steuern: Die Umsatzsteuer deines Bundesstaats kommt beim Bezahlen dazu |
+| Kanadischer Dollar (CAD) | Kanada | 13,99 CA$ / 119,00 CA$ | 27,99 CA$ / 229,00 CA$ | 22,99 CA$ / 209,00 CA$ | 32,99 CA$ / 319,00 CA$ | ohne Steuern: GST/HST und, je nach Provinz, PST oder QST kommen beim Bezahlen dazu |
+| Pfund Sterling (GBP) | Vereinigtes Königreich | 9,49 £ / 92,00 £ | 19,99 £ / 185,00 £ | 15,49 £ / 149,00 £ | 23,49 £ / 225,00 £ | inkl. MwSt. |
+| Singapur-Dollar (SGD) | Singapur | 15,99 S$ / 139,00 S$ | 30,99 S$ / 279,00 S$ | 22,99 S$ / 229,00 S$ | 32,99 S$ / 319,00 S$ | inkl. GST |
+| Schekel (ILS) | Israel | 36,90 ₪ / 275,00 ₪ | 64,90 ₪ / 549,00 ₪ | 45,90 ₪ / 459,00 ₪ | 73,90 ₪ / 729,00 ₪ | inkl. MwSt. |
 
 Für jede Person des Tarifs:
 
@@ -93,9 +94,9 @@ Für jede Person des Tarifs:
 - **Die Stimmen der Bips**, auf ihrem Telefon, wenn es das kann, sonst von ihrem Server.
 - **Eine verschlüsselte Sicherung wenige Minuten nach jeder Aktivität und mindestens einmal am Tag** (Abschnitt 9).
 
-**Das KI-Guthaben des Tarifs**: 1,20 € Nutzung des KI-Modells pro Person und pro Woche, also 1,20 € (Solo), 2,40 €
-(Duo) oder 7,20 € (Familie), geteilt von allen Personen des Tarifs. Es kommt jeden Montag neu. Die App zeigt es als
-geschätzte Zahl von Nachrichten: etwa 1.800, 3.600 oder 10.800 Nachrichten pro Woche mit dem Modell des Angebots
+**Das KI-Guthaben des Tarifs**: jede Woche 1,20 € (Solo), 3,60 € (Plus), 2,40 € (Duo) oder 4,80 € (Familie) Nutzung
+des KI-Modells, geteilt von allen Personen des Tarifs. Es kommt jeden Montag neu. Die App zeigt es als
+geschätzte Zahl von Nachrichten: etwa 1.800, 5.400, 3.600 oder 7.200 Nachrichten pro Woche mit dem Modell des Angebots
 (Abschnitt 6).
 
 **Wo.** Die Server werden zuerst bei OVHcloud gemietet (Rechenzentren in der Europäischen Union), dann bei Hetzner
@@ -161,10 +162,11 @@ Abschnitt 5.10).
   Wenn wir deine E-Mail-Adresse kennen, schicken wir dir etwa 65 Tage und dann 35 Tage vor diesem Datum eine
   Erinnerung. Sie nennt das Verlängerungsdatum, die Frist, um die Verlängerung zu stoppen, und wie das geht. Wenn wir
   deine Adresse nicht haben, bekommst du nur die Erinnerungen von Apple oder Google.
-- **Tarif wechseln** (Einstellungen › Alles-inklusive-Angebot › Angebot ändern): zu einem größeren Tarif sofort, und der
-  Store berücksichtigt, was von deinem Monat übrig ist; zu einem kleineren Tarif bei deiner Verlängerung (die
-  überzähligen Server: Abschnitt 8). Bei einem Abo von der Website wechselst du den Tarif auf der Kundenseite von Stripe
-  (Abschnitt 11).
+- **Tarif wechseln** (Einstellungen › Alles-inklusive-Angebot › Angebot ändern): vom kleinsten zum
+  größten: Solo, Plus, Duo und Familie. Zu einem größeren Tarif sofort, und der Store berücksichtigt, was von deinem Monat
+  übrig ist; zu einem kleineren Tarif bei deiner Verlängerung (die überzähligen Server: Abschnitt 8). Das KI-Guthaben der
+  Woche folgt dem neuen Tarif; gekauftes Guthaben bleibt. Für ein Abo von der Website
+  wird der Tarifwechsel noch nicht angeboten.
 - **Preisänderung**: Ein neuer Preis gilt nie für einen schon bezahlten Zeitraum. In der App informiert dich der Store
   mindestens 30 Tage vorher und fragt nach seinen Regeln nach deiner Zustimmung. Auf der Website ändert Kerfy Studio
   seine Preise nur aus einem triftigen Grund (Kosten der KI-Modelle oder der Server, Steuern); es informiert dich per
@@ -176,13 +178,13 @@ Abschnitt 5.10).
 
 ## 6. Das KI-Guthaben und das Modell
 
-- Jeder Tarif hat ein **KI-Guthaben pro Woche: 1,20 € pro Person des Tarifs, also 1,20 € für Solo, 2,40 € für Duo,
-  7,20 € für Familie**: Nutzung des Modells, berechnet zu dem Preis, den der Anbieter Kerfy Studio in Rechnung stellt.
+- Jeder Tarif hat ein **KI-Guthaben pro Woche: 1,20 € für Solo, 3,60 € für Plus (3-mal so viel Nutzung), 2,40 € für
+  Duo, 4,80 € für Familie**: Nutzung des Modells, berechnet zu dem Preis, den der Anbieter Kerfy Studio in Rechnung stellt.
   Bei Duo oder Familie **gehört dieses Guthaben allen Personen des Tarifs**: Ihre Agenten nutzen es gemeinsam, ohne
   festen Anteil für jede Person.
 - **In Nachrichten**: Die App zeigt das Guthaben als **geschätzte Zahl von Nachrichten** mit dem Modell des Angebots.
-  Als Anhaltspunkt: Mit dem heutigen Modell ergeben 1,20 € etwa 1.850 Nachrichten, hier auf 1.800 pro Person abgerundet:
-  **etwa 1.800 Nachrichten pro Woche für Solo, 3.600 für Duo und 10.800 für die ganze Familie**. Es ist eine Schätzung,
+  Als Anhaltspunkt: Mit dem heutigen Modell ergeben 1,20 € etwa 1.850 Nachrichten, hier auf 1.800 abgerundet:
+  **etwa 1.800 Nachrichten pro Woche für Solo, 5.400 für Plus, 3.600 für Duo und 7.200 für die ganze Familie**. Es ist eine Schätzung,
   kein Versprechen: Was eine Nachricht kostet, hängt von ihrer Länge, den angehängten Dateien und dem Modell ab. Eine
   Nachricht ist hier ein einfacher Austausch: Eine **Aufgabe im Browser** oder eine **Hintergrundaufgabe** reiht viele
   Aufrufe des Modells aneinander und zählt viel mehr, oft so viel wie mehrere Dutzend Nachrichten; die App zeigt
@@ -341,7 +343,7 @@ Studio den KI-Schlüssel eines Servers abschalten und ihn sofort sperren, zu den
 - **Ein Abo von der Website kündigen**: jederzeit, kostenlos, auf der Kundenseite von Stripe, über den Link in der
   Bestätigungs-E-Mail oder über „Mein Abo verwalten“ auf bipagents.com, das dir per E-Mail einen Link schickt, der
   24 Stunden gilt. Der Tarif läuft bis zum Ende des schon bezahlten Zeitraums weiter. Auf dieser Seite kannst du auch
-  den Tarif oder die Karte wechseln und deine Rechnungen finden.
+  die Karte wechseln und deine Rechnungen finden.
 - **Jahresabo und Erstattung**: Kündigst du ein Jahresabo nach den 14 Tagen für den Widerruf (Abschnitt 12), läuft es
   bis zum Ende des bezahlten Jahres, und die restlichen Monate werden nicht erstattet, außer wenn das Gesetz es
   vorsieht. **In Deutschland** kannst du es nach dem ersten Jahr jederzeit mit einer Frist von höchstens einem Monat

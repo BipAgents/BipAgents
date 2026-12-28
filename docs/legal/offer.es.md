@@ -2,11 +2,11 @@
 
 # Condiciones generales de venta de la oferta todo incluido
 
-> Última actualización: 29 de diciembre de 2026.
+> Última actualización: 28 de diciembre de 2026.
 
 ## 1. Objeto
 
-Estas condiciones regulan la **oferta todo incluido** de BipAgents: los planes Solo, Duo y Familia, comprados en la app
+Estas condiciones regulan la **oferta todo incluido** de BipAgents: los planes Solo, Plus, Duo y Familia, comprados en la app
 o en el sitio bipagents.com, y el crédito de IA adicional, comprado en la app. Completan las
 [condiciones de uso](terms.es.md) de la app, que siguen aplicándose, y la
 [política de uso aceptable](acceptable-use.es.md) forma parte de ellas. La [política de privacidad](privacy.es.md)
@@ -61,9 +61,10 @@ condiciones.
 
 | Plan | Personas | Servidor | Precio en la app (App Store, Google Play), IVA incluido | Precio en el sitio bipagents.com, en euros, IVA incluido |
 |---|---|---|---|---|
-| Solo | 1 | un servidor en una máquina compartida con otros suscriptores | 7,99 € al mes o 79,90 € al año | 7,49 € al mes o 74,90 € al año |
-| Duo | 2 | dos servidores en una misma máquina, compartida con otros suscriptores | 12,99 € al mes o 129,00 € al año | 11,99 € al mes o 119,90 € al año |
-| Familia | hasta 6 | un servidor por persona, en máquinas compartidas con otros abonados | 19,99 € al mes o 199,00 € al año | 17,99 € al mes o 179,90 € al año |
+| Solo | 1 | un servidor en una máquina compartida con otros suscriptores | 12,99 € al mes o 119,99 € al año | 11,99 € al mes o 109,00 € al año |
+| Plus | 1 | un servidor en una máquina compartida con otros suscriptores, y 3 veces el crédito de IA de Solo | 24,99 € al mes o 239,00 € al año | 22,99 € al mes o 219,00 € al año |
+| Duo | 2 | dos servidores en una misma máquina, compartida con otros suscriptores | 19,99 € al mes o 189,00 € al año | 17,99 € al mes o 169,00 € al año |
+| Familia | hasta 6 | un servidor por persona, en máquinas compartidas con otros abonados | 29,99 € al mes o 289,00 € al año | 26,99 € al mes o 259,00 € al año |
 
 **La suscripción anual** cuesta como mucho 10 meses por 12 y se paga de una vez, por adelantado, por los 12 meses.
 Se renueva cada año al mismo precio, salvo un cambio de precio anunciado con antelación (sección 5), hasta que la
@@ -75,14 +76,14 @@ sitio son más bajos que los de las tiendas.
 (no son conversiones): la página de precios te propone la de tu país, puedes elegir otra, y la página de pago de
 Stripe muestra el precio, la moneda y el total que pagas.
 
-| Moneda | País | Solo, al mes / al año | Dúo, al mes / al año | Familia, al mes / al año | Impuestos |
-|---|---|---|---|---|---|
-| Euro (EUR) | Unión Europea | 7,49 € / 74,90 € | 11,99 € / 119,90 € | 17,99 € / 179,90 € | IVA incluido |
-| Dólar estadounidense (USD) | Estados Unidos | 7,49 US$ / 74,90 US$ | 11,99 US$ / 119,90 US$ | 17,99 US$ / 179,90 US$ | sin impuestos: el impuesto sobre las ventas de tu estado se añade al pagar |
-| Dólar canadiense (CAD) | Canadá | 9,49 CA$ / 94,90 CA$ | 15,99 CA$ / 159,90 CA$ | 22,99 CA$ / 229,90 CA$ | sin impuestos: el GST/HST y, según tu provincia, el PST o el QST se añaden al pagar |
-| Libra esterlina (GBP) | Reino Unido | 6,49 £ / 64,90 £ | 10,49 £ / 104,90 £ | 15,49 £ / 154,90 £ | IVA incluido |
-| Dólar de Singapur (SGD) | Singapur | 9,99 S$ / 99,90 S$ | 15,99 S$ / 159,90 S$ | 24,99 S$ / 249,90 S$ | GST incluido |
-| Séquel (ILS) | Israel | 28,90 ₪ / 289,00 ₪ | 46,90 ₪ / 469,00 ₪ | 69,90 ₪ / 699,00 ₪ | IVA incluido |
+| Moneda | País | Solo, al mes / al año | Plus, al mes / al año | Dúo, al mes / al año | Familia, al mes / al año | Impuestos |
+|---|---|---|---|---|---|---|
+| Euro (EUR) | Unión Europea | 11,99 € / 109,00 € | 22,99 € / 219,00 € | 17,99 € / 169,00 € | 26,99 € / 259,00 € | IVA incluido |
+| Dólar estadounidense (USD) | Estados Unidos | 11,99 US$ / 109,00 US$ | 22,99 US$ / 219,00 US$ | 17,99 US$ / 169,00 US$ | 26,99 US$ / 259,00 US$ | sin impuestos: el impuesto sobre las ventas de tu estado se añade al pagar |
+| Dólar canadiense (CAD) | Canadá | 13,99 CA$ / 119,00 CA$ | 27,99 CA$ / 229,00 CA$ | 22,99 CA$ / 209,00 CA$ | 32,99 CA$ / 319,00 CA$ | sin impuestos: el GST/HST y, según tu provincia, el PST o el QST se añaden al pagar |
+| Libra esterlina (GBP) | Reino Unido | 9,49 £ / 92,00 £ | 19,99 £ / 185,00 £ | 15,49 £ / 149,00 £ | 23,49 £ / 225,00 £ | IVA incluido |
+| Dólar de Singapur (SGD) | Singapur | 15,99 S$ / 139,00 S$ | 30,99 S$ / 279,00 S$ | 22,99 S$ / 229,00 S$ | 32,99 S$ / 319,00 S$ | GST incluido |
+| Séquel (ILS) | Israel | 36,90 ₪ / 275,00 ₪ | 64,90 ₪ / 549,00 ₪ | 45,90 ₪ / 459,00 ₪ | 73,90 ₪ / 729,00 ₪ | IVA incluido |
 
 Para cada persona del plan:
 
@@ -93,9 +94,9 @@ Para cada persona del plan:
 - **Las voces de los Bips**, en su teléfono cuando este lo permite; si no, desde su servidor.
 - **Una copia de seguridad cifrada unos minutos después de cada actividad, y al menos una vez al día** (sección 9).
 
-**El crédito de IA del plan**: 1,20 € de uso del modelo de IA por persona y por semana, es decir 1,20 € (Solo), 2,40 €
-(Duo) o 7,20 € (Familia), compartido por todas las personas del plan. Vuelve cada lunes. La app lo muestra como un
-número estimado de mensajes: unos 1.800, 3.600 o 10.800 mensajes a la semana con el modelo de la oferta (sección 6).
+**El crédito de IA del plan**: cada semana, 1,20 € (Solo), 3,60 € (Plus), 2,40 € (Duo) o 4,80 € (Familia) de uso
+del modelo de IA, compartido por todas las personas del plan. Vuelve cada lunes. La app lo muestra como un
+número estimado de mensajes: unos 1.800, 5.400, 3.600 o 7.200 mensajes a la semana con el modelo de la oferta (sección 6).
 
 **Dónde.** Los servidores se alquilan primero a OVHcloud (centros de datos en la Unión Europea), después a Hetzner
 (Alemania o Finlandia) y después a OVHcloud para servidores más pequeños, según lo que esté disponible. Todos están en
@@ -159,9 +160,11 @@ y luego se borra ([política de privacidad](privacy.es.md), sección 5.10).
   Google. Si conocemos tu correo electrónico, te enviamos un recordatorio unos 65 días y luego 35 días antes de esa
   fecha. Indica la fecha de renovación, la fecha límite para detenerla y cómo hacerlo. Si no tenemos tu dirección, solo
   recibes los recordatorios de Apple o de Google.
-- **Cambiar de plan** (Ajustes › Plan todo incluido › Cambiar de plan): a un plan más grande, enseguida, y la tienda
-  tiene en cuenta lo que queda de tu mes; a un plan más pequeño, en tu renovación (los servidores de más: sección 8). Para
-  una suscripción contratada en el sitio, cambias de plan en la página de cliente de Stripe (sección 11).
+- **Cambiar de plan** (Ajustes › Plan todo incluido › Cambiar de plan): del más pequeño al más grande, Solo,
+  Plus, Duo y Familia. A un plan más grande, enseguida, y la tienda tiene en cuenta lo que queda de tu mes; a un plan más
+  pequeño, en tu renovación (los servidores de más: sección 8). El crédito de IA de la semana sigue al nuevo plan; el
+  crédito comprado se queda. El cambio de plan aún no
+  se ofrece para una suscripción contratada en el sitio.
 - **Cambio de precio**: un nuevo precio nunca se aplica a un periodo ya pagado. En la app, la tienda te avisa al menos
   30 días antes y, según sus reglas, te pide tu acuerdo. En el sitio, Kerfy Studio solo cambia sus precios por un motivo
   válido (coste de los modelos de IA o de los servidores, impuestos); te avisa por correo y en la app al menos 30 días
@@ -172,13 +175,13 @@ y luego se borra ([política de privacidad](privacy.es.md), sección 5.10).
 
 ## 6. El crédito de IA y el modelo
 
-- Cada plan tiene un **crédito de IA por semana: 1,20 € por persona del plan, es decir 1,20 € para Solo, 2,40 € para
-  Duo, 7,20 € para Familia**: uso del modelo contado al precio que el proveedor factura a Kerfy Studio. En un Duo o una
+- Cada plan tiene un **crédito de IA por semana: 1,20 € para Solo, 3,60 € para Plus (3 veces más uso), 2,40 € para
+  Duo, 4,80 € para Familia**: uso del modelo contado al precio que el proveedor factura a Kerfy Studio. En un Duo o una
   Familia, este crédito **es de todas las personas del plan**: sus agentes lo usan juntos, sin una parte fija para cada
   una.
 - **En mensajes**: la app muestra el crédito como un **número estimado de mensajes** con el modelo de la oferta. A
-  título orientativo, con el modelo actual, 1,20 € dan unos 1.850 mensajes, redondeados aquí a la baja a 1.800 por
-  persona: **unos 1.800 mensajes a la semana para Solo, 3.600 para Duo y 10.800 para toda la familia**. Es una
+  título orientativo, con el modelo actual, 1,20 € dan unos 1.850 mensajes, redondeados aquí a la baja a 1.800:
+  **unos 1.800 mensajes a la semana para Solo, 5.400 para Plus, 3.600 para Duo y 7.200 para toda la familia**. Es una
   estimación, no una promesa: el coste de un mensaje depende de su longitud, de los archivos adjuntos y del modelo.
   Aquí, un mensaje es un intercambio sencillo: una **tarea en el navegador** o una **tarea en segundo plano** encadena
   muchas llamadas al modelo y cuenta mucho más, a menudo lo que varias decenas de mensajes; la app muestra lo que queda
@@ -330,7 +333,7 @@ política.
 - **Cancelar una suscripción contratada en el sitio**: en cualquier momento, sin coste, en la página de cliente de
   Stripe, con el enlace del correo de confirmación o con «Gestionar mi suscripción» en bipagents.com, que te envía por
   correo un enlace válido 24 horas. El plan continúa hasta el final del periodo ya pagado. En esa página también puedes
-  cambiar de plan o de tarjeta y encontrar tus facturas.
+  cambiar de tarjeta y encontrar tus facturas.
 - **Suscripción anual y reembolso**: si cancelas una suscripción anual después de los 14 días para desistir del contrato
   (sección 12), sigue hasta el final del año pagado y los meses restantes no se reembolsan, salvo cuando la ley lo
   prevé. **En Alemania**, después del primer año, puedes cancelarla en cualquier momento con un preaviso de un mes como
