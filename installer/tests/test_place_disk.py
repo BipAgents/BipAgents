@@ -153,65 +153,41 @@ def test_two_encryptions_of_a_place_at_once_the_second_finds_it_done(disk, monke
     assert disk.encrypted("bip2", disk.home) and not Path(disk.key_file("bip2", "failed")).exists()
 
 
-@pytest.fixture
-def filled(disk, monkeypatch):
-    """The real `sweep`, on a disk said to have what a test says."""
+def test_the_server_s_free_space_is_written_over_in_order_a_little_of_it_held(disk, tmp_path, monkeypatch):
+    """Played on rented servers (28/12): 4,642 old lines left when some was skipped, a neighbour's disk lost when most of
+    it was held."""
     spec = importlib.util.spec_from_file_location("place_disk_sweep", CLOUD / "place-disk.py")
     real = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(real)
-    real.said = []
+    said, given_back, knob = [], [], tmp_path / "mb_max_linear_groups"
+    knob.write_text("4\n")
     monkeypatch.setattr(real, "DISKS", disk.DISKS)
-    monkeypatch.setattr(real, "log", real.said.append)
+    monkeypatch.setattr(real, "IN_ORDER", str(knob) + "%.0s")
+    monkeypatch.setattr(real, "log", said.append)
     monkeypatch.setattr(real.os, "sync", lambda: None)
     monkeypatch.setattr(real.os, "O_DIRECT", 0)   # (a test's folder may be in memory)
-    return real
+    monkeypatch.setattr(real.os, "posix_fallocate", lambda fd, at, size: None)
+    in_order = []
+    monkeypatch.setattr(real.os, "pwrite", lambda fd, zeros, at: in_order.append(knob.read_text() == "1000000"))
+    room = [2 ** 40]
+    monkeypatch.setattr(real.os, "fstatvfs", lambda fd: type("Room", (), {"f_bavail": room[0], "f_frsize": 1}))
+    monkeypatch.setattr(real.ctypes, "CDLL", lambda *a, **k: type("C", (), {
+        "fallocate": staticmethod(lambda fd, how, at, size: given_back.append((at.value, size.value)) or 0)}))
+    block = real.STEP >> 12
+    monkeypatch.setattr(real, "free_blocks", lambda fd, disk: bytearray(b"\1" * (8 * block)))
+    monkeypatch.setattr(real, "extents", lambda fd, began: [(began % (8 * block), block)])   # round the disk
+    real.sweep()
+    assert "written over: 1024 MB" in said[-1] and os.listdir(disk.DISKS) == []
+    assert given_back == [(n * real.STEP, real.STEP) for n in range(8 - real.HELD // real.STEP)], "all but the last of it"
+    assert all(in_order) and knob.read_text() == "4", "and ext4 as it was"
 
-
-def test_the_server_s_free_space_is_written_over_until_none_of_it_is_left(disk, filled, monkeypatch):
-    """What was left to the neighbours is listed, then taken in turn: 4,642 old lines were there (lab, 28/12)."""
-    took, zeroed, whole = [], [], filled.LAST + 2 ** 34
-    monkeypatch.setattr(filled, "room", lambda fd: whole)
-
-    def grown(self, piece, zeros=False):
-        took.append(piece)
-        self.fds.append(os.open(disk.DISKS, os.O_RDONLY))
-        return self.fds[-1], 2 ** 33
-    monkeypatch.setattr(filled.Filler, "grown", grown)
-    monkeypatch.setattr(filled.Filler, "zero", lambda self, fd, began, end: zeroed.append((began, end)))
-    monkeypatch.setattr(filled.ctypes, "CDLL", lambda *a, **k: type("C", (), {"fallocate": staticmethod(lambda *a: 0)}))
-    monkeypatch.setattr(filled, "extents", lambda fd: [(0, 1, 2), (2, 50, 9)])   # its first piece caught blocks 1 and 2
-
-    def free(*blocks):
-        return sum(1 << 8 * n for n in blocks)
-    listed = iter([free(1, 2, 3), free(3, 9), free(9)])   # (9: freed meanwhile by a neighbour; 3: taken by one)
-    monkeypatch.setattr(filled, "free_blocks", lambda fd: next(listed))
-    filled.sweep()
-    assert took == [2 ** 23, *filled.SIZES[:2]] and "written over" in filled.said[-1]
-    assert zeroed == [(0, 8192)], "zeros where an old block was caught, and only there"
-    monkeypatch.setattr(filled, "free_blocks", lambda fd: free(7))
-    clock = iter(range(0, 10 ** 6, 200))
-    monkeypatch.setattr(filled.time, "time", lambda: next(clock))
-    with pytest.raises(filled.DiskError, match="1 blocks"):
-        filled.sweep()
-    whole = filled.LAST + 2 ** 30
-    with pytest.raises(filled.DiskError, match="too little room on the server: 1024 MB"):
-        filled.sweep()
-
-
-def test_the_room_taken_comes_back_as_soon_as_its_neighbours_need_it(disk, filled, monkeypatch):
-    """Last check of 28/12: 512 MB left, and one that wrote 3 GB at once lost its disk."""
-    left = [filled.LAST + 2 ** 25]
-    monkeypatch.setattr(filled, "room", lambda fd: left[0])
-    filled.LAST, filled.YIELD = 2 ** 24, 2 ** 23
-    with filled.Filler() as filler:
-        wrote = []
-        monkeypatch.setattr(filled.Filler, "go_on", lambda self, real=filled.Filler.go_on: (
-            real(self), wrote.append(1), left.__setitem__(0, 0) if len(wrote) == 3 else None, time.sleep(0.05)))
-        with pytest.raises(filled.DiskError, match="need the room"):
-            filler.grown(12288, zeros=True)
-            filler.go_on()
-        assert len(wrote) == 3 and filler.over and os.fstat(filler.fds[0]).st_blocks * 512 <= 2 ** 23
-        assert os.listdir(disk.DISKS) == []
+    monkeypatch.setattr(real, "extents", lambda fd, began: [(0, block)])   # it never gets round
+    with pytest.raises(real.DiskError, match="blocks of the free space not written over"):
+        real.sweep()
+    room[0] = real.LAST - 1
+    with pytest.raises(real.DiskError, match="too little room left to its places: 5631 MB"):
+        real.sweep()
+    assert knob.read_text() == "4" and os.listdir(disk.DISKS) == []
 
 
 def test_the_way_back_is_taken_up_until_the_place_answers(disk, monkeypatch):
