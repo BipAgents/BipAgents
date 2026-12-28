@@ -2,7 +2,7 @@
 
 # Allgemeine Verkaufsbedingungen des Alles-inklusive-Angebots
 
-> Zuletzt aktualisiert: 22. Dezember 2026.
+> Zuletzt aktualisiert: 29. Dezember 2026.
 
 ## 1. Gegenstand
 
@@ -212,13 +212,14 @@ Abschnitt 5.10).
   App.
 - Das Guthaben ist kein Geld: Es dient nur der Nutzung des KI-Modells im Angebot, ist nicht übertragbar und wird nicht
   erstattet, vorbehaltlich der Rechte, die dir das Gesetz gibt (Abschnitte 12 und 13).
-- **Das Modell**: Kerfy Studio wählt es, dasselbe für alle Personen des Angebots (heute GLM-5.3 Flash); du kannst kein
-  anderes wählen. Würde es zurückgezogen, ist als Ersatz DeepSeek V4.1 Flash vorgesehen
+- **Die Modelle**: Kerfy Studio wählt sie, dieselben für alle Personen des Angebots (heute GLM-5.3 Flash für das Gespräch
+  und DeepSeek V4.1 Flash für das Surfen im Web); du kannst keine anderen wählen. Würde eines zurückgezogen, würde das
+  andere es ersetzen
   ([Datenschutzerklärung](privacy.de.md), Abschnitt 5.4).
 - Die Nachrichten, die deine Agenten an das Modell schicken, laufen über einen KI-Router, **EUrouter** (Europäische
-  Union), dann über den Anbieter, der das Modell des Angebots betreibt, für alle Personen des Angebots, wo auch immer sie
+  Union), dann über den europäischen Hoster, der das Modell betreibt, nie über dessen Hersteller, für alle Personen des Angebots, wo auch immer sie
   leben. Sie verarbeiten sie, um zu antworten ([Datenschutzerklärung](privacy.de.md), Abschnitt 5.4). **Vor der ersten
-  Nachricht nennt dir die App den Router und den Hersteller des Modells und fragt nach deinem Einverständnis.**
+  Nachricht nennt dir die App den Router und die Hersteller der Modelle und fragt nach deinem Einverständnis.**
 
 ## 7. Wer abschließen kann, und dein Konto
 
@@ -243,8 +244,8 @@ Abschnitt 5.10).
 - Du bist verantwortlich für die Sicherheit deiner Geräte, deines Apple-, Google- oder E-Mail-Kontos und deines
   Wiederherstellungscodes.
 - **Dein Konto löschen**: in der App, Einstellungen › Konto › Mein Konto löschen, oder auf der Seite
-  https://guichet.bipagents.com/account/delete, mit einem Code, der an deine E-Mail-Adresse geschickt wird. Dein Konto
-  wird **30 Tage** nach deinem Antrag gelöscht. Bis dahin sind deine Agenten angehalten, du kannst deine Daten noch
+  https://guichet.bipagents.com/account/delete, mit einem Code, der an deine E-Mail-Adresse geschickt wird, und, wenn du
+  eine Authenticator-App hinzugefügt hast, mit ihrem Code oder einem Notfallcode. Dein Konto wird **30 Tage** nach deinem Antrag gelöscht. Bis dahin sind deine Agenten angehalten, du kannst deine Daten noch
   herunterladen und es dir anders überlegen (Einstellungen › Konto › Konto behalten). Nach den 30 Tagen werden dein
   Server und seine Sicherungen gelöscht, dann dein Konto (die [Datenschutzerklärung](privacy.de.md) sagt, was das Gesetz
   aufzubewahren verlangt).

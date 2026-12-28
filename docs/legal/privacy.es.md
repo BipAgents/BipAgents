@@ -2,7 +2,7 @@
 
 # Política de privacidad de BipAgents
 
-> Última actualización: 23 de diciembre de 2026.
+> Última actualización: 29 de diciembre de 2026.
 
 ## En resumen
 
@@ -189,7 +189,7 @@ en la ventana «¿Compartir tu salud con …?», que dice adónde van tus datos,
 y luego al permitir las categorías en Apple Salud o Health Connect; tu teléfono guarda la fecha de ese consentimiento.
 **Dejarlo**: desactiva Salud para el agente, lo que retira tu consentimiento para él (la ventana vuelve si la activas
 de nuevo); cuando ya ningún agente la tiene, los días guardados en tu servidor se borran. También se borran con el
-agente, con tu servidor, o al retirar el permiso en Apple Salud o Health Connect (ya no se envía nada).
+agente o con tu servidor. Si retiras el permiso en Apple Salud o Health Connect, ya no se envía nada; los días ya guardados se borran cuando desactivas Salud.
 
 **Tu agenda, si la compartes (« Calendrier », Calendario).** Para cada agente, puedes activar Calendario en sus
 herramientas. Con tu permiso (Calendarios en el iPhone, Calendario en Android), la app lee las agendas de tu teléfono,
@@ -494,10 +494,11 @@ después del fin del contrato (ley francesa para la confianza en la economía di
 n.º 2021-1362, artículos 2, 3 y 8). La huella de tu dispositivo Android (sección 5.3) se guarda aparte de tu cuenta: no se borra con ella y se queda hasta
 el final de sus 24 meses, para impedir encadenar semanas gratis. Códigos de un solo uso: el tiempo de su validez.
 Invitación no aceptada: 30 días; invitación de un vínculo familiar: 7 días, o hasta la respuesta. Compartir en lectura:
-se borra en su fecha de fin, cuando lo detienes o con tu cuenta.
+se borra en su fecha de fin, cuando lo detienes, cuando borras la conversación o con tu cuenta.
 **Eliminar tu cuenta.** En la app, Ajustes › Cuenta › Eliminar mi cuenta, o, si ya no tienes la app, en la página
-https://guichet.bipagents.com/account/delete con un código enviado a tu dirección de correo. Las personas con las que
-compartes tu plan reciben un aviso por correo: sus servidores se detienen el día en que se borra tu cuenta.
+https://guichet.bipagents.com/account/delete con un código enviado a tu dirección de correo y, si añadiste una app de
+autenticación, su código o un código de respaldo. Las personas con las que compartes tu plan reciben un aviso por correo:
+sus servidores se detienen el día en que se borra tu cuenta.
 
 ### 5.3 Tu suscripción, tus compras y la semana gratis
 
@@ -544,24 +545,25 @@ y nunca pasa por nuestros servidores (para una tarjeta confiada a tus agentes, v
 **Solo una semana gratis por dispositivo.**
 
 - **En iPhone**, la app usa DeviceCheck de Apple: Apple guarda dos bits por dispositivo para Kerfy Studio («ya tuvo
-  una semana gratis», «ya usó un código beta»). Kerfy Studio no recibe ningún identificador del dispositivo: la app le da un token de un solo
+  una semana gratis», «ya se unió a la beta»). Kerfy Studio no recibe ningún identificador del dispositivo: la app le da un token de un solo
   uso que transmite a Apple.
 - **En Android**, la app envía un token de Google Play Integrity (Google confirma que la app es auténtica y funciona en
   un dispositivo real) y una huella del identificador Android del dispositivo, calculada en el teléfono (SHA-256) y
   después vuelta a calcular por el guichet con una clave secreta antes de guardarla. Kerfy Studio solo conserva esta
-  segunda huella, solo para este límite y para el de los códigos beta (abajo).
+  segunda huella, solo para este límite y para el de la beta (abajo).
 - **La dirección IP** de tu teléfono nunca se guarda en claro. Para limitar el número de reservas por dirección, el
   guichet solo conserva una huella calculada con una clave secreta, únicamente en memoria, mientras dura la reserva de
-  un servidor de prueba (15 minutos como máximo); se pierde al reiniciarse. Para limitar los intentos de códigos beta, en
+  un servidor de prueba (15 minutos como máximo); se pierde al reiniciarse. Para limitar las entradas en la beta y los intentos de códigos, en
   la página de baja del sitio y en las denuncias de agentes compartidos como plantilla, guarda del mismo modo una
   huella, nunca la dirección, 2 días como máximo.
 
-**Los códigos beta.** Un código beta usado se convierte en el identificador de tu suscripción beta, que se guarda con
-tu cuenta como cualquier suscripción (abajo), y el registro del guichet anota «código usado» con tu cuenta (12 meses).
-Un solo código por teléfono: en iPhone, Apple guarda para ello el segundo bit de DeviceCheck; en Android, el guichet
-guarda una huella del dispositivo, aparte de tu código y de tu cuenta, mientras aún se puedan usar
-códigos. Un código nunca usado se borra en cuanto ya no puede usarse; un código usado, con su vínculo a tu cuenta,
-cuando tu servidor beta termina o pasa a una suscripción de pago.
+**Unirse a la beta.** Te unes a la beta sin código (el guichet crea entonces uno para ti) o con un código de invitación.
+Este código se convierte en el identificador de tu suscripción beta, que se guarda con tu cuenta como cualquier
+suscripción (abajo), y el registro del guichet anota «código usado» con tu cuenta (12 meses). Una sola entrada por
+teléfono: en iPhone, Apple guarda para ello el segundo bit de DeviceCheck; en Android, el guichet guarda una huella del
+dispositivo, aparte de tu código y de tu cuenta, mientras aún sea posible unirse a la beta. Un código nunca usado se borra
+en cuanto ya no puede usarse; un código usado, con su vínculo a tu cuenta, cuando tu servidor beta termina o pasa a una
+suscripción de pago.
 
 **Finalidades y bases jurídicas.** Prestar y gestionar tu suscripción, tus servidores y tu crédito: ejecución del contrato
 (artículo 6.1.b del RGPD). Evitar que una misma persona encadene semanas gratis: interés legítimo de Kerfy Studio en
@@ -576,7 +578,7 @@ fraude, interés legítimo (artículo 6.1.f); facturas y documentos contables, o
 10 años (artículo L123-22 del Código de Comercio francés); Stripe guarda las facturas. Huella del dispositivo Android:
 24 meses desde la primera marca del teléfono (su semana gratis, o la primera suscripción hecha desde él), guardada
 aparte de tu cuenta. Dirección IP: nunca se guarda en claro; su huella, en memoria, 15 minutos como
-máximo para la semana gratis, 2 días como máximo para los demás límites. La huella guardada 2 días, la de un teléfono Android que usó un código beta y las mediciones de cada servidor (sección 5.12) quedan después algo más de 32 días en las copias cifradas de la base (sección 5.5). Los bits de DeviceCheck los guarda Apple.
+máximo para la semana gratis, 2 días como máximo para los demás límites. La huella guardada 2 días, la de un teléfono Android que se unió a la beta y las mediciones de cada servidor (sección 5.12) quedan después algo más de 32 días en las copias cifradas de la base (sección 5.5). Los bits de DeviceCheck los guarda Apple.
 
 ### 5.4 Tu servidor y el modelo de IA
 
@@ -589,15 +591,16 @@ teléfono se conecte a él y para trasladarlo en caso de avería.
 
 **El modelo de IA.** Los mensajes que tus agentes envían al modelo (con los archivos y las fotos que le muestran)
 pasan por un enrutador de IA, **EUrouter** (EUrouter B.V., Ámsterdam, Países Bajos), para todas las personas de la
-oferta, y después por el proveedor de alojamiento que hace funcionar el modelo. Hoy, la oferta usa un solo modelo,
-GLM-5.3 Flash (fabricante: Z.ai); si se retirara, el modelo de sustitución previsto es DeepSeek V4.1 Flash
-(fabricante: DeepSeek). EUrouter indica que los hace funcionar solo en sus proveedores de alojamiento asociados
+oferta, y después por el proveedor de alojamiento que hace funcionar el modelo. Hoy, la oferta usa dos modelos de
+IA: GLM-5.3 Flash (fabricante: Z.ai) para la conversación y DeepSeek V4.1 Flash (fabricante: DeepSeek) para navegar por
+la web; si se retirara uno, el otro lo sustituiría. Funcionan en proveedores de alojamiento europeos, nunca en los de su
+fabricante: EUrouter indica que los hace funcionar solo en sus proveedores de alojamiento asociados
 establecidos en la Unión Europea, en servidores de la Unión; los fabricantes de esos modelos no reciben tus mensajes.
 No ofreceremos otro modelo en la oferta sin actualizar antes esta sección. EUrouter indica que por defecto no guarda ni las solicitudes ni las respuestas, y
 que guarda sus metadatos (hora, modelo, número de tokens, coste, dirección IP) hasta 12 meses. En cada solicitud de la
 oferta, tu servidor pide además a EUrouter que **no se entrene** ningún modelo con tus mensajes y que **no se guarden**:
 EUrouter solo la confía entonces a un proveedor que, según EUrouter, cumple ambas reglas. Actúan por cuenta de
-Kerfy Studio. **Antes del primer mensaje, la app nombra el enrutador y el fabricante del modelo y te pide tu
+Kerfy Studio. **Antes del primer mensaje, la app nombra el enrutador y los fabricantes de los modelos y te pide tu
 acuerdo**. **Para Salud**, solo un modelo que funciona en la Unión
 Europea: tu servidor se niega a dar tus datos de salud a un agente cuyo modelo no está marcado así, aunque el modelo haya
 cambiado después de que activaras Salud (sección 3).
@@ -717,7 +720,7 @@ no borra nada en él y Kerfy Studio no guarda nada de él.
 | OVHcloud (OVH SAS, Roubaix, Francia) | Aloja las máquinas de los servidores; imagen diaria de cada máquina | Contenido de los servidores | Unión Europea |
 | Hetzner Online GmbH (Gunzenhausen, Alemania) | Aloja parte de las máquinas de los servidores y el servidor de correo de los agentes | Contenido de los servidores; buzones de los agentes y registros de seguridad del servidor de correo | Alemania, Finlandia |
 | EUrouter B.V. (Ámsterdam, Países Bajos) | Enrutador de IA | Mensajes enviados al modelo, metadatos | Unión Europea |
-| Proveedores de alojamiento de los modelos, socios de EUrouter | Hacen funcionar el modelo (hoy GLM-5.3 Flash) | Mensajes enviados al modelo, con los archivos y las fotos que ve | Unión Europea, según EUrouter |
+| Proveedores de alojamiento de los modelos, socios de EUrouter | Hacen funcionar los modelos (hoy GLM-5.3 Flash y DeepSeek V4.1 Flash) | Mensajes enviados a los modelos, con los archivos y las fotos que ven | Unión Europea, según EUrouter |
 | Scaleway SAS (París, Francia) | Almacenamiento de objetos de las copias de seguridad (región fr-par, París) | Copias de seguridad cifradas de los servidores, ilegibles para él y para Kerfy Studio; copias cifradas de la base de datos del guichet; una versión sustituida o borrada se guarda 1 día | Unión Europea (Francia) |
 | Scaleway SAS (París, Francia) | Servicio de claves de la caja fuerte (keys.bipagents.com): guarda una mitad de la clave de la caja fuerte de cada servidor cuya caja fuerte está sellada; la otra mitad se queda en el servidor, y ninguna de las dos abre la caja fuerte por sí sola | Para cada servidor sellado: su mitad de la clave, una huella de su token, la dirección IP de su máquina y el registro de sus solicitudes (hora, dirección, resultado), guardado 90 días; el nombre de un servidor borrado y la huella de su token se quedan, para rechazar cualquier nueva solicitud | Unión Europea (Países Bajos) |
 | OVHcloud (OVH SAS, Roubaix, Francia) | Aloja el guichet y el relé, en un VPS en Francia | Cuenta, suscripción, denuncias, datos técnicos, tokens sellados y los registros del relé (secciones 4.1 y 5.6) | Francia |
@@ -787,7 +790,7 @@ primera de sus propuestas que aceptas y de la primera rutina recibida, el númer
 rechazados y de agentes creados así, y las horas en que escribiste (redondeadas a la hora). Las envía al guichet con
 la supervisión técnica (sección 5.6). El guichet las guarda **por servidor** (y por tanto vinculadas a tu suscripción),
 sin las horas: solo si escribiste al día siguiente y una semana después. Esto vale para todos los servidores de la oferta
-(código beta, semana gratis, suscripción de pago). Con tu propio servidor, nada de esto sale.
+(beta, semana gratis, suscripción de pago). Con tu propio servidor, nada de esto sale.
 
 **Base jurídica.** Interés legítimo de Kerfy Studio en mejorar los primeros pasos en la app (artículo 6.1.f del RGPD).
 **Plazo.** Por servidor, durante sus primeros días (11 días como máximo después de que se te diera el servidor), y luego
@@ -804,7 +807,7 @@ una nota de voz o iniciado una llamada Live? ¿Has enviado o recibido un archivo
 un agente?
 
 Estas respuestas se envían **sin ningún contenido**. Ni nombres, ni textos, ni sitios web, ni importes, ni número
-de mensajes. Esto solo se aplica a los servidores de la oferta (código beta, semana gratis, suscripción de pago).
+de mensajes. Esto solo se aplica a los servidores de la oferta (beta, semana gratis, suscripción de pago).
 Con tu propio servidor, nada de esto sale.
 
 **Base jurídica.** Interés legítimo de Kerfy Studio en saber qué funciones se usan (artículo 6.1.f del RGPD).
@@ -812,17 +815,22 @@ Con tu propio servidor, nada de esto sale.
 en el acto si el servidor se reinstala, se retira o se da a otra persona. Tras el recuento, solo guarda los totales
 de la semana, en los que no aparece nadie, durante 13 semanas.
 
-### 5.14 Pedir un código beta en el sitio
+### 5.14 Los códigos beta dados en el sitio
 
-En bipagents.com, «Obtener un código» te pide tu dirección de correo y hace que tu navegador haga un pequeño cálculo
-contra los robots (ALTCHA, servido y verificado por Kerfy Studio, que no deja nada en tu dispositivo: ni cookie, ni
-almacenamiento). Cada dirección recibe un solo código, las direcciones desechables se rechazan, y el número de códigos
-está limitado por día y por red. El guichet transmite tu dirección a Scaleway para enviarte el código desde bipagents.com. La sección 5.9 describe los registros de envío. En el guichet solo guardamos una huella de tu
-dirección, calculada con una clave secreta, para comprobar que una dirección recibe un solo código: es un dato seudonimizado, y por tanto sigue siendo un dato personal. Tu código también aparece en la pantalla, con un ticket al azar que la página guarda en tu navegador (almacenamiento local de bipagents.com) un día como máximo. Si vuelves a pedir tu código desde este navegador, la página reenvía ese ticket y aparece el mismo código. Para ello, guardamos junto al código, un día como máximo, una segunda huella hecha con tu dirección y ese ticket, calculada con una clave secreta; se borra antes si se usa el código. No guardamos el ticket: sin él, esta huella no permite llegar a tu dirección. Tu dirección IP nunca se guarda en claro: solo su huella sirve para el límite por red, 2 días como máximo (sección 5.3).
+Hasta diciembre de 2026, bipagents.com enviaba un código beta a la dirección de correo que le dabas. El sitio ya no da
+códigos ni pide ninguna dirección. De esas solicitudes queda:
 
-**Bases jurídicas.** Enviarte el código que pides (artículo 6.1.b del RGPD). Un solo código por dirección, el límite por
-red y el cálculo contra los robots: interés legítimo de Kerfy Studio en prevenir los abusos y repartir de forma justa las
-plazas de la beta (artículo 6.1.f). **Plazo.** La huella de la dirección, hasta el final de la beta, como muy tarde el 5 de enero de 2027. Si después creas una cuenta, la sección 5.2 se aplica a tu cuenta.
+- en el guichet, una huella de tu dirección, calculada con una clave secreta: un dato seudonimizado, y por tanto sigue
+  siendo un dato personal. Servía para dar un solo código por dirección. Se borra al final de la beta, como muy tarde el
+  5 de enero de 2027;
+- de las últimas solicitudes, una segunda huella (tu dirección y un ticket guardado por tu navegador) y una huella de tu
+  dirección IP, borradas en 2 días como máximo;
+- en Scaleway, que envió los códigos, los registros de envío (sección 5.9).
+
+Estas huellas quedan después algo más de 32 días en las copias cifradas de la base (sección 5.5).
+
+**Base jurídica.** Interés legítimo de Kerfy Studio en prevenir los abusos y repartir de forma justa las plazas de la beta
+(artículo 6.1.f del RGPD).
 
 ### 5.15 Los servidores beta sin usar
 
@@ -1040,17 +1048,16 @@ Scaleway, en Francia, sin transferencia fuera de la Unión. Puedes pedirnos una 
 | Facturas y justificantes de pago de una compra en el sitio | 10 años (artículo L123-22 del Código de Comercio francés); facturas guardadas por Stripe |
 | Código beta nunca usado | Hasta que ya no pueda usarse |
 | Código beta usado y su vínculo a tu cuenta | Hasta el final de tu servidor beta o su paso a una suscripción de pago |
-| Huella de un teléfono Android que usó un código beta (guardada aparte del código y de la cuenta) | Mientras aún se puedan usar códigos beta; luego algo más de 32 días en las copias cifradas de la base (sección 5.5) |
+| Huella de un teléfono Android que se unió a la beta (guardada aparte del código y de la cuenta) | Mientras aún sea posible unirse a la beta; luego algo más de 32 días en las copias cifradas de la base (sección 5.5) |
 | Huella del dispositivo Android, calculada con una clave secreta (semana gratis) | 24 meses desde la primera marca del teléfono; guardada aparte de la cuenta, no se borra con ella |
 | Invitación de un vínculo familiar | 7 días, o hasta la respuesta |
-| Compartir en lectura (copia cifrada, personas invitadas) | Hasta su fecha de fin, hasta que se detiene o hasta que se borra la cuenta |
+| Compartir en lectura (copia cifrada, personas invitadas) | Hasta su fecha de fin, hasta que se detiene, hasta que se borra la conversación o hasta que se borra la cuenta |
 | Conversación y memoria de un agente de la familia | Mientras el agente exista en casa de la persona que lo creó; para el texto de los mensajes, véase la sección 2 bis |
 | Archivos enviados al agente de la familia | En el servidor de la persona que lo creó, hasta que quien los envió los elimina, deja de usar el agente, es retirado de él o deja la familia, o el agente se elimina; como muy tarde, el plazo elegido allí para los archivos (30 días por defecto) |
 | Nombre de campaña (sección 5.11) | 13 meses después de su registro, o con la cuenta o la suscripción |
 | Dirección IP al reservar una semana gratis | Nunca se guarda en claro; en memoria, como huella, 15 minutos como máximo |
-| Dirección de correo dada para «Obtener un código» | En el guichet, en claro: solo el tiempo de enviar el código; su huella: hasta el final de la beta, como muy tarde el 5 de enero de 2027 |
-| Huella de la dirección IP (códigos beta, «Obtener un código», página de baja del sitio, denuncias de agentes compartidos) | 2 días como máximo; algo más de 32 días en las copias cifradas de la base (sección 5.5) |
-| Huella de la dirección de correo y de un ticket guardado por tu navegador, junto a un código dado en el sitio («Obtener un código») | Un día como máximo, borrada en cuanto se usa el código; algo más de 32 días en las copias cifradas de la base (sección 5.5). El ticket se queda en tu navegador, un día |
+| Huella de la dirección de correo dada para recibir un código beta en el sitio, hasta diciembre de 2026 (sección 5.14) | Hasta el final de la beta, como muy tarde el 5 de enero de 2027; luego algo más de 32 días en las copias cifradas de la base (sección 5.5) |
+| Huella de la dirección IP (entradas en la beta, intentos de códigos, página de baja del sitio, denuncias de agentes compartidos) | 2 días como máximo; algo más de 32 días en las copias cifradas de la base (sección 5.5) |
 | Baja en el sitio: la declaración (correo, número, motivo, fecha de fin, fecha y hora) | 3 años |
 | Baja en el sitio: la dirección de correo escrita, para limitar los intentos | 2 días como máximo |
 | Contenido de tu servidor | Durante la suscripción y después 30 días (3 días después de una semana gratis que no continuó) |

@@ -2,7 +2,7 @@
 
 # Conditions générales de vente de l'offre tout compris
 
-> Dernière mise à jour : 22 décembre 2026.
+> Dernière mise à jour : 29 décembre 2026.
 
 ## 1. Objet
 
@@ -208,13 +208,14 @@ temps de le remplir, puis effacé ([politique de confidentialité](privacy.fr.md
   modèle d'IA jusqu'au lundi suivant ; le reste du crédit reste aux autres. La personne voit sa limite dans son app.
 - Le crédit n'est pas de l'argent : il ne sert qu'à utiliser le modèle d'IA dans l'offre, ne se transfère pas et ne se
   rembourse pas, sous réserve des droits que la loi te donne (sections 12 et 13).
-- **Le modèle** : Kerfy Studio le choisit, le même pour toutes les personnes de l'offre (aujourd'hui GLM-5.3 Flash) ;
-  tu ne peux pas en choisir un autre. S'il était retiré, le modèle de remplacement prévu est DeepSeek V4.1 Flash
+- **Les modèles** : Kerfy Studio les choisit, les mêmes pour toutes les personnes de l'offre (aujourd'hui GLM-5.3 Flash
+  pour la conversation et DeepSeek V4.1 Flash pour naviguer sur le web) ; tu ne peux pas en choisir d'autres. Si l'un
+  était retiré, l'autre le remplacerait
   ([politique de confidentialité](privacy.fr.md), section 5.4).
 - Les messages que tes agents envoient au modèle passent par un routeur d'IA, **EUrouter** (Union européenne), puis par
-  le fournisseur qui fait tourner le modèle de l'offre, pour toutes les personnes de l'offre, où qu'elles vivent. Ils les
+  l'hébergeur européen qui fait tourner le modèle, jamais par son fabricant, pour toutes les personnes de l'offre, où qu'elles vivent. Ils les
   traitent pour répondre ([politique de confidentialité](privacy.fr.md), section 5.4). **Avant le premier message,
-  l'app nomme le routeur et le fabricant du modèle et te demande ton accord.**
+  l'app nomme le routeur et les fabricants des modèles et te demande ton accord.**
 
 ## 7. Qui peut souscrire, et ton compte
 
@@ -241,8 +242,8 @@ temps de le remplir, puis effacé ([politique de confidentialité](privacy.fr.md
 - Tu es responsable de la sécurité de tes appareils, de ton compte Apple, Google ou e-mail, et de ton code de
   récupération.
 - **Supprimer ton compte** : dans l'app, Réglages › Compte › Supprimer mon compte, ou sur la page
-  https://guichet.bipagents.com/account/delete, avec un code envoyé à ton adresse e-mail. Ton compte est effacé
-  **30 jours** après ta demande. D'ici là, tes agents sont à l'arrêt, tu peux encore récupérer tes données et tu peux
+  https://guichet.bipagents.com/account/delete, avec un code envoyé à ton adresse e-mail et, si tu as ajouté une appli
+  d'authentification, son code ou un code de secours. Ton compte est effacé **30 jours** après ta demande. D'ici là, tes agents sont à l'arrêt, tu peux encore récupérer tes données et tu peux
   changer d'avis (Réglages › Compte › Garder mon compte). Au bout des 30 jours, ta place et ses sauvegardes sont
   effacées, puis ton compte (la [politique de confidentialité](privacy.fr.md) dit ce que la loi oblige à garder).
 - **Supprimer ton compte ne résilie pas ton abonnement** : résilie-le dans le store, ou sur la page client de Stripe

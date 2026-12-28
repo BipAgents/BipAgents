@@ -2,7 +2,7 @@
 
 # Condiciones generales de venta de la oferta todo incluido
 
-> Última actualización: 22 de diciembre de 2026.
+> Última actualización: 29 de diciembre de 2026.
 
 ## 1. Objeto
 
@@ -206,13 +206,14 @@ y luego se borra ([política de privacidad](privacy.es.md), sección 5.10).
   el lunes siguiente; el resto del crédito queda para los demás. La persona ve su límite en su app.
 - El crédito no es dinero: solo sirve para usar el modelo de IA dentro de la oferta, no se transfiere y no se
   reembolsa, sin perjuicio de los derechos que te da la ley (secciones 12 y 13).
-- **El modelo**: lo elige Kerfy Studio, el mismo para todas las personas de la oferta (hoy GLM-5.3 Flash); no puedes
-  elegir otro. Si se retirara, el modelo de sustitución previsto es DeepSeek V4.1 Flash
+- **Los modelos**: los elige Kerfy Studio, los mismos para todas las personas de la oferta (hoy GLM-5.3 Flash para la
+  conversación y DeepSeek V4.1 Flash para navegar por la web); no puedes elegir otros. Si se retirara uno, el otro lo
+  sustituiría
   ([política de privacidad](privacy.es.md), sección 5.4).
 - Los mensajes que tus agentes envían al modelo pasan por un enrutador de IA, **EUrouter** (Unión Europea), y después
-  por el proveedor que hace funcionar el modelo de la oferta, para todas las personas de la oferta, vivan donde vivan. Los
+  por el proveedor de alojamiento europeo que hace funcionar el modelo, nunca por su fabricante, para todas las personas de la oferta, vivan donde vivan. Los
   tratan para responder ([política de privacidad](privacy.es.md), sección 5.4). **Antes del primer mensaje, la app
-  nombra el enrutador y el fabricante del modelo y te pide tu acuerdo.**
+  nombra el enrutador y los fabricantes de los modelos y te pide tu acuerdo.**
 
 ## 7. Quién puede contratar, y tu cuenta
 
@@ -235,8 +236,8 @@ y luego se borra ([política de privacidad](privacy.es.md), sección 5.10).
 - Eres responsable de la seguridad de tus dispositivos, de tu cuenta de Apple, de Google o de correo, y de tu código
   de recuperación.
 - **Eliminar tu cuenta**: en la app, Ajustes › Cuenta › Eliminar mi cuenta, o en la página
-  https://guichet.bipagents.com/account/delete, con un código enviado a tu dirección de correo. Tu cuenta se borra
-  **30 días** después de tu solicitud. Hasta entonces, tus agentes están detenidos, todavía puedes recuperar tus datos
+  https://guichet.bipagents.com/account/delete, con un código enviado a tu dirección de correo y, si añadiste una app de
+  autenticación, su código o un código de respaldo. Tu cuenta se borra **30 días** después de tu solicitud. Hasta entonces, tus agentes están detenidos, todavía puedes recuperar tus datos
   y puedes cambiar de opinión (Ajustes › Cuenta › Mantener mi cuenta). Al cabo de los 30 días, se borran tu servidor y
   sus copias de seguridad, y después tu cuenta (la [política de privacidad](privacy.es.md) dice lo que la ley obliga a
   conservar).

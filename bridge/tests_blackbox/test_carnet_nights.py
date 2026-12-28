@@ -45,6 +45,15 @@ def state_of(bridge):
     return json.loads((notebook(bridge) / "state.json").read_text())
 
 
+def state_to_change(bridge):
+    """The state, for a test that writes it from outside while the bridge runs: once the day's opening of the app is
+    noted (ask.rs `app_seen`, apart from the first request that finds a Carnet), else that write takes the test's back
+    (28/12: 4 runs in 400 on four cores, red on the public CI)."""
+    bridge.get("/v1/notebook/settings", headers=AUTH)
+    assert wait_until(lambda: "active_days" in state_of(bridge))
+    return state_of(bridge)
+
+
 # -- both engines ----------------------------------------------------------------------------------------------------
 
 def test_what_one_night_cannot_hold_is_read_the_next_ones(engine, bridges, fakes):
@@ -69,7 +78,7 @@ def test_the_first_night_reads_what_was_said_since_the_last_pass_that_read(engin
 
     def at(days):
         return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    state = state_of(bridge)
+    state = state_to_change(bridge)
     state["cursors"] = {"wellness": {"s1": 2}}
     state["tidy"] = {"since": now - 3600, "runs": [
         {"at": at(1), "reason": "no conversation", "turns_seen": 0}, {"at": at(5), "reason": "no conversation", "turns_seen": 0},
@@ -88,7 +97,7 @@ def test_each_turn_says_the_day_it_was_said(engine, bridges, fakes):
     bridge = nightly(bridges, fakes)
     in_french(bridge)
     said = time.time() - 19 * 86400
-    state = state_of(bridge)
+    state = state_to_change(bridge)
     at = (datetime.now(timezone.utc) - timedelta(days=21)).strftime("%Y-%m-%dT%H:%M:%SZ")
     state["tidy"] = {"since": time.time() - 3600, "runs": [{"at": at, "reason": "filed", "turns_seen": 4}]}
     (notebook(bridge) / "state.json").write_text(json.dumps(state))

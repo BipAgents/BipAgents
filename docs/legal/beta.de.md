@@ -2,13 +2,14 @@
 
 # Beta-Bedingungen
 
-> Zuletzt aktualisiert: 22. Dezember 2026.
+> Zuletzt aktualisiert: 27. Dezember 2026.
 
 Mit der öffentlichen Beta von BipAgents kannst du die App und das Alles-inklusive-Angebot ausprobieren, bevor die Abos
 starten. Sie wird von Kerfy Studio angeboten, dem Herausgeber von BipAgents.
 
-- **Auf Einladung.** Die öffentliche Beta öffnet sich mit einem Einladungscode, der nur einmal gilt, im Rahmen von
-  200 Plätzen.
+- **Begrenzte Plätze.** Die Beta hat höchstens 200 Plätze, und die Zahl neuer Plätze pro Tag ist begrenzt. Du trittst ihr
+  in der App bei, ohne Code, mit einem Konto. Ein Einladungscode von Kerfy Studio funktioniert auch, einmal. Nur ein
+  Platz pro Konto und pro Telefon.
 - **Kostenlos.** Die Beta kostet nichts: Es wird kein Zahlungsmittel verlangt, und während der Beta ist in der App kein
   Kauf möglich. (Wenn du Zahlungen durch deine Agenten einschaltest, sind das deine eigenen Einkäufe, mit deiner Karte
   bezahlt: siehe [Datenschutzerklärung](privacy.de.md), Abschnitt 5.10.)
