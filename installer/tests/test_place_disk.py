@@ -159,16 +159,21 @@ def test_the_server_s_free_space_is_written_over_in_order_a_little_of_it_held(di
     spec = importlib.util.spec_from_file_location("place_disk_sweep", CLOUD / "place-disk.py")
     real = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(real)
-    said, given_back, knob = [], [], tmp_path / "mb_max_linear_groups"
-    knob.write_text("4\n")
+    said, given_back = [], []
+    for name, value in (("mb_max_linear_groups", "4\n"), ("mb_stream_req", "16\n")):
+        (tmp_path / name).write_text(value)
+
+    def ext4():
+        return {name: (tmp_path / name).read_text() for name in real.IN_ORDER}
+    before = {"mb_max_linear_groups": "4", "mb_stream_req": "16"}
     monkeypatch.setattr(real, "DISKS", disk.DISKS)
-    monkeypatch.setattr(real, "IN_ORDER", str(knob) + "%.0s")
+    monkeypatch.setattr(real, "EXT4", str(tmp_path) + "/%.0s")
     monkeypatch.setattr(real, "log", said.append)
     monkeypatch.setattr(real.os, "sync", lambda: None)
     monkeypatch.setattr(real.os, "O_DIRECT", 0)   # (a test's folder may be in memory)
     monkeypatch.setattr(real.os, "posix_fallocate", lambda fd, at, size: None)
     in_order = []
-    monkeypatch.setattr(real.os, "pwrite", lambda fd, zeros, at: in_order.append(knob.read_text() == "1000000"))
+    monkeypatch.setattr(real.os, "pwrite", lambda fd, zeros, at: in_order.append(ext4() == real.IN_ORDER))
     room = [2 ** 40]
     monkeypatch.setattr(real.os, "fstatvfs", lambda fd: type("Room", (), {"f_bavail": room[0], "f_frsize": 1}))
     monkeypatch.setattr(real.ctypes, "CDLL", lambda *a, **k: type("C", (), {
@@ -178,8 +183,8 @@ def test_the_server_s_free_space_is_written_over_in_order_a_little_of_it_held(di
     monkeypatch.setattr(real, "extents", lambda fd, began: [(began % (8 * block), block)])   # round the disk
     real.sweep()
     assert "written over: 1024 MB" in said[-1] and os.listdir(disk.DISKS) == []
-    assert given_back == [(n * real.STEP, real.STEP) for n in range(8 - real.HELD // real.STEP)], "all but the last of it"
-    assert all(in_order) and knob.read_text() == "4", "and ext4 as it was"
+    assert given_back == [(real.BEYOND + n * real.STEP, real.STEP) for n in range(8 - real.HELD // real.STEP)], "all but the last of it"
+    assert all(in_order) and ext4() == before, "and ext4 as it was"
 
     monkeypatch.setattr(real, "extents", lambda fd, began: [(0, block)])   # it never gets round
     with pytest.raises(real.DiskError, match="blocks of the free space not written over"):
@@ -187,7 +192,7 @@ def test_the_server_s_free_space_is_written_over_in_order_a_little_of_it_held(di
     room[0] = real.LAST - 1
     with pytest.raises(real.DiskError, match="too little room left to its places: 5631 MB"):
         real.sweep()
-    assert knob.read_text() == "4" and os.listdir(disk.DISKS) == []
+    assert ext4() == before and os.listdir(disk.DISKS) == []
 
 
 def test_the_way_back_is_taken_up_until_the_place_answers(disk, monkeypatch):

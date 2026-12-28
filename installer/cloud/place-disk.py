@@ -59,7 +59,10 @@ HEADER = 16 * 2 ** 20                        # LUKS2's: the place still sees its
 MARGIN = 512 * 2 ** 20                       # left free on the server beside the second copy
 LAST = 5632 * 2 ** 20                        # left free when the server's free space is written over: a whole place's disk
 STEP, HELD = 2 ** 27, 2 ** 29                # ... which takes this much at a time, and keeps the last of it a moment
-IN_ORDER = "/sys/fs/ext4/%s/mb_max_linear_groups"   # how far ext4 looks from where a file ends, before anywhere else
+EXT4 = "/sys/fs/ext4/%s/"
+BEYOND = 2 ** 39                             # 512 GB: where the file starts, past any place's disk
+IN_ORDER = {"mb_max_linear_groups": "1000000",       # room is looked for in order from the last place it was given at,
+            "mb_stream_req": str(BEYOND >> 13)}      # which only files past this many blocks move: this one alone
 BACKOFF = (5, 10, 20, 40, 80, 160, 300)
 IMMUTABLE = 0x10
 UNIT = """[Unit]
@@ -426,15 +429,20 @@ def extents(fd, began):
 @contextlib.contextmanager
 def in_order(disk):
     """ext4 gives a file the next free blocks after its last ones, all round the disk, instead of the best it finds."""
-    path = IN_ORDER % os.path.basename(os.path.realpath("/sys/dev/block/" + disk))
-    was = read_text(path).strip()
-    with open(path, "w") as fh:
-        fh.write("1000000")
+    folder = EXT4 % os.path.basename(os.path.realpath("/sys/dev/block/" + disk))
+    was = {name: read_text(folder + name).strip() for name in IN_ORDER}
+    if was == IN_ORDER:   # (one was killed before it put them back: the kernel's own)
+        was = {"mb_max_linear_groups": "0", "mb_stream_req": "16"}
+
+    def put(values):
+        for name, value in values.items():
+            with open(folder + name, "w") as fh:
+                fh.write(value)
     try:
+        put(IN_ORDER)
         yield
     finally:
-        with open(path, "w") as fh:
-            fh.write("0" if was == "1000000" else was)   # (one was killed before it could)
+        put(was)
 
 
 def sweep():
@@ -450,16 +458,17 @@ def sweep():
         os.sync()   # (what was just deleted is free only then)
         found = os.fstat(fd).st_dev
         disk = "%d:%d" % (os.major(found), os.minor(found))
-        left, size, back, turns = free_blocks(fd, disk), 0, 0, 0
-        lap = left.count(1) << 12   # (another takes what was in use as this one went by)
+        left, size, back, turns = free_blocks(fd, disk), BEYOND, BEYOND, 0
+        lap = left.count(1) << 12   # (another one takes what was in use as this one went by)
         with in_order(disk):
             while left.find(1) >= 0:
                 said = os.fstatvfs(fd)
                 if said.f_bavail * said.f_frsize < LAST:   # (root's own reserve not counted; tried again later)
                     raise DiskError("too little room left to its places: %d MB" % (said.f_bavail * said.f_frsize >> 20))
-                if size > 5 * lap:
+                walked = size - BEYOND
+                if walked > 5 * lap:
                     raise DiskError("%d blocks of the free space not written over" % left.count(1))
-                for _ in range(random.randrange(340) if size > lap else 0):   # (blocks alone, never the same number: ext4
+                for _ in range(random.randrange(340) if walked > lap else 0):   # (blocks alone, never the same number: ext4
                     os.posix_fallocate(fd, size, 4096)   # lists a file's pieces in free blocks too, elsewhere this time)
                     size += 8192
                 for at in range(size, size + STEP, 4096):
@@ -471,19 +480,20 @@ def sweep():
                             os.pwrite(fd, memoryview(zeros)[:(count << 12) - more], began_at + more)
                         left[at:at + count] = bytes(count)
                     began_at += count << 12
-                if size > HELD:
+                if size - HELD > back:
                     if ctypes.CDLL(None, use_errno=True).fallocate(   # a hole in it: given back
                             fd, 3, ctypes.c_long(back), ctypes.c_long(size - HELD - back)):
                         raise OSError(ctypes.get_errno(), "fallocate")
                     back = size - HELD
                 os.fsync(fd)
                 turns += 1
-                if size > lap and turns % 8 == 0:   # what is left may have been taken by its places since
+                if walked > lap and turns % 8 == 0:   # what is left may have been taken by its places since
                     free = int.from_bytes(free_blocks(fd, disk), "little") & int.from_bytes(left, "little")
                     left = bytearray(free.to_bytes(len(left), "little"))
     finally:
         os.close(fd)
-    log("the server's free space written over: %d MB, %d s, %.1f laps" % (lap >> 20, time.time() - began, size / max(1, lap)))
+    log("the server's free space written over: %d MB, %d s, %.1f laps" % (
+        lap >> 20, time.time() - began, (size - BEYOND) / max(1, lap)))
 
 
 # -- a new place ---------------------------------------------------------------------------------------------------------
