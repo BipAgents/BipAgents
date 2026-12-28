@@ -64,6 +64,8 @@ const GUICHET_BODIES: &[&str] = &[
     // the beta ended and the place goes on free for [beta] gift_days, then that gift month ends in [beta] notice_days
     "La bêta est finie, merci d’avoir testé ! Ton premier mois est offert : tes agents continuent, rien à faire.",
     "Ton mois offert finit bientôt : abonne-toi pour garder tes agents. Réglages › Offre tout compris.",
+    // the buyer's place is ready after a wait (no place was: a server was ordered; the apps' « on te prévient », 28/12)
+    PLACE_READY,
     // a conversation someone shows this person read-only (the guichet's read_shares.rs); the app names it itself
     "Nouveau message dans une conversation partagée",
     // freed beta places (BipAgents-reprise/release-1112/place-idle-contract-v2.md: « écrit », routines keep running):
@@ -71,6 +73,8 @@ const GUICHET_BODIES: &[&str] = &[
     PLACE_IDLE_SOON,
     PLACE_PARKED,
 ];
+/// The buyer's place is ready, after a wait.
+pub const PLACE_READY: &str = "Tes agents sont prêts.";
 /// `place_idle_soon`: nobody used the place for 5 days.
 pub const PLACE_IDLE_SOON: &str =
     "Tu n’as pas écrit à tes agents depuis 5 jours : ta place sera libérée dans 2 jours. Écris-leur, ou touche « Garder ma place ».";
@@ -383,7 +387,7 @@ mod tests {
 
     #[test]
     fn a_freed_beta_place_is_told_by_the_guichet_only() {
-        for text in [PLACE_IDLE_SOON, PLACE_PARKED] {
+        for text in [PLACE_IDLE_SOON, PLACE_PARKED, PLACE_READY] {
             let push =
                 json!({"aps": {"alert": {"title": "BipAgents", "body": text, "loc-key": text}}, "kind": "server"});
             assert_eq!(
