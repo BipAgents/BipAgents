@@ -8650,7 +8650,7 @@ async fn file_policy_live_podman() {
         } else {
             let dir = tmp.path().join(target);
             std::fs::create_dir(&dir).unwrap();
-            p.terminal.docker_volumes.push(format!("{}:/{target}:rw", dir.display()));
+            p.terminal.docker_volumes.push(format!("{}:/{target}:rw,z", dir.display()));
             dir
         };
         std::fs::write(dir.join("old"), "first").unwrap();
