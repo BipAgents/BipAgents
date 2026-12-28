@@ -474,7 +474,11 @@ def refresh_tools(repo=SHARED_REPO, lib=LIB):
     """This agent and the seat scripts taken from root's checkout once it is at the version the guichet's wave pins
     (`prepare_shared`): servers installed before get the new ones with their next update, as their places do. Root
     already runs that checkout's own code (shared_hermes build), so nothing new is trusted. The new agent runs from
-    the next round."""
+    the next round. Never back to those from before the encrypted disks while a place here has one."""
+    if glob.glob(os.path.join(DISK_KEYS, "*.json")) and not os.path.exists(
+            os.path.join(repo, "installer", "cloud", "place-disk.py")):
+        log("BipAgents' checkout can't open this server's encrypted disks: its tools stay as they are")
+        return
     for name in TOOLS:
         if name == "seat-agent.py" and not shared_revision_allowed():
             continue  # another seat's ordinary rollback must not replace this guard
@@ -1245,9 +1249,8 @@ def health():
             seats[str(number)]["vault_done"] = cited
         seats[str(number)].update(vault_state(entry.pw_dir))
         seats[str(number)]["space_encryption"] = disk.state(user, entry.pw_dir)
-        opens = disk.key_service(user, entry.pw_dir)
-        if opens:   # (its half at the key service is never forgotten while it does)
-            seats[str(number)]["disk_key_service"] = opens
+        # its half at the key service, never forgotten while it opens this disk; null, said too: a clear one
+        seats[str(number)]["disk_key_service"] = disk.key_service(user, entry.pw_dir)
         failed = vault_failed(entry.pw_dir)
         if failed:
             seats[str(number)]["vault_failed"] = failed
@@ -3412,9 +3415,12 @@ def encrypted_disks():
     disk = _place_disk()
     for home, _, _ in place_homes().values():
         user = os.path.basename(home)
-        disk.tidy(user)
-        if disk.encrypted(user, home) and disk.is_open(home):
-            disk.remember(user, home)
+        try:
+            disk.tidy(user)
+            if disk.encrypted(user, home):
+                disk.remember(user, home) if disk.is_open(home) else disk.wake(user)
+        except Exception as exc:   # one place's odd files never keep the others waiting
+            log("place %s: its disk not looked after: %s: %s" % (user, type(exc).__name__, exc))
 
 
 def drop_disk(user, folder=PLACES_DISKS, units="/etc/systemd/system", runner=None):

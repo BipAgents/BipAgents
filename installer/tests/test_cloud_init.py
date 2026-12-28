@@ -306,7 +306,8 @@ def test_the_seat_agent_s_heartbeat_says_only_states_a_version_a_time_and_number
     (tmp_path / "KEYS" / "bip2.json").write_text('{"token": "its-own"}')
     (tmp_path / "LOCKED" / "bip2.json").write_text('{"since": 1790000000, "reason": "key service unreachable", "tries": 3}')
     assert agent.health() == {"1": {"up": True, "hermes": True, "asleep": False, "version": "0123456789ab",
-                                    "backup": 1790000000.5, "locked": None, "space_encryption": "plain"},
+                                    "backup": 1790000000.5, "locked": None, "space_encryption": "plain",
+                                    "disk_key_service": None},
                               "2": {"up": False, "hermes": False, "asleep": True, "version": None, "backup": None,
                                     "locked": "key service unreachable", "used": 1789990000,
                                     "space_encryption": "encrypted",

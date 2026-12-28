@@ -41,6 +41,7 @@ def disk(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "never_written", lambda home, on: None)
     monkeypatch.setattr(module, "shut", lambda user, *where: module.ran.append(("shut", *where)))
     monkeypatch.setattr(module, "unlock", lambda user, key=None: None)
+    monkeypatch.setattr(module, "sweep", lambda: module.ran.append(("swept",)))
     return module
 
 
@@ -97,6 +98,73 @@ def test_the_clear_disk_goes_once_the_encrypted_one_is_open_and_not_before(disk,
     assert disk.state("bip2", disk.home) == "cleanup_pending", "nothing goes before its bridge is heard"
     disk.tidy("bip2")
     assert heard == [2, 2] and disk.leftovers("bip2") == [] and disk.state("bip2", disk.home) == "encrypted"
+
+
+def test_a_place_is_not_said_encrypted_while_the_server_s_free_space_may_hold_what_it_deleted(disk, monkeypatch):
+    """Review of 28/12: fstrim failed, 904,338 lines of old messages read on the raw disk, and it said « encrypted »."""
+    on_a_clear_disk(disk)
+    disk.keep_keys("bip2", {"url": "https://k", "token": "t" * 32})
+    disk.write(disk.key_file("bip2", "unswept"), "")
+    disk.commit("bip2", disk.entry)
+    monkeypatch.setattr(disk, "is_open", lambda home: True)
+    monkeypatch.setattr(disk, "started", lambda *a: None)
+
+    def fails():
+        disk.ran.append(("tried",))
+        raise OSError("no room")
+    monkeypatch.setattr(disk, "sweep", fails)
+    disk.tidy("bip2")
+    disk.tidy("bip2")
+    assert not Path(disk.image("bip2", "img")).exists() and disk.state("bip2", disk.home) == "cleanup_pending"
+    assert disk.ran.count(("tried",)) == 1, "not each round"
+    os.utime(disk.key_file("bip2", "unswept"), (1, 1))
+    monkeypatch.setattr(disk, "sweep", lambda: disk.ran.append(("swept",)))
+    disk.tidy("bip2")
+    assert ("swept",) in disk.ran and disk.state("bip2", disk.home) == "encrypted"
+
+
+def test_the_free_space_is_written_over_when_its_storage_does_not_forget_it(disk, monkeypatch):
+    spec = importlib.util.spec_from_file_location("place_disk_sweep", CLOUD / "place-disk.py")
+    real = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real)
+    said, wrote = [], []
+    monkeypatch.setattr(real, "DISKS", disk.DISKS)
+    monkeypatch.setattr(real, "log", said.append)
+    monkeypatch.setattr(real, "trimmed", lambda: True)
+    real.sweep()
+    assert said == ["the server's free space trimmed"]
+    room = iter([4 * real.LAST, 2 * real.LAST, real.LAST])
+    monkeypatch.setattr(real, "trimmed", lambda: False)
+    monkeypatch.setattr(real.os, "fstatvfs", lambda fd: type("Free", (), {"f_bfree": next(room), "f_frsize": 1}))
+    monkeypatch.setattr(real.os, "write", lambda fd, data: wrote.append(bytes(data[:4])))
+    monkeypatch.setattr(real.os, "O_DIRECT", 0)   # (a test's folder may be in memory)
+    real.sweep()
+    assert wrote == [b"\0" * 4] * 2 and "written over" in said[-1] and os.listdir(disk.DISKS) == []
+
+
+def test_the_way_back_is_taken_up_until_the_place_answers(disk, monkeypatch):
+    """Review of 28/12: a bridge slower than the wait, or a cut, left the place refusing what is sent, for good."""
+    on_a_clear_disk(disk)
+    disk.keep_keys("bip2", {"url": "https://k", "token": "t" * 32})
+    disk.commit("bip2", disk.entry)   # it changed, and its bridge didn't answer there
+    monkeypatch.setattr(disk, "clear_mount", lambda *a: "[Mount]\n")
+    monkeypatch.setattr(disk, "halt", lambda *a: None)
+    monkeypatch.setattr(disk.subprocess, "run", lambda *a, **k: None)
+    answers = [disk.DiskError("its bridge does not answer")] * 2 + [None]
+
+    def started(*a):
+        answer = answers.pop(0)
+        if answer:
+            raise answer
+    monkeypatch.setattr(disk, "started", started)
+    with pytest.raises(disk.DiskError):
+        disk.back("bip2", disk.entry, None, "its bridge does not answer")
+    assert not disk.encrypted("bip2", disk.home) and Path(disk.key_file("bip2")).exists(), "not over yet"
+    disk.tidy("bip2")
+    assert Path(disk.key_file("bip2")).exists()
+    disk.tidy("bip2")
+    assert not answers and not Path(disk.key_file("bip2")).exists() and disk.state("bip2", disk.home) == "failed"
+    assert "RequiresMountsFor=" in Path(disk.drop_in(disk.entry.pw_uid)).read_text()
 
 
 def test_erasing_overwrites_the_data_and_leaves_the_holes(disk, tmp_path, monkeypatch):
@@ -295,6 +363,48 @@ def test_a_place_whose_setup_carries_keys_gets_its_disk_encrypted_at_first_boot_
     Disk.works = False   # the key service away: a clear one, which says it failed
     assert agent.main(["--own-disk", "1", str(again)]) == 0 and asked[-1] == "clear"
     assert '--own-disk "$n" "$setup"' in (CLOUD / "add-seat.sh").read_text()
+
+
+@pytest.fixture
+def agent(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("seat_agent_rounds", CLOUD / "seat-agent.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "DISK_KEYS", str(tmp_path / "keys"))
+    return module
+
+
+def test_a_closed_place_nobody_opens_any_more_is_asked_for_again_and_an_odd_one_keeps_nobody_waiting(agent, monkeypatch):
+    done = []
+
+    class Disk:
+        tidy = staticmethod(lambda user: done.append(("tidied", user)))
+        encrypted = staticmethod(lambda user, home: True)
+        is_open = staticmethod(lambda home: home == "/home/bip")
+        wake = staticmethod(lambda user: done.append(("woken", user)))
+
+        @staticmethod
+        def remember(user, home):
+            raise ValueError("invalid literal for int() with base 10: 'x'")
+    monkeypatch.setattr(agent, "_place_disk", Disk)
+    monkeypatch.setattr(agent, "place_homes", lambda: {1: ("/home/bip", 1, 1), 2: ("/home/bip2", 2, 2)})
+    agent.encrypted_disks()
+    assert done == [("tidied", "bip"), ("tidied", "bip2"), ("woken", "bip2")]
+
+
+def test_the_server_s_tools_never_go_back_to_those_that_cannot_open_its_disks(agent, tmp_path, monkeypatch):
+    cloud, lib = tmp_path / "repo" / "installer" / "cloud", tmp_path / "lib"
+    cloud.mkdir(parents=True), lib.mkdir()
+    monkeypatch.setattr(agent, "shared_revision_allowed", lambda: True)
+    (cloud / "seat-agent.py").write_text("older")
+    (lib / "seat-agent.py").write_text("this one")
+    Path(agent.DISK_KEYS).mkdir()
+    (Path(agent.DISK_KEYS) / "bip2.json").write_text("{}")
+    agent.refresh_tools(str(tmp_path / "repo"), str(lib))
+    assert (lib / "seat-agent.py").read_text() == "this one"
+    (cloud / "place-disk.py").write_text("opens them")
+    agent.refresh_tools(str(tmp_path / "repo"), str(lib))
+    assert (lib / "seat-agent.py").read_text() == "older"
 
 
 def test_an_order_that_needs_the_place_s_files_waits_while_its_disk_is_closed(tmp_path, monkeypatch):
