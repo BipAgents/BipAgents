@@ -166,19 +166,24 @@ def test_the_server_s_free_space_is_written_over_until_none_of_it_is_left(disk, 
     path = Path(disk.DISKS) / "x"
     path.write_bytes(b"")
     fd = os.open(path, os.O_RDWR)
-    size = real.taken(fd, 12288, 2 ** 23)
+    size = real.grown(fd, 12288, 2 ** 23, b"\0" * 2 ** 23)
     os.close(fd)
     assert size == 2 * (2 ** 23 // 12288) * 12288 and path.read_bytes() == b"\0" * size
     path.unlink()
 
-    took = []
-    monkeypatch.setattr(real, "taken", lambda fd, piece, floor: took.append(piece) or 2 ** 33)
+    took, wrote = [], []
+    monkeypatch.setattr(real, "grown", lambda fd, piece, floor, zeros=None: took.append(piece) or 2 ** 33)
     monkeypatch.setattr(real, "room", lambda fd: 2 ** 33)
-    listed = iter([{1, 2, 3}, {3, 9}, {9}])   # (9: freed meanwhile by a neighbour)
+    monkeypatch.setattr(real, "extents", lambda fd: [(0, 1, 2), (2, 50, 9)])   # its first piece caught blocks 1 and 2
+    monkeypatch.setattr(real.os, "pwrite", lambda fd, data, at: wrote.append((len(data), at)))
+    listed = iter([{1, 2, 3}, {3, 9}, {9}])   # (9: freed meanwhile by a neighbour; 3: taken by one)
     monkeypatch.setattr(real, "free_blocks", lambda fd: next(listed))
     real.sweep()
     assert took == [2 ** 23, *real.SIZES[:2]] and "written over" in said[-1] and os.listdir(disk.DISKS) == []
+    assert wrote == [(8192, 0)], "zeros where an old block was caught, and only there"
     monkeypatch.setattr(real, "free_blocks", lambda fd: {7})
+    clock = iter(range(0, 10 ** 6, 200))
+    monkeypatch.setattr(real.time, "time", lambda: next(clock))
     with pytest.raises(real.DiskError, match="1 blocks"):
         real.sweep()
     monkeypatch.setattr(real, "room", lambda fd, seen=[2 ** 33]: seen.pop() if seen else 0)
