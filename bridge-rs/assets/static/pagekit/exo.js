@@ -7,7 +7,7 @@
   var doc = document, seed = JSON.parse((doc.getElementById("bip-exo-seed") || {}).textContent || "{}");
   if (!seed.all) return;
   var BASE = (/Android/i.test(navigator.userAgent || "") ? "https://bipmap.invalid/" : "bipmap://map/") + "tiles/exo/0/";
-  var WORDS = { fr: ["Erreur", "Femme", "Homme"], en: ["Mistake", "Woman", "Man"], de: ["Fehler", "Frau", "Mann"], es: ["Error", "Mujer", "Hombre"] };
+  var WORDS = { fr: ["À éviter", "Femme", "Homme"], en: ["Avoid", "Woman", "Man"], de: ["Vermeiden", "Frau", "Mann"], es: ["A evitar", "Mujer", "Hombre"] };
   var lang = function () { return doc.documentElement.lang || navigator.language || "en"; };
   var word = function (i) { return (WORDS[lang().slice(0, 2).toLowerCase()] || WORDS.en)[i]; };
   var sex = seed.sex, boxes = [], live = null, library = null;

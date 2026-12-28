@@ -93,12 +93,14 @@ def test_a_tap_plays_the_movement_and_it_stops_off_the_screen(bridges):
         assert tab.tap(".bip-exo")
         live = "document.querySelectorAll('.bip-exo.live > canvas').length"
         assert wait_until(lambda: tab.eval(live) == 1, 30), tab.errors()
+        # « À éviter », not « Erreur »: Alex took it for a failure (28/12); its words are what VoiceOver reads
+        assert tab.eval("(b => [b.textContent, b.getAttribute('aria-label')])(document.querySelector('.bip-exo-wrong'))") == ["À éviter", None]
         assert tab.tap(".bip-exo-wrong") and tab.eval("document.querySelector('.bip-exo-wrong').textContent") == "Hanches qui s’affaissent"
         # a tap on a muscle names it, on the right movement (two more mistakes, then it)
         for _ in range(3):
             tab.tap(".bip-exo-wrong")
         said = "document.querySelector('.bip-exo-wrong').textContent"
-        assert tab.eval(said) == "✓" and wait_until(lambda: tab.eval(said) == "Erreur", 5)
+        assert tab.eval(said) == "✓" and wait_until(lambda: tab.eval(said) == "À éviter", 5)
         x, y, w, h = tab.eval("(r => [r.x, r.y, r.width, r.height])(document.querySelector('.bip-exo').getBoundingClientRect())")
         named = lambda: tab.eval("document.querySelector('.bip-exo-name').textContent")
         wait_until(lambda: tab.tap_at(x + w * 0.45, y + h * 0.4) or named(), 5)
