@@ -114,14 +114,17 @@ color:var(--muted);font-weight:900}
 :where(.flowlist>li){position:relative;background:var(--tint);border-radius:14px;padding:10px 12px;font-weight:700;font-size:14px}
 :where(.flowlist>li:not(:last-child))::after{content:"↓";position:absolute;left:50%;bottom:-20px;transform:translateX(-50%);color:var(--muted);font-weight:900}
 :where(.flowlist small){display:block;color:var(--ink2);font-size:12.5px;font-weight:600;margin-top:2px}
-:where(.diagram){display:block;margin:0 0 12px;overflow-x:auto}
+:where(.diagram,.svg-flow){display:block;margin:0 0 12px;overflow-x:auto}
 :where(pre.diagram){font:inherit;white-space:pre;color:transparent}
-:where(svg .bip-axis){fill:var(--muted);font:700 10.5px var(--font)}
-:where(svg .bip-value){fill:var(--ink2);font:800 10.5px var(--font)}
-:where(svg .bip-grid){stroke:var(--line)}
-:where(svg .bip-node rect){fill:var(--tint);stroke:var(--accent);stroke-width:1.5}
-:where(svg .bip-node text){fill:var(--ink);font:700 12.5px var(--font)}
-:where(svg .bip-edge){stroke:var(--muted);stroke-width:1.6;fill:none}
+/* svg-*: the guard takes bip-* off what kit.js draws too (03/12: black boxes until 28/12) */
+:where(svg .svg-axis){fill:var(--muted);font:700 10.5px var(--font)}
+:where(svg .svg-value){fill:var(--ink2);font:800 10.5px var(--font)}
+:where(svg .svg-big){fill:var(--ink);font:900 17px var(--font)}
+:where(svg .svg-key){fill:var(--ink2);font:700 12.5px var(--font)}
+:where(svg .svg-grid){stroke:var(--line)}
+:where(svg .svg-node rect){fill:var(--tint);stroke:var(--accent);stroke-width:1.5}
+:where(svg .svg-node text){fill:var(--ink);font:700 12.5px var(--font)}
+:where(svg .svg-edge){stroke:var(--muted);stroke-width:1.6;fill:none}
 :where(.chart){display:block;width:100%;margin:4px 0 8px}
 :where(.legend){display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12.5px;font-weight:700;color:var(--ink2);margin:2px 0 6px}
 :where(.legend i){display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px}
