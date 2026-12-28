@@ -175,7 +175,8 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   put a file in `/partage` before the update, or before that folder was made again (a move or a
   restore), the bridge treats it as the agent’s file until that program rewrites it.
 
-  Docker keeps the direct mounts and command approvals from 1.3.1. The bridge checks commands it recognizes.
+  Docker keeps the direct mounts and command approvals from 1.3.1, except to write or replace in your own
+  folders. The bridge checks commands it recognizes.
   A program that computes its target can change mounted files without approval.
 
   On macOS, Seatbelt allows reads and creation in a folder mounted at `/partage` or `/envoi`. The bridge tracks new files during
