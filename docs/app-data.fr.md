@@ -276,8 +276,7 @@ personne, les prénoms qu’elle a tapés pour ses invités et le prénom qui le
 tailles et des heures, la date de fin, et de quelle place de l’offre elle vient (l’empreinte du jeton de sauvegarde de
 la place ; rien depuis un ordinateur). Tout est supprimé à la date de fin, quand la personne arrête le partage,
 supprime la conversation ou son agent, quand la place est remise à zéro ou s’arrête, ou quand la personne demande la
-suppression de son compte ; les téléphones des invités effacent alors leur copie. Une capture d’écran sur le téléphone d’un invité ne peut pas être empêchée, et l’écran de
-partage le dit.
+suppression de son compte ; les téléphones des invités effacent alors leur copie. Une capture d’écran sur le téléphone d’un invité ne peut pas être empêchée.
 
 **Code de comparaison d’un nouvel appareil** (`AccountCrypto.deviceCode`) : l’appareil en attente affiche un code de
 12 chiffres tiré de sa propre clé publique ; l’appareil qui l’approuve affiche le code de la clé que le guichet lui a

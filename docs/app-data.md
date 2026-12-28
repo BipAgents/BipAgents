@@ -258,7 +258,7 @@ the owner's account, the names the owner typed for the people invited and the fi
 and when, sizes and times, the end date, and which place of the offer it comes from (the hash of the place's backup
 token; nothing from a computer). Everything is deleted at the end date, when the owner stops sharing, deletes the
 conversation or its agent, when the place is reset or ends, or when the owner asks for their account to be deleted; the
-viewers' phones then delete their copy. A screenshot on a viewer's phone can't be prevented, and the share screen says so.
+viewers' phones then delete their copy. A screenshot on a viewer's phone can't be prevented.
 
 **Comparison code for a new device** (`AccountCrypto.deviceCode`): the waiting device shows a 12-digit code from its own
 public key; the device that approves it shows the code of the key the guichet handed it, in the alert and next to
