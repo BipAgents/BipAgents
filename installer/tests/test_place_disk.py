@@ -2,6 +2,7 @@
 place runs on at each instant, its key, its locked door, the clear disk's end, a place put back when a step fails. The
 volumes themselves, the reboots and the cuts were played on rented servers (passation-pro/briefs/chiffrement-disque-2712)."""
 import base64
+import contextlib
 import importlib.util
 import json
 import os
@@ -32,6 +33,7 @@ def disk(tmp_path, monkeypatch):
         folder = tmp_path / name.lower()
         folder.mkdir()
         monkeypatch.setattr(module, name, str(folder))
+    monkeypatch.setattr(module, "FREE", str(tmp_path / "free-space"))
     home = tmp_path / "home" / "bip2"
     home.mkdir(parents=True)
     entry = pwd.struct_passwd(("bip2", "x", os.getuid(), os.getgid(), "", str(home), "/bin/bash"))
@@ -97,30 +99,56 @@ def test_the_clear_disk_goes_once_the_encrypted_one_is_open_and_not_before(disk,
     disk.tidy("bip2")
     assert disk.state("bip2", disk.home) == "cleanup_pending", "nothing goes before its bridge is heard"
     disk.tidy("bip2")
-    assert heard == [2, 2] and disk.leftovers("bip2") == [] and disk.state("bip2", disk.home) == "encrypted"
+    assert heard == [2, 2] and disk.leftovers("bip2") == [] and disk.state("bip2", disk.home) == "cleanup_pending"
+    assert disk.clean() and disk.state("bip2", disk.home) == "encrypted"
 
 
-def test_a_place_is_not_said_encrypted_while_the_server_s_free_space_may_hold_what_it_deleted(disk, monkeypatch):
-    """Review of 28/12: fstrim failed, 904,338 lines of old messages read on the raw disk, and it said « encrypted »."""
+def test_no_place_is_said_encrypted_while_the_server_s_free_space_may_hold_what_another_left(disk, monkeypatch):
+    """Reviews of 28/12: 904,338 lines of old messages on the raw disk after a failed fstrim, 1,077,794 of the person
+    before on a place born encrypted: it said « encrypted »."""
+    tries = []
+
+    def sweep():
+        tries.append(1)
+        if len(tries) == 1:
+            raise OSError("no room")
+    monkeypatch.setattr(disk, "sweep", sweep)
+    on_a_clear_disk(disk)
+    assert disk.clean() is False and not tries, "nothing encrypted here, nobody gone: nothing owed"
+    disk.drop("bip2")   # a clear place goes, and the next one here is born encrypted
+    Path(disk.clear_unit(disk.home)).unlink()
+    Path(disk.image("bip2", "img")).unlink()
+    disk.keep_keys("bip2", {"url": "https://k", "token": "t" * 32})
+    Path(disk.image("bip2")).write_bytes(b"")
+    assert disk.state("bip2", disk.home) == "cleanup_pending"
+    assert disk.clean() is False and disk.clean() is False and len(tries) == 1, "failed: not again each round"
+    assert disk.state("bip2", disk.home) == "cleanup_pending"
+    os.utime(disk.FREE, (1, 1))
+    assert disk.clean() is True and disk.state("bip2", disk.home) == "encrypted"
+    assert disk.clean() is False and len(tries) == 2, "once"
+    monkeypatch.setattr(disk.subprocess, "run", lambda *a, **k: None)   # systemctl
+    disk.drop("bip2")
+    assert disk.swept(), "an encrypted place that goes leaves nothing to read"
+    os.unlink(disk.FREE)
+    Path(disk.image("bip")).write_bytes(b"")
+    assert disk.clean() is True, "a server from before: its free space is not known, its first encrypted place asks"
+
+
+def test_two_encryptions_of_a_place_at_once_the_second_finds_it_done(disk, monkeypatch):
+    """Review of 28/12: it waited for the first one's end, then put the place back on its clear disk."""
     on_a_clear_disk(disk)
     disk.keep_keys("bip2", {"url": "https://k", "token": "t" * 32})
-    disk.write(disk.key_file("bip2", "unswept"), "")
-    disk.commit("bip2", disk.entry)
-    monkeypatch.setattr(disk, "is_open", lambda home: True)
-    monkeypatch.setattr(disk, "started", lambda *a: None)
+    before, real = [disk.encrypted("bip2", disk.home)], disk.alone
 
-    def fails():
-        disk.ran.append(("tried",))
-        raise OSError("no room")
-    monkeypatch.setattr(disk, "sweep", fails)
-    disk.tidy("bip2")
-    disk.tidy("bip2")
-    assert not Path(disk.image("bip2", "img")).exists() and disk.state("bip2", disk.home) == "cleanup_pending"
-    assert disk.ran.count(("tried",)) == 1, "not each round"
-    os.utime(disk.key_file("bip2", "unswept"), (1, 1))
-    monkeypatch.setattr(disk, "sweep", lambda: disk.ran.append(("swept",)))
-    disk.tidy("bip2")
-    assert ("swept",) in disk.ran and disk.state("bip2", disk.home) == "encrypted"
+    @contextlib.contextmanager
+    def after_the_first(user, wait=True):
+        disk.commit("bip2", disk.entry)
+        with real(user, wait):
+            yield
+    monkeypatch.setattr(disk, "alone", after_the_first)
+    monkeypatch.setattr(disk, "moves", lambda: None)
+    assert disk.encrypt("bip2", "https://k", "t" * 32) is True and before == [False]
+    assert disk.encrypted("bip2", disk.home) and not Path(disk.key_file("bip2", "failed")).exists()
 
 
 def test_the_server_s_free_space_is_written_over_but_the_last_of_it(disk, monkeypatch):
@@ -383,10 +411,44 @@ def test_a_closed_place_nobody_opens_any_more_is_asked_for_again_and_an_odd_one_
         @staticmethod
         def remember(user, home):
             raise ValueError("invalid literal for int() with base 10: 'x'")
+        clean = staticmethod(lambda: done.append(("cleaned", agent.vitals()["disk_free_gb"] > 0)))
     monkeypatch.setattr(agent, "_place_disk", Disk)
     monkeypatch.setattr(agent, "place_homes", lambda: {1: ("/home/bip", 1, 1), 2: ("/home/bip2", 2, 2)})
+    monkeypatch.setattr(agent, "read_json", lambda path: {"occupied": [2]})
+    monkeypatch.setattr(agent, "vault_night", lambda: False)
     agent.encrypted_disks()
-    assert done == [("tidied", "bip"), ("tidied", "bip2"), ("woken", "bip2")]
+    assert done == [("tidied", "bip"), ("tidied", "bip2"), ("woken", "bip2")], "somebody lives here: at night"
+    monkeypatch.setattr(agent, "vault_night", lambda: True)
+    agent.encrypted_disks()
+    monkeypatch.setattr(agent, "vault_night", lambda: False)
+    monkeypatch.setattr(agent, "read_json", lambda path: {"occupied": []})
+    agent.encrypted_disks()
+    assert [d for d in done if d[0] == "cleaned"] == [("cleaned", True)] * 2
+
+
+def test_a_round_tells_its_news_before_it_looks_after_the_disks(agent, tmp_path, monkeypatch):
+    """Review of 28/12: a place's program stopped, its clear disk still to go: 180 s before each beat."""
+    steps = []
+    conf = tmp_path / "guichet.json"
+    conf.write_text('{"token": "t", "server": "s", "url": "https://g.example"}')
+    monkeypatch.setattr(agent, "CONF", str(conf))
+    for name in ("metadata_block", "doorbells", "nudge_units", "deny_places_ssh", "hold_reboot", "journal_retention",
+                 "backup_lock", "vitals", "memory_settled", "disk_settled", "keep_settings", "keep_credit",
+                 "keep_offer_cards", "doors", "place_check_start", "retry_stuck_rust_rollbacks", "clean_imports_start",
+                 "zram", "move_tools", "beat_of", "migration_seats"):
+        monkeypatch.setattr(agent, name, lambda *a, **k: {})
+    monkeypatch.setattr(agent, "_shared_search_round_repo", lambda: None)
+    monkeypatch.setattr(agent, "round_again", lambda *a: False)
+    monkeypatch.setattr(agent, "read_done", set)
+    monkeypatch.setattr(agent, "encrypted_disks", lambda: steps.append("disks"))
+    monkeypatch.setattr(agent, "send_beat", lambda *a: steps.append("beat") or {})
+    assert agent.main(()) == 0 and steps == ["beat", "disks"]
+
+    def silent(*a):
+        steps.append("beat")
+        raise OSError("no route")
+    monkeypatch.setattr(agent, "send_beat", silent)
+    assert agent.main(()) == 0 and steps == ["beat", "disks"] * 2, "whatever the guichet answers"
 
 
 def test_the_server_s_tools_never_go_back_to_those_that_cannot_open_its_disks(agent, tmp_path, monkeypatch):

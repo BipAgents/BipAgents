@@ -48,7 +48,8 @@ import urllib.request
 
 LIB = os.path.dirname(os.path.abspath(__file__))
 DISKS = "/var/lib/bipagents/places"
-KEYS = "/var/lib/bipagents/disk-keys"        # root's only: <account>.json (key service, half), .door.json, .failed, .unswept
+KEYS = "/var/lib/bipagents/disk-keys"        # root's only: <account>.json (key service, half), .door.json, .failed
+FREE = "/var/lib/bipagents/free-space"       # "swept", or not (`swept`): what places left in clear in the server's free space
 LOCKED = "/run/bipagents/disk-locked"        # <account>.json {since, reason, tries} while its key hasn't come
 WORK = "/run/bipagents"                      # disk-<account>/: where a new place's disk is filled
 UNITS = "/etc/systemd/system"
@@ -179,7 +180,7 @@ is_open = os.path.ismount
 def state(user, home):
     """What the beat says of the place (the guichet's words)."""
     if encrypted(user, home):
-        return "cleanup_pending" if leftovers(user) else "encrypted"
+        return "encrypted" if swept() and not leftovers(user) else "cleanup_pending"
     return "failed" if os.path.exists(key_file(user, "failed")) else "plain"
 
 
@@ -198,10 +199,8 @@ def key_service(user, home):
 
 
 def leftovers(user):
-    """What of an encrypted place may still be read in clear on the server's disk: the one it was on, its homes from
-    before it had one, and what these gave back over time as it deleted (`sweep`)."""
-    return [p for p in [image(user, "img")] + glob.glob(image(user, "before-*")) + [key_file(user, "unswept")]
-            if os.path.lexists(p)]
+    """The clear disk an encrypted place was on, and its homes from before it had one."""
+    return [p for p in [image(user, "img")] + glob.glob(image(user, "before-*")) if os.path.lexists(p)]
 
 
 # -- the key -------------------------------------------------------------------------------------------------------------
@@ -353,6 +352,33 @@ def erase(path):
         shutil.rmtree(path)
 
 
+def swept():
+    return read_text(FREE) == "swept"
+
+
+def dirty():
+    """A clear place is about to go, or its clear disk: from now on what it held is in the server's free space."""
+    write(FREE, "dirty")
+
+
+def clean():
+    """The server's free space written over when it is owed: a clear place went (`dirty`), or it was never done on a
+    server that has an encrypted place. One that failed is tried again an hour later. True: done now."""
+    said = read_text(FREE)
+    if said == "swept" or not said and not glob.glob(image("*")):
+        return False
+    if said.startswith("failed") and time.time() - os.path.getmtime(FREE) < 3600:
+        return False
+    try:
+        sweep()
+    except (DiskError, OSError) as exc:
+        write(FREE, "failed: %s" % exc)
+        log("the server's free space may still hold what its places deleted: %s" % exc)
+        return False
+    write(FREE, "swept")
+    return True
+
+
 def sweep():
     """What was deleted on the server's disk is nowhere on it any more: its free space written over once, but the last
     LAST. Never `fstrim` alone: a storage may keep the small pieces it is told to forget (Hetzner's, under 64 KB, seen
@@ -423,7 +449,7 @@ def forget(user, entry, why=None):
     """No encrypted disk (any more): its volume and units gone, its half overwritten, last. `why`: it failed."""
     if why:
         write(key_file(user, "failed"), why[:300])
-    gone = [image(user), key_file(user, "door.json"), key_file(user, "unswept")]
+    gone = [image(user), key_file(user, "door.json")]
     gone += [] if why else [key_file(user, "failed")]
     gone += [] if os.path.exists(clear_unit(entry.pw_dir)) else [drop_in(entry.pw_uid)]
     for path in gone:
@@ -436,9 +462,11 @@ def forget(user, entry, why=None):
 
 def drop(user):
     """The place's account goes (seat-agent.py `wipe`, its services stopped): without its half, nothing opens what
-    was on its disk."""
+    was on its disk; what a clear one was stays in the server's free space, until `clean`."""
     entry = pwd.getpwnam(user)
-    if encrypted(user, entry.pw_dir):
+    if not encrypted(user, entry.pw_dir):
+        dirty()
+    else:
         subprocess.run(["systemctl", "stop", unit(user)], capture_output=True)
         shut(user, entry.pw_dir)
         never_written(entry.pw_dir, False)
@@ -464,10 +492,10 @@ def encrypt(user, url, token):
     """A place in use onto an encrypted disk. True, or False: it runs on as it was (`failed` says why)."""
     entry = pwd.getpwnam(user)
     home, pm = entry.pw_dir, moves()
-    if encrypted(user, home):
-        return True
     try:
         with alone(user):
+            if encrypted(user, home):   # (looked at once nobody else is at it)
+                return True
             if not (os.path.exists(clear_unit(home)) and is_open(home)):
                 raise DiskError("the place has no disk of its own yet")
             pm.bridge(home, "GET", "/v1/place/move")   # a bridge that doesn't answer can't be drained
@@ -477,7 +505,7 @@ def encrypt(user, url, token):
             if server.f_bavail * server.f_frsize < size + MARGIN:
                 raise DiskError("not enough room on the server: %d MB needed" % (size + MARGIN >> 20))
             keep_keys(user, {"url": url, "token": token})
-            write(key_file(user, "unswept"), "")
+            dirty()
             make(user, size, whole=True)   # (taken now: its neighbours' writes never fail for it)
             pm.bridge(home, "POST", "/v1/place/move/drain", {"until": time.time() + 900}, timeout=120)
             pm.drained(home)
@@ -553,32 +581,23 @@ def clear_mount(user, entry):
 
 def tidy(user):
     """An `encrypt` cut off (the power, the memory): before the change, its half-made disk goes and the place goes on;
-    after, the clear disk goes, then what the server's free space still held of it. Nothing while one runs."""
-    entry, unswept = pwd.getpwnam(user), key_file(user, "unswept")
+    after, the clear disk goes (what it had given back to the server: `clean`). Nothing while one runs."""
+    entry = pwd.getpwnam(user)
     try:
         with alone(user, wait=False):
             if encrypted(user, entry.pw_dir):
                 left = leftovers(user) if is_open(entry.pw_dir) else []
-                if left == [unswept] and os.path.getsize(unswept) and time.time() - os.path.getmtime(unswept) < 3600:
-                    return   # it failed less than an hour ago
                 if not left:
                     return
                 # cut right after the change, its bridge still says it moves; heard first, then the clear one goes
-                started(user, entry, moves())
+                started(user, entry, moves(), 20)
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(key_file(user, "failed"))
-                write(unswept, "cut off")
+                dirty()
                 for path in left:
-                    if path != unswept:
-                        erase(path)
-                        log("place %s: %s overwritten and removed" % (user, os.path.basename(path)))
+                    erase(path)
+                    log("place %s: %s overwritten and removed" % (user, os.path.basename(path)))
                 subprocess.run(["fstrim", entry.pw_dir], capture_output=True)   # the room its copy took, its files don't
-                try:
-                    sweep()
-                except (DiskError, OSError) as exc:
-                    write(unswept, str(exc)[:300])
-                    raise DiskError("the server's free space may still hold what it deleted: %s" % exc)
-                os.unlink(unswept)
             elif os.path.exists(key_file(user)):
                 log("place %s: its encryption was cut off: as it was" % user)
                 back(user, entry, moves(), read_text(key_file(user, "failed")) or "cut off", wait=20)

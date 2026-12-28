@@ -302,6 +302,7 @@ def test_the_seat_agent_s_heartbeat_says_only_states_a_version_a_time_and_number
     for name in ("KEYS", "LOCKED"):
         monkeypatch.setattr(disk, name, str(tmp_path / name))
         (tmp_path / name).mkdir()
+    monkeypatch.setattr(disk, "swept", lambda: True)
     monkeypatch.setattr(agent, "_place_disk", lambda: disk)
     (tmp_path / "KEYS" / "bip2.json").write_text('{"token": "its-own"}')
     (tmp_path / "LOCKED" / "bip2.json").write_text('{"since": 1790000000, "reason": "key service unreachable", "tries": 3}')

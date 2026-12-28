@@ -1056,7 +1056,7 @@ def vitals(meminfo="/proc/meminfo", root="/", uptime_path="/proc/uptime", harden
     load = os.getloadavg()
     return {"memory_mb": info.get("MemTotal"), "available_mb": info.get("MemAvailable"),
             "swap_mb": info.get("SwapTotal"), "swap_used_mb": info.get("SwapTotal", 0) - info.get("SwapFree", 0),
-            "disk_gb": round(disk.total / 1e9, 1), "disk_free_gb": round(disk.free / 1e9, 1),
+            "disk_gb": round(disk.total / 1e9, 1), "disk_free_gb": round((CLEANING or disk.free) / 1e9, 1),
             "load": [round(load[0], 2), round(load[1], 2)], "uptime": uptime(uptime_path),
             "space_hardened": os.path.exists(hardened), "vault_agent": VAULT_AGENT,
             "protected_moves": True,
@@ -1680,6 +1680,7 @@ def vault_done_of(number):
 # "any time" with this file of root's.
 VAULT_NIGHT = (1, 5)
 VAULT_ANYTIME = "/etc/bipagents/vault-keys-anytime"
+CLEANING = 0   # while the server's free space is written over (`encrypted_disks`): the room there really is, for the beat
 
 
 def vault_night(clock=None):
@@ -3410,8 +3411,10 @@ def waits_for_its_disk(body):
 
 
 def encrypted_disks():
-    """Each round, before the beat: what a cut-off encryption left put right, and what each encrypted place's door needs
-    while its disk is closed kept beside it (place-disk.py)."""
+    """Each round, last (it may take minutes): what a cut-off encryption left put right, what each encrypted place's door
+    needs while its disk is closed kept beside it, and what clear places left in the server's free space written over: at
+    night when somebody lives here, its neighbours' disks being slower meanwhile (place-disk.py)."""
+    global CLEANING
     disk = _place_disk()
     for home, _, _ in place_homes().values():
         user = os.path.basename(home)
@@ -3421,6 +3424,20 @@ def encrypted_disks():
                 disk.remember(user, home) if disk.is_open(home) else disk.wake(user)
         except Exception as exc:   # one place's odd files never keep the others waiting
             log("place %s: its disk not looked after: %s: %s" % (user, type(exc).__name__, exc))
+    settings = read_json(SETTINGS)
+    if vault_night() or not any(occupied(number, settings) for number in place_homes()):
+        CLEANING = shutil.disk_usage("/").free
+        try:
+            disk.clean()
+        finally:
+            CLEANING = 0
+
+
+def disks_looked_after():
+    try:
+        encrypted_disks()
+    except Exception as exc:   # never the round's loss
+        log("encrypted disks not looked at: %s" % exc)
 
 
 def drop_disk(user, folder=PLACES_DISKS, units="/etc/systemd/system", runner=None):
@@ -3437,6 +3454,8 @@ def drop_disk(user, folder=PLACES_DISKS, units="/etc/systemd/system", runner=Non
                  os.path.join(folder, user + ".img"), os.path.join(RUN_DISK, "%d.json" % entry.pw_uid)):
         with contextlib.suppress(OSError):
             os.unlink(path)
+    for old in glob.glob(os.path.join(folder, user + ".before-*")):
+        shutil.rmtree(old, ignore_errors=True)
     runner("systemctl", "daemon-reload")
 
 
@@ -3450,6 +3469,7 @@ def old_homes(folder=PLACES_DISKS, now=None):
     for name in names:
         stamp = name.rpartition(".before-")[2]
         if ".before-" in name and stamp.isdigit() and now - int(stamp) > OLD_HOME_DAYS * 86400:
+            _place_disk().dirty()
             shutil.rmtree(os.path.join(folder, name), ignore_errors=True)
             log("old home %s removed" % name)
 
@@ -4884,10 +4904,6 @@ def main(argv=()):
         backup_lock()
     except OSError as exc:
         log("backup lock not made: %s" % exc)
-    try:
-        encrypted_disks()
-    except Exception as exc:   # never the round's loss
-        log("encrypted disks not looked at: %s" % exc)
     server = vitals()
     memory_settled(server)
     disk = disk_settled()
@@ -4896,6 +4912,7 @@ def main(argv=()):
         orders = answer.get("orders") or []
     except (OSError, ValueError) as exc:
         log("guichet unreachable: %s" % exc)
+        disks_looked_after()
         zram()
         return 0
     try:
@@ -4952,6 +4969,7 @@ def main(argv=()):
             retry_stuck_rust_rollbacks()
         except Exception as exc:   # never the round's loss
             log("stuck rust rollbacks not checked: %s" % exc)
+        disks_looked_after()
     try:
         clean_imports_start(read_json(SETTINGS))
     except Exception as exc:   # never the round's loss
