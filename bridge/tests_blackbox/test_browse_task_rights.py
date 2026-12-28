@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from bbkit.common import AUTH, tasks
+from bbkit.common import AUTH, last_message, tasks
 from bbkit.servers import wait_until
 from test_browse_task import ASK, HOME, last_said, page, start, use, web  # noqa: F401
 from test_long_work import offer_place
@@ -124,7 +124,7 @@ def test_what_they_write_reaches_a_task_that_waits_for_their_answer(web, words):
     assert wait_until(lambda: place.told("Voilà."), timeout=30), (questions(place), place.why())
     assert questions(place) == [] and tasks(place.bridge)[0]["runs"] == 1
     assert "it waits for their answer to: « Lequel ? 8 h 41 / 9 h 12 »" in last_said(place.of("chat")[1])
-    answer = place.of("task")[-1]["messages"][-1]
+    answer = last_message(place.of("task")[-1])
     assert answer["role"] == "tool" and words in answer["content"], answer
 
 

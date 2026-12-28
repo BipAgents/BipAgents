@@ -33,26 +33,29 @@
     }
   },
   "beta": {
-    "_readme": "The public beta (the site's « Join the beta » page, /beta/). testflight: the TestFlight public link (https://testflight.apple.com/join/…); play: the Google Play testing link (https://play.google.com/apps/testing/…). Empty: the badge reads « coming soon » and the page says the beta opens in a few days. cap: the places, as the page shows them after « Places: » (e.g. « 500 », « 120 left »), one text for every language or {\"en\": …, \"fr\": …, \"de\": …, \"es\": …}; empty: no line.",
+    "_readme": "The public beta (the site's « Join the beta » page, /beta/). testflight: the TestFlight public link (https://testflight.apple.com/join/…); play: the Google Play testing link (https://play.google.com/apps/testing/…). Empty: the badge reads « coming soon » and the page says the beta opens in a few days. cap: maximum number of places for the beta, independent of availability, one text for every language or {\"en\": …, \"fr\": …, \"de\": …, \"es\": …}; empty: no line.",
     "testflight": "https://testflight.apple.com/join/nqbPNHDd",
     "play": "https://play.google.com/apps/testing/com.kerfystudio.bipagents",
-    "cap": "100"
+    "weeklyCreditEUR": 1.2,
+    "cap": "200"
   },
   "checkout": {
-    "_readme": "url: one template for every plan and period, {plan} = solo|duo|famille, {period} = month|year, {lang} = en|fr|de|es; the page adds &currency=EUR|USD|… (the visitor's choice; or put {currency} in the template). links: optional per plan/period overrides, e.g. {\"duo\": {\"year\": \"https://…\"}}. Both empty = no web checkout yet. The guichet answers « bientôt sur le site » until its [web] enabled is on, and « complet » when the offer is full.",
+    "_readme": "url: one template for every plan and period, {plan} = solo|plus|duo|famille, {period} = month|year, {lang} = en|fr|de|es; the page adds &currency=EUR|USD|… (the visitor's choice; or put {currency} in the template). links: optional per plan/period overrides, e.g. {\"duo\": {\"year\": \"https://…\"}}. Both empty = no web checkout yet. The guichet answers « bientôt sur le site » until its [web] enabled is on, and « complet » when the offer is full.",
     "url": "",
     "_urlWhenLive": "https://guichet.bipagents.com/v1/web/checkout?plan={plan}&period={period}&lang={lang} (put it back in url once guichet.bipagents.com answers and its [web] is on)",
     "links": {}
   },
   "prices": {
-    "_readme": "Each currency its own round prices (decided 2026-10-23, not Stripe's conversion): the same table as the guichet's guichet.toml ([web.currencies] and the plans' web.<currency>), keep them equal. web = sold on the site (Stripe), store = App Store / Google Play in that currency (null: not known yet, the « in the app » and savings lines are hidden). year = 10 months for 12. tax: inclusive (VAT/GST inside the price) or exclusive (sales tax added at checkout, « + taxes » shown). countries: the visitor's region (browser language) that picks this currency first; the one without countries is the default. symbol: the selector's label. proposal: a price not decided yet (SGD, ILS).",
+    "_readme": "Each currency its own round prices (decided 2026-10-23, not Stripe's conversion): the same table as the guichet's guichet.toml ([web.currencies] and the plans' web.<currency>), keep them equal. web = sold on the site (Stripe), store = App Store / Google Play in that currency (null: not known yet, the « in the app » and savings lines are hidden). year = at most 10 months for 12. tax: inclusive (VAT/GST inside the price) or exclusive (sales tax added at checkout, « + taxes » shown). countries: the visitor's region (browser language) that picks this currency first; the one without countries is the default. symbol: the selector's label. proposal: a price not decided yet (SGD, ILS).",
     "plans": [
       "solo",
+      "plus",
       "duo",
       "famille"
     ],
     "people": {
       "solo": 1,
+      "plus": 1,
       "duo": 2,
       "famille": 6
     },
@@ -63,26 +66,30 @@
         "countries": [],
         "web": {
           "month": {
-            "solo": 7.49,
-            "duo": 11.99,
-            "famille": 17.99
+            "solo": 11.99,
+            "plus": 22.99,
+            "duo": 17.99,
+            "famille": 26.99
           },
           "year": {
-            "solo": 74.9,
-            "duo": 119.9,
-            "famille": 179.9
+            "solo": 109.0,
+            "plus": 219.0,
+            "duo": 169.0,
+            "famille": 259.0
           }
         },
         "store": {
           "month": {
-            "solo": 7.99,
-            "duo": 12.99,
-            "famille": 19.99
+            "solo": 12.99,
+            "plus": 24.99,
+            "duo": 19.99,
+            "famille": 29.99
           },
           "year": {
-            "solo": 79.9,
-            "duo": 129.0,
-            "famille": 199.0
+            "solo": 119.99,
+            "plus": 239.0,
+            "duo": 189.0,
+            "famille": 289.0
           }
         }
       },
@@ -94,26 +101,30 @@
         ],
         "web": {
           "month": {
-            "solo": 7.49,
-            "duo": 11.99,
-            "famille": 17.99
+            "solo": 11.99,
+            "plus": 22.99,
+            "duo": 17.99,
+            "famille": 26.99
           },
           "year": {
-            "solo": 74.9,
-            "duo": 119.9,
-            "famille": 179.9
+            "solo": 109.0,
+            "plus": 219.0,
+            "duo": 169.0,
+            "famille": 259.0
           }
         },
         "store": {
           "month": {
-            "solo": 7.99,
-            "duo": 12.99,
-            "famille": 19.99
+            "solo": 12.99,
+            "plus": 24.99,
+            "duo": 19.99,
+            "famille": 29.99
           },
           "year": {
-            "solo": 79.9,
-            "duo": 129.9,
-            "famille": 199.9
+            "solo": 119.99,
+            "plus": 239.0,
+            "duo": 189.0,
+            "famille": 289.0
           }
         }
       },
@@ -125,17 +136,32 @@
         ],
         "web": {
           "month": {
-            "solo": 9.49,
-            "duo": 15.99,
-            "famille": 22.99
+            "solo": 13.99,
+            "plus": 27.99,
+            "duo": 22.99,
+            "famille": 32.99
           },
           "year": {
-            "solo": 94.9,
-            "duo": 159.9,
-            "famille": 229.9
+            "solo": 119.0,
+            "plus": 229.0,
+            "duo": 209.0,
+            "famille": 319.0
           }
         },
-        "store": null
+        "store": {
+          "month": {
+            "solo": 14.99,
+            "plus": 29.99,
+            "duo": 24.99,
+            "famille": 34.99
+          },
+          "year": {
+            "solo": 129.99,
+            "plus": 249.0,
+            "duo": 229.0,
+            "famille": 349.0
+          }
+        }
       },
       "GBP": {
         "symbol": "£",
@@ -145,17 +171,32 @@
         ],
         "web": {
           "month": {
-            "solo": 6.49,
-            "duo": 10.49,
-            "famille": 15.49
+            "solo": 9.49,
+            "plus": 19.99,
+            "duo": 15.49,
+            "famille": 23.49
           },
           "year": {
-            "solo": 64.9,
-            "duo": 104.9,
-            "famille": 154.9
+            "solo": 92.0,
+            "plus": 185.0,
+            "duo": 149.0,
+            "famille": 225.0
           }
         },
-        "store": null
+        "store": {
+          "month": {
+            "solo": 9.99,
+            "plus": 22.99,
+            "duo": 17.99,
+            "famille": 24.99
+          },
+          "year": {
+            "solo": 99.99,
+            "plus": 199.0,
+            "duo": 179.0,
+            "famille": 249.0
+          }
+        }
       },
       "SGD": {
         "symbol": "S$",
@@ -166,17 +207,32 @@
         "proposal": true,
         "web": {
           "month": {
-            "solo": 9.99,
-            "duo": 15.99,
-            "famille": 24.99
+            "solo": 15.99,
+            "plus": 30.99,
+            "duo": 22.99,
+            "famille": 32.99
           },
           "year": {
-            "solo": 99.9,
-            "duo": 159.9,
-            "famille": 249.9
+            "solo": 139.0,
+            "plus": 279.0,
+            "duo": 229.0,
+            "famille": 319.0
           }
         },
-        "store": null
+        "store": {
+          "month": {
+            "solo": 17.98,
+            "plus": 34.98,
+            "duo": 24.98,
+            "famille": 34.98
+          },
+          "year": {
+            "solo": 149.98,
+            "plus": 299.98,
+            "duo": 249.98,
+            "famille": 349.98
+          }
+        }
       },
       "ILS": {
         "symbol": "₪",
@@ -187,17 +243,32 @@
         "proposal": true,
         "web": {
           "month": {
-            "solo": 28.9,
-            "duo": 46.9,
-            "famille": 69.9
+            "solo": 36.9,
+            "plus": 64.9,
+            "duo": 45.9,
+            "famille": 73.9
           },
           "year": {
-            "solo": 289.0,
-            "duo": 469.0,
-            "famille": 699.0
+            "solo": 275.0,
+            "plus": 549.0,
+            "duo": 459.0,
+            "famille": 729.0
           }
         },
-        "store": null
+        "store": {
+          "month": {
+            "solo": 39.9,
+            "plus": 69.9,
+            "duo": 49.9,
+            "famille": 79.9
+          },
+          "year": {
+            "solo": 299.9,
+            "plus": 599.9,
+            "duo": 499.9,
+            "famille": 799.9
+          }
+        }
       }
     }
   },

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from bbkit.common import AUTH, tasks
+from bbkit.common import AUTH, last_message, tasks
 from bbkit.servers import free_port, wait_until
 from test_desktop_page import FakeChrome
 from test_engine_restart import Place
@@ -187,7 +187,7 @@ def test_a_page_asked_for_is_a_task_from_its_first_step_and_is_watched(web):
     place.hold_page(False)
     assert wait_until(lambda: place.told("Le 8 h 41 est à 35 €."), timeout=30), place.why()
     task, = place.of("task")
-    assert "8 h 41 : 35 €" in task["messages"][-1]["content"], "read with its first call"
+    assert "8 h 41 : 35 €" in last_message(task)["content"], "read with its first call"
     assert not {"mcp__stealth__navigate", "mcp__stealth__get_page_content"} - names(task)
     assert wait_until(lambda: page(place.bridge, place.thread)["pending"]["background"] == [], timeout=10)
     assert place.watched()["task"] is False

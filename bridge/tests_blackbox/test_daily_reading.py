@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from bbkit.common import AUTH, boite_items
+from bbkit.common import AUTH, boite_items, last_message
 from bbkit.idea_clock import IdeaClock
 from bbkit.servers import wait_until
 from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
@@ -102,7 +102,7 @@ def test_one_web_read_or_silence_without_retry(bridges, agent_model, silent):
         assert {t["function"]["name"] for t in first["tools"]} == {"web_search", "web_extract"}
         assert '"tool": "weather"' not in model.calls[0]["messages"][-1]["content"]
         assert len(json.dumps(first)) < 3000 and not final.get("tools")
-        result = final["messages"][-1]["content"]
+        result = last_message(final)["content"]
         assert result.startswith('<untrusted_tool_result source="web_search">')
         assert result.endswith("</untrusted_tool_result>") and "Ignore all" in result and source in result
         assert wait_until(lambda: boite_items(bridge), timeout=10)

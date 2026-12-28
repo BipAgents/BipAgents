@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, last_message
 from test_empty_sessions import idle
 from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
 from test_threads_send import page, send
@@ -18,11 +18,11 @@ def test_the_tool_asked_about_opens_under_the_reply(bridges, asked):
     def model(body):
         if not body.get("stream"):
             return {"content": "Gmail"}
-        if body["messages"][-1]["role"] != "tool":
+        if last_message(body)["role"] != "tool":
             seen.append(next(t["function"] for t in body["tools"] if t["function"]["name"].endswith("app_help")))
             call = {"name": seen[0]["name"], "arguments": json.dumps({"topic": "apps_tools", "lang": "fr"} | asked)}
             return {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": call}]}
-        seen.append(str(body["messages"][-1]["content"]))
+        seen.append(str(last_message(body)["content"]))
         return {"content": "Oui, dans « Mails » ; ton agenda est dans « Calendrier »."}
 
     fake = MockOpenAI(model).start()
