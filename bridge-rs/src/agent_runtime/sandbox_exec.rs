@@ -377,7 +377,7 @@ pub(super) fn sensitive_dirs(home: &Path) -> Vec<PathBuf> {
 /// Builds a strict Apple Seatbelt (SBPL v1) profile for macOS without Docker/VM:
 /// - Default deny;
 /// - Read-only access to minimal system toolchains (`/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/opt/homebrew`);
-/// - Full writes in workspace, `own` (the folders mounted in it) and agent_tmp, creation only on other writable shares;
+/// - Full writes in workspace, `own` (the person's folders) and agent_tmp, creation only on other writable shares;
 /// - Read-only access to ro shared folders (`/lecture/...`);
 /// - Explicit deny on sensitive personal/BipAgents paths (`~/.hermes`, `~/.config/bipagents`, `~/.ssh`, Keychain, `vault`).
 ///
@@ -558,7 +558,7 @@ fn overlaps_mount(profile: &LoadedProfile, target: &Path) -> bool {
     })
 }
 
-/// The folders the person mounted writable in the workspace: the agent's own (`Volume::own`).
+/// The folders the person mounted writable: the agent's own (`Volume::own`).
 fn own_folders(profile: &LoadedProfile) -> impl Iterator<Item = super::file_change::Volume<'_>> {
     profile.terminal.docker_volumes.iter().filter_map(|s| super::file_change::Volume::parse(s).ok()).filter(|v| v.own())
 }
@@ -661,7 +661,7 @@ fn protected_operand(space: &super::work_files::FileSpace<'_>, profile: &LoadedP
     }
     if path.is_absolute() && (overlaps_mount(profile, path) || shared_folder_mounts(profile).iter()
         .any(|(host, _)| path.starts_with(host))) { return true; }
-    if ["/partage", "/fichiers", "/lecture"].iter().any(|dir| path.starts_with(dir)) { return true; }
+    if crate::sandbox::MANAGED.iter().any(|dir| *dir != crate::sandbox::OUTBOX && path.starts_with(dir)) { return true; }
     let rel = super::builtin_tools::workspace_relative(profile, target)
         .filter(|_| !target.starts_with("$TMPDIR/")).or_else(|| work_files::relative(cwd, target));
     if let Some(rel) = rel {

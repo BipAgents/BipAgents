@@ -7582,8 +7582,8 @@ async fn file_policy_mounted_files_ask_before_execution() {
     profile.terminal.docker_image.clear();
     let photos = tmp.path().join("photos");
     std::fs::create_dir(&photos).unwrap();
-    std::fs::write(photos.join("a"), "original").unwrap();
-    profile.terminal.docker_volumes.extend(["/shared:/partage:rw".into(), format!("{}:/photos:rw", photos.display())]);
+    for file in ["a", "budget"] { std::fs::write(photos.join(file), "original").unwrap(); }
+    profile.terminal.docker_volumes.extend(["/shared:/photos:rw".into(), format!("{}:/partage:rw", photos.display())]);
     let mut missed = vec![];
     for source in [r#"rm -rf "$TMPDIR/partage""#, r#"rm -rf "$TMPDIR/photos""#, "find /partage -mindepth 1 -delete",
         "rm -rf /partage/budget", "echo x > /partage/budget", "mv /partage/budget x", "rm /workspace/x && rm /photos/a"] {
@@ -7591,7 +7591,7 @@ async fn file_policy_mounted_files_ask_before_execution() {
         let err = super::sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.unwrap_err();
         if !err.contains("refusé") { missed.push(source); }
     }
-    let gate = json!({"command":"echo v2 > /photos/notes.txt"});
+    let gate = json!({"command":"echo v2 > /partage/notes.txt"});
     let args = gate.as_object().unwrap();
     let err = super::sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args, None).await.unwrap_err();
     assert!(err.contains("forbidden"), "creation should reach the missing-image check: {err}");
@@ -7610,7 +7610,7 @@ fn file_policy_only_the_agents_own_outbox_allows_report_rewrites() {
     let root = profile.workspace().unwrap();
     profile.terminal.docker_volumes = vec!["bipagents-envoi-bip:/envoi".into(), "/pics:/envoi/photos:rw".into()];
     for (source, ask) in [("echo v2 > /envoi/report.txt", false), ("rm /envoi/report.txt", false),
-                          ("echo v2 > /envoi/photos/notes.txt", true)] {
+                          ("echo v2 > /envoi/photos/notes.txt", false), ("rm /envoi/photos/notes.txt", true)] {
         assert_eq!(needs_file_approval(&cfg, &profile, &root, SandboxMode::Podman, source, None), ask);
     }
     profile.terminal.docker_volumes = vec!["/reports:/envoi:rw".into()];
@@ -8380,13 +8380,13 @@ async fn file_policy_imports_only_existing_agent_volumes_once_and_keeps_delivery
     fs::write(outbox.join("later"), "person").unwrap();
     for _ in 0..7 {
         crate::authored_files::at_start(&cfg);
-        for path in ["/envoi/sub/draft.md", "/partage/sub/draft.md", "/envoi/report.txt"] {
+        for path in ["/envoi/sub/draft.md", "/partage/sub/draft.md", "/envoi/report.txt", "/photos/sub/draft.md"] {
             run("replace", path, None).await.unwrap();
         }
     }
     fs::write(share.join("sub/draft.md"), "changed by person").unwrap();
     crate::authored_files::at_start(&cfg);
-    for path in ["/envoi/linked", "/envoi/later", "/photos/sub/draft.md", "/partage/sub/draft.md", "/fichiers/sub/draft.md"] {
+    for path in ["/envoi/linked", "/envoi/later", "/partage/sub/draft.md", "/fichiers/sub/draft.md"] {
         assert!(run("replace", path, None).await.is_err(), "{path}");
     }
     assert!(run("delete", "/envoi//./report.txt", None).await.is_err());
@@ -9405,7 +9405,7 @@ echo '{"id":3,"result":{"content":[{"type":"text","text":"ready"}]}}'"#).unwrap(
         let theirs_at = theirs.path().canonicalize().unwrap();
         let shared = theirs_at.join("shared");
         std::fs::create_dir(&shared).unwrap();
-        p.terminal.docker_volumes = vec![format!("{}:/partage/shared:rw", shared.display())];
+        p.terminal.docker_volumes = vec![format!("{}:/partage:rw", shared.display())];
         let (docs, photos) = (theirs_at.join("projet"), theirs_at.join("Photos"));
         for dir in [&docs, &photos] {
             std::fs::create_dir(dir).unwrap();

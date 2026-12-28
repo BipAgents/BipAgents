@@ -166,12 +166,12 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   Après expiration, la trace de remise reste. Si tu rouvres le message, le bridge peut recréer la copie à partir
   du fichier de travail actuel, qui a pu changer.
 
-  Sous Linux avec Podman local, le moteur Rust présente chaque dossier monté en écriture à travers FUSE.
+  Sous Linux avec Podman local, le moteur Rust présente `/envoi` et `/partage` à travers FUSE.
   Si le montage échoue, le bac ne démarre pas. Un programme peut créer ses fichiers, les reprendre et les
   effacer. Si tu modifies un fichier, sa version n’est plus celle de l’agent. Même si le programme calcule le nom,
   il peut seulement lire ce fichier ou y ajouter des données à la fin. Les dossiers en lecture seule le restent.
 
-  Un dossier que tu montes en écriture sous `/workspace` fait partie de l’espace de travail de l’agent : ses outils et
+  Tout autre dossier que tu montes en écriture est celui de l’agent, où qu’il soit monté : ses outils et
   ses programmes y écrivent, remplacent et renomment sans demander, quel que soit l’auteur du fichier. Une commande
   de suppression que le bridge reconnaît demande toujours. Un programme qui calcule sa cible peut y supprimer sans carte.
 
@@ -188,7 +188,7 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   Docker conserve les montages directs et les cartes de commande de la 1.3.1. Le bridge vérifie les
   commandes qu’il reconnaît. Un programme qui calcule sa cible peut modifier les fichiers montés sans carte.
 
-  Sur Mac, Seatbelt permet de lire et de créer dans les dossiers hôtes autorisés en écriture. Le bridge
+  Sur Mac, Seatbelt permet de lire et de créer dans un dossier monté sur `/partage` ou `/envoi`. Le bridge
   repère les nouveaux fichiers pendant la commande. L’agent peut les reprendre sans carte avec `file_change`,
   par le chemin du Mac ou celui du montage. Pour tout ajout, il utilise aussi cet outil. Il reste libre dans
   son espace privé. Un programme refusé reçoit une erreur. Pour supprimer ou remplacer un fichier protégé,

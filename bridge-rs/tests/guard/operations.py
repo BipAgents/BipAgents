@@ -65,7 +65,7 @@ def check(folder, protected):
 
 check(Path('/workspace'), False)
 for name in ('partage', 'envoi', 'photos'):
-    check(Path('/') / name, True)
+    check(Path('/') / name, name != 'photos')   # /photos: the person's folder, the agent's own
 
 
 def drafts(root):

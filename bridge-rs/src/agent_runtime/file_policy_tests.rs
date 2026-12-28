@@ -306,7 +306,7 @@ fn mail_folder(tmp: &tempfile::TempDir) -> (Config, crate::agent_runtime::profil
     fs::write(p.terminal.cwd.join("mail/notes.md"), "hidden").unwrap();
     p.terminal.docker_volumes = vec![
         format!("{}:/workspace/mail:z", mail.display()), format!("{}:/workspace/mail/ref:ro", reference.display()),
-        format!("{}:/photos:rw", photos.display()),
+        format!("{}:/partage:rw", photos.display()),
     ];
     (cfg, p, mail)
 }
@@ -338,7 +338,7 @@ async fn a_folder_mounted_in_the_workspace_is_one_folder_for_every_file_tool() {
         assert!(!found.contains("hidden"), "{path}: {found}");
     }
     // read-only stays read-only, without a card for what can't be done; nothing else is writable by these tools
-    for path in ["/workspace/mail/ref/law.txt", "/photos/a.txt", "/workspace/mail"] {
+    for path in ["/workspace/mail/ref/law.txt", "/partage/a.txt", "/workspace/mail"] {
         let args = json!({"path": path, "content": "x", "old_string": "before", "new_string": "x"});
         let args = args.as_object().unwrap();
         assert!(work_files::replacement(&cfg, &p, "write_file", args).is_none(), "{path}");
@@ -371,9 +371,9 @@ async fn a_folder_mounted_in_the_workspace_asks_only_for_an_explicit_delete() {
         ("rm /workspace/mail/notes.md".into(), true), ("rm mail/notes.md".into(), true), ("rm mail/*.tmp".into(), true),
         ("rm -rf /workspace/mail".into(), true), ("rm -rf /workspace".into(), true), ("rm -rf *".into(), true),
         ("rm /workspace/mail/../mail/notes.md".into(), true), (format!("rm '{host}'"), true),
-        ("rm /workspace/mail/notes.md; rm /photos/a.txt".into(), true),
+        ("rm /workspace/mail/notes.md; rm /partage/a.txt".into(), true),
         ("python3 -c \"import os; os.remove('/workspace/mail/notes.md')\"".into(), true),
-        ("mv /workspace/mail/notes.md /photos/notes.md".into(), true),
+        ("mv /workspace/mail/notes.md /partage/notes.md".into(), true),
     ] {
         for mode in [SandboxMode::Podman, SandboxMode::MacSeatbelt] {
             let op = work_files::Removal::parse(&source);
@@ -383,8 +383,8 @@ async fn a_folder_mounted_in_the_workspace_asks_only_for_an_explicit_delete() {
         let err = sandbox_exec::exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None).await.unwrap_err();
         assert_eq!(err.contains("refusé"), ask, "{source}: {err}");
     }
-    // outside the workspace, the guard as before: the write is asked by the policy, the view refuses it
-    assert!(needs_file_approval(&cfg, &p, &root, SandboxMode::Podman, "echo x > /photos/a.txt", None));
+    // where the app puts files, the guard as before: the write is asked by the policy, the view refuses it
+    assert!(needs_file_approval(&cfg, &p, &root, SandboxMode::Podman, "echo x > /partage/a.txt", None));
     p.terminal.docker_image = "test".into();
     let change = |action: &str, path: &str| {
         let (p, args) = (p.clone(), json!({"action": action, "path": path, "content": "x"}));
@@ -392,9 +392,40 @@ async fn a_folder_mounted_in_the_workspace_asks_only_for_an_explicit_delete() {
     };
     change("replace", "/workspace/mail/notes.md").await.unwrap();
     assert_eq!(fs::read_to_string(mail.join("notes.md")).unwrap(), "x");
-    for (action, path) in [("delete", "/workspace/mail/old.tmp"), ("replace", "/photos/a.txt"), ("replace", "/workspace/mail/ref/law.txt")] {
+    for (action, path) in [("delete", "/workspace/mail/old.tmp"), ("replace", "/partage/a.txt"), ("replace", "/workspace/mail/ref/law.txt")] {
         assert!(change(action, path).await.is_err(), "{action} {path}");
     }
+}
+
+/// Alex 28/12: the database of his nights, in a folder of his mounted outside /workspace, was read-only since the guard.
+/// Only where the bridge itself puts files is guarded; a place of the offer has nothing else.
+#[tokio::test]
+async fn a_folder_of_the_person_s_is_the_agent_s_own_wherever_it_is_mounted() {
+    use crate::agent_runtime::file_change::{execute, Volume};
+    use sandbox_exec::{needs_file_approval, SandboxMode};
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, mut p, mail) = mail_folder(&tmp);
+    for (spec, own) in [("/x:/data", true), ("suivi:/data:rw,z", true), ("/x:/partage/docs", true), ("/x:/data:ro", false),
+                        ("/x:/partage:z", false), ("x:/envoi/", false), ("/x:/lecture/vie", false), ("/x:/fichiers", false),
+                        ("/x:/root/.hermes/skills", false)] {
+        assert_eq!(Volume::parse(spec).unwrap().own(), own, "{spec}");
+    }
+    let places = crate::sandbox::wanted_volumes(&cfg, "bip", &[], &[]);
+    assert!(places.len() == 3 && !places.iter().any(|v| Volume::parse(v).unwrap().own()), "{places:?}");
+    p.terminal.docker_volumes = vec![format!("{}:/data/nights", mail.display())];
+    let root = p.workspace().unwrap();
+    for (source, ask) in [("echo x > /data/nights/notes.md", false), ("mv /data/nights/notes.md /data/nights/n.md", false),
+                          ("rm /data/nights/notes.md", true)] {
+        for mode in [SandboxMode::Podman, SandboxMode::MacSeatbelt] {
+            assert_eq!(needs_file_approval(&cfg, &p, &root, mode, source, work_files::Removal::parse(source).as_ref()), ask, "{source}");
+        }
+    }
+    let args = |action: &str, text: &str| json!({"action": action, "path": "/data/nights/notes.md", "content": text}).as_object().unwrap().clone();
+    builtin_tools::exec_write_file(&p, &args("", "tonight")).await.unwrap();
+    assert_eq!(fs::read_to_string(mail.join("notes.md")).unwrap(), "tonight");
+    execute(&p, &args("replace", "again"), None).await.unwrap();
+    assert_eq!(fs::read_to_string(mail.join("notes.md")).unwrap(), "again");
+    execute(&p, &args("delete", ""), None).await.unwrap_err();
 }
 
 /// The card says « replace that file »: the « Oui » of the morning covers it whatever the model writes then, at that
@@ -418,7 +449,7 @@ async fn a_yes_covers_the_file_at_its_revision_whatever_the_content() {
         async move {
             let (tx, rx) = std::sync::mpsc::channel();
             let no: sandbox_exec::ApprovalCallback = Box::new(move |cmd, _| { tx.send(cmd).unwrap(); Box::pin(async { false }) });
-            let args = json!({"action": action, "path": "/photos/a.txt", "content": content});
+            let args = json!({"action": action, "path": "/partage/a.txt", "content": content});
             file_change::execute(&p, args.as_object().unwrap(), Some(no)).await.unwrap_err();
             rx.recv().unwrap()
         }
@@ -468,12 +499,12 @@ async fn a_mounted_folder_swapped_for_a_link_by_the_agent_is_refused() {
 async fn dots_in_a_shared_path_add_no_card() {
     let tmp = tempfile::tempdir().unwrap();
     let (cfg, mut p, _) = mail_folder(&tmp);
-    p.terminal.docker_volumes.retain(|v| v.contains(":/photos"));
+    p.terminal.docker_volumes.retain(|v| v.contains(":/partage"));
     p.terminal.backend = "podman".into();
     p.terminal.docker_binary = "/nonexistent/podman".into();
     p.terminal.docker_image = "test".into();
     fs::write(tmp.path().join("photos/a..b.txt"), "before").unwrap();
-    for source in ["echo x > /photos/new/../b.txt", "echo x > /photos/a..b.txt", "echo x > /photos/a.txt"] {
+    for source in ["echo x > /partage/new/../b.txt", "echo x > /partage/a..b.txt", "echo x > /partage/a.txt"] {
         let args = json!({"command": source});
         let err = sandbox_exec::exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None).await.unwrap_err();
         assert!(!err.contains("refusé"), "{source}: {err}");
@@ -482,9 +513,10 @@ async fn dots_in_a_shared_path_add_no_card() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn seatbelt_a_folder_mounted_in_the_workspace_is_written_in_place() {
+async fn seatbelt_a_folder_of_the_person_s_is_written_in_place() {
     let tmp = tempfile::tempdir().unwrap();
-    let (cfg, p, mail) = mail_folder(&tmp);
+    let (cfg, mut p, mail) = mail_folder(&tmp);
+    for v in &mut p.terminal.docker_volumes { *v = v.replace(":/workspace/", ":/data/"); }
     let run = |source: String| {
         let (cfg, p) = (cfg.clone(), p.clone());
         async move {
@@ -492,7 +524,7 @@ async fn seatbelt_a_folder_mounted_in_the_workspace_is_written_in_place() {
             sandbox_exec::exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None).await
         }
     };
-    let args = json!({"path": "/workspace/mail/scripts/pass.sh", "content": "echo night > \"$1/notes.md\" && mv \"$1/notes.md\" \"$1/n.md\""});
+    let args = json!({"path": "/data/mail/scripts/pass.sh", "content": "echo night > \"$1/notes.md\" && mv \"$1/notes.md\" \"$1/n.md\""});
     builtin_tools::exec_write_file(&p, args.as_object().unwrap()).await.unwrap();
     fs::create_dir(mail.join("gone")).unwrap();
     let (at, base) = (mail.display(), format!("{}/", mail.parent().unwrap().display()));
@@ -506,7 +538,7 @@ async fn seatbelt_a_folder_mounted_in_the_workspace_is_written_in_place() {
         let out = run(source.clone()).await.unwrap();
         assert_eq!(out.starts_with("exit_code: 0"), ok, "{source}: {out}");
     }
-    let read = builtin_tools::exec_read_file(&p, json!({"path": "mail/n.md"}).as_object().unwrap()).await.unwrap();
+    let read = builtin_tools::exec_read_file(&p, json!({"path": "/data/mail/n.md"}).as_object().unwrap()).await.unwrap();
     assert_eq!(read, "1|night\n2|again");
     assert_eq!(run(format!("rm '{at}/n.md'")).await.unwrap_err(), sandbox_exec::COMMAND_DENIED);
     assert!(mail.join("n.md").exists());
@@ -535,7 +567,7 @@ async fn file_policy_live_podman_a_folder_mounted_in_the_workspace() {
     builtin_tools::exec_write_file(&p, args.as_object().unwrap()).await.unwrap();
     let mut seen = vec![];
     for source in ["python3 /workspace/mail/scripts/pass.py", "cat mail/notes.md; echo from-terminal > mail/back.md",
-                   "p=/photos/a; echo x > ${p}.txt", "p=/workspace/mail/ref/law; echo x > ${p}.txt",
+                   "p=/partage/a; echo x > ${p}.txt", "p=/workspace/mail/ref/law; echo x > ${p}.txt",
                    "rm /workspace/mail/notes.md"] {
         seen.push(run(source).await);
     }

@@ -46,9 +46,10 @@ impl<'a> Volume<'a> {
             .filter(|v| path.starts_with(v.target)).max_by_key(|v| v.target.components().count())
     }
 
-    /// A folder the person mounted writable in the agent's workspace is part of it: written without a card nor a guard.
+    /// A folder the person mounted writable is the agent's own, wherever it is: written without a card nor a guard.
     pub fn own(&self) -> bool {
-        !self.readonly && self.target.starts_with("/workspace")
+        !self.readonly && !self.target.starts_with(super::skill_files::MOUNT)
+            && !crate::sandbox::MANAGED.iter().any(|dir| self.target == Path::new(dir))
     }
 
     pub fn folder(&self, agent: &str, outputs: &Outputs) -> Result<PathBuf, String> {
@@ -190,7 +191,7 @@ pub(super) async fn execute(
     let delivered = || outputs.delivered(Path::new(&target.label), &target.parent, &target.name).unwrap_or(true);
     let ask = match action {
         "delete" => !own || (target.revision.is_some_and(|st| st.kind == Kind::File) && delivered()),
-        "replace" => !own && !Path::new(&target.label).starts_with("/workspace"),
+        "replace" => !own && !Volume::at(profile, Path::new(&target.label)).is_some_and(|v| v.own()),
         _ => false,
     };
     if let Some(st) = target.revision.filter(|_| ask) {

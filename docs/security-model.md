@@ -158,12 +158,12 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   A new delivery by the same agent at the same path updates that copy. A delivery record survives expiry of the copy.
   Reopening the message after expiry can rebuild the copy from the current working file, which may have changed.
 
-  On Linux with local Podman, the Rust runtime exposes writable mounts through FUSE. If the mount fails,
+  On Linux with local Podman, the Rust runtime exposes `/envoi` and `/partage` through FUSE. If the mount fails,
   the sandbox does not start. Programs can create, edit and delete their own files. If you edit a file,
   the agent’s version no longer matches. Even programs that compute its path can only read it or append
   to it. Read-only folders stay read-only.
 
-  A folder you mount writable under `/workspace` is part of the agent’s workspace: its tools and programs write,
+  Any other folder you mount writable is the agent’s own, wherever it is mounted: its tools and programs write,
   replace and rename there without asking, whatever wrote the file first. A delete command the bridge recognizes
   still asks. A program that computes its target can delete there without approval.
 
@@ -178,7 +178,7 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   Docker keeps the direct mounts and command approvals from 1.3.1. The bridge checks commands it recognizes.
   A program that computes its target can change mounted files without approval.
 
-  On macOS, Seatbelt allows reads and creation in writable host folders. The bridge tracks new files during
+  On macOS, Seatbelt allows reads and creation in a folder mounted at `/partage` or `/envoi`. The bridge tracks new files during
   the command. The agent can update them without approval through `file_change`, using either the Mac path
   or the mount path. Appends also use this tool. Its private workspace stays writable. A blocked
   program receives an error. To delete or replace a protected file, the agent uses `file_change`. The bridge

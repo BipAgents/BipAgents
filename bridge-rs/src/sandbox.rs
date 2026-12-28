@@ -135,6 +135,8 @@ pub fn wanted_image(current: Option<&str>, ours_present: bool) -> Option<&'stati
 pub const RECEIVED: &str = crate::files::SANDBOX_UPLOADS;
 /// Where it puts a file to share (its own, read-write).
 pub const OUTBOX: &str = "/envoi";
+/// Where the bridge itself puts files given or received. Any other folder mounted in a sandbox is the person's.
+pub(crate) const MANAGED: [&str; 4] = ["/partage", "/lecture", RECEIVED, OUTBOX];
 /// Under RECEIVED: the copies of shared files.
 pub const COPIES: &str = "partages";
 /// The MCP entry of the file tools, and where the bridge serves them.

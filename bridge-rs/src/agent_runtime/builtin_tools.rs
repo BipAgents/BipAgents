@@ -1092,13 +1092,13 @@ pub(super) fn workspace_relative(profile: &LoadedProfile, raw: &str) -> Option<P
 }
 
 /// Where `raw` is: in the folder mounted there (the most specific one, what the agent's programs see), else in its
-/// workspace. The open folder and the name inside it. To write: the workspace only, with the folders mounted in it.
+/// workspace. The open folder and the name inside it. To write: the workspace and the agent's own folders only.
 pub(super) fn placed(profile: &LoadedProfile, raw: &str, write: bool) -> Result<(crate::beneath::Dir, PathBuf), String> {
     let refused = || format!("path `{raw}` escapes the {}agent workspace", if write { "writable " } else { "" });
     let inside = workspace_relative(profile, raw);
     let path = inside.as_ref().map_or_else(|| raw.trim().into(), |rel| Path::new("/workspace").join(rel));
     let (dir, rel) = if let Some(v) = super::file_change::Volume::at(profile, &path) {
-        // A named volume elsewhere is only read in the container.
+        // The bridge's own named volumes are only read in the container.
         if profile.coexist_without_sandbox() || !(v.own() || (!write && v.source.starts_with('/'))) {
             return Err(refused());
         }
@@ -1143,10 +1143,7 @@ fn open_readable_file_beneath(profile: &LoadedProfile, raw: &str) -> Result<std:
 }
 
 fn is_container_volume_path(raw: &str) -> bool {
-    let t = raw.trim();
-    ["/partage", "/envoi", "/fichiers", "/lecture"]
-        .iter()
-        .any(|p| t == *p || t.starts_with(&format!("{p}/")))
+    crate::sandbox::MANAGED.iter().any(|dir| Path::new(raw.trim()).starts_with(dir))
 }
 
 pub(crate) fn container_read_file_python_cmd(raw: &str, offset_1: usize, limit: usize) -> Result<String, String> {

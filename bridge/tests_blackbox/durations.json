@@ -114,6 +114,7 @@
 "test_health.py": 3.7,
 "test_hermes_footer.py": 18.9,
 "test_hermes_nudge_hidden.py": 3.8,
+"test_home_database_podman.py": 12.0,
 "test_home_unread.py": 13.0,
 "test_households_and_peers.py": 3.8,
 "test_http_routes.py": 14.9,
