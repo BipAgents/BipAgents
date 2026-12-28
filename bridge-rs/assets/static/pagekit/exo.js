@@ -75,11 +75,15 @@
       box.classList.replace("wait", "live");
       var wrong = make("button", "bip-exo-wrong", box), who = make("button", "bip-exo-who", box), name = make("span", "bip-exo-name", box);
       mine.parts.push(wrong, who, name);
+      var back = 0;
       wrong.textContent = word(0);
       wrong.onclick = function () {
         var said = p.next();
-        wrong.textContent = said || word(0);
-        wrong.classList.toggle("on", !!said);
+        clearTimeout(back);
+        // after the last one the right movement again, said by a green tick
+        wrong.textContent = said || "\u2713";
+        wrong.className = "bip-exo-wrong " + (said ? "on" : "ok");
+        if (!said) back = setTimeout(function () { wrong.textContent = word(0); wrong.className = "bip-exo-wrong"; }, 1800);
         name.textContent = "";
       };
       who.textContent = sex ? "\u2642\uFE0E" : "\u2640\uFE0E";
@@ -121,7 +125,7 @@
     ".bip-exo-3d .bip-exo>i{display:block}.bip-exo>i::after{content:'';position:absolute;left:13px;top:10px;border:7px solid transparent;border-left:11px solid #fff;border-right:0}" +
     ".bip-exo.wait>i{animation:bip-exo 1s infinite alternate}@keyframes bip-exo{to{opacity:.35}}" +
     ".bip-exo>button{position:absolute;bottom:10px;margin:0;width:auto;min-height:0;height:34px;padding:0 14px;border:0;border-radius:17px;font:600 14px/34px var(--font,system-ui);background:rgba(20,24,32,.55);color:#fff;box-shadow:none}" +
-    ".bip-exo>.bip-exo-wrong{left:10px;max-width:calc(100% - 64px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.bip-exo>.bip-exo-wrong.on{background:#d92f23}" +
+    ".bip-exo>.bip-exo-wrong{left:10px;max-width:calc(100% - 64px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.bip-exo>.bip-exo-wrong.on{background:#d92f23}.bip-exo>.bip-exo-wrong.ok{background:#1f9d57}" +
     ".bip-exo>.bip-exo-who{right:10px;width:34px;padding:0;font-size:17px}" +
     ".bip-exo-name{position:absolute;left:14px;top:10px;font:600 14px/1.3 var(--font,system-ui);color:inherit}";
   if (window.WebGL2RenderingContext) door("0/0").then(function () { doc.documentElement.classList.add("bip-exo-3d"); }, function () {});

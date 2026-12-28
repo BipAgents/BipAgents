@@ -94,6 +94,18 @@ def test_a_tap_plays_the_movement_and_it_stops_off_the_screen(bridges):
         live = "document.querySelectorAll('.bip-exo.live > canvas').length"
         assert wait_until(lambda: tab.eval(live) == 1, 30), tab.errors()
         assert tab.tap(".bip-exo-wrong") and tab.eval("document.querySelector('.bip-exo-wrong').textContent") == "Hanches qui s’affaissent"
+        # a tap on a muscle names it, on the right movement (two more mistakes, then it)
+        for _ in range(3):
+            tab.tap(".bip-exo-wrong")
+        said = "document.querySelector('.bip-exo-wrong').textContent"
+        assert tab.eval(said) == "✓" and wait_until(lambda: tab.eval(said) == "Erreur", 5)
+        x, y, w, h = tab.eval("(r => [r.x, r.y, r.width, r.height])(document.querySelector('.bip-exo').getBoundingClientRect())")
+        named = lambda: tab.eval("document.querySelector('.bip-exo-name').textContent")
+        wait_until(lambda: tab.tap_at(x + w * 0.45, y + h * 0.4) or named(), 5)
+        assert named() in ("Fessiers", "Abdominaux", "Quadriceps"), named()
+        # the other body, everywhere in the page
+        assert tab.tap(".bip-exo-who") and wait_until(lambda: tab.eval(live) == 1, 30)
+        assert wait_until(lambda: tab.eval("[...document.querySelectorAll('.bip-exo > img')].every(i => i.src.startsWith('blob:') && i.naturalWidth === 640)"))
         # one at a time
         assert tab.tap(".bip-exo", 1)
         assert wait_until(lambda: tab.eval("document.querySelectorAll('.bip-exo')[1].classList.contains('live')"), 30)

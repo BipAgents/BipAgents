@@ -323,7 +323,10 @@ pub async fn prepare(config: &Config, html: &str) -> String {
 /// What to tell the agent about names there is no exercise for ("": none).
 pub fn unknown<'a>(names: impl Iterator<Item = &'a str>) -> String {
     let mut said: Vec<String> = names
-        .filter_map(|n| Some(format!("« {} » (closest: {})", tk::head(n, 60), find(n).err()?.join(", "))))
+        .filter_map(|n| {
+            let closest = find(n).err()?.join(", ");
+            Some(format!("« {} » (closest: {})", tk::head(n, 60), if closest.is_empty() { "none" } else { &closest }))
+        })
         .collect();
     said.dedup();
     if said.is_empty() {
