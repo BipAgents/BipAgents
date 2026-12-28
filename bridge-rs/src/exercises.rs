@@ -152,28 +152,30 @@ fn plain(name: &str) -> String {
 }
 
 fn words(name: &str) -> HashSet<String> {
-    plain(name)
+    words_of(&plain(name))
+}
+
+fn words_of(plain: &str) -> HashSet<String> {
+    plain
         .split(' ')
         .filter(|w| !matches!(*w, "" | "the" | "a" | "on" | "with" | "and" | "to" | "of" | "exercise" | "hold"))
         .map(str::to_string)
         .collect()
 }
 
-/// The exercise of that very name, in other words or not.
-fn exact(name: &str) -> Option<usize> {
-    CATALOGUE.named.get(&plain(name)).copied()
-}
-
 /// The exercise a name means (its place in the catalogue), else the three closest names. Rare words count more; a
 /// name with a word the exercise has not (but « standing ») is never guessed.
 fn find(name: &str) -> Result<usize, Vec<&'static str>> {
     let c = &*CATALOGUE;
-    if let Some(i) = exact(name) {
-        return Ok(i);
-    }
+    let plain = plain(name);
+    c.named.get(&plain).copied().map_or_else(|| guess_of(&plain), Ok)
+}
+
+fn guess_of(plain: &str) -> Result<usize, Vec<&'static str>> {
+    let c = &*CATALOGUE;
     #[cfg(test)]
     tests::WORK.with(|w| w.set((w.get().0, w.get().1 + 1)));
-    let asked = words(name);
+    let asked = words_of(plain);
     let weight = |w: &String| ((c.exercises.len() + 1) as f64 / c.known.get(w).map_or(0.5, |n| *n as f64)).ln();
     let total = |words: &HashSet<String>| words.iter().map(weight).sum::<f64>();
     let mut scores: Vec<(f64, usize)> = c
@@ -197,8 +199,8 @@ static SCRIPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<script\b[^>
 static QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"\\\n<>]{3,80})"|'([^'\\\n<>]{3,80})'"#).expect("valid regex"));
 static WOMAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bdata-sex\s*=\s*["']?[fw]"#).expect("valid regex"));
 
-/// A page's exercises: those its tags name (guessed when close), and the quoted names of
-/// the catalogue in its scripts, whose data may draw such tags (never guessed: a script may quote thousands of texts).
+/// A page's exercises: those its tags name (guessed when close), and those its scripts
+/// quote, whose data may draw such tags (guessed only from the catalogue's own words: a script may quote thousands of texts).
 #[derive(Default)]
 pub struct Asked {
     /// 0: the man's body, 1: the woman's.
@@ -213,6 +215,7 @@ pub fn asked(html: &str) -> Asked {
         return Asked::default();
     }
     let mut out: Vec<(String, Option<usize>)> = Vec::new();
+    let mut guesses = NAMES;
     let mut add = |found: regex::Captures, guess: bool| {
         if out.len() >= NAMES {
             return;
@@ -220,7 +223,12 @@ pub fn asked(html: &str) -> Asked {
         let name = tk::squeeze(found.get(1).or(found.get(2)).map_or("", |m| m.as_str())).to_lowercase();
         // a name a script puts together (`${e.exo}`, `' + e.exo + '`) is in its data
         if !name.contains(['$', '+', '{']) && !out.iter().any(|(n, _)| *n == name) {
-            let means = if guess { find(&name).ok() } else { exact(&name) };
+            let plain = plain(&name);
+            let mut means = CATALOGUE.named.get(&plain).copied();
+            if means.is_none() && (guess || guesses > 0 && words_of(&plain).iter().all(|w| CATALOGUE.known.contains_key(w))) {
+                guesses = guesses.saturating_sub(1);
+                means = guess_of(&plain).ok();
+            }
             if guess || means.is_some() {
                 out.push((name, means));
             }
@@ -407,7 +415,7 @@ mod tests {
 
     /// Review 28/12: every quoted text of a script was compared with the 682 names made plain again (5 000 texts: 37 s).
     #[test]
-    fn a_script_s_texts_are_looked_up_never_guessed() {
+    fn a_script_s_texts_cost_one_look_and_few_guesses() {
         LazyLock::force(&CATALOGUE);
         let texts: String = (0..5000).map(|i| format!("{{n:\"Lait {i} on the band with dumbbells\",exo:'push-ups'}},")).collect();
         let html = format!(
@@ -417,7 +425,7 @@ mod tests {
         WORK.set((0, 0));
         let asked = asked(&html);
         let (plains, guesses) = WORK.get();
-        assert_eq!(guesses, 2, "only what a tag names is guessed");
+        assert_eq!(guesses, 3, "what a tag names, and what is made of the catalogue's words only");
         assert!(plains <= 5_010, "one look at each different text: {plains}");
         let names: Vec<_> = asked.names.iter().map(|(n, i)| (n.as_str(), i.map(|i| CATALOGUE.exercises[i].name))).collect();
         assert_eq!(names, [("incline dumbbell press", Some("Dumbbell Incline Bench Press")), ("yoga", None), ("push-ups", Some("Push Up"))]);
@@ -426,6 +434,14 @@ mod tests {
         WORK.set((0, 0));
         assert_eq!(super::asked(&many).names.len(), NAMES);
         assert_eq!(WORK.get().1, NAMES);
+        let known: String = (0..5000).map(|i| format!("'{} {}',", CATALOGUE.exercises[i % 682].name, CATALOGUE.exercises[i / 9].name)).collect();
+        WORK.set((0, 0));
+        super::asked(&format!("<script>const S=[{known}];draw('<div data-exo=\"'+x+'\">')</script>"));
+        assert!(WORK.get().1 <= NAMES && WORK.get().0 <= 5_010, "{:?}", WORK.get());
+        // a script's data says an exercise as a tag does
+        let data = "<script>const S=['goblet squat','preacher curl','upright row','shrugs','hip abduction','standing calf raise'];\
+                    draw(`<div data-exo=\"${x}\">`)</script>";
+        assert_eq!(super::asked(data).names.len(), 6);
         // a script's name close to an exercise's: said when the page's check finds it empty
         assert!(unknown(["dumbbell incline press"].into_iter()).contains("(closest: Dumbbell Incline Bench Press)"));
     }
