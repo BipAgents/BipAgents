@@ -316,11 +316,15 @@ async fn a_report_of_a_reply_is_passed_on_with_the_secret_and_kept_nowhere() {
         assert_eq!(headers["x-relay-secret"], "relay-report-secret");
         assert_eq!(sent, &report);
     }
+    let computer = json!({"reason": "x", "comment": "", "text": "y", "category": "", "app": "ordinateur 0.2.0",
+                          "model": "macos", "platform": "desktop", "lang": "fr"});
+    let (status, body) = h.post("/v1/report", computer.clone()).await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(h.seen.lock().unwrap().reports[1].1, computer);
     let (status, _) = h.post("/v1/report", json!({"reason": "x", "text": "", "platform": "ios"})).await;
     assert_eq!(status, 400);
     let (status, _) = h.post("/v1/report", json!({"reason": "x", "text": "y", "platform": "windows"})).await;
     assert_eq!(status, 400);
-    h.post("/v1/report", report.clone()).await;
     let (status, _) = h.post("/v1/report", report).await;
     assert_eq!(status, 429, "two reports an hour per address in this test");
 }
