@@ -34,6 +34,7 @@ import json
 import mmap
 import os
 import pwd
+import random
 import shutil
 import signal
 import socket
@@ -449,7 +450,7 @@ def sweep():
         os.sync()   # (what was just deleted is free only then)
         found = os.fstat(fd).st_dev
         disk = "%d:%d" % (os.major(found), os.minor(found))
-        left, size = free_blocks(fd, disk), 0
+        left, size, back, turns = free_blocks(fd, disk), 0, 0, 0
         lap = left.count(1) << 12   # (another takes what was in use as this one went by)
         with in_order(disk):
             while left.find(1) >= 0:
@@ -458,6 +459,9 @@ def sweep():
                     raise DiskError("too little room left to its places: %d MB" % (said.f_bavail * said.f_frsize >> 20))
                 if size > 5 * lap:
                     raise DiskError("%d blocks of the free space not written over" % left.count(1))
+                for _ in range(random.randrange(340) if size > lap else 0):   # (blocks alone, never the same number: ext4
+                    os.posix_fallocate(fd, size, 4096)   # lists a file's pieces in free blocks too, elsewhere this time)
+                    size += 8192
                 for at in range(size, size + STEP, 4096):
                     os.posix_fallocate(fd, at, 4096)   # one at a time: the smallest pieces too
                 began_at, size = size, size + STEP
@@ -467,11 +471,14 @@ def sweep():
                             os.pwrite(fd, memoryview(zeros)[:(count << 12) - more], began_at + more)
                         left[at:at + count] = bytes(count)
                     began_at += count << 12
-                if size > HELD and ctypes.CDLL(None, use_errno=True).fallocate(   # a hole in it: given back
-                        fd, 3, ctypes.c_long(size - HELD - STEP), ctypes.c_long(STEP)):
-                    raise OSError(ctypes.get_errno(), "fallocate")
+                if size > HELD:
+                    if ctypes.CDLL(None, use_errno=True).fallocate(   # a hole in it: given back
+                            fd, 3, ctypes.c_long(back), ctypes.c_long(size - HELD - back)):
+                        raise OSError(ctypes.get_errno(), "fallocate")
+                    back = size - HELD
                 os.fsync(fd)
-                if size > lap and size % (8 * STEP) == 0:   # what is left may have been taken by its places since
+                turns += 1
+                if size > lap and turns % 8 == 0:   # what is left may have been taken by its places since
                     free = int.from_bytes(free_blocks(fd, disk), "little") & int.from_bytes(left, "little")
                     left = bytearray(free.to_bytes(len(left), "little"))
     finally:
