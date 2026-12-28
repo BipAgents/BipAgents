@@ -157,6 +157,7 @@
       width: width, page: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight, wide: wide.slice(0, 5), cut: cut.slice(0, 5),
       overlap: overlap, empty: empty.slice(0, 5), errors: errors.slice(0, 5), text: words(document.body || document.documentElement).length,
       split: split, markup: markup, refused: refused, low: low,
+      exo: [].filter.call(document.querySelectorAll("[data-exo]"), function (e) { return !e.querySelector(".bip-exo"); }).slice(0, 5).map(function (e) { return e.dataset.exo; }),
       dark: matchMedia("(prefers-color-scheme: dark)").matches, token: TOKEN,
     };
     // the checker's frame (page_check.rs) hears it; alone, the page shows it

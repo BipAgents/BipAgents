@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -31,6 +32,10 @@ CHROME = next((c for c in CANDIDATES if c and os.path.exists(c)), None)
 #: The page's own address in the browser (the apps load it from a string; any origin of ours does here).
 ORIGIN = "http://page.test"
 DOOR = "https://bipstore.invalid/"
+#: The maps' door and what the apps let through it (AgentMaps.kt `allowed`, less the library they ship themselves).
+MAPS = "https://bipmap.invalid/"
+MAP_FILES = re.compile(r"style\.json|tiles/[a-z0-9_-]{1,40}/\d{1,2}/\d{1,6}/\d{1,6}\.pbf|"
+                       r"fonts/[A-Za-z0-9 ,_-]{1,120}/\d{1,5}-\d{1,5}\.pbf|sprite/sprite(@2x)?\.(json|png)")
 ANDROID = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36"
 
 
@@ -83,6 +88,11 @@ class Door:
         got.raise_for_status()
         return got.text
 
+    def map_file(self, path: str) -> tuple:
+        """A file asked through the maps' door: the bridge's, or 404."""
+        got = self.http.get("/v1/maps/" + path) if MAP_FILES.fullmatch(path) else None
+        return (200, got.content) if got is not None and got.status_code == 200 else (404, b"")
+
     def answer(self, op: Dict[str, Any]) -> tuple:
         if not self.admits(op):
             with self.lock:
@@ -113,7 +123,7 @@ class Door:
 class Chrome:
     """A headless Chromium with its DevTools on a port of its own, its profile thrown away at the end."""
 
-    def __init__(self):
+    def __init__(self, *flags: str):
         if CHROME is None:
             raise RuntimeError("no Chromium")
         self.port = free_port()
@@ -121,7 +131,7 @@ class Chrome:
         self.proc = subprocess.Popen(
             [CHROME, "--headless=new", f"--remote-debugging-port={self.port}", f"--user-data-dir={self.profile}",
              "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-extensions",
-             "--disable-background-networking", "--window-size=420,900", "about:blank"],
+             "--disable-background-networking", "--window-size=420,900", *flags, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         deadline = time.time() + 30
         while True:
@@ -174,7 +184,7 @@ class Tab:
         self.send("Runtime.enable")
         self.send("Emulation.setUserAgentOverride", {"userAgent": ANDROID})
         self.send("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True})
-        self.send("Fetch.enable", {"patterns": [{"urlPattern": ORIGIN + "/*"}, {"urlPattern": DOOR + "*"}]})
+        self.send("Fetch.enable", {"patterns": [{"urlPattern": ORIGIN + "/*"}, {"urlPattern": DOOR + "*"}, {"urlPattern": MAPS + "*"}]})
 
     # -- the protocol --------------------------------------------------------------------------------------------
     def _read(self) -> None:
@@ -227,6 +237,10 @@ class Tab:
                 data = json.dumps(body).encode()
                 headers = [{"name": "Content-Type", "value": "application/json; charset=utf-8"},
                            {"name": "Access-Control-Allow-Origin", "value": "*"}, {"name": "Cache-Control", "value": "no-store"}]
+            elif url.startswith(MAPS):
+                status, data = self.door.map_file(url[len(MAPS):])
+                headers = [{"name": "Content-Type", "value": "application/x-protobuf"}, {"name": "X-Content-Type-Options", "value": "nosniff"},
+                           {"name": "Access-Control-Allow-Origin", "value": "*"}]
             else:
                 status, data = 200, self.door.html().encode()
                 headers = [{"name": "Content-Type", "value": "text/html; charset=utf-8"}]

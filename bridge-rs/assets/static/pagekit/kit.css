@@ -25,6 +25,7 @@ max-width:760px;margin-inline:auto;-webkit-font-smoothing:antialiased;overflow-w
 /* nothing wider than the phone (20/11: a line of tags past the screen, the app zoomed the page out to two thirds) */
 :where(body :not(table)){max-width:100%}
 :where(pre:not(.diagram)){white-space:pre-wrap}
+:where(.drawn){white-space:pre;overflow-x:auto;font-family:ui-monospace,monospace}
 :where(html[data-bip-view=inline] body){padding:14px 14px 16px}
 :where(h1){font-size:27px;font-weight:900;line-height:1.15;margin:0 0 4px;letter-spacing:-.01em}
 :where(h2){font-size:18px;font-weight:800;margin:18px 0 8px}

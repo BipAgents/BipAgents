@@ -135,7 +135,9 @@ def default_config(root: Path, fakes: Any, p8_path: str) -> Dict[str, Any]:
         "maps": {"routes_url": fakes.maps.url + "/directions/v2:computeRoutes",
                  "tile_url": fakes.maps.url + "/osm/{z}/{x}/{y}.png", "vector_url": fakes.maps.url + "/vector",
                  # an itinerary's way along the streets (map_route.rs): never FOSSGIS's router from the tests
-                 "streets": "off"},
+                 "streets": "off",
+                 # the 3D exercises' release (exercises.rs): never GitHub from the tests
+                 "exercises_url": fakes.maps.url + "/exercises"},
         # Never isolated by default: `auto` would isolate the sandboxes on Linux with podman (CI); test_sandbox says on.
         # the command box sized from this test's own slice (none: no `memory.high`, so no box), never from the slice
         # of the account running the tests (command_box.rs; review 1/12)
