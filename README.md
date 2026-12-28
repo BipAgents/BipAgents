@@ -90,7 +90,7 @@ irm https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.ps1 | i
 
 Choose your model, then scan the QR code in the [app](https://bipagents.com/beta/). [Self-hosting guide](docs/self-hosting.md) · [Updates and backups](installer/README.md)
 
-**Hosted by Kerfy Studio** · [Request a free beta code](https://bipagents.com/code/) for a private space in the EU.
+**Hosted by Kerfy Studio** · [Join the free beta](https://bipagents.com/beta/) for a private space in the EU.
 Places are limited. Paid plans open after the beta.
 
 - **Weekly AI credit** is shared across the plan. **Solo** includes €1.20, **Plus** €3.60, **Duo** €2.40 and **Famille** €4.80
