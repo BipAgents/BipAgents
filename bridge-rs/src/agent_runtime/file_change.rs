@@ -58,7 +58,7 @@ impl<'a> Volume<'a> {
         if !self.source.starts_with('-')
             && self.source.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
         {
-            if let Some(path) = crate::sent_files::volume_mountpoint(self.source) {
+            if let Some(path) = crate::sent_files::volume_made(self.source) {
                 // Also cover a first mount before the server has saved its
                 // volume state, and standalone tool runs without AppState.
                 if (self.target == Path::new("/envoi") && self.source == crate::sandbox::outbox_volume(agent))

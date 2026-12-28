@@ -222,6 +222,15 @@ pub(crate) fn volume_mountpoint(volume: &str) -> Option<PathBuf> {
     (path.starts_with('/') && plain_relative(path).is_some()).then(|| PathBuf::from(path))
 }
 
+/// The same, the volume made when nobody has yet, as `podman run -v <name>:…` does.
+pub(crate) fn volume_made(volume: &str) -> Option<PathBuf> {
+    volume_mountpoint(volume).or_else(|| {
+        let podman = crate::browsers::pyx::which("podman")?;
+        run(&[podman, "volume".into(), "create".into(), "--ignore".into(), volume.into()]).ok()?;
+        volume_mountpoint(volume)
+    })
+}
+
 pub(crate) const WORKSPACE_MISSING: &str = "no such file in the agent's workspace or downloads";
 
 /// Prefer the agent's own workspace. An old Hermes folder or bind mount
