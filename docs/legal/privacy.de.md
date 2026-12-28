@@ -2,7 +2,7 @@
 
 # Datenschutzerklärung von BipAgents
 
-> Zuletzt aktualisiert: 29. Dezember 2026.
+> Zuletzt aktualisiert: 28. Dezember 2026.
 
 ## Kurz gesagt
 

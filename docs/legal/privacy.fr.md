@@ -2,7 +2,7 @@
 
 # Politique de confidentialité de BipAgents
 
-> Dernière mise à jour : 29 décembre 2026.
+> Dernière mise à jour : 28 décembre 2026.
 
 ## En bref
 

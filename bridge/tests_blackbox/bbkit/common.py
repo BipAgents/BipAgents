@@ -302,3 +302,10 @@ def given_before(bridge, agent: str, key: str) -> None:
     book.setdefault("always", {}).setdefault(agent, {})[key] = time.time()
     path.write_text(json.dumps(book))
     os.chmod(path, 0o600)
+
+
+def last_message(body):
+    """The last message a model was sent, the clock's line aside: the engine adds that line alone, last, when the
+    minute has turned since the one before (local_time.rs `clock_update`; CI of 28/12, 10:06)."""
+    return next(m for m in reversed(body["messages"])
+                if not re.fullmatch(r"<!--bip:now [^>]*-->", str(m.get("content")).strip()))

@@ -2,7 +2,7 @@
 
 # Condiciones de la beta
 
-> Última actualización: 27 de diciembre de 2026.
+> Última actualización: 28 de diciembre de 2026.
 
 La beta pública de BipAgents te permite probar la app y la oferta todo incluido antes de que abran las suscripciones.
 La ofrece Kerfy Studio, el editor de BipAgents.
@@ -13,7 +13,8 @@ La ofrece Kerfy Studio, el editor de BipAgents.
 - **Gratuita.** La beta no cuesta nada: no se pide ningún medio de pago y no se puede comprar nada en la app durante la
   beta. (Si activas los pagos de tus agentes, son tus propias compras, pagadas con tu tarjeta: ver la [política de
   privacidad](privacy.es.md), sección 5.10.)
-- **El crédito de IA de regalo.** 1,20 € de uso del modelo por persona y por semana. Vuelve cada lunes a las 4:00,
+- **El crédito de IA de regalo.** Cada semana, en uso del modelo: 1,20 € en Solo, 3,60 € en Plus, 2,40 € en Dúo y
+  4,80 € en Familia, compartidos. Vuelve cada lunes a las 4:00,
   hora de tu servidor; lo que sobra no pasa a la semana siguiente. Cuando lo hayas gastado, tus conversaciones siguen
   con un pequeño margen; las rutinas, el navegador y las tareas en segundo plano esperan al lunes. No se te cobra
   nada. No se vende ni se reembolsa.

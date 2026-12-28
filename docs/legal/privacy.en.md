@@ -2,7 +2,7 @@ English · [Français](privacy.fr.md) · [Deutsch](privacy.de.md) · [Español](
 
 # BipAgents privacy policy
 
-> Last updated: 29 December 2026.
+> Last updated: 28 December 2026.
 
 ## In short
 

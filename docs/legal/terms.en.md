@@ -2,7 +2,7 @@ English · [Français](terms.fr.md) · [Deutsch](terms.de.md) · [Español](term
 
 # BipAgents terms of use
 
-> Last updated: 23 December 2026.
+> Last updated: 28 December 2026.
 
 Section 9 is changing. For people already using the app, it applies on [date]. In short: an agent can fill in a form,
 accept a site's terms, create an account there and run commands in its isolated space without asking you.
@@ -59,7 +59,7 @@ The app is **free** to download and to use with your own computer or server, wit
 remains at your own cost: your computer or server, its hosting, your model provider, your Internet access and, if
 any, your Tailscale account.
 
-Kerfy Studio also offers a **paid offer**, the all-included offer (Solo, Duo and Family plans, and extra AI credit),
+Kerfy Studio also offers a **paid offer**, the all-included offer (Solo, Plus, Duo and Family plans, and extra AI credit),
 sold as a subscription in the app, on the App Store and Google Play. Its prices and rules are in its
 [terms of sale](offer.en.md).
 

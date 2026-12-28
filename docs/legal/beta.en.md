@@ -2,7 +2,7 @@ English · [Français](beta.fr.md) · [Deutsch](beta.de.md) · [Español](beta.e
 
 # Beta terms
 
-> Last updated: 27 December 2026.
+> Last updated: 28 December 2026.
 
 The BipAgents public beta lets you try the app and the all-included offer before subscriptions open. It is provided by
 Kerfy Studio, the publisher of BipAgents.
@@ -13,7 +13,8 @@ Kerfy Studio, the publisher of BipAgents.
 - **Free.** The beta costs nothing: no payment method is asked for and no purchase is possible in the app during the
   beta. (If you turn on payments by your agents, those are your own purchases, paid with your card: see the [privacy
   policy](privacy.en.md), section 5.10.)
-- **The AI credit offered.** 1.20 € of model use per person and per week. It comes back every Monday at 4 a.m., your
+- **The AI credit offered.** Each week, in model use: 1.20 € on Solo, 3.60 € on Plus, 2.40 € on Duo and 4.80 € on
+  Family, shared. It comes back every Monday at 4 a.m., your
   server's time; what is left does not carry over to the next week. Once this credit is used, your conversations go
   on, on a small margin; routines, the browser and background tasks wait for Monday. Nothing is charged to you. It
   cannot be sold or refunded.
