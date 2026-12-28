@@ -792,6 +792,19 @@ pub fn save_marked(
     page: Option<&str>,
     mark: Option<&Mark>,
 ) -> anyhow::Result<Dict> {
+    save_asked(config, agent, html, title, page, mark, &crate::exercises::asked(html))
+}
+
+/// [`save_marked`], its exercises read already (create_page fetches their pictures first).
+pub fn save_asked(
+    config: &Config,
+    agent: &str,
+    html: &str,
+    title: &str,
+    page: Option<&str>,
+    mark: Option<&Mark>,
+    exercises: &crate::exercises::Asked,
+) -> anyhow::Result<Dict> {
     let html = tk::strip(html);
     if html.is_empty() {
         return Err(ValueError("the page is empty: give its whole HTML".into()).into());
@@ -852,7 +865,7 @@ pub fn save_marked(
     let with_maps = expand_maps(config, agent, html)?;
     let (locked, outside) = lock_with(&with_maps, &title, tint.as_deref());
     let locked = inline_maps(config, agent, &locked);
-    let locked = locked.replacen("<style id=\"bip-kit\">", &(crate::exercises::seed(config, html) + "<style id=\"bip-kit\">"), 1);
+    let locked = locked.replacen("<style id=\"bip-kit\">", &(crate::exercises::seed(config, exercises) + "<style id=\"bip-kit\">"), 1);
     // the mark it had stays; a new one adds to it
     let kept = Mark {
         group: known.get("group").map(py::truthy).unwrap_or(false) || mark.is_some_and(|m| m.group),

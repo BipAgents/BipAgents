@@ -1492,17 +1492,19 @@ pub fn page_tool_marked(
     }
     // its exercises' pictures fetched first (exercises.rs); this runs on a blocking thread
     let html = tk::str_or_empty(arguments.get("html"));
+    let asked = crate::exercises::asked(&html);
     let mut exercises = match tokio::runtime::Handle::try_current() {
-        Ok(runtime) if html.contains("data-exo") => runtime.block_on(crate::exercises::prepare(config, &html)),
+        Ok(runtime) if html.contains("data-exo") => runtime.block_on(crate::exercises::prepare(config, &asked)),
         _ => String::new(),
     };
-    let made = match pages::save_marked(
+    let made = match pages::save_asked(
         config,
         &agent.name,
         &html,
         &tk::str_or_empty(arguments.get("title")),
         if page.is_empty() { None } else { Some(&page) },
         mark,
+        &asked,
     ) {
         Ok(made) => made,
         Err(err) => return caught(err),

@@ -24,6 +24,8 @@ use crate::tools_knowledge as tk;
 
 pub const RELEASES: &str = "https://github.com/BipAgents/BipAgents/releases/download";
 pub const CACHE_BYTES: u64 = 64 * 1024 * 1024;
+/// Different names read in one page: a session has a dozen.
+const NAMES: usize = 200;
 /// Different exercises with their picture in one page; the next ones ask for it when it opens.
 const STILLS: usize = 24;
 /// The whole wait for a page's pictures; what is not here by then comes when the page opens.
@@ -46,6 +48,8 @@ struct Catalogue {
     release: &'static str,
     exercises: Vec<Exercise>,
     files: HashMap<String, File>,
+    /// Each plain name (`plain`), the usual ones first: its exercise.
+    named: HashMap<String, usize>,
     /// In how many exercises a word is.
     known: HashMap<String, usize>,
 }
@@ -53,7 +57,7 @@ struct Catalogue {
 static CATALOGUE: LazyLock<Catalogue> = LazyLock::new(|| {
     let mut lines = include_str!("../assets/exercises.txt").lines().skip(1);
     let release = lines.next().unwrap_or_default();
-    let (mut exercises, mut files, mut known, mut at) = (Vec::new(), HashMap::new(), HashMap::new(), 0);
+    let (mut exercises, mut files, mut known, mut at) = (Vec::<Exercise>::new(), HashMap::new(), HashMap::new(), 0);
     let mut file = |entry: &'static str| {
         let (sha, len) = entry.split_once(':').unwrap_or((entry, "0"));
         let (door, len) = (door(sha), len.parse().unwrap_or(0));
@@ -73,7 +77,11 @@ static CATALOGUE: LazyLock<Catalogue> = LazyLock::new(|| {
         words.iter().for_each(|w| *known.entry(w.clone()).or_insert(0) += 1);
         exercises.push(Exercise { name, words, doors });
     }
-    Catalogue { release, exercises, files, known }
+    let mut named: HashMap<String, usize> = exercises.iter().enumerate().rev().map(|(i, e)| (plain(e.name), i)).collect();
+    for (bare, usual) in USUAL {
+        named.extend(exercises.iter().position(|e| e.name == usual).map(|i| (bare.to_string(), i)));
+    }
+    Catalogue { release, exercises, files, named, known }
 });
 
 fn door(sha: &str) -> String {
@@ -124,6 +132,8 @@ const USUAL: [(&str, &str); 61] = [
 
 /// Lower case, no accent, plain words in the singular, in the catalogue's own words.
 fn plain(name: &str) -> String {
+    #[cfg(test)]
+    tests::WORK.with(|w| w.set((w.get().0 + 1, w.get().1)));
     let text = tk::ascii_fold(name).to_lowercase().replace(['\'', '’'], "");
     let words = text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty());
     let words = words.map(|w| match w {
@@ -134,7 +144,9 @@ fn plain(name: &str) -> String {
     });
     let mut text = format!(" {} ", words.collect::<Vec<_>>().join(" "));
     for (other, ours) in SAME {
-        text = text.replace(&format!(" {other} "), &format!(" {ours} "));
+        if text.contains(other) {
+            text = text.replace(&format!(" {other} "), &format!(" {ours} "));
+        }
     }
     text.trim().to_string()
 }
@@ -147,15 +159,20 @@ fn words(name: &str) -> HashSet<String> {
         .collect()
 }
 
+/// The exercise of that very name, in other words or not.
+fn exact(name: &str) -> Option<usize> {
+    CATALOGUE.named.get(&plain(name)).copied()
+}
+
 /// The exercise a name means (its place in the catalogue), else the three closest names. Rare words count more; a
 /// name with a word the exercise has not (but « standing ») is never guessed.
 fn find(name: &str) -> Result<usize, Vec<&'static str>> {
     let c = &*CATALOGUE;
-    let asked = plain(name);
-    let usual = USUAL.iter().find(|(bare, _)| *bare == asked).map(|(_, usual)| *usual);
-    if let Some(i) = c.exercises.iter().position(|e| usual.map_or_else(|| plain(e.name) == asked, |u| e.name == u)) {
+    if let Some(i) = exact(name) {
         return Ok(i);
     }
+    #[cfg(test)]
+    tests::WORK.with(|w| w.set((w.get().0, w.get().1 + 1)));
     let asked = words(name);
     let weight = |w: &String| ((c.exercises.len() + 1) as f64 / c.known.get(w).map_or(0.5, |n| *n as f64)).ln();
     let total = |words: &HashSet<String>| words.iter().map(weight).sum::<f64>();
@@ -180,48 +197,56 @@ static SCRIPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<script\b[^>
 static QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"\\\n<>]{3,80})"|'([^'\\\n<>]{3,80})'"#).expect("valid regex"));
 static WOMAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bdata-sex\s*=\s*["']?[fw]"#).expect("valid regex"));
 
-/// A page's exercises: those its tags name, and those a script of it that draws such tags may name (a quoted name of
-/// the catalogue in its data). `(as written, what it means)`, each name once.
-fn asked(html: &str) -> Vec<(String, Result<usize, Vec<&'static str>>)> {
+/// A page's exercises: those its tags name (guessed when close), and those a script of it that draws such tags has in
+/// its data (a quoted name of the catalogue: never guessed, a script may quote thousands of texts).
+#[derive(Default)]
+pub struct Asked {
+    /// 0: the man's body, 1: the woman's.
+    sex: usize,
+    /// As written, and what it means; each name once.
+    names: Vec<(String, Option<usize>)>,
+}
+
+/// Read once for a page being saved: for `prepare`, then `seed`.
+pub fn asked(html: &str) -> Asked {
     if !html.contains("data-exo") {
-        return Vec::new();
+        return Asked::default();
     }
-    let mut out: Vec<(String, Result<usize, Vec<&'static str>>)> = Vec::new();
+    let mut out: Vec<(String, Option<usize>)> = Vec::new();
     let mut add = |found: regex::Captures, guess: bool| {
+        if out.len() >= NAMES {
+            return;
+        }
         let name = tk::squeeze(found.get(1).or(found.get(2)).map_or("", |m| m.as_str())).to_lowercase();
         // a name a script puts together (`${e.exo}`, `' + e.exo + '`) is in its data
         if !name.contains(['$', '+', '{']) && !out.iter().any(|(n, _)| *n == name) {
-            let means = find(&name);
-            if !guess || means.is_ok() {
+            let means = if guess { find(&name).ok() } else { exact(&name) };
+            if guess || means.is_some() {
                 out.push((name, means));
             }
         }
     };
-    TAGGED.captures_iter(html).for_each(|c| add(c, false));
+    TAGGED.captures_iter(html).for_each(|c| add(c, true));
     for script in SCRIPT.captures_iter(html).filter(|s| s[1].contains("data-exo") || s[1].contains("dataset.exo")) {
-        QUOTED.captures_iter(script.get(1).map_or("", |m| m.as_str())).for_each(|c| add(c, true));
+        QUOTED.captures_iter(script.get(1).map_or("", |m| m.as_str())).for_each(|c| add(c, false));
     }
-    out
-}
-
-fn sex(html: &str) -> usize {
-    WOMAN.is_match(html) as usize
+    Asked { sex: WOMAN.is_match(html) as usize, names: out }
 }
 
 /// What the page carries before its kit (pagekit/exo.js reads it): its exercises' doors, and their pictures when they
 /// are here. "" for a page without exercises.
-pub fn seed(config: &Config, html: &str) -> String {
-    let (sex, mut all, mut pictures) = (sex(html), Map::new(), HashMap::new());
-    for (name, means) in asked(html) {
-        let Ok(i) = means else { continue };
-        let e = &CATALOGUE.exercises[i];
+pub fn seed(config: &Config, asked: &Asked) -> String {
+    let (sex, mut all, mut pictures) = (asked.sex, Map::new(), HashMap::new());
+    for (name, means) in &asked.names {
+        let Some(i) = means else { continue };
+        let e = &CATALOGUE.exercises[*i];
         if pictures.len() < STILLS {
             pictures.entry(e.doors[2 + sex].clone()).or_insert_with_key(|door| {
                 let still = kept(config, door)?;
                 Some(format!("data:image/webp;base64,{}", base64::engine::general_purpose::STANDARD.encode(still)))
             });
         }
-        all.insert(name, json!([e.name, e.doors[0], e.doors[1], e.doors[2], e.doors[3]]));
+        all.insert(name.clone(), json!([e.name, e.doors[0], e.doors[1], e.doors[2], e.doors[3]]));
     }
     if all.is_empty() {
         return String::new();
@@ -299,33 +324,34 @@ pub async fn file(config: &Config, door: &str) -> Option<Vec<u8>> {
 
 /// Before a page is saved: its exercises' pictures fetched, all at once. What to tell the agent: the names not found
 /// with the closest ones, and what a name close to an exercise's was taken for.
-pub async fn prepare(config: &Config, html: &str) -> String {
-    let (sex, mut doors, mut taken, mut missing) = (sex(html), Vec::new(), Vec::new(), Vec::new());
-    for (name, means) in asked(html) {
+pub async fn prepare(config: &Config, asked: &Asked) -> String {
+    let (sex, mut doors, mut taken, mut missing) = (asked.sex, Vec::new(), Vec::new(), Vec::new());
+    for (name, means) in &asked.names {
         match means {
-            Ok(i) => {
-                let e = &CATALOGUE.exercises[i];
-                if e.words != words(&name) {
+            Some(i) => {
+                let e = &CATALOGUE.exercises[*i];
+                if e.words != words(name) {
                     taken.push(format!("« {name} » = {}", e.name));
                 }
                 if doors.len() < STILLS && !doors.contains(&e.doors[2 + sex]) {
                     doors.push(e.doors[2 + sex].clone());
                 }
             }
-            Err(_) => missing.push(name),
+            None => missing.push(name),
         }
     }
     let _ = tokio::time::timeout(STILLS_WAIT, futures::future::join_all(doors.iter().map(|d| file(config, d)))).await;
     let taken = if taken.is_empty() { String::new() } else { format!("\nExercises shown: {}.", taken.join(", ")) };
-    taken + &unknown(missing.iter().map(String::as_str))
+    taken + &unknown(missing.into_iter().map(String::as_str))
 }
 
 /// What to tell the agent about names there is no exercise for ("": none).
 pub fn unknown<'a>(names: impl Iterator<Item = &'a str>) -> String {
     let mut said: Vec<String> = names
-        .filter_map(|n| {
-            let closest = find(n).err()?.join(", ");
-            Some(format!("« {} » (closest: {})", tk::head(n, 60), if closest.is_empty() { "none" } else { &closest }))
+        .map(|n| {
+            // (a name in a script's data is not guessed: its exercise is the closest one then)
+            let closest = find(n).map_or_else(|closest| closest.join(", "), |i| CATALOGUE.exercises[i].name.into());
+            format!("« {} » (closest: {})", tk::head(n, 60), if closest.is_empty() { "none" } else { &closest })
         })
         .collect();
     said.dedup();
@@ -342,6 +368,36 @@ and update the page; else take the tag out.",
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Names made plain, names guessed.
+        pub static WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    /// Review 28/12: every quoted text of a script was compared with the 682 names made plain again (5 000 texts: 37 s).
+    #[test]
+    fn a_script_s_texts_are_looked_up_never_guessed() {
+        LazyLock::force(&CATALOGUE);
+        let texts: String = (0..5000).map(|i| format!("{{n:\"Lait {i} on the band with dumbbells\",exo:'push-ups'}},")).collect();
+        let html = format!(
+            "<div data-exo=\"incline dumbbell press\"></div><div data-exo=\"yoga\"></div><script>const S=[{texts}{{exo:\"incline \
+             dumbbell press machine\"}}];S.map(e=>`<div data-exo=\"${{e.exo}}\"></div>`)</script>"
+        );
+        WORK.set((0, 0));
+        let asked = asked(&html);
+        let (plains, guesses) = WORK.get();
+        assert_eq!(guesses, 2, "only what a tag names is guessed");
+        assert!(plains <= 5_010, "one look at each different text: {plains}");
+        let names: Vec<_> = asked.names.iter().map(|(n, i)| (n.as_str(), i.map(|i| CATALOGUE.exercises[i].name))).collect();
+        assert_eq!(names, [("incline dumbbell press", Some("Dumbbell Incline Bench Press")), ("yoga", None), ("push-ups", Some("Push Up"))]);
+        // tags are guessed, so they are counted
+        let many: String = (0..5000).map(|i| format!("<div data-exo=\"yoga {i}\"></div>")).collect();
+        WORK.set((0, 0));
+        assert_eq!(super::asked(&many).names.len(), NAMES);
+        assert_eq!(WORK.get().1, NAMES);
+        // a script's name close to an exercise's: said when the page's check finds it empty
+        assert!(unknown(["dumbbell incline press"].into_iter()).contains("(closest: Dumbbell Incline Bench Press)"));
+    }
 
     fn named(name: &str) -> &'static str {
         find(name).map_or("", |i| CATALOGUE.exercises[i].name)
