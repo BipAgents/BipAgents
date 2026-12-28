@@ -506,9 +506,44 @@ async fn the_month_s_credit_used_stops_a_task_after_its_step_refuses_new_ones_an
     std::fs::write(&credit, json!({"state": "full", "resumes": 1.0}).to_string()).unwrap();
     assert!(!board.credit_used());
     std::fs::write(&credit, json!({"state": "ok"}).to_string()).unwrap();
+    let back = started_days_ago(&config, &id);
     board.resume_after_credit(&config).await;
     assert_eq!(words(&fake.lock().unwrap().runs["r2"]["input"]), jobs::CONTINUE);
     assert_eq!(view(&board, &id)["state"], "running");
+    // the working line was gone while it waited: its clock counts from now, not from two days ago
+    assert!(view(&board, &id)["started"].as_f64().unwrap() > back + 86_400.0);
+    forget(&config, &agent, &id).await;
+}
+
+/// The task's file as if it had started two days ago; that start.
+fn started_days_ago(config: &Config, id: &str) -> f64 {
+    let path = std::path::Path::new(&config.data_dir()).join("jobs").join(format!("{id}.json"));
+    let mut job: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let started = job["started"].as_f64().unwrap() - 2.0 * 86_400.0;
+    job["started"] = json!(started);
+    std::fs::write(&path, job.to_string()).unwrap();
+    started
+}
+
+/// A task cut by the bridge's restart: its working line stays meanwhile, so its clock goes on.
+#[tokio::test]
+async fn a_task_cut_by_a_restart_keeps_its_working_lines_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_fake, url) = gateway(1000, 10).await;
+    let (config, agent) = setup(dir.path(), &url);
+    let board = board(&config, None);
+    let id = id_of(&create(&board, &agent, "Long", "Fais-le.").await.unwrap());
+    let started = started_days_ago(&config, &id);
+    let path = std::path::Path::new(&config.data_dir()).join("jobs").join(format!("{id}.json"));
+    let mut job: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (key, value) in [("state", json!("paused")), ("reason", json!(jobs::RESTART_REASON)),
+                         ("waiting_since", json!(bipbridge::py::time_time() - 30.0))] {
+        job[key] = value;
+    }
+    std::fs::write(&path, job.to_string()).unwrap();
+    board.resume_after_restart().await;
+    let now = view(&board, &id);
+    assert_eq!((now["state"].as_str(), now["started"].as_f64()), (Some("running"), Some(started)));
     forget(&config, &agent, &id).await;
 }
 

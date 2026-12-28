@@ -3133,6 +3133,10 @@ tell them in one plain sentence that {} finished it and has its result for them;
                 return Err(job_error("nothing to resume"));
             };
             let before = job.clone();
+            // its line gone meanwhile (a long wait): back, its clock starts again, never the days it waited
+            if !at_work_now(&job, py::time_time()) {
+                job.insert("started".into(), json!(py::time_time()));
+            }
             // D3: keep `queued_text` on disk until `launch` saves "running" so a crash during launch recovers its prompt
             let text = match job.get("queued_text") {
                 Some(Value::String(text)) if !text.is_empty() => text.clone(),
@@ -4290,6 +4294,8 @@ a new one with start_task, with the change.", true);
                 let before = latest.clone();
                 latest.insert("state".into(), json!("new"));
                 latest.insert("passed_at".into(), json!(py::time_time()));
+                // the working line's clock (bg_work.rs): this work's start, never the first one's (28/12: « 2 160 min »)
+                latest.insert("started".into(), json!(py::time_time()));
                 for gone in ["handed_back", "report", "untaken", "silent", "silent_end"] {
                     latest.remove(gone);
                 }
