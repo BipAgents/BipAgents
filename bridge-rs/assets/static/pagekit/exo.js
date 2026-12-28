@@ -1,5 +1,5 @@
 /* The exercises of a page (exercises.rs puts this in the kit's script, before the guard, only when the page has some):
-   every [data-exo] shows its still picture; a tap plays the real movement in 3D in its place (vendor/exo-player.js,
+   every [data-exo] shows its still picture (in the page's own HTML already when it can: exercises.rs `show`); a tap plays the real movement in 3D in its place (vendor/exo-player.js,
    through the app's maps door). One player at a time, stopped when it leaves the screen. Without a place behind the
    page, or without WebGL, the picture stays. */
 (function () {
@@ -12,6 +12,7 @@
   var word = function (i) { return (WORDS[lang().slice(0, 2).toLowerCase()] || WORDS.en)[i]; };
   var sex = seed.sex, boxes = [], live = null, library = null;
 
+  function key(el) { return el.dataset.exo.replace(/\s+/g, " ").trim().toLowerCase(); }
   function door(address) {
     return fetch(BASE + address + ".pbf").then(function (r) {
       if (!r.ok) throw new Error("exercise " + r.status);
@@ -97,11 +98,12 @@
     if (live && !live.box.isConnected) stop();
     boxes = boxes.filter(function (b) { return b.isConnected; });
     doc.querySelectorAll("[data-exo]").forEach(function (el) {
-      var exo = seed.all[el.dataset.exo.replace(/\s+/g, " ").trim().toLowerCase()];
-      if (!exo || el.querySelector(".bip-exo")) return;
-      var box = make("div", "bip-exo", el);
+      var exo = seed.all[key(el)];
+      var box = el.querySelector(".bip-exo");
+      if (!exo || (box && box.exo)) return;
+      box = box || make("span", "bip-exo", el);
       box.exo = exo;
-      box.img = make("img", "", box);
+      box.img = box.querySelector("img") || make("img", "", box);
       box.img.alt = exo[0];
       make("i", "", box);
       box.setAttribute("role", "button");
@@ -116,19 +118,14 @@
     });
   }
 
-  make("style", "", doc.head).textContent =
-    ".bip-exo{position:relative;aspect-ratio:4/3;width:100%;max-width:480px;margin:8px auto;border-radius:16px;overflow:hidden;cursor:pointer;" +
-    "background:rgba(128,140,155,.12);-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none}" +
-    ".bip-exo>img,.bip-exo>canvas{position:absolute;inset:0;width:100%;height:100%;margin:0;border-radius:0;object-fit:contain}" +
-    ".bip-exo>canvas{opacity:0}.bip-exo.live>canvas{opacity:1}.bip-exo.live>img,.bip-exo.live>i{visibility:hidden}" +
-    ".bip-exo>i{display:none;position:absolute;right:10px;bottom:10px;width:34px;height:34px;border-radius:50%;background:rgba(20,24,32,.55)}" +
-    ".bip-exo-3d .bip-exo>i{display:block}.bip-exo>i::after{content:'';position:absolute;left:13px;top:10px;border:7px solid transparent;border-left:11px solid #fff;border-right:0}" +
-    ".bip-exo.wait>i{animation:bip-exo 1s infinite alternate}@keyframes bip-exo{to{opacity:.35}}" +
-    ".bip-exo>button{position:absolute;bottom:10px;margin:0;width:auto;min-height:0;height:34px;padding:0 14px;border:0;border-radius:17px;font:600 14px/34px var(--font,system-ui);background:rgba(20,24,32,.55);color:#fff;box-shadow:none}" +
-    ".bip-exo>.bip-exo-wrong{left:10px;max-width:calc(100% - 64px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.bip-exo>.bip-exo-wrong.on{background:#d92f23}.bip-exo>.bip-exo-wrong.ok{background:#1f9d57}" +
-    ".bip-exo>.bip-exo-who{right:10px;width:34px;padding:0;font-size:17px}" +
-    ".bip-exo-name{position:absolute;left:14px;top:10px;font:600 14px/1.3 var(--font,system-ui);color:inherit}";
   if (window.WebGL2RenderingContext) door("0/0").then(function () { doc.documentElement.classList.add("bip-exo-3d"); }, function () {});
-  var begin = function () { fill(); new MutationObserver(fill).observe(doc.body, { childList: true, subtree: true }); };
+  var begin = function () {
+    doc.querySelectorAll("[data-exo] > .bip-exo > img").forEach(function (img) {
+      var exo = seed.all[key(img.parentNode.parentNode)];
+      if (exo) seed.pictures[exo[3 + sex]] = img.src;
+    });
+    fill();
+    new MutationObserver(fill).observe(doc.body, { childList: true, subtree: true });
+  };
   doc.readyState === "loading" ? doc.addEventListener("DOMContentLoaded", begin) : begin();
 })();

@@ -503,11 +503,11 @@ pub fn kit_with(tint: Option<&str>, store: bool, exo: bool) -> String {
     let tint = tint.filter(|t| crate::souls::CATEGORIES.contains(t)).unwrap_or("");
     // the guard last: it wraps what store.js wraps (its fields' marks still made), then nothing can unwrap it
     let store = if store { store_js() } else { "" };
-    let exo = if exo { crate::exercises::kit_js() } else { String::new() };
+    let (exo_css, exo) = if exo { (crate::exercises::kit_css(), crate::exercises::kit_js()) } else { ("", String::new()) };
     let script = [kit_js(), store, &exo, guard_js()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
     format!(
         "<style id=\"bip-kit\">{}</style><script id=\"bip-kit-js\">{}</script>",
-        kit_css().replace("</style", "<\\/style"),
+        (kit_css().to_string() + exo_css).replace("</style", "<\\/style"),
         script.replace("__BIP_TINT__", tint).replace("</script", "<\\/script")
     )
 }
@@ -865,7 +865,8 @@ pub fn save_asked(
     let with_maps = expand_maps(config, agent, html)?;
     let (locked, outside) = lock_with(&with_maps, &title, tint.as_deref());
     let locked = inline_maps(config, agent, &locked);
-    let locked = locked.replacen("<style id=\"bip-kit\">", &(crate::exercises::seed(config, exercises) + "<style id=\"bip-kit\">"), 1);
+    let (locked, shown) = crate::exercises::show(config, &locked, exercises);
+    let locked = locked.replacen("<style id=\"bip-kit\">", &(crate::exercises::seed(config, exercises, &shown) + "<style id=\"bip-kit\">"), 1);
     // the mark it had stays; a new one adds to it
     let kept = Mark {
         group: known.get("group").map(py::truthy).unwrap_or(false) || mark.is_some_and(|m| m.group),

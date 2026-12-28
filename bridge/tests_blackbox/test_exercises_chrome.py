@@ -27,10 +27,10 @@ document.getElementById("more").innerHTML = more.map(m => `<div class="card"><h2
 
 
 class Release:
-    """The release's download, by pieces, as GitHub gives them (`junk`: other bytes)."""
+    """The release's download, by pieces, as GitHub gives them (`junk`: other bytes; « endless »: they never stop)."""
 
     def __init__(self, junk=False):
-        self.asked = []
+        self.asked, self.sent = [], 0
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -43,6 +43,13 @@ class Release:
                         whole.seek(first)
                         data = whole.read(last - first + 1)
                 self.send_response(206)
+                if junk == "endless":
+                    self.end_headers()
+                    try:
+                        while True:
+                            outer.sent += self.wfile.write(bytes(1 << 20))
+                    except OSError:
+                        return
                 self.send_header("content-length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -75,6 +82,15 @@ def test_other_bytes_are_refused_and_the_page_is_made_all_the_same(bridges):
     release.close()
 
 
+def test_a_release_that_never_stops_is_left_at_once(bridges):
+    release = Release(junk="endless")   # review 28/12: 11 GB of memory in 8 s
+    bridge = bridges.new("exo", lambda c: c["maps"].update({"exercises_url": release.url})).start()
+    give_token(bridge)
+    assert call(bridge, "create_page", {"html": PAGE, "title": "Séance"})["isError"] is False
+    assert len(release.asked) == 3 and release.sent < 64 << 20, release.sent
+    release.close()
+
+
 @real
 def test_a_tap_plays_the_movement_and_it_stops_off_the_screen(bridges):
     release = Release()
@@ -86,6 +102,11 @@ def test_a_tap_plays_the_movement_and_it_stops_off_the_screen(bridges):
     chrome = Chrome("--use-angle=swiftshader", "--enable-unsafe-swiftshader")
     try:
         tab = chrome.tab(Door(bridge.url, AUTH, media_of(result)))
+        # before any script runs (Android's conversation, until the first touch): the pictures of the page's own tags
+        tab.send("Emulation.setScriptExecutionDisabled", {"value": True})
+        tab.open()
+        assert tab.eval("[...document.querySelectorAll('[data-exo] > .bip-exo > img')].map(i => i.naturalWidth)") == [640, 640]
+        tab.send("Emulation.setScriptExecutionDisabled", {"value": False})
         tab.open()
         shown = "[...document.querySelectorAll('.bip-exo > img')].filter(i => i.src.startsWith('data:') && i.naturalWidth === 640).length"
         assert tab.eval(shown) == 3, tab.errors()   # the one a script draws too, through the guard

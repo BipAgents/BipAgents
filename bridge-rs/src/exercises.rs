@@ -197,8 +197,8 @@ static SCRIPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<script\b[^>
 static QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"\\\n<>]{3,80})"|'([^'\\\n<>]{3,80})'"#).expect("valid regex"));
 static WOMAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bdata-sex\s*=\s*["']?[fw]"#).expect("valid regex"));
 
-/// A page's exercises: those its tags name (guessed when close), and those a script of it that draws such tags has in
-/// its data (a quoted name of the catalogue: never guessed, a script may quote thousands of texts).
+/// A page's exercises: those its tags name (guessed when close), and the quoted names of
+/// the catalogue in its scripts, whose data may draw such tags (never guessed: a script may quote thousands of texts).
 #[derive(Default)]
 pub struct Asked {
     /// 0: the man's body, 1: the woman's.
@@ -227,24 +227,49 @@ pub fn asked(html: &str) -> Asked {
         }
     };
     TAGGED.captures_iter(html).for_each(|c| add(c, true));
-    for script in SCRIPT.captures_iter(html).filter(|s| s[1].contains("data-exo") || s[1].contains("dataset.exo")) {
+    for script in SCRIPT.captures_iter(html) {
         QUOTED.captures_iter(script.get(1).map_or("", |m| m.as_str())).for_each(|c| add(c, false));
     }
     Asked { sex: WOMAN.is_match(html) as usize, names: out }
 }
 
-/// What the page carries before its kit (pagekit/exo.js reads it): its exercises' doors, and their pictures when they
-/// are here. "" for a page without exercises.
-pub fn seed(config: &Config, asked: &Asked) -> String {
+/// A picture kept here, as a page carries it.
+fn still(config: &Config, door: &str) -> Option<String> {
+    Some(format!("data:image/webp;base64,{}", base64::engine::general_purpose::STANDARD.encode(kept(config, door)?)))
+}
+
+/// A tag that asks for an exercise, or what is no tag of the page (a script, a style, a comment).
+static PLACE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<script\b.*?</script\s*>|<style\b.*?</style\s*>|<!--.*?-->|<[a-z][a-z0-9-]*\b[^<>]*?\sdata-exo\s*=\s*(?:"([^"<>]{1,80})"|'([^'<>]{1,80})')[^<>]*>"#)
+        .expect("valid regex")
+});
+
+/// The page (locked: pages.rs) with each picture in its tag's own HTML: seen where no script runs yet (Android's
+/// conversation before the first touch, a card's picture). And the doors of the pictures put in.
+pub fn show(config: &Config, locked: &str, asked: &Asked) -> (String, HashSet<String>) {
+    let (mut shown, mut room) = (HashSet::new(), STILLS);
+    let html = PLACE.replace_all(locked, |c: &regex::Captures| {
+        let tag = c[0].to_string();
+        let Some(name) = c.get(1).or(c.get(2)).map(|m| tk::squeeze(m.as_str()).to_lowercase()) else { return tag };
+        let Some(e) = asked.names.iter().find(|(n, _)| *n == name).and_then(|(_, i)| CATALOGUE.exercises.get((*i)?)) else { return tag };
+        let door = &e.doors[2 + asked.sex];
+        let Some(still) = (room > 0).then(|| still(config, door)).flatten() else { return tag };
+        room -= 1;
+        shown.insert(door.clone());
+        format!("{tag}<span class=\"bip-exo\"><img alt=\"{}\" src=\"{still}\"></span>", e.name)
+    });
+    (html.into_owned(), shown)
+}
+
+/// What the page carries before its kit (pagekit/exo.js reads it): its exercises' doors, and the pictures here that its
+/// HTML has not (`shown`). "" for a page without exercises.
+pub fn seed(config: &Config, asked: &Asked, shown: &HashSet<String>) -> String {
     let (sex, mut all, mut pictures) = (asked.sex, Map::new(), HashMap::new());
     for (name, means) in &asked.names {
         let Some(i) = means else { continue };
         let e = &CATALOGUE.exercises[*i];
-        if pictures.len() < STILLS {
-            pictures.entry(e.doors[2 + sex].clone()).or_insert_with_key(|door| {
-                let still = kept(config, door)?;
-                Some(format!("data:image/webp;base64,{}", base64::engine::general_purpose::STANDARD.encode(still)))
-            });
+        if pictures.len() + shown.len() < STILLS && !shown.contains(&e.doors[2 + sex]) {
+            pictures.entry(e.doors[2 + sex].clone()).or_insert_with_key(|door| still(config, door));
         }
         all.insert(name.clone(), json!([e.name, e.doors[0], e.doors[1], e.doors[2], e.doors[3]]));
     }
@@ -257,7 +282,11 @@ pub fn seed(config: &Config, asked: &Asked) -> String {
 
 pub const SEED_ID: &str = "bip-exo-seed";
 
-/// pagekit/exo.js, for a page that has exercises.
+/// pagekit/exo.css and exo.js, for a page that has exercises.
+pub fn kit_css() -> &'static str {
+    crate::assets::text(&crate::assets::STATIC, "pagekit/exo.css").unwrap_or("")
+}
+
 pub fn kit_js() -> String {
     let source = crate::assets::text(&crate::assets::STATIC, "pagekit/exo.js").unwrap_or("");
     source.replace("__BIP_EXO_PLAYER__", &PLAYER.0)
@@ -307,7 +336,9 @@ pub async fn file(config: &Config, door: &str) -> Option<Vec<u8>> {
     let file = CATALOGUE.files.get(door)?;
     let url = format!("{}/{}/exercises.bin", config.maps.exercises_url, CATALOGUE.release);
     let range = format!("bytes={}-{}", file.at, file.at + file.len - 1);
-    let answer = HTTP.get(url).header("range", range).send().await.ok().filter(|r| r.status() == 206)?;
+    let answer = HTTP.get(url).header("range", range).send().await.ok().filter(|r| {
+        r.status() == 206 && r.content_length() == Some(file.len as u64) // never more than asked, whoever answers
+    })?;
     let data = answer.bytes().await.ok()?;
     if hex::encode(sha2::Sha256::digest(&data))[..32] != *file.sha {
         tracing::warn!(file = file.sha, "exercise file refused: not the catalogue's");
@@ -397,6 +428,29 @@ mod tests {
         assert_eq!(WORK.get().1, NAMES);
         // a script's name close to an exercise's: said when the page's check finds it empty
         assert!(unknown(["dumbbell incline press"].into_iter()).contains("(closest: Dumbbell Incline Bench Press)"));
+    }
+
+    #[test]
+    fn a_picture_is_in_its_tag_s_html_before_any_script_and_only_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let html = "<!-- <div data-exo=\"front plank\"> --><p class=x data-exo='Front  Plank'></p><div data-exo=\"yoga\"></div>\
+                    <script type=\"application/json\">[\"push-ups\"]</script><script>draw(`<div data-exo=\"${x}\"></div>`)</script>";
+        let asked = asked(html);
+        assert_eq!(asked.names.iter().filter(|(_, i)| i.is_some()).count(), 2, "its data may be in another script");
+        assert_eq!(show(&config, html, &asked), (html.to_string(), HashSet::new()), "no picture here yet: as it was");
+        let still_of = |name: &str| CATALOGUE.exercises[find(name).unwrap()].doors[2].clone();
+        std::fs::create_dir_all(folder(&config)).unwrap();
+        for name in ["front plank", "push up"] {
+            std::fs::write(folder(&config).join(CATALOGUE.files[&still_of(name)].sha), name).unwrap();
+        }
+        let (page, shown) = show(&config, html, &asked);
+        assert!(page.contains("<p class=x data-exo='Front  Plank'><span class=\"bip-exo\"><img alt=\"Front Plank on Elbows\" src=\"data:image/webp;base64,"));
+        assert_eq!((page.matches("<img").count(), shown.len()), (1, 1));
+        let seed = seed(&config, &asked, &shown);
+        assert_eq!(seed.matches("data:image/webp").count(), 1, "the one a script draws, not the one in the page");
+        assert!(seed.contains(&format!("\"{}\":\"data:", still_of("push up"))));
     }
 
     fn named(name: &str) -> &'static str {
