@@ -92,7 +92,7 @@ irm https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.ps1 | i
 
 Choisis ton modèle puis scanne le QR code dans [l’app](https://bipagents.com/fr/beta/). [Guide d’installation](docs/self-hosting.fr.md) · [Mises à jour et sauvegardes](installer/README.fr.md)
 
-**Chez Kerfy Studio** · [Demande un code pour la bêta gratuite](https://bipagents.com/fr/code/) et profite d’un espace privé dans l’UE.
+**Chez Kerfy Studio** · [Rejoins la bêta gratuite](https://bipagents.com/fr/beta/) et profite d’un espace privé dans l’UE.
 Les places sont limitées. Les formules payantes ouvriront après la bêta.
 
 - Chaque semaine, **Solo** inclut 1,20 € de **crédit IA**, **Plus** 3,60 €, **Duo** 2,40 € et **Famille** 4,80 € (jusqu'à 6 personnes).

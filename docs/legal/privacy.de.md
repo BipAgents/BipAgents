@@ -2,7 +2,7 @@
 
 # Datenschutzerklärung von BipAgents
 
-> Zuletzt aktualisiert: 23. Dezember 2026.
+> Zuletzt aktualisiert: 29. Dezember 2026.
 
 ## Kurz gesagt
 
@@ -200,8 +200,8 @@ lange sie gespeichert werden und welche KI sie liest, und dann, indem du die Kat
 Connect erlaubst; dein Telefon speichert das Datum dieser Einwilligung. **Beenden**: schalte Gesundheit für den
 Agenten aus, womit deine Einwilligung für ihn widerrufen ist (das Fenster erscheint wieder, wenn du es erneut
 einschaltest); sobald kein Agent es mehr hat, werden die auf deinem Server gespeicherten Tage gelöscht. Sie gehen auch
-mit dem Agenten, mit deinem Server, oder wenn du die Erlaubnis in Apple Health oder Health Connect entziehst (dann wird
-nichts mehr gesendet).
+mit dem Agenten oder mit deinem Server. Entziehst du die Erlaubnis in Apple Health oder Health Connect, wird nichts mehr
+gesendet; die bereits gespeicherten Tage werden gelöscht, wenn du Gesundheit ausschaltest.
 
 **Dein Kalender, wenn du ihn teilst (« Calendrier », Kalender).** Für jeden Agenten kannst du Kalender in seinen
 Werkzeugen einschalten. Mit deiner Erlaubnis (Kalender auf dem iPhone und auf Android) liest die App die Kalender
@@ -532,9 +532,11 @@ Vertrags auf (französisches Gesetz über das Vertrauen in die digitale Wirtscha
 Art. 2, 3 und 8). Der Fingerabdruck deines Android-Geräts (Abschnitt 5.3) wird getrennt von deinem Konto aufbewahrt: Er wird
 nicht mit ihm gelöscht und bleibt bis zum Ende seiner 24 Monate, damit niemand kostenlose Wochen aneinanderreiht.
 Einmalcodes: solange sie gültig sind. Nicht angenommene Einladung: 30 Tage; Einladung einer Familienverbindung: 7 Tage
-oder bis zur Antwort. Teilen zum Lesen: gelöscht zum Enddatum, wenn du es beendest, oder mit deinem Konto.
+oder bis zur Antwort. Teilen zum Lesen: gelöscht zum Enddatum, wenn du es beendest, wenn du das Gespräch löschst,
+oder mit deinem Konto.
 **Dein Konto löschen.** In der App, Einstellungen › Konto › Mein Konto löschen, oder, wenn du die App nicht mehr hast,
-auf der Seite https://guichet.bipagents.com/account/delete mit einem Code, der an deine E-Mail-Adresse geschickt wird.
+auf der Seite https://guichet.bipagents.com/account/delete mit einem Code, der an deine E-Mail-Adresse geschickt wird,
+und, wenn du eine Authenticator-App hinzugefügt hast, mit ihrem Code oder einem Notfallcode.
 Die Personen, mit denen du deinen Tarif teilst, werden per E-Mail informiert: Ihre Server halten an dem Tag an, an dem
 dein Konto gelöscht wird.
 
@@ -586,24 +588,25 @@ läuft nie über unsere Server (zu einer Karte für deine Agenten siehe Abschnit
 **Nur eine kostenlose Woche pro Gerät.**
 
 - **Auf dem iPhone** nutzt die App DeviceCheck von Apple: Apple bewahrt für Kerfy Studio zwei Bits pro Gerät auf
-  („hatte schon eine kostenlose Woche“, „hat schon einen Beta-Code eingelöst“). Kerfy Studio erhält keine Kennung des Geräts: Die App gibt ihm ein
+  („hatte schon eine kostenlose Woche“, „ist der Beta schon beigetreten“). Kerfy Studio erhält keine Kennung des Geräts: Die App gibt ihm ein
   Einmal-Token, das es an Apple weiterreicht.
 - **Auf Android** schickt die App ein Google-Play-Integrity-Token (Google bestätigt, dass die App echt ist und auf einem
   echten Gerät läuft) und einen Fingerabdruck der Android-Kennung des Geräts, auf dem Telefon berechnet (SHA-256) und
   dann vom Guichet vor dem Speichern mit einem geheimen Schlüssel erneut gehasht. Kerfy Studio bewahrt nur diesen
-  zweiten Fingerabdruck auf, nur für diese Begrenzung und für die der Beta-Codes (unten).
+  zweiten Fingerabdruck auf, nur für diese Begrenzung und für die der Beta (unten).
 - **Die IP-Adresse** deines Telefons wird nie im Klartext gespeichert. Um die Zahl der Reservierungen pro Adresse zu
   begrenzen, behält der Guichet nur einen mit einem geheimen Schlüssel berechneten Fingerabdruck davon, nur im
   Arbeitsspeicher, so lange ein Test-Server reserviert ist (höchstens 15 Minuten); bei einem Neustart geht er verloren.
-  Um die Versuche mit Beta-Codes, auf der Kündigungsseite der Website und bei Meldungen von als Vorlage geteilten
+  Um die Beitritte zur Beta und die Versuche mit Codes, auf der Kündigungsseite der Website und bei Meldungen von als Vorlage geteilten
   Agenten zu begrenzen, bewahrt er ebenso einen Fingerabdruck auf, nie die Adresse, höchstens 2 Tage.
 
-**Die Beta-Codes.** Ein eingelöster Beta-Code wird zur Kennung deines Beta-Abos, das mit deinem Konto wie jedes Abo
-aufbewahrt wird (unten), und das Protokoll des Guichets vermerkt „Code eingelöst“ mit deinem Konto (12 Monate). Ein
-Code pro Telefon: Auf dem iPhone bewahrt Apple dafür das zweite DeviceCheck-Bit auf; auf Android bewahrt der Guichet
-einen Fingerabdruck des Geräts getrennt von deinem Code und deinem Konto auf, solange noch Codes
-eingelöst werden können. Ein nie eingelöster Code wird gelöscht, sobald er nicht mehr eingelöst werden kann; ein
-eingelöster Code mit seiner Verknüpfung zu deinem Konto, wenn dein Beta-Server endet oder in ein bezahltes Abo übergeht.
+**Der Beta beitreten.** Du trittst der Beta ohne Code bei (der Guichet erstellt dann einen für dich) oder mit einem
+Einladungscode. Dieser Code wird zur Kennung deines Beta-Abos, das mit deinem Konto wie jedes Abo aufbewahrt wird
+(unten), und das Protokoll des Guichets vermerkt „Code eingelöst“ mit deinem Konto (12 Monate). Nur ein Beitritt pro
+Telefon: Auf dem iPhone bewahrt Apple dafür das zweite DeviceCheck-Bit auf; auf Android bewahrt der Guichet einen
+Fingerabdruck des Geräts getrennt von deinem Code und deinem Konto auf, solange man der Beta noch beitreten kann. Ein nie
+eingelöster Code wird gelöscht, sobald er nicht mehr eingelöst werden kann; ein eingelöster Code mit seiner Verknüpfung
+zu deinem Konto, wenn dein Beta-Server endet oder in ein bezahltes Abo übergeht.
 
 **Zwecke und Rechtsgrundlagen.** Dein Abo, deine Server und dein Guthaben bereitstellen und verwalten: Erfüllung des
 Vertrags (Art. 6 Abs. 1 lit. b DSGVO). Verhindern, dass dieselbe Person kostenlose Wochen aneinanderreiht: berechtigtes
@@ -619,8 +622,8 @@ Nachweis des Vertrags (Art. 2224 des französischen Zivilgesetzbuchs). Rechnunge
 (Art. L123-22 des französischen Handelsgesetzbuchs); die Rechnungen bewahrt Stripe auf. Fingerabdruck des
 Android-Geräts: 24 Monate ab der ersten Markierung des Telefons (seine kostenlose Woche oder das erste von ihm aus
 abgeschlossene Abo), getrennt von deinem Konto aufbewahrt. IP-Adresse: nie im Klartext gespeichert; ihr Fingerabdruck im
-Arbeitsspeicher höchstens 15 Minuten für die kostenlose Woche, höchstens 2 Tage für die anderen Grenzen. Der 2 Tage aufbewahrte Fingerabdruck, der eines Android-Telefons, das einen
-Beta-Code eingelöst hat, und die Messwerte jedes Servers (Abschnitt 5.12) bleiben danach etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5). Die DeviceCheck-Bits bewahrt Apple auf.
+Arbeitsspeicher höchstens 15 Minuten für die kostenlose Woche, höchstens 2 Tage für die anderen Grenzen. Der 2 Tage aufbewahrte Fingerabdruck, der eines Android-Telefons, das der
+Beta beigetreten ist, und die Messwerte jedes Servers (Abschnitt 5.12) bleiben danach etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5). Die DeviceCheck-Bits bewahrt Apple auf.
 
 ### 5.4 Dein Server und das KI-Modell
 
@@ -633,15 +636,16 @@ seines Zertifikats, damit sich dein Telefon damit verbinden kann und um ihn bei 
 
 **Das KI-Modell.** Die Nachrichten, die deine Agenten an das Modell schicken (mit den Dateien und Fotos, die sie ihm
 zeigen), laufen über einen KI-Router, **EUrouter** (EUrouter B.V., Amsterdam, Niederlande), für alle Personen des
-Angebots, dann über den Hoster, der das Modell betreibt. Heute nutzt das Angebot ein einziges Modell, GLM-5.3 Flash
-(Hersteller: Z.ai); würde es zurückgezogen, ist DeepSeek V4.1 Flash (Hersteller: DeepSeek) als Ersatz vorgesehen.
+Angebots, dann über den Hoster, der das Modell betreibt. Heute nutzt das Angebot zwei KI-Modelle:
+GLM-5.3 Flash (Hersteller: Z.ai) für das Gespräch und DeepSeek V4.1 Flash (Hersteller: DeepSeek) für das Surfen im Web;
+würde eines zurückgezogen, würde das andere es ersetzen. Sie laufen bei europäischen Hostern, nie bei ihrem Hersteller:
 EUrouter gibt an, sie nur bei seinen Partner-Hostern mit Sitz in der Europäischen Union zu betreiben, auf Servern in der
 Union; die Hersteller dieser Modelle erhalten deine Nachrichten nicht. Wir bieten kein anderes Modell im Angebot an,
 ohne zuvor diesen Abschnitt zu aktualisieren. EUrouter gibt an, standardmäßig weder die Anfragen noch die Antworten aufzubewahren und
 ihre Metadaten (Uhrzeit, Modell, Zahl der Tokens, Kosten, IP-Adresse) bis zu 12 Monate aufzubewahren. Bei jeder Anfrage
 des Angebots verlangt dein Server von EUrouter außerdem, dass **kein Modell** mit deinen Nachrichten **trainiert** und
 **nichts davon aufbewahrt** wird: EUrouter gibt sie dann nur einem Anbieter, der laut EUrouter beide Regeln einhält. Sie handeln im
-Auftrag von Kerfy Studio. **Vor der ersten Nachricht nennt dir die App den Router und den Hersteller des Modells und
+Auftrag von Kerfy Studio. **Vor der ersten Nachricht nennt dir die App den Router und die Hersteller der Modelle und
 fragt nach deinem Einverständnis**. **Für Gesundheit** nur
 ein Modell, das in der Europäischen Union läuft: Dein Server gibt deine Gesundheitsdaten keinem Agenten, dessen Modell
 nicht so gekennzeichnet ist, auch wenn sich das Modell geändert hat, nachdem du Gesundheit eingeschaltet hast
@@ -765,7 +769,7 @@ dieses Anbieters, BipAgents löscht darin nichts, und Kerfy Studio bewahrt nicht
 | OVHcloud (OVH SAS, Roubaix, Frankreich) | Hostet die Maschinen der Server; tägliches Abbild jeder Maschine | Inhalt der Server | Europäische Union |
 | Hetzner Online GmbH (Gunzenhausen, Deutschland) | Hostet einen Teil der Maschinen der Server und den Mailserver der Agenten | Inhalt der Server; Postfächer der Agenten und Sicherheitsprotokolle des Mailservers | Deutschland, Finnland |
 | EUrouter B.V. (Amsterdam, Niederlande) | KI-Router | An das Modell geschickte Nachrichten, Metadaten | Europäische Union |
-| Hoster der Modelle, Partner von EUrouter | Betreiben das Modell (heute GLM-5.3 Flash) | An das Modell geschickte Nachrichten, mit den Dateien und Fotos, die es sieht | Europäische Union, laut EUrouter |
+| Hoster der Modelle, Partner von EUrouter | Betreiben die Modelle (heute GLM-5.3 Flash und DeepSeek V4.1 Flash) | An die Modelle geschickte Nachrichten, mit den Dateien und Fotos, die sie sehen | Europäische Union, laut EUrouter |
 | Scaleway SAS (Paris, Frankreich) | Objektspeicher für die Sicherungen (Region fr-par, Paris) | Verschlüsselte Sicherungen der Server, für ihn und für Kerfy Studio unlesbar; verschlüsselte Kopien der Datenbank des Guichets; eine ersetzte oder gelöschte Version wird 1 Tag aufbewahrt | Europäische Union (Frankreich) |
 | Scaleway SAS (Paris, Frankreich) | Schlüsseldienst des Tresors (keys.bipagents.com): bewahrt eine Hälfte des Tresorschlüssels jedes Servers auf, dessen Tresor versiegelt ist; die andere Hälfte bleibt auf dem Server, und keine der beiden öffnet den Tresor allein | Für jeden versiegelten Server: seine Schlüsselhälfte, ein Fingerabdruck seines Tokens, die IP-Adresse seiner Maschine und das Protokoll seiner Anfragen (Uhrzeit, Adresse, Ergebnis), 90 Tage aufbewahrt; der Name eines gelöschten Servers und der Fingerabdruck seines Tokens bleiben, um jede neue Anfrage abzulehnen | Europäische Union (Niederlande) |
 | OVHcloud (OVH SAS, Roubaix, Frankreich) | Hostet den Guichet und das Relay, auf einem VPS in Frankreich | Konto, Abo, Meldungen, technische Daten, versiegelte Tokens und die Protokolle des Relays (Abschnitte 4.1 und 5.6) | Frankreich |
@@ -839,7 +843,7 @@ einzurichten, des ersten seiner Vorschläge, den du annimmst, und der ersten erh
 Teams und der so erstellten Agenten, und die Stunden, in denen du geschrieben hast (auf die Stunde gerundet). Er
 schickt sie mit der technischen Überwachung an den Guichet (Abschnitt 5.6). Der Guichet bewahrt sie **pro Server** auf
 (und damit mit deinem Abo verknüpft), ohne die Stunden: nur, ob du am nächsten Tag und eine Woche später geschrieben
-hast. Das gilt für alle Server des Angebots (Beta-Code, kostenlose Woche, bezahltes Abo). Mit deinem eigenen Server
+hast. Das gilt für alle Server des Angebots (Beta, kostenlose Woche, bezahltes Abo). Mit deinem eigenen Server
 verlässt nichts davon den Server.
 
 **Rechtsgrundlage.** Berechtigtes Interesse von Kerfy Studio, die ersten Schritte in der App zu verbessern (Art. 6
@@ -858,7 +862,7 @@ Zahlung mit dem Tresor freigegeben? Hast du eine Sprachnachricht geschickt oder 
 eine Datei geschickt oder erhalten? Hast du eine Seite geöffnet, die ein Agent erstellt hat?
 
 Diese Antworten werden **ohne jeden Inhalt** verschickt. Weder Namen noch Texte, Websites, Beträge oder die Zahl
-der Nachrichten werden mitgeschickt. Das gilt nur für die Server des Angebots (Beta-Code, kostenlose Woche,
+der Nachrichten werden mitgeschickt. Das gilt nur für die Server des Angebots (Beta, kostenlose Woche,
 bezahltes Abo). Mit deinem eigenen Server verlässt nichts davon den Server.
 
 **Rechtsgrundlage.** Berechtigtes Interesse von Kerfy Studio daran, zu wissen, welche Funktionen genutzt werden
@@ -867,19 +871,22 @@ bezahltes Abo). Mit deinem eigenen Server verlässt nichts davon den Server.
 Er löscht sie sofort, wenn der Server neu installiert, entfernt oder jemand anderem gegeben wird. Nach der Auszählung
 bewahrt er 13 Wochen lang nur die Wochensummen auf, in denen niemand vorkommt.
 
-### 5.14 Einen Beta-Code auf der Website anfordern
+### 5.14 Auf der Website ausgegebene Beta-Codes
 
-Auf bipagents.com fragt dich „Einen Code holen“ nach deiner E-Mail-Adresse und lässt deinen Browser eine kleine
-Rechenaufgabe gegen Roboter lösen (ALTCHA, bereitgestellt und geprüft von Kerfy Studio, das nichts auf deinem Gerät
-ablegt: weder Cookie noch Speicher). Eine Adresse erhält nur einen Code, Wegwerfadressen werden abgelehnt, und die
-Zahl der Codes ist pro Tag und pro Netz begrenzt. Deine Adresse wird nur kurz gelesen, nur um dir deinen Code über
-Scaleway von einer bipagents.com-Adresse zu schicken. Abschnitt 5.9 beschreibt die Versandprotokolle. Im Guichet behalten wir nur einen Fingerabdruck
-deiner Adresse, mit einem geheimen Schlüssel berechnet, um zu prüfen, dass eine Adresse nur einen Code erhält: Das ist ein pseudonymes Datum, also weiterhin ein personenbezogenes Datum. Dein Code wird auch auf dem Bildschirm angezeigt, zusammen mit einem zufälligen Ticket, das die Seite höchstens einen Tag lang in deinem Browser speichert (lokaler Speicher von bipagents.com). Forderst du deinen Code in diesem Browser erneut an, schickt die Seite dieses Ticket zurück und derselbe Code wird angezeigt. Dafür behalten wir neben dem Code höchstens einen Tag lang einen zweiten Fingerabdruck aus deiner Adresse und diesem Ticket, mit einem geheimen Schlüssel berechnet; er wird früher gelöscht, wenn der Code benutzt wird. Das Ticket behalten wir nicht: Ohne es führt dieser Fingerabdruck nicht zu deiner Adresse zurück. Deine IP-Adresse wird nie im Klartext gespeichert: Nur ihr Fingerabdruck dient der Grenze pro Netz, höchstens 2 Tage (Abschnitt 5.3).
+Bis Dezember 2026 schickte bipagents.com einen Beta-Code an die E-Mail-Adresse, die du angegeben hast. Die Website gibt
+keine Codes mehr aus und fragt nach keiner Adresse mehr. Von diesen Anfragen bleibt:
 
-**Rechtsgrundlagen.** Dir den Code schicken, den du anforderst (Art. 6 Abs. 1 lit. b DSGVO). Ein Code pro Adresse, die
-Grenze pro Netz und die Rechenaufgabe gegen Roboter: berechtigtes Interesse von Kerfy Studio, Missbrauch zu verhindern und die
-Plätze der Beta fair zu verteilen (Art. 6 Abs. 1 lit. f). **Dauer.** Der Fingerabdruck der Adresse bis zum Ende der Beta, spätestens bis
-zum 5. Januar 2027. Wenn du danach ein Konto erstellst, gilt für dein Konto Abschnitt 5.2.
+- im Guichet ein Fingerabdruck deiner Adresse, mit einem geheimen Schlüssel berechnet: ein pseudonymes Datum, also
+  weiterhin ein personenbezogenes Datum. Er diente dazu, nur einen Code pro Adresse auszugeben. Er wird am Ende der Beta
+  gelöscht, spätestens am 5. Januar 2027;
+- für die letzten Anfragen ein zweiter Fingerabdruck (deine Adresse und ein von deinem Browser gespeichertes Ticket) und
+  ein Fingerabdruck deiner IP-Adresse, nach höchstens 2 Tagen gelöscht;
+- bei Scaleway, das die Codes verschickt hat, die Versandprotokolle (Abschnitt 5.9).
+
+Diese Fingerabdrücke bleiben danach etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5).
+
+**Rechtsgrundlage.** Berechtigtes Interesse von Kerfy Studio, Missbrauch zu verhindern und die Plätze der Beta fair zu
+verteilen (Art. 6 Abs. 1 lit. f DSGVO).
 
 ### 5.15 Ungenutzte Beta-Server
 
@@ -1104,17 +1111,16 @@ des Guichets und des Relays: OVHcloud, in Frankreich. Hoster der Sicherungen: Sc
 | Rechnungen und Zahlungsbelege eines Kaufs auf der Website | 10 Jahre (Art. L123-22 des französischen Handelsgesetzbuchs); Rechnungen bei Stripe aufbewahrt |
 | Nie eingelöster Beta-Code | Bis er nicht mehr eingelöst werden kann |
 | Eingelöster Beta-Code und seine Verknüpfung zu deinem Konto | Bis dein Beta-Server endet oder in ein bezahltes Abo übergeht |
-| Fingerabdruck eines Android-Telefons, das einen Beta-Code eingelöst hat (getrennt von Code und Konto aufbewahrt) | Solange noch Beta-Codes eingelöst werden können; danach etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5) |
+| Fingerabdruck eines Android-Telefons, das der Beta beigetreten ist (getrennt von Code und Konto aufbewahrt) | Solange man der Beta noch beitreten kann; danach etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5) |
 | Fingerabdruck des Android-Geräts, mit einem geheimen Schlüssel gehasht (kostenlose Woche) | 24 Monate nach der ersten Markierung des Telefons; getrennt vom Konto aufbewahrt, nicht mit ihm gelöscht |
 | Einladung einer Familienverbindung | 7 Tage oder bis zur Antwort |
-| Teilen zum Lesen (verschlüsselte Kopie, eingeladene Personen) | Bis zum Enddatum, bis zum Beenden oder bis zur Löschung des Kontos |
+| Teilen zum Lesen (verschlüsselte Kopie, eingeladene Personen) | Bis zum Enddatum, bis zum Beenden, bis zur Löschung des Gesprächs oder des Kontos |
 | Unterhaltung und Gedächtnis eines Familienagenten | Solange der Agent bei der Person besteht, die ihn erstellt hat; zum Text der Nachrichten siehe Abschnitt 2 bis |
 | Dateien, die an den Familienagenten gesendet werden | Auf dem Server der Person, die ihn erstellt hat, bis der Absender sie löscht, den Agenten nicht mehr nutzt, aus ihm entfernt wird oder die Familie verlässt, oder der Agent gelöscht wird; spätestens die dort für Dateien gewählte Frist (standardmäßig 30 Tage) |
 | Kampagnenname (Abschnitt 5.11) | 13 Monate nach der Aufzeichnung, oder mit dem Konto oder dem Abo |
 | IP-Adresse bei der Reservierung einer kostenlosen Woche | Nie im Klartext gespeichert; im Arbeitsspeicher, als Fingerabdruck, höchstens 15 Minuten |
-| Für „Einen Code holen“ angegebene E-Mail-Adresse | Im Guichet im Klartext: nur so lange, bis der Code verschickt ist; ihr Fingerabdruck: bis zum Ende der Beta, spätestens bis zum 5. Januar 2027 |
-| Fingerabdruck der IP-Adresse (Beta-Codes, „Einen Code holen“, Kündigungsseite der Website, Meldungen geteilter Agenten) | Höchstens 2 Tage; etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5) |
-| Fingerabdruck der E-Mail-Adresse und eines von deinem Browser gespeicherten Tickets, neben einem auf der Website ausgegebenen Code („Einen Code holen“) | Höchstens einen Tag, gelöscht, sobald der Code benutzt wird; etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5). Das Ticket selbst bleibt einen Tag in deinem Browser |
+| Fingerabdruck der E-Mail-Adresse, die bis Dezember 2026 für einen Beta-Code auf der Website angegeben wurde (Abschnitt 5.14) | Bis zum Ende der Beta, spätestens bis zum 5. Januar 2027; danach etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5) |
+| Fingerabdruck der IP-Adresse (Beitritte zur Beta, Versuche mit Codes, Kündigungsseite der Website, Meldungen geteilter Agenten) | Höchstens 2 Tage; etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5) |
 | Kündigung auf der Website: die Erklärung (E-Mail, Nummer, Grund, gewünschtes Ende, Datum und Uhrzeit) | 3 Jahre |
 | Kündigung auf der Website: die eingegebene E-Mail-Adresse, um die Versuche zu begrenzen | Höchstens 2 Tage |
 | Inhalt deines Servers | Während des Abos, dann 30 Tage (3 Tage nach einer nicht fortgesetzten kostenlosen Woche) |

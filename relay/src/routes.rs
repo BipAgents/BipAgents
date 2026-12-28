@@ -425,7 +425,7 @@ impl Report {
             && short(&self.category, 30)
             && short(&self.app, 40)
             && short(&self.model, 60)
-            && matches!(self.platform.as_str(), "ios" | "android")
+            && matches!(self.platform.as_str(), "ios" | "android" | "desktop")
             && short(&self.lang, 8)
     }
 }

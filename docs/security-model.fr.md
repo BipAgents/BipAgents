@@ -380,7 +380,7 @@ comptent sont donc celles du code.
   juste après, au même total. Le modèle lit le texte de la
   page et le nom de ses champs, jamais ce qui y est tapé ; la page est une donnée, et celle qui lui dit quoi répondre est
   un piège. Ce qu'on perd : un modèle peut se tromper, surtout sur une page qui ne montre ni qui commande ni
-  comment on paie. Sans réponse en 3 secondes, ou pour un agent servi par un autre moteur, seule une courte liste de boutons qui ne
+  comment on paie. Sans réponse en 6 secondes, ou pour un agent servi par un autre moteur, seule une courte liste de boutons qui ne
   peuvent que finir une commande est retenue.
 - **Un frein aux boucles** (`loop_brake.rs`) : un tour qui répète trop souvent le même outil ou le même appel, ou qui
   fait trop d'appels, est arrêté par le bridge, quoi que dise le modèle.
