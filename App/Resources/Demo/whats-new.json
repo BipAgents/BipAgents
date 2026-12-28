@@ -5,7 +5,10 @@
   {"icon": "heart", "fr": "Connecte tes données Santé", "en": "Connect your Health data", "de": "Verbinde deine Gesundheitsdaten", "es": "Conecta tus datos de Salud"},
   {"icon": "envelope", "fr": "Gmail se connecte pas à pas", "en": "Connect Gmail step by step", "de": "Gmail Schritt für Schritt verbinden", "es": "Conecta Gmail paso a paso"},
   {"icon": "tag", "fr": "Prix et dispos lus sur le site même", "en": "Prices and availability from the site", "de": "Preise, Verfügbarkeit vom Anbieter", "es": "Precios y disponibilidad de la web"},
+  {"icon": "checkmark.shield", "fr": "Un contrôle de plus avant de payer", "en": "One more check before you pay", "de": "Eine Prüfung mehr vor dem Bezahlen", "es": "Una comprobación más antes de pagar"},
+  {"icon": "globe", "fr": "Tes agents répondent dans ta langue", "en": "Your agents answer in your language", "de": "Deine Agenten sprechen deine Sprache", "es": "Tus agentes responden en tu idioma"},
   {"icon": "bolt", "fr": "Les longues conversations s’ouvrent vite", "en": "Long conversations open fast", "de": "Lange Unterhaltungen öffnen schnell", "es": "Conversaciones largas, más rápidas"},
+  {"icon": "wrench.adjustable", "fr": "L’app se reconnecte plus vite", "en": "The app reconnects faster", "de": "Die App verbindet sich schneller neu", "es": "La app se reconecta más rápido"},
   {"icon": "phone.down", "fr": "« À plus » raccroche l’appel", "en": "“See you” ends the call", "de": "„Bis dann“ beendet den Anruf", "es": "«Hasta luego» termina la llamada"},
   {"icon": "calendar", "fr": "Fini les vieux rendez-vous ressortis", "en": "Past appointments stay in the past", "de": "Alte Termine tauchen nicht mehr auf", "es": "Las citas pasadas ya no vuelven"},
   {"icon": "photo", "fr": "Tes photos restent affichées", "en": "Your photos stay on screen", "de": "Deine Fotos bleiben sichtbar", "es": "Tus fotos siguen a la vista"}
