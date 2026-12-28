@@ -438,10 +438,10 @@ def in_order(disk):
 
 def sweep():
     """What was deleted on the server's disk is nowhere on it any more: its free space written over once, by one file that
-    walks it in order, block after block, and gives back what is behind it: never more than HELD of it taken, never less
-    than LAST left to its places. Each block that was free at the start is seen to be written, or taken by somebody since.
-    Never `fstrim`: a storage may keep the small pieces it is told to forget (Hetzner's, under 64 KB, seen on 28/12), or all
-    of them, and say nothing. DiskError: some is left."""
+    walks it in order, block after block, and gives back what is behind it: never more than HELD and a STEP of it taken,
+    never less than LAST left to its places. Each block that was free at the start is seen to be written, or taken by
+    somebody since. Never `fstrim`: a storage may keep the small pieces it is told to forget (Hetzner's, under 64 KB, seen
+    on 28/12), or all of them, and say nothing. DiskError: some is left."""
     began, zeros, path = time.time(), mmap.mmap(-1, 2 ** 23), os.path.join(DISKS, ".zeros")
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_DIRECT, 0o600)
     try:
@@ -450,7 +450,7 @@ def sweep():
         found = os.fstat(fd).st_dev
         disk = "%d:%d" % (os.major(found), os.minor(found))
         left, size = free_blocks(fd, disk), 0
-        lap = left.count(1) << 12   # (a second one takes what was in use as the first went by)
+        lap = left.count(1) << 12   # (another takes what was in use as this one went by)
         with in_order(disk):
             while left.find(1) >= 0:
                 said = os.fstatvfs(fd)
@@ -460,11 +460,13 @@ def sweep():
                     raise DiskError("%d blocks of the free space not written over" % left.count(1))
                 for at in range(size, size + STEP, 4096):
                     os.posix_fallocate(fd, at, 4096)   # one at a time: the smallest pieces too
-                for at in range(size, size + STEP, len(zeros)):
-                    os.pwrite(fd, zeros, at)
-                for at, count in extents(fd, size >> 12):
-                    left[at:at + count] = bytes(count)
-                size += STEP
+                began_at, size = size, size + STEP
+                for at, count in extents(fd, began_at >> 12):
+                    if left.find(1, at, at + count) >= 0:   # (done already, in a second lap: not written again)
+                        for more in range(0, count << 12, len(zeros)):
+                            os.pwrite(fd, memoryview(zeros)[:(count << 12) - more], began_at + more)
+                        left[at:at + count] = bytes(count)
+                    began_at += count << 12
                 if size > HELD and ctypes.CDLL(None, use_errno=True).fallocate(   # a hole in it: given back
                         fd, 3, ctypes.c_long(size - HELD - STEP), ctypes.c_long(STEP)):
                     raise OSError(ctypes.get_errno(), "fallocate")
@@ -474,7 +476,7 @@ def sweep():
                     left = bytearray(free.to_bytes(len(left), "little"))
     finally:
         os.close(fd)
-    log("the server's free space written over: %d MB, %d s" % (size >> 20, time.time() - began))
+    log("the server's free space written over: %d MB, %d s, %.1f laps" % (lap >> 20, time.time() - began, size / max(1, lap)))
 
 
 # -- a new place ---------------------------------------------------------------------------------------------------------
