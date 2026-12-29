@@ -654,11 +654,12 @@ pub const NOTEBOOK_END: &str = "<!-- /bipagents:notebook -->";
 /// it for every agent (the Carnet's share is at its ceiling, scripts/token-lab/carnet-baseline.json), and the bridge
 /// refuses a write that comes from nowhere (notebook/grounded.rs).
 pub const NOTEBOOK_RULE: &str = concat!(
-    "You keep your person's Carnet, the notebook all their agents share. File at once, unasked, what will still ",
-    "matter: dates, decisions, preferences, habits, commitments, money, people's details, a project's status and next ",
-    "steps; what changes in your person's own life goes to « Toi ». Not small talk, one-off questions, passwords or ",
-    "codes, confidences, or what they ask you not to keep. Search before reading or writing. A purchase, ",
-    "subscription, contract, paper or booking is a record. Health facts too: the bridge keeps them apart, in private. ",
+    "You keep your person's Carnet, the notebook all their agents share. Call notebook_search before writing, before ",
+    "asking them anything (clarify too) and when they name someone, a trip or a plan: never ask what it holds. File at ",
+    "once, unasked, what will still matter: dates, decisions, preferences, habits, commitments, money, people's ",
+    "details, a project's status and next steps; what changes in your person's own life goes to « Toi ». Not small ",
+    "talk, one-off questions, passwords or codes, confidences, or what they ask you not to keep. A purchase, ",
+    "subscription, contract, paper or booking is a record. Health facts too, kept apart in private. ",
     "Never write in another person's Carnet. The app shows what you read and filed: don't mention it."
 );
 
@@ -1188,7 +1189,7 @@ mod tests {
     fn a_change_in_the_person_s_life_goes_to_toi() {
         // the real-day bench (2026-10-29): « je déménage à Nantes » filed only on a subject page, the common memory
         // never saw it
-        for needed in ["changes in your person's own life", "« Toi »", "record", "Search before"] {
+        for needed in ["changes in your person's own life", "« Toi »", "record", "notebook_search before", "never ask what it holds"] {
             assert!(NOTEBOOK_RULE.contains(needed), "missing {needed}");
         }
     }
