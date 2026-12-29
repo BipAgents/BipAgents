@@ -23,6 +23,7 @@ Installed as `FakeHermes.override`, it takes only the runs it starts (every othe
 | `#vide` | a tool call, then the model's empty reply: Hermes stores its « (empty) » placeholder and its nudge as a `user` row (agent/turn_empty_response.py, v0.23.1), then the words (Alex 04/12) |
 | `#question` | asks a question (`clarify.request`) and waits for the answer, then says it |
 | `#approbation` | asks to run a command (`approval.request`), waits, says what was decided |
+| `#notion` | asks to delete a Notion page (Hermes' gate on a service's tool), waits, says what was decided |
 | `#secret` | calls the bridge's `ask_secret` (a card in the conversation) and waits for the person |
 | `#coffre` | logs in with a login of the vault (`vault_login`, its answer as the bridge gives it): J64, the vault's line under the answer |
 | `#connexion` | asks for a site's login for its browser (`ask_secret`, `use: browser`) and waits: the person may type it themselves (J65), then says what it sees |
@@ -432,6 +433,14 @@ class ScriptedModel:
                                description="Supprimer le dossier des brouillons", choices=["once", "deny"])
             choice = (answer or {}).get("choice") or "deny"
             lines.append("C’est fait, le dossier est supprimé." if choice != "deny" else "D’accord, je n’y touche pas.")
+        if "#notion" in words:
+            opening = self.say(run, "Je dois supprimer une page. ")
+            answer = self.wait(run, "approval", f"apr_{run.id}", choices=["once", "deny"],
+                               command="MCP tool 'delete_page' on UNTRUSTED server 'notion' wants to run.",
+                               description="Server 'notion' is configured 'trust: untrusted'. Approve to run "
+                                           "'delete_page' once, or deny to block it.")
+            lines.append("La page Notion est supprimée." if (answer or {}).get("choice", "deny") != "deny"
+                         else "D’accord, je n’y touche pas.")
         media: List[str] = []
         if "#fichier" in words:
             name = f"rapport-{run.id}.pdf"

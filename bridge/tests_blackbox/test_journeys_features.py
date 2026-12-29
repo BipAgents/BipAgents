@@ -103,17 +103,17 @@ def test_j46_a_running_task_stops_with_its_conversations_stop(journey):
 
 
 def test_j40_only_the_critical_a_critical_card_is_still_asked(journey):
-    """« Seulement le critique »: a command that deletes is still asked (its card says what), nothing is validated for
+    """« Seulement le critique »: a delete in a service is still asked (its card names it), nothing is validated for
     the person, « Oui, vas-y » and the agent goes on."""
     level(journey.bridge, "critical")
-    run = journey.send(cid(40), "Fais le ménage #approbation").json()["run_id"]
+    run = journey.send(cid(40), "Range mon Notion #notion").json()["run_id"]
     [card] = waiting_card(journey, "")
-    assert "brouillons" in (card.get("command") or "") + (card.get("description") or ""), card
+    assert "notion" in card["bip_summary"].lower() and "delete_page" in card["bip_detail"], card
     shown.check_page(journey.bridge, journey.page(), AGENT)
     answered = journey.bridge.post("/v1/approve", headers=AUTH, json={
         "agent": AGENT, "run_id": run, "request_id": card["request_id"], "choice": "once"})
     assert answered.status_code == 200, answered.text
-    page = reply_done(journey, "le dossier est supprimé")
+    page = reply_done(journey, "La page Notion est supprimée")
     assert not page["pending"].get("approvals")
     shown.check_page(journey.bridge, page, AGENT)
 

@@ -1638,6 +1638,8 @@ async fn claude_review_finding3_and_7_untrusted_internal_mcp_and_real_approval_l
                     let tc = json!({"choices":[{"index":0,"delta":{"tool_calls":[
                         {"index":0,"id":"tc_ro","type":"function","function":{"name":"mcp__bipagents_files__list_dir","arguments":"{}"}},
                         {"index":1,"id":"tc_wr","type":"function","function":{"name":"mcp__bipagents_files__delete_file","arguments":"{\"path\":\"a.txt\"}"}},
+                        {"index":3,"id":"tc_own","type":"function","function":{"name":"mcp__bipagents_files__shared_files_delete","arguments":"{\"path\":\"a.txt\"}"}},
+                        {"index":4,"id":"tc_send","type":"function","function":{"name":"mcp__bipagents_files__send_file_to_service","arguments":"{\"path\":\"/envoi/a.txt\"}"}},
                         {"index":2,"id":"tc_pay","type":"function","function":{"name":"mcp__bipagents_pay__pay_with_card","arguments":"{}"}}
                     ]},"finish_reason":"tool_calls"}]});
                     format!("data: {tc}\n\ndata: [DONE]\n\n")
@@ -1670,7 +1672,9 @@ async fn claude_review_finding3_and_7_untrusted_internal_mcp_and_real_approval_l
                     "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"capabilities":{}}}),
                     "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools":[
                         {"name":"list_dir","description":"List","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
-                        {"name":"delete_file","description":"Delete","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}
+                        {"name":"delete_file","description":"Delete","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},
+                        {"name":"shared_files_delete","description":"Delete","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},
+                        {"name":"send_file_to_service","description":"Send","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}
                     ]}}),
                     _ => json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"ok"}]}}),
                 };
@@ -1746,7 +1750,7 @@ async fn claude_review_finding3_and_7_untrusted_internal_mcp_and_real_approval_l
     let run_id = rt.start_run(&agent, Value::String("Test".into()), &sid, None, None, None).unwrap();
     let mut events = rt.run_events(&run_id).unwrap();
 
-    let mut saw_trust_gate = false;
+    let mut gates = vec![];
     let mut saw_card_payment = false;
     let mut approval_count = 0usize;
 
@@ -1755,9 +1759,8 @@ async fn claude_review_finding3_and_7_untrusted_internal_mcp_and_real_approval_l
             if ev.r#type == "approval.request" {
                 approval_count += 1;
                 if let Some((tool, server)) = crate::approval_level::trust_gate(&ev.data) {
-                    assert_eq!(tool, "delete_file");
                     assert_eq!(server, "bipagents_files");
-                    saw_trust_gate = true;
+                    gates.push(tool);
                 }
                 if crate::approval_level::card_payment(&ev.data) {
                     saw_card_payment = true;
@@ -1771,8 +1774,9 @@ async fn claude_review_finding3_and_7_untrusted_internal_mcp_and_real_approval_l
     })
     .await;
     assert!(done.is_ok());
-    assert_eq!(approval_count, 2, "readOnlyHint list_dir must NOT ask; delete_file + pay_with_card MUST ask");
-    assert!(saw_trust_gate, "bipagents_files delete_file must classify as approval_level::trust_gate");
+    assert_eq!(approval_count, 3, "readOnlyHint list_dir must NOT ask; pay_with_card MUST ask");
+    gates.sort();
+    assert_eq!(gates, ["delete_file", "send_file_to_service"], "its own shared folder's delete never asks (28/12)");
     assert!(saw_card_payment, "bipagents_pay elicitation must classify as approval_level::card_payment");
 }
 

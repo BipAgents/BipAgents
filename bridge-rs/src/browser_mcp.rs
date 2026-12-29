@@ -3884,13 +3884,19 @@ impl Proxy {
         Some(proxy)
     }
 
-    /// The refusal of an address the agent opens on a known-bad site (send_check.rs), or None.
+    /// The refusal of an address the agent opens on a known-bad site or with a key in it (send_check.rs), or None. Its
+    /// fragment never leaves the browser.
     fn url_refused(&self, url: &str) -> Option<String> {
+        use crate::send_check::{danger_listed, key_in_address, refusal, Why};
         let host = url::Url::parse(url).ok()?.host_str()?.to_lowercase();
-        crate::send_check::danger_listed(&self.danger_path, &host).then(|| {
-            log(&format!("navigate: stopped by the quick check ({host})"));
-            crate::send_check::refusal(&crate::send_check::Why::Danger, &host)
-        })
+        let sent = url.split('#').next().unwrap_or(url).replace('+', " ");
+        let why = if danger_listed(&self.danger_path, &host) {
+            Why::Danger
+        } else {
+            Why::Secret(key_in_address(&percent_encoding::percent_decode_str(&sent).decode_utf8_lossy())?)
+        };
+        log(&format!("navigate: stopped by the quick check ({host})"));
+        Some(refusal(&why, &host))
     }
 
     /// The quick check of the send targets `values` (`send_refusal`): the refusal the agent reads, or None.
@@ -8649,7 +8655,7 @@ impl Proxy {
             return Ok(refusal);
         }
         // an address the agent opens, in this tab or a new one (review 09/12: new_tab skipped it): never a known-bad
-        // site (send_check.rs)
+        // site, never a key in it (send_check.rs)
         if matches!(tool, "navigate" | "new_tab") {
             let url = args.get("url").and_then(Value::as_str).unwrap_or("");
             if let Some(text) = self.url_refused(url) {

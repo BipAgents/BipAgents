@@ -2226,9 +2226,13 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     crate::jobs::repair_reports(&config); // reports kept with their hidden spoken version (25/11)
     crate::jobs::forget_shown_tasks(&config); // 1.2: no proposal, no budget pause left (sub-tasks hidden)
     // 1.3.3: nothing reads them any more
-    for gone in ["drive-undo.json", "contact-sites.json", "mounted-outputs", "authored-shares"] {
-        let at = std::path::Path::new(&config.data_dir()).join(gone);
-        let _ = std::fs::remove_file(&at).or_else(|_| std::fs::remove_dir_all(at));
+    let browsers = std::fs::read_dir(&config.browser.root).into_iter().flatten().flatten().map(|e| e.path());
+    for dir in browsers.chain([config.data_dir().into()]) {
+        for gone in ["drive-undo.json", "contact-sites.json", "mounted-outputs", "authored-shares", "contact-given.json",
+                     "contact-asked.json", "cart-sites.json", "seen-links.json", "scripts.jsonl"] {
+            let at = dir.join(gone);
+            let _ = std::fs::remove_file(&at).or_else(|_| std::fs::remove_dir_all(at));
+        }
     }
     if options.start_background {
         if let Err(error) = state.outbox.resume() {

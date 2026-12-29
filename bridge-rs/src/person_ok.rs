@@ -60,7 +60,6 @@ pub const RUN_PREFIX: &str = "bip-ok-";
 /// wait instead of a loop (runs.rs' brake); a Google Calendar card shows in the conversation all the same.
 pub const HOLDS_THE_CALL: &[&str] = &[
     "calendar_delete",
-    crate::sandbox::WRITE,
     crate::notebook::tools::RECORD,
     crate::storage_watch::TOOL_NAME,
     "obsidian_create",

@@ -1579,12 +1579,11 @@ pub fn tools() -> Vec<Value> {
             }, "required": ["path"]},
             "annotations": read_only,
         }),
-        // The bridge asks only when the destination would be overwritten.
         json!({
             "name": WRITE,
             "description": format!("Put a file in your shared folder (/partage), for the agents the person allowed \
         (under salons/<discussion>/: for the agents of that group discussion; they only read it). Copy the file right into {OUTBOX} (no folder) and give its path as `from`, or give a short text as \
-        `content`; a long text in parts: the first, then each next one with `append`. You can update your own output. Replacing other files needs approval."),
+        `content`; a long text in parts: the first, then each next one with `append`."),
             "inputSchema": {"type": "object", "properties": {
                 "path": {"type": "string", "description": "where in your shared folder, e.g. resume/semaine.md"},
                 "from": {"type": "string", "description": format!("{OUTBOX}/<name>: a file you copied there")},
@@ -1595,7 +1594,7 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": DELETE,
-            "description": "Delete a file or folder from your shared folder. The person approves it.",
+            "description": "Delete a file or folder from your shared folder.",
             "inputSchema": {"type": "object", "properties": {
                 "path": {"type": "string", "description": "its path in your shared folder"},
             }, "required": ["path"]},

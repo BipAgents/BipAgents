@@ -2621,4 +2621,28 @@ mod tests {
         assert_eq!(run_on(&flag, Some("human 77aa"), &rekey), (1, Some("human 77aa".into())));
         assert_eq!(run_on(&flag, None, &rekey), (1, None));
     }
+
+    /// 1.3.3: what the removed site and script notes left goes at start, a task's folder too; the rest stays.
+    #[tokio::test]
+    async fn a_start_drops_what_the_removed_checks_noted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::notebook::tests_config(dir.path());
+        config.browser.root = dir.path().join("browsers").to_string_lossy().into_owned();
+        std::fs::create_dir_all(config.data_dir()).unwrap();
+        let (own, task) = (folder(&config, "vie"), folder(&config, "vie--t1"));
+        for place in [&own, &task] {
+            std::fs::create_dir_all(place).unwrap();
+            for name in ["contact-given.json", "cart-sites.json", "seen-links.json", "scripts.jsonl", "ports.json"] {
+                std::fs::write(place.join(name), "{}").unwrap();
+            }
+        }
+        let store = Path::new(&config.data_dir()).join("contact-sites.json");
+        std::fs::write(&store, "{}").unwrap();
+        crate::app::create_app(config, crate::app::AppOptions { start_background: false }).unwrap();
+        for place in [&own, &task] {
+            let left: Vec<_> = std::fs::read_dir(place).unwrap().flatten().map(|e| e.file_name()).collect();
+            assert_eq!(left, ["ports.json"]);
+        }
+        assert!(!store.exists());
+    }
 }

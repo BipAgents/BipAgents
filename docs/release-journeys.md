@@ -124,7 +124,7 @@ la bêta.
 | N° | Parcours | Ce que la personne doit voir | Automatisé |
 |---|---|---|---|
 | J39 | L'agent lance sa tâche lui-même (1.2) | Une tâche de fond lancée sans carte ni notification à elle ; rien dans « Routines et veilleurs » (ni « En ce moment », ni « Validé pour toi ») | P, i, A |
-| J40 | La règle unique (10/12) : le critique reste demandé | La carte d'une commande qui supprime (ce qu'elle fait), « Oui, vas-y », l'agent continue ; rien validé à sa place | P |
+| J40 | La règle unique (10/12) : le critique reste demandé | La carte d'une page Notion à supprimer (le service, l'action), « Oui, vas-y », l'agent continue ; rien validé à sa place | P |
 | J41 | Une routine créée dans la conversation, sans carte | La routine en marche tout de suite, dite à chaque fois ; aucune carte dans la conversation (règle du 10/12) | P, i, A |
 | J41b | Une routine créée pendant le passage d'une routine | Éteinte, une carte « … a créé la routine « Veille du matin » : … La démarrer ? » ; « Oui » la lance (règle du 10/12) | P |
 | J42 | Les « Étapes » | Pendant le travail, les étapes viennent de ce que fait l'agent ; dès qu'il écrit sa liste, c'est la sienne : ses lignes et leur état (fait, en cours). iPhone et Android (1.2, « Détail du travail » retiré, toujours éteint ; Android aligné le 1/12, Alex) : repliées sous la ligne de travail, un toucher les montre ; rien sous la réponse une fois finie | P, i, A |

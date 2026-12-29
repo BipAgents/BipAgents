@@ -273,7 +273,8 @@ comptent sont donc celles du code.
     d'OpenAI/Anthropic, GitHub, GitLab, AWS, Google, Slack, clés live de Stripe), une **clé privée**, ou, vers un autre
     site que celui de la page, un **jeton d'accès** (JWT). Un identifiant tapé par le coffre et un champ qui dit
     être un autre numéro (un SIRET, un code client) ne sont pas lus comme un numéro de carte. Dans une adresse que
-    l'agent ouvre, seul un numéro de carte est refusé ;
+    l'agent ouvre, un numéro de carte, une clé privée et une clé sans ambiguïté (`sk-`, GitHub, GitLab, Slack, Stripe
+    live) sont refusés ;
   - une **clé d'API, un jeton ou une clé privée tapés** n'importe où dans une page (`type_text`, `paste_text` : un
     champ de formulaire, une zone modifiable, un champ dans un shadow root, un champ qu'un script envoie), comme un
     numéro de carte ;
@@ -373,8 +374,8 @@ comptent sont donc celles du code.
 > - **Ce qu'on a accepté de perdre le 09/12/2026**, avec les cartes de sites : un agent manipulé peut envoyer tes
 >   mails, tes notes ou le texte de ton Carnet **en clair** à n'importe quel site absent des listes (un formulaire,
 >   une adresse, un fichier envoyé, la requête d'un programme) : la vérification rapide attrape les secrets tapés, les
->   numéros de carte et les sites connus comme dangereux, pas un texte lisible, ni un texte codé ou une clé dans une
->   adresse (depuis la 1.3.3 : un piège n'avait qu'à demander du texte clair). Il n'y a plus de
+>   numéros de carte et les sites connus comme dangereux, pas un texte lisible, ni un texte codé (depuis
+>   la 1.3.3 : un piège n'avait qu'à demander du texte clair). Il n'y a plus de
 >   limite de volume (les plafonds de 64 Ko / 256 Ko ont disparu), un site malveillant tout neuf n'est pas encore sur
 >   les listes, et ce qu'envoient les scripts d'une page eux-mêmes (balises, mesures d'audience) n'est jamais regardé.
 >   Ce qui reste contre cela : la règle de personnalité ci-dessus et les cartes pour les paiements, les mots de passe
@@ -605,11 +606,11 @@ carte virtuelle bornent une erreur.
   le coffre restent dehors. Les boîtes mail sont atteintes par les outils du bridge, pas depuis le bac à sable
   (`mailbox.rs`).
 - **Commandes et code.** Le moteur Rust peut exécuter des commandes sans te demander à chaque fois.
-  Les contrôles de fichiers décrits plus haut s’appliquent aussi dans le bac à sable. Tes règles
+  Dans son bac à sable, il écrit et supprime des fichiers sans carte, comme décrit plus haut. Tes règles
   `approvals.deny` restent en vigueur. Ce qu’un programme lit peut partir vers un site (voir
   [injection de consignes](#%EF%B8%8F-injection-de-consignes)). Les actions protégées comme envoyer un mail,
-  payer, écrire à un autre agent, utiliser un connecteur protégé ou supprimer via `shared_files_delete`
-  demandent toujours ton accord.
+  payer, écrire à un autre agent, utiliser un connecteur protégé ou envoyer un fichier à un service
+  (`send_file_to_service`) demandent toujours ton accord.
 - Les restrictions réseau de Podman ne s’appliquent pas avec Docker ou `isolate = "off"`. Sur Mac, les
   profils locaux utilisent normalement Seatbelt. À côté de ton Hermes, sans bac à sable, BipAgents désactive
   les commandes et le code. L’agent peut encore travailler sur ses fichiers. Les profils sans isolation

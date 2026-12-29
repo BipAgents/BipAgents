@@ -278,7 +278,8 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
     **card number** (Luhn), an **API key** of a known shape (OpenAI/Anthropic `sk-`, GitHub, GitLab, AWS, Google,
     Slack, Stripe live keys), a **private key**, or, going to another site than the page's, an **access token** (JWT).
     An identifier the vault typed and a field labelled as another number (a SIRET, a client code) are not read as a
-    card's number. In an address the agent opens, only a card number is refused;
+    card's number. In an address the agent opens, a card number, a private key and an
+    unmistakable key (`sk-`, GitHub, GitLab, Slack, Stripe live) are refused;
   - an **API key, token or private key typed** anywhere in a page (`type_text`, `paste_text`: a form's field, an
     editable area, a shadow root's, a field a script sends), as a card's number is;
   - a **host name carrying data** (a random 40+ character label: DNS exfiltration's shape), in the proxy.
@@ -365,8 +366,8 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 >   Notion shows the change to whoever it is shared with). The person sees it afterwards on the routine's page.
 > - **What we gave up on 09/12/2026**, with the site cards: a steered agent can send the person's mail, notes or
 >   Carnet text **in plain words** to any site not on the lists (a form, an address, an upload, a program's request):
->   the quick check catches typed secrets, card numbers and known-bad sites, not readable text, nor encoded text or a
->   key in an address (since 1.3.3: a trap only had to ask for plain words). There is no
+>   the quick check catches typed secrets, card numbers and known-bad sites, not readable text, nor encoded text
+>   (since 1.3.3: a trap only had to ask for plain words). There is no
 >   volume limit any more (the 64 KB / 256 KB budgets are gone), a fresh malicious site is not on the lists yet, and
 >   what a page's own scripts send (beacons, telemetry) is never looked at. What stays against it is the personality
 >   rule above and the cards for payments, passwords and sending in the person's name.
@@ -581,11 +582,11 @@ sees the site and can watch the live browser; the per-payment cap and the virtua
   can't be set up, the sandbox gets no network at all, never the open internet.
 - **No keys in the sandbox.** Agent and bridge keys, mailbox passwords and the vault stay outside.
   Mailboxes are reached through the bridge's tools, not from the sandbox (`mailbox.rs`).
-- **Commands and code.** The Rust engine can run commands without asking every time. The file checks
-  described above also apply inside the sandbox. Your `approvals.deny` rules still apply. A program can send
+- **Commands and code.** The Rust engine can run commands without asking every time. In its
+  sandbox, files are written and deleted with no card, as described above. Your `approvals.deny` rules still apply. A program can send
   what it reads to a website (see [prompt injection](#%EF%B8%8F-prompt-injection)). Protected actions such as
-  sending mail, paying, messaging another agent, using a protected connector or deleting through
-  `shared_files_delete` still require approval.
+  sending mail, paying, messaging another agent, using a protected connector or sending a file to a
+  service (`send_file_to_service`) still require approval.
 - Podman network restrictions do not apply with Docker or `isolate = "off"`. Local Mac profiles normally use
   Seatbelt. In side-by-side mode BipAgents disables commands and code without a sandbox. Agents can still work
   with files in their workspace. Unisolated profiles prevent use of the vault and live browser.

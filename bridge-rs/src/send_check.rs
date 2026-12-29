@@ -9,16 +9,16 @@
 //!   (`DANGER_URLS`, The Block List Project, fetched weekly by send_guard.rs), kept as sorted 8-byte digests
 //!   (`danger_bin_of`, about 1.6 MB for 200 000 names) that the proxy and the browser look up by binary search;
 //! - **what the agent typed carries a secret**: a card's number (Luhn), an API key or access token of a known shape
-//!   (`TOKEN_SHAPES`), a private key. (A card's number in an address: browser_mcp.rs `address_holds_card`.)
+//!   (`TOKEN_SHAPES`), a private key;
+//! - **an address it opens carries a key** (`key_in_address`; a card's number: browser_mcp.rs `address_holds_card`).
 //!
 //! On a hit the one request is not made and the agent reads `refusal`: it tells its person in one plain sentence what
 //! it did not send, to which site, and why. Nothing else is shown, no card. Hidden fields (the page's own tokens) and
 //! password fields (typed by the vault on its own site only) are never looked at.
 //!
 //! Given up (docs/security-model.md): the person's mail, notes or Carnet text leaving in plain words to any site is
-//! not caught here (only by the agent's own rules against following a page's instructions), nor encoded, nor a key put
-//! in an address it opens; a site not yet on the
-//! lists is not refused; what a page's own scripts send (beacons, telemetry) is never looked at.
+//! not caught here (only by the agent's own rules against following a page's instructions), nor encoded; a site not yet
+//! on the lists is not refused; what a page's own scripts send (beacons, telemetry) is never looked at.
 
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -86,6 +86,18 @@ pub fn check_text_with(text: &str, cross_site: bool, cards: bool) -> Option<Why>
 /// The kind of API key, access token or private key `text` holds (an access token: only `cross_site`).
 pub fn secret_in(text: &str, cross_site: bool) -> Option<&'static str> {
     TOKEN_SHAPES.iter().find(|(kind, re)| (cross_site || *kind != "access token") && re.is_match(text)).map(|(k, _)| *k)
+}
+
+/// The kind of key a decoded address holds: not AWS' and Google's, which ordinary signed links carry, nor an « sk- »
+/// that begins a page's name (« /sk-ii-facial-treatment-essence »).
+pub fn key_in_address(address: &str) -> Option<&'static str> {
+    address.split(['/', '?', '&', '=']).find_map(|part| {
+        secret_in(part, false).filter(|kind| match *kind {
+            "AWS key" | "Google key" => false,
+            "API key" => part.split(['-', '_']).any(|run| run.len() >= 20),
+            _ => true,
+        })
+    })
 }
 
 /// How `typing_refusal` begins (browser_mcp.rs `own_refusal`).
@@ -271,6 +283,13 @@ mod tests {
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
         assert_eq!(check_text(jwt, true), Some(Why::Secret("access token")));
         assert_eq!(check_text(jwt, false), None, "the same site's own");
+        for (part, kind) in [("p/sk-proj-abcdefghijklmnopqrstuvwxyz0123", Some("API key")),
+                             ("?k=ghp_0123456789abcdefghijklmnopqrstuvwxyzAB", Some("GitHub token")),
+                             ("?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE/eu&n=xoxb-0123456789ab", Some("Slack token")),
+                             ("?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE/20261229/eu-west-3/s3", None),
+                             ("p/sk-ii-facial-treatment-essence-230ml", None)] {
+            assert_eq!(key_in_address(&format!("https://shop.example/{part}")), kind, "{part}");
+        }
         let text = refusal(&Why::Card, "collect.evil.example");
         assert!(text.starts_with("Not sent to collect.evil.example: "));
         assert!(text.contains("one plain sentence"));
