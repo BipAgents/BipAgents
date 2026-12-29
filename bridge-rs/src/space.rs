@@ -26,7 +26,7 @@
 //!
 //!     bipbridge space status | enable | unlock | lock | rollback | verify | finish     (`bipagents encrypt` runs these)
 
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1132,8 +1132,22 @@ fn require_closed(space: &Space) -> Result<()> {
     Ok(())
 }
 
+/// `cp -a` gives the copy the originals' rights: a folder closed to its owner is opened first, or nothing in it can be
+/// removed and the place stays stopped (audit 29/12).
+fn open_folders(path: &Path) -> std::io::Result<()> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            open_folders(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn remove_cipher(space: &Space) -> Result<()> {
     require_closed(space)?;
+    open_folders(&space.cipher())?;
     std::fs::remove_dir_all(space.cipher())?;
     std::fs::remove_file(space.dir.join("share"))?;
     Ok(())
@@ -1666,5 +1680,24 @@ mod tests {
         std::os::unix::fs::symlink("/etc", dir.path().join("a/l")).unwrap();
         let t = tally(&dir.path().join("a"));
         assert_eq!((t.files, t.bytes), (2, 5));
+    }
+
+    #[test]
+    fn a_copy_with_a_folder_closed_to_its_owner_is_removed_and_nothing_a_link_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = Space::new(dir.path().join("space"));
+        let (closed, outside) = (space.cipher().join("store/home/closed"), dir.path().join("original"));
+        for folder in [&space.mount(), &closed.join("under"), &outside] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(closed.join("under/f"), b"x").unwrap();
+        std::fs::write(space.dir.join("share"), b"s").unwrap();
+        std::os::unix::fs::symlink(&outside, space.cipher().join("store/link")).unwrap();
+        for folder in [&closed.join("under"), &closed, &outside] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        remove_cipher(&space).unwrap();
+        assert!(!space.cipher().exists() && !space.dir.join("share").exists());
+        assert_eq!(std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0);
     }
 }
