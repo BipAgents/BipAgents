@@ -133,22 +133,29 @@ pub fn shown_remote(config: &Config, remote: &str) -> String {
     format!("{name} ({household_name})")
 }
 
-fn kept(config: &Config, from: &str, to: &str, kind: &str, text: &str) {
-    if let Err(exc) = crate::agent_pairs::record(config, from, to, kind, text, py::time_time()) {
+fn kept(config: &Config, from: &str, to: &str, kind: &str, text: &str, session: Option<&str>) {
+    if let Err(exc) = crate::agent_pairs::record_with(config, from, to, kind, text, py::time_time(), None, session) {
         tracing::warn!(from, to, error = %exc, "household pair: not kept");
     }
 }
 
 /// Our `agent` asks `remote` (`cuisine__lea`) through the two bridges (its rules checked by the caller). The answer
-/// within `agent_messages::ANSWER_SECONDS`, or why not.
-pub async fn ask(http: &reqwest::Client, config: &Config, agent: &AgentConfig, remote: &str, message: &str) -> Outcome {
+/// within `agent_messages::ANSWER_SECONDS`, or why not. `session`: the person's conversation it asks from, if one.
+pub async fn ask(
+    http: &reqwest::Client,
+    config: &Config,
+    agent: &AgentConfig,
+    remote: &str,
+    message: &str,
+    session: Option<&str>,
+) -> Outcome {
     let Some((target, household)) = split(remote) else { return Outcome::Answered(Answer::NotDelivered) };
     let Some(entry) = households(config).get(&household) else { return Outcome::Answered(Answer::Unreachable) };
     let shown = shown_remote(config, remote);
     if let Err(exc) = crate::agent_pairs::household_pair(config, remote, &shown, &agent.name) {
         tracing::warn!(agent = %agent.name, target = %remote, error = %exc, "household pair: not kept");
     }
-    kept(config, &agent.name, remote, "ask", message);
+    kept(config, &agent.name, remote, "ask", message, session);
     let body = Ask {
         v: 1,
         sender: agent.name.clone(),
@@ -191,12 +198,12 @@ pub async fn ask(http: &reqwest::Client, config: &Config, agent: &AgentConfig, r
         }
     };
     match &outcome {
-        Outcome::Answered(Answer::Text(text)) => kept(config, remote, &agent.name, "answer", text),
-        Outcome::Answered(Answer::Empty) => kept(config, remote, &agent.name, "notice", "answered nothing"),
-        Outcome::Answered(Answer::Unreachable) => kept(config, remote, &agent.name, "notice", "couldn't answer"),
-        Outcome::Answered(Answer::NotDelivered) => kept(config, remote, &agent.name, "notice", "message not delivered"),
-        Outcome::Refused => kept(config, remote, &agent.name, "notice", "their person has not allowed it"),
-        Outcome::Closed => kept(config, remote, &agent.name, "notice", "message not delivered"),
+        Outcome::Answered(Answer::Text(text)) => kept(config, remote, &agent.name, "answer", text, session),
+        Outcome::Answered(Answer::Empty) => kept(config, remote, &agent.name, "notice", "answered nothing", session),
+        Outcome::Answered(Answer::Unreachable) => kept(config, remote, &agent.name, "notice", "couldn't answer", session),
+        Outcome::Answered(Answer::NotDelivered) => kept(config, remote, &agent.name, "notice", "message not delivered", session),
+        Outcome::Refused => kept(config, remote, &agent.name, "notice", "their person has not allowed it", session),
+        Outcome::Closed => kept(config, remote, &agent.name, "notice", "message not delivered", session),
         Outcome::Answered(_) => {}
     }
     tracing::info!(agent = %agent.name, target = %remote, refused = matches!(outcome, Outcome::Refused), "household ask");
@@ -320,7 +327,7 @@ async fn answer_route(State(state): State<AppState>, headers: HeaderMap, request
         return Err(HttpError::new(404, "no such exchange"));
     }
     let text: String = crate::tools_knowledge::strip(&late.text).chars().take(crate::agent_pairs::TEXT_MAX).collect();
-    kept(&config, &remote, &late.to, &late.kind, &text);
+    kept(&config, &remote, &late.to, &late.kind, &text, Some(crate::agent_pairs::LATE));
     tracing::info!(sender = %remote, target = %late.to, "household ask: a late answer kept");
     Ok(web::no_content())
 }
