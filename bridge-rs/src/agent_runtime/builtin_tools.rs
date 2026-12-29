@@ -25,6 +25,7 @@ use super::state_db::StateDb;
 use super::tools::{ToolDef, ToolSource};
 
 const MAX_FILE_READ_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB cap for read_file / vision_analyze
+const READ_PAGE_BYTES: usize = 100_000; // read_file stops at the line that passes it
 const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB cap per file in search_files
 const MAX_WEB_EXTRACT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB cap per page in web_extract
 const MAX_REDIRECTS: usize = 5;
@@ -151,7 +152,7 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
     if allowed("file") {
         tools.push(ToolDef {
             name: "read_file".into(),
-            description: "Read a text file with line numbers and pagination, or list a directory, in /workspace, /partage, /fichiers, /envoi, or /lecture. Use this instead of cat/head/tail/ls in terminal.".into(),
+            description: "Read a text file, PDF, Word, Excel or PowerPoint with line numbers and pagination, or list a directory, in /workspace, /partage, /fichiers, /envoi, or /lecture. Use this instead of cat/head/tail/ls in terminal.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1123,6 +1124,44 @@ fn open_readable_file_beneath(profile: &LoadedProfile, raw: &str) -> Result<std:
     Err(format!("path `{raw}` escapes the agent workspace"))
 }
 
+/// A document or a photo whole, `max` bytes and one at most. The container's output is cut far too soon to carry one out
+/// of the bridge's own volumes: opened there as elsewhere, name by name, never through a link.
+async fn read_whole(profile: &LoadedProfile, raw: &str, max: u64) -> Result<Vec<u8>, String> {
+    let (profile, raw) = (profile.clone(), raw.trim().to_owned());
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let file = open_readable_file_beneath(&profile, &raw).or_else(|refused| {
+            let path = Path::new(&raw);
+            let volume = super::volume::Volume::at(&profile, path)
+                .filter(|v| !v.source.starts_with('/') && !profile.coexist_without_sandbox()).ok_or(refused)?;
+            let rel = path.strip_prefix(volume.target).map_err(|e| e.to_string())?;
+            crate::beneath::open_file(&volume.folder()?, rel).map_err(|e| format!("can't open `{raw}`: {e}"))
+        })?;
+        let mut bytes = Vec::new();
+        file.take(max + 1).read_to_end(&mut bytes).map_err(|e| format!("can't read `{raw}`: {e}"))?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The lines of `text` from `offset` on, numbered, and where to go on when there are more.
+fn numbered(text: &str, offset: usize, limit: usize) -> String {
+    let (mut out, mut next) = (String::new(), offset);
+    for line in text.lines().skip(offset - 1).take(limit) {
+        if out.len() > READ_PAGE_BYTES {
+            break;
+        }
+        out.push_str(&format!("{next}|{line}\n"));
+        next += 1;
+    }
+    let lines = text.lines().count();
+    if next <= lines {
+        out.push_str(&format!("[{lines} lines in all: read on with offset={next}]"));
+    }
+    out.trim_end_matches('\n').to_owned()
+}
+
 fn is_container_volume_path(raw: &str) -> bool {
     crate::sandbox::MANAGED.iter().any(|dir| Path::new(raw.trim()).starts_with(dir))
 }
@@ -1149,6 +1188,19 @@ pub async fn exec_read_file_with_config(
     let offset_1 = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(400).clamp(1, 2000) as usize;
 
+    if crate::doc_text::is_document(raw) {
+        use crate::doc_text::Read;
+        let bytes = read_whole(profile, raw, crate::doc_text::INPUT_MAX).await?;
+        let name = raw.rsplit('/').next().unwrap_or(raw).to_owned();
+        let file = name.clone();
+        let read = tokio::task::spawn_blocking(move || crate::doc_text::document_bytes(bytes, &file, ""));
+        return Ok(match read.await.unwrap_or(Read::Unreadable) {
+            Read::Text(text) => numbered(&text, offset_1, limit),
+            Read::NoText => format!("« {name} » is a scan with no text to read: say so plainly, and ask for a photo of the page if you need it."),
+            Read::Limit => crate::doc_text::LIMIT_MESSAGE.into(),
+            Read::Unreadable => format!("« {name} » can't be read: damaged, or locked with a password. Say so plainly."),
+        });
+    }
     // Claude Step 3 re-measurement #6 & Step 3c #1: Podman named volumes (`/partage`, `/fichiers`, `/envoi`, `/lecture`) live
     // inside the agent's sandbox container — read them INSIDE the container (never on the host)!
     if is_container_volume_path(raw)
@@ -1171,7 +1223,6 @@ pub async fn exec_read_file_with_config(
 pub async fn exec_read_file(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
     let raw = args.get("path").and_then(Value::as_str).ok_or("read_file: missing `path`")?.to_string();
     let offset_1 = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-    let skip = offset_1 - 1;
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(400).clamp(1, 2000) as usize;
     let prof = profile.clone();
     tokio::task::spawn_blocking(move || {
@@ -1202,14 +1253,7 @@ pub async fn exec_read_file(profile: &LoadedProfile, args: &Map<String, Value>) 
             return Err("read_file: file exceeds 2 MiB safety cap".into());
         }
         let text = String::from_utf8(buf).map_err(|_| "read_file: file is not valid UTF-8 text".to_string())?;
-        let lines: Vec<String> = text
-            .lines()
-            .enumerate()
-            .skip(skip)
-            .take(limit)
-            .map(|(idx, l)| format!("{}|{l}", idx + 1))
-            .collect();
-        Ok(lines.join("\n"))
+        Ok(numbered(&text, offset_1, limit))
     })
     .await
     .map_err(|e| format!("read_file join failed: {e}"))?
@@ -1545,7 +1589,7 @@ pub async fn exec_vision_analyze_with_config(
     config: &crate::config::Config,
     profile: &LoadedProfile,
     args: &Map<String, Value>,
-) -> Result<(String, super::llm::CallUsage), String> {
+) -> Result<(String, Option<super::llm::CallUsage>), String> {
     let raw_image = args.get("image_url").and_then(Value::as_str).ok_or("vision_analyze: missing `image_url`")?;
     let question = args.get("question").and_then(Value::as_str).unwrap_or("Describe this image accurately.");
 
@@ -1568,41 +1612,16 @@ pub async fn exec_vision_analyze_with_config(
     } else if raw_image.starts_with("http://") || raw_image.starts_with("https://") {
         validate_public_url(raw_image).await?;
         raw_image.to_string()
-    } else if let Ok(file) = open_readable_file_beneath(profile, raw_image) {
-        use std::io::Read;
-        let meta = file.metadata().map_err(|e| format!("vision_analyze failed: {e}"))?;
-        if meta.len() > MAX_FILE_READ_BYTES * 5 {
+    } else if crate::doc_text::is_document(raw_image) {
+        let args = Map::from_iter([("path".to_owned(), json!(raw_image))]);
+        return Ok((exec_read_file_with_config(config, profile, &args).await?, None));
+    } else {
+        let bytes = read_whole(profile, raw_image, MAX_FILE_READ_BYTES * 5).await.map_err(|e| format!("vision_analyze: {e}"))?;
+        if bytes.len() as u64 > MAX_FILE_READ_BYTES * 5 {
             return Err("vision_analyze: image exceeds 10 MiB limit".into());
         }
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE_READ_BYTES * 5 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("vision_analyze read failed: {e}"))?;
         use base64::Engine;
         format!("data:{};base64,{}", mime_for(raw_image), base64::engine::general_purpose::STANDARD.encode(&bytes))
-    } else if is_container_volume_path(raw_image)
-        && matches!(
-            super::sandbox_exec::resolve_sandbox_mode(config, profile).await,
-            Ok(super::sandbox_exec::SandboxMode::Podman)
-        )
-    {
-        // Podman named volumes (`/envoi/...`, `/partage/...`) live inside the sandbox container — read & base64 inside it!
-        let q = shlex::try_quote(raw_image).map_err(|e| e.to_string())?;
-        let py_cmd = format!(
-            "python3 -c 'import sys, base64, pathlib; p = pathlib.Path(sys.argv[1]); b = p.read_bytes(); \
-             assert len(b) <= 10*1024*1024, \"too large\"; print(base64.b64encode(b).decode(\"ascii\"))' {q}"
-        );
-        let mut targs = Map::new();
-        targs.insert("command".into(), json!(py_cmd));
-        targs.insert("timeout".into(), json!(15));
-        let res = super::sandbox_exec::exec_sandboxed_terminal(config, profile, &targs, None).await?;
-        let b64 = res.strip_prefix("exit_code: 0\n").unwrap_or(&res).trim().to_string();
-        if b64.is_empty() || b64.starts_with("exit_code:") {
-            return Err(format!("vision_analyze: unable to read container image `{raw_image}`: {b64}"));
-        }
-        format!("data:{};base64,{b64}", mime_for(raw_image))
-    } else {
-        return Err(format!("vision_analyze: path `{raw_image}` escapes the agent workspace"));
     };
 
     let ep = profile.vision_model.as_ref().unwrap_or(&profile.model);
@@ -1627,7 +1646,7 @@ pub async fn exec_vision_analyze_with_config(
     };
     let empty_set = std::collections::HashSet::new();
     let resp = super::llm::chat_once(http, ep, &msgs, &[], &opts, &empty_set, |_| {}).await?;
-    Ok((resp.content, resp.usage))
+    Ok((resp.content, Some(resp.usage)))
 }
 
 #[allow(dead_code)]

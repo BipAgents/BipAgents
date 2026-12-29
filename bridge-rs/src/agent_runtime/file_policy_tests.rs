@@ -336,6 +336,48 @@ async fn a_mounted_folder_swapped_for_a_link_by_the_agent_is_refused() {
     }
 }
 
+/// GLM, 29/12: to check a PDF just sent it called vision_analyze (the provider's 400), then eight commands. Whichever tool
+/// it takes, the words come at once, from the same places as any file; nothing is asked of a model (none answers here).
+#[tokio::test]
+async fn a_document_is_read_at_once_by_either_tool() {
+    use crate::doc_text::tests::{pdf, xlsx, zipped, DOCX};
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, mut p, mail) = mail_folder(&tmp);
+    p.terminal.docker_volumes.push(format!("{}:/fichiers:ro", mail.display()));
+    let paragraphs: String = (1..=500).map(|n| format!("<w:p><w:r><w:t>Ligne {n}</w:t></w:r></w:p>")).collect();
+    let slide = r#"<p:sld xmlns:a="a" xmlns:p="p"><a:p><a:r><a:t>Sortie scolaire</a:t></a:r></a:p></p:sld>"#;
+    for (name, bytes) in [
+        ("avis.pdf", pdf("Revenu fiscal 2026 : 31 420")), ("Scan.PDF", pdf("")), ("abime.pdf", b"%PDF-1.4 no more".to_vec()),
+        ("club.docx", zipped(&[("word/document.xml", DOCX)])), ("budget.xlsx", xlsx()),
+        ("sortie.pptx", zipped(&[("ppt/slides/slide1.xml", slide)])),
+        ("long.docx", zipped(&[("word/document.xml", &format!("<w:document xmlns:w=\"w\">{paragraphs}</w:document>"))])),
+    ] {
+        fs::write(mail.join(name), bytes).unwrap();
+    }
+    fs::write(mail.parent().unwrap().join("secret.pdf"), pdf("Secret")).unwrap();
+    std::os::unix::fs::symlink(mail.parent().unwrap().join("secret.pdf"), mail.join("lien.pdf")).unwrap();
+    let http = reqwest::Client::new();
+    for (path, said) in [
+        ("/fichiers/avis.pdf", "1|Revenu fiscal 2026 : 31 420"), ("mail/avis.pdf", "1|Revenu fiscal 2026 : 31 420"),
+        ("/fichiers/Scan.PDF", "« Scan.PDF » is a scan with no text to read"), ("/fichiers/abime.pdf", "« abime.pdf » "),
+        ("/fichiers/club.docx", "1|Inscription au club de foot\n2|Nom : Zoé"), ("/fichiers/budget.xlsx", "1|--- Budget ---\n2|Cotisation\t120"),
+        ("/fichiers/sortie.pptx", "Sortie scolaire"), ("/fichiers/long.docx", "\n400|Ligne 400\n[500 lines in all: read on with offset=401]"),
+    ] {
+        let read = builtin_tools::exec_read_file_with_config(&cfg, &p, json!({"path": path}).as_object().unwrap()).await.unwrap();
+        assert!(read.contains(said), "{path}: {read}");
+        let args = json!({"image_url": path, "question": "Le revenu ?"});
+        let (seen, _) = builtin_tools::exec_vision_analyze_with_config(&http, &cfg, &p, args.as_object().unwrap()).await.unwrap();
+        assert_eq!(seen, read, "{path}");
+    }
+    let rest = json!({"path": "/fichiers/long.docx", "offset": 401});
+    let rest = builtin_tools::exec_read_file_with_config(&cfg, &p, rest.as_object().unwrap()).await.unwrap();
+    assert!(rest.starts_with("401|Ligne 401\n") && rest.ends_with("\n500|Ligne 500"), "{rest}");
+    for path in ["/fichiers/lien.pdf", "/fichiers/../secret.pdf", "/fichiers/absent.pdf", mail.join("../secret.pdf").to_str().unwrap()] {
+        let read = builtin_tools::exec_read_file_with_config(&cfg, &p, json!({"path": path}).as_object().unwrap()).await;
+        assert!(read.is_err(), "{path}: {read:?}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn seatbelt_a_folder_of_the_person_s_is_written_in_place() {

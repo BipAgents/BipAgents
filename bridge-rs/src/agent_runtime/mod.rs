@@ -3409,7 +3409,9 @@ impl RustAgentRuntime {
                         .unwrap_or(profile.model.model.as_str());
                     match builtin_tools::exec_vision_analyze_with_config(&self.http, &cfg, profile, &args_map).await {
                         Ok((s, u)) => {
-                            usage_tracker.record(vision_model_name, &u);
+                            if let Some(u) = u {
+                                usage_tracker.record(vision_model_name, &u);
+                            }
                             (s, false, None)
                         }
                         Err(e) => builtin_error(e),
