@@ -256,8 +256,17 @@ pub fn open_beneath(root: &Path, relative: &Path) -> std::io::Result<std::fs::Fi
     crate::beneath::open_file(root, relative)
 }
 
+/// The paths of a call's `files` (one alone may come as a string).
+pub(crate) fn paths_in(arguments: &Dict) -> Vec<String> {
+    match arguments.get("files") {
+        Some(Value::Array(items)) => items.iter().map(crate::py::py_str).filter(|p| !p.trim().is_empty()).collect(),
+        Some(Value::String(one)) if !one.trim().is_empty() => vec![one.clone()],
+        _ => Vec::new(),
+    }
+}
+
 /// The name the recipient sees: a stored upload's `<id12>-` left out.
-fn shown_name(file: &Path) -> String {
+pub(crate) fn shown_name(file: &Path) -> String {
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if crate::files::STORED_NAME.is_match(&name) {
         name.chars().skip(13).collect()
@@ -440,11 +449,7 @@ pub fn call(config: &Config, agent: &AgentConfig, arguments: &Dict) -> Dict {
             )
         }
     };
-    let paths: Vec<String> = match arguments.get("files") {
-        Some(Value::Array(items)) => items.iter().map(crate::py::py_str).filter(|p| !p.trim().is_empty()).collect(),
-        Some(Value::String(one)) if !one.trim().is_empty() => vec![one.clone()],
-        _ => Vec::new(),
-    };
+    let paths = paths_in(arguments);
     let text = arguments.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty());
     if paths.is_empty() && text.is_none() {
         return tool_text(&format!("Give `files` (e.g. {OUTBOX}/devis.pdf) or a `text`."), true);

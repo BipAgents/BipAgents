@@ -36,6 +36,8 @@ struct Mail {
     body: String,
     message_id: String,
     in_reply_to: String,
+    /// The body's own headers when it has some (a draft with files).
+    mime: String,
     flags: Vec<String>,
     uid: u32,
 }
@@ -49,6 +51,8 @@ struct Proton {
     next: HashMap<String, u32>,
     /// hydroxide: no In-Reply-To in the header of a draft it serves. false: a server that keeps it.
     hide_in_reply_to: bool,
+    /// No trash folder in its list.
+    no_trash: bool,
     /// Stock hydroxide on today's API: only its own folders, all \Noinferiors; the person's are not there.
     stock: bool,
     log: Vec<String>,
@@ -120,7 +124,8 @@ fn header_of(m: &Mail, hide_in_reply_to: bool) -> Vec<u8> {
     if !m.in_reply_to.is_empty() && !hide_in_reply_to {
         h += &format!("In-Reply-To: {}\r\n", m.in_reply_to);
     }
-    h += "Content-Type: text/plain; charset=utf-8\r\n\r\n";
+    h += if m.mime.is_empty() { "Content-Type: text/plain; charset=utf-8\r\n" } else { &m.mime };
+    h += "\r\n";
     h.into_bytes()
 }
 
@@ -170,6 +175,10 @@ impl Imap for Fake {
                             match key.as_str() {
                                 "ALL" => i += 1,
                                 "SINCE" => i += 2,
+                                "UID" => {
+                                    ok &= m.uid.to_string() == args[i + 1];
+                                    i += 2
+                                }
                                 // hydroxide holds no body in its list: TEXT and BODY never match
                                 "TEXT" | "BODY" => {
                                     ok = false;
@@ -280,6 +289,9 @@ impl Imap for Fake {
             ("Sent", "\\Noinferiors \\Sent"),
             ("Trash", "\\Noinferiors \\Trash"),
         ] {
+            if name == "Trash" && s.no_trash {
+                continue;
+            }
             rows.push(Data::Line(format!("({flags}) \"/\" \"{name}\"").into_bytes()));
         }
         for name in s.folders.iter().filter(|f| !s.stock && !SYSTEM.contains(&f.as_str())) {
@@ -318,6 +330,10 @@ impl Imap for Fake {
             body: String::from_utf8_lossy(&message[split..]).into_owned(),
             message_id: h.get("Message-ID").unwrap_or_default(),
             in_reply_to: h.get("In-Reply-To").unwrap_or_default(),
+            mime: ["Content-Type", "Content-Transfer-Encoding"]
+                .iter()
+                .filter_map(|k| Some(format!("{k}: {}\r\n", h.get(k)?)))
+                .collect(),
             flags: vec!["\\Draft".into()],
             ..Mail::default()
         });
@@ -993,4 +1009,204 @@ fn review2_an_address_in_an_encoded_display_name_never_counts() {
     // where its Reply-To really sends a reply, and who really sent it
     assert_eq!(appended(&server).last().map(|m| m.to.clone()).as_deref(), Some("x@evil.example"), "{said}");
     assert!(said.contains("attacker@evil.example") && !said.contains("service@banque.example"), "{said}");
+}
+
+// -- a draft with its files, and the agent's own draft made again (29/12: « voici les éléments », with none) ---------
+
+const FILES: &str = "/home/hermes/.hermes/profiles/wellness/uploads";
+
+/// `setup`, the box given to the agent that has files too, one of them there.
+fn setup_with_files(dir: &std::path::Path, id: &str) -> Config {
+    let config = setup(dir, id);
+    let mut boxes = mailbox::of(&config).read().unwrap();
+    boxes[0].insert("agents".into(), json!(["coach", "wellness"]));
+    mailbox::of(&config).write(&boxes).unwrap();
+    let uploads = dir.join("uploads/wellness/2026-12");
+    std::fs::create_dir_all(&uploads).unwrap();
+    std::fs::write(uploads.join("0123456789ab-relevé final.pdf"), b"%PDF-1.4 un").unwrap();
+    std::fs::write(uploads.join("plan.png"), b"\x89PNG deux").unwrap();
+    config
+}
+
+fn drafted(config: &Config, open: &Connect, a: Value) -> (bool, String) {
+    let result = Value::Object(mailbox::call(config, "wellness", "mail_draft", &args(a), open).unwrap());
+    (result["isError"] == true, result["content"][0]["text"].as_str().unwrap().to_string())
+}
+
+/// The files of a draft as a mail program reads them.
+fn enclosed(mail: &Mail) -> Vec<(String, Vec<u8>)> {
+    let mut raw = header_of(mail, false);
+    raw.extend(mail.body.as_bytes());
+    bipbridge::tools_knowledge::email::attachments(&raw).into_iter().map(|a| (a.name, a.data)).collect()
+}
+
+fn trashed(server: &Shared) -> Vec<Mail> {
+    server.lock().unwrap().in_folder("Trash").into_iter().cloned().collect()
+}
+
+#[test]
+fn a_draft_encloses_the_agents_files_and_says_which() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = setup_with_files(dir.path(), "f1");
+    let server = proton();
+    let open = opener(&server);
+    let draft = |files: Value| {
+        drafted(&config, &open, json!({"to": "lea@example.org", "subject": "Les pièces", "body": "Voici.", "files": files}))
+    };
+    let (pdf, png) = (format!("{FILES}/2026-12/0123456789ab-relevé final.pdf"), format!("{FILES}/2026-12/plan.png"));
+    let (error, said) = draft(json!([pdf, png]));
+    assert!(!error, "{said}");
+    let made = appended(&server);
+    assert_eq!(
+        enclosed(&made[0]),
+        [("relevé final.pdf".to_string(), b"%PDF-1.4 un".to_vec()), ("plan.png".to_string(), b"\x89PNG deux".to_vec())]
+    );
+    assert!(said.contains("Attached: relevé final.pdf (1 KB), plan.png (1 KB)."), "{said}");
+    assert!(said.contains("name each attached file"), "the person is told what is in it: {said}");
+    // the text is still read as the mail's text
+    let read = mailbox::message_text(&[header_of(&made[0], false), made[0].body.clone().into_bytes()].concat());
+    assert_eq!(read.1, "Voici.");
+    // none given: said too, never a letter that promises files taken for one that has them
+    let (error, said) = draft(json!([]));
+    assert!(!error && said.contains("No file attached."), "{said}");
+    // one missing, not the agent's, or secret-looking: nothing is made at all
+    std::fs::write(dir.path().join("uploads/wellness/.env"), b"KEY=1").unwrap();
+    std::fs::write(dir.path().join("elsewhere.pdf"), b"x").unwrap();
+    for bad in [
+        format!("{FILES}/2026-12/absent.pdf"),
+        format!("{FILES}/../../elsewhere.pdf"),
+        dir.path().join("elsewhere.pdf").to_string_lossy().into_owned(),
+        format!("{FILES}/.env"),
+    ] {
+        let (error, said) = draft(json!([png, bad]));
+        assert!(error && !said.contains("saved"), "{bad}: {said}");
+    }
+    // too large together for an e-mail
+    for name in ["a.pdf", "b.pdf"] {
+        std::fs::write(dir.path().join("uploads/wellness").join(name), vec![b'x'; 9 * 1024 * 1024]).unwrap();
+    }
+    let (error, said) = draft(json!([format!("{FILES}/a.pdf"), format!("{FILES}/b.pdf")]));
+    assert!(error && said.contains("15 MB"), "{said}");
+    assert_eq!(appended(&server).len(), 2, "no other draft");
+}
+
+#[test]
+fn an_agent_replaces_its_own_draft_and_only_its_own() {
+    for hide_in_reply_to in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = setup_with_files(dir.path(), "f2");
+        let server = proton();
+        server.lock().unwrap().hide_in_reply_to = hide_in_reply_to;
+        let open = opener(&server);
+        let (_, found) = call(&config, &open, "mail_search", json!({"folder": "Support"}));
+        let id = ids(&found)["Question abonnement"].clone();
+        let reply = |body: &str, more: Value| {
+            let mut a = json!({"subject": "Re: Question abonnement", "body": body, "reply_to_id": id});
+            a.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            a
+        };
+        assert!(!drafted(&config, &open, reply("Voici les pièces.", json!({}))).0);
+        // a second one is refused, and told how to change the first
+        let (error, said) = drafted(&config, &open, reply("Encore.", json!({})));
+        assert!(error && said.contains("already") && said.contains("replace: true"), "{said}");
+        // another agent's is not its own
+        let (error, said) = call(&config, &open, "mail_draft", reply("Autre.", json!({"replace": true})));
+        assert!(error && !said.contains("replace: true"), "{said}");
+        // replaced, with the file this time: one draft, the first in the trash
+        let file = json!({"replace": true, "files": [format!("{FILES}/2026-12/plan.png")]});
+        let (error, said) = drafted(&config, &open, reply("Voici la pièce.", file));
+        assert!(!error && said.contains("plan.png") && said.contains("in place of your earlier one"), "{said}");
+        let left = appended(&server);
+        assert_eq!(left.len(), 1);
+        assert_eq!(enclosed(&left[0]).len(), 1);
+        assert_eq!(trashed(&server).len(), 1);
+        assert!(trashed(&server)[0].body.contains("Voici les pièces."));
+        // the person changed a word: it is theirs now
+        server.lock().unwrap().mails.iter_mut().filter(|m| m.folder == "Drafts").for_each(|m| {
+            m.body = m.body.replace("Voici la", "Voici enfin la");
+        });
+        let (error, said) = drafted(&config, &open, reply("Voilà.", json!({"replace": true})));
+        assert!(error && said.contains("they edit that draft"), "{said}");
+        assert!(appended(&server)[0].body.contains("Voici enfin la pièce."));
+        assert_eq!((appended(&server).len(), trashed(&server).len()), (1, 1));
+    }
+}
+
+#[test]
+fn a_new_mails_draft_is_replaced_and_the_persons_own_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = setup_with_files(dir.path(), "f3");
+    let server = proton();
+    let open = opener(&server);
+    let draft = |body: &str, replace: bool| {
+        drafted(&config, &open, json!({"to": "lea@example.org", "subject": "Dossier", "body": body, "replace": replace}))
+    };
+    // the person's own, same person and same subject
+    server.lock().unwrap().put(Mail {
+        api: "a-alex".into(),
+        folder: "Drafts".into(),
+        to: "lea@example.org".into(),
+        subject: "Dossier".into(),
+        body: "Le mien.".into(),
+        ..Mail::default()
+    });
+    assert!(!draft("Une pièce.", false).0);
+    let (error, said) = draft("Deux pièces.", true);
+    assert!(!error, "{said}");
+    let bodies = |mails: Vec<Mail>| mails.iter().map(|m| m.body.trim().to_string()).collect::<Vec<_>>();
+    assert_eq!(bodies(appended(&server)), ["Le mien.", "Deux pièces."]);
+    assert_eq!(bodies(trashed(&server)), ["Une pièce."]);
+    // no trash to put it in: both stay, and the agent says so
+    server.lock().unwrap().folders.retain(|f| f != "Trash");
+    let (error, said) = draft("Trois pièces.", true);
+    assert!(!error && said.contains("could not be removed"), "{said}");
+    assert_eq!(bodies(appended(&server)), ["Le mien.", "Deux pièces.", "Trois pièces."]);
+    // known before: nothing is made
+    server.lock().unwrap().no_trash = true;
+    let (error, said) = draft("Quatre pièces.", true);
+    assert!(error && said.contains("no trash"), "{said}");
+    assert_eq!(appended(&server).len(), 3);
+}
+
+/// Review of 29/12: only the first text was looked at; the person's words under an attachment went to the trash.
+#[test]
+fn what_the_person_writes_under_an_attachment_makes_the_draft_theirs() {
+    for (kind, theirs) in [("plain", "PS : de ma main."), ("html", "<p>PS : de ma main.</p>")] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = setup_with_files(dir.path(), "f5");
+        let server = proton();
+        let open = opener(&server);
+        let draft = |body: &str, replace: bool| {
+            drafted(&config, &open, json!({"to": "lea@example.org", "subject": "Dossier", "body": body,
+                "files": [format!("{FILES}/2026-12/plan.png")], "replace": replace}))
+        };
+        assert!(!draft("Voici.", false).0);
+        server.lock().unwrap().mails.iter_mut().filter(|m| m.folder == "Drafts").for_each(|m| {
+            let end = m.body.rfind("--=_").unwrap();
+            let mark = m.body[end..].trim_end().trim_end_matches("--").to_string();
+            m.body.insert_str(end, &format!("{mark}\r\nContent-Type: text/{kind}; charset=utf-8\r\n\r\n{theirs}\r\n"));
+        });
+        let (error, said) = draft("Autre.", true);
+        assert!(error && said.contains("they edit that draft"), "{kind}: {said}");
+        assert!(appended(&server)[0].body.contains(theirs) && trashed(&server).is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn a_draft_noted_by_the_version_before_is_never_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = setup_with_files(dir.path(), "f4");
+    let server = proton();
+    let open = opener(&server);
+    let (_, found) = call(&config, &open, "mail_search", json!({"folder": "Support"}));
+    let reply = json!({"subject": "Re: Question abonnement", "body": "Bonjour Tom,", "replace": true,
+        "reply_to_id": ids(&found)["Question abonnement"]});
+    assert!(!drafted(&config, &open, reply.clone()).0);
+    let noted = dir.path().join("data/mail/drafts.json");
+    let mut rows: Value = serde_json::from_slice(&std::fs::read(&noted).unwrap()).unwrap();
+    rows[0].as_object_mut().unwrap().retain(|k, _| ["account", "in_reply_to", "subject", "to", "at"].contains(&k.as_str()));
+    std::fs::write(&noted, rows.to_string()).unwrap();
+    let (error, said) = drafted(&config, &open, reply);
+    assert!(error && said.contains("they edit that draft"), "{said}");
+    assert_eq!(appended(&server).len(), 1);
 }

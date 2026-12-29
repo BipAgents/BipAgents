@@ -4,7 +4,7 @@ tools in view, ended on map_image ({"id": "<box>|INBOX|12"}), knowledge_search (
 then waited out the brake; its background triage never reached the box. And every word search came back empty:
 hydroxide's SEARCH TEXT matches nothing. So:
 
-- an agent given a mailbox keeps mail_overview, mail_search, mail_read, mail_bulk and mail_draft out of the tool search
+- an agent given a mailbox keeps mail_overview, mail_search, mail_read, mail_attachment (29/12), mail_bulk and mail_draft out of the tool search
   (its profile's `tools.tool_search.defer`), from the moment the mailbox is added or given to it, until it has none;
 - a mail's id under another tool's name reads that mail; a wrong id says what an id looks like;
 - a word search that TEXT can't answer finds the words in the subject."""
@@ -16,12 +16,12 @@ from bbkit.common import AUTH
 from bbkit.mcp import call, not_done, text_of
 from test_mailbox import TOKEN, add_mailbox, mail_bridge
 
-IN_VIEW = ["mail_overview", "mail_search", "mail_read", "mail_bulk", "mail_draft"]
+IN_VIEW = ["mail_overview", "mail_search", "mail_read", "mail_attachment", "mail_bulk", "mail_draft"]
 
 
 def in_view(folder):
     defer = yaml.safe_load((folder / "config.yaml").read_text())["tools"]["tool_search"]["defer"]
-    return {name for name in IN_VIEW + ["mail_attachment"] if f"!mcp__bipagents__{name}" in defer}
+    return {name for name in IN_VIEW if f"!mcp__bipagents__{name}" in defer}
 
 
 def test_an_agent_given_a_mailbox_keeps_its_mail_tools_in_view_until_it_has_none(bridges, fakes):
@@ -30,7 +30,7 @@ def test_an_agent_given_a_mailbox_keeps_its_mail_tools_in_view_until_it_has_none
     assert in_view(folder) == set()                                   # no mailbox: behind the search, as before
     added = add_mailbox(bridge, fakes)
     assert added.status_code == 201, added.text
-    assert in_view(folder) == set(IN_VIEW)                            # mail_attachment stays behind the search
+    assert in_view(folder) == set(IN_VIEW)
     # taken from it, given back, the mailbox removed
     account = added.json()["id"]
     assert bridge.patch(f"/v1/mail/accounts/{account}", json={"agents": []}, headers=AUTH).status_code == 200

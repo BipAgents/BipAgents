@@ -331,7 +331,7 @@ pub async fn exec_browser_vault(
     }
 
     match action {
-        "enter_code" => {}
+        "enter_code" if !profile.vault_list_only => {}
         "fill" | "save_login" | "unlock" => {
             return Err("browser_vault types no login and no contact details. To log in: `vault_login`. The person's \
                         details: read them with `vault_contact_details`, then type them with your browser."

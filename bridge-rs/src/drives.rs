@@ -1023,6 +1023,32 @@ pub(crate) struct Flow {
 
 static FLOWS: LazyLock<std::sync::Mutex<HashMap<String, Flow>>> = LazyLock::new(Default::default);
 
+/// `bytes` sent to the address of an upload session (Graph's `uploadUrl`), `piece` at a time, WITHOUT the bearer
+/// (Microsoft's rule for that address): the last answer's status and body, the first refusal's when one is refused.
+pub(crate) async fn put_session(session: &Value, bytes: &[u8], piece: usize) -> Result<(u16, Value), Fault> {
+    let upload = session["uploadUrl"]
+        .as_str()
+        .filter(|u| u.starts_with("https://") || cfg!(test) || u.starts_with("http://127.0.0.1"))
+        .ok_or(Fault::Unavailable)?;
+    let (n, mut from) = (bytes.len(), 0usize);
+    loop {
+        let to = from.saturating_add(piece).min(n);
+        let resp = http()
+            .put(upload)
+            .header("content-length", (to - from).to_string())
+            .header("content-range", format!("bytes {from}-{}/{n}", to.saturating_sub(1)))
+            .body(bytes[from..to].to_vec())
+            .send()
+            .await
+            .map_err(|_| Fault::Unreachable)?;
+        let status = resp.status();
+        if to == n || !status.is_success() {
+            return Ok((status.as_u16(), resp.json().await.unwrap_or(Value::Null)));
+        }
+        from = to;
+    }
+}
+
 pub(crate) fn http() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)

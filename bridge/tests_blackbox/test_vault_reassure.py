@@ -30,9 +30,9 @@ from test_notebook_v2 import in_french, tool_call
 from test_sandbox import isolated
 from test_threads_send import agent, page, send, setup as thread_setup, stored, user
 
-HANDED_BACK = ("The person signed in themselves in your browser and handed it back. Read the page: signed in, go on; "
-               "the sign-in page still there, tell them in one sentence what you see. Nothing was kept in the vault: "
-               "don't ask for this site again in this conversation.")
+HANDED_BACK = ("The person took your browser over to sign in and handed it back. Check this site's page: signed in, go "
+               "on, and don't ask for this site again in this conversation; if it still asks to sign in, tell them in one "
+               "sentence. Nothing was kept in the vault.")
 NOT_BACK = ("The person chose to sign in themselves in your browser and hasn't handed it back yet. Don't use your "
             "browser: say you'll go on once they hand it back, then stop.")
 # nobody took the browser while the agent waited: closed, no promise to go on by itself (review, 3rd pass, 17/11)
@@ -180,7 +180,7 @@ def test_still_held_after_the_wait_the_agent_stops_then_goes_on_once_handed_back
     none_for_a_while(fakes, "api_late")    # still held: the agent waits
     take(bridge, False)
     told = once(fakes, "api_late")
-    assert "signed in themselves in your browser and handed it back" in told and "ALLOWED" in told, told
+    assert "took your browser over to sign in and handed it back" in told and "ALLOWED" in told, told
     assert "Fournisseur" in told
     no_login_kept(bridge)
 

@@ -26,11 +26,20 @@ Current time and date: each user message may start with a hidden `<!--bip:now ..
 local date, time, day of week, and timezone. Trust the latest `<!--bip:now ...-->` line for any date or time question; \
 never run a terminal command just to check the clock.";
 
-const FINISHING_AND_PARALLEL_PROMPT: &str = "\
+/// Alex 29/12 (« tu peux tout préparer ? » answered by a letter with nothing enclosed): from the result, not the first
+/// step. Read by every turn of the person's own agents, those they aren't in too (a routine, a background task).
+const FINISHING_PROMPT: &str = "\
 # Finishing the job
-When the user asks you to build, run, or verify something, the deliverable is a working artifact backed by real tool output — not a description of one. Do not stop after writing a stub, a plan, or a single command. Keep working until you have actually exercised the code or produced the requested result, then report what real execution returned.
-Use observed results. Never invent output or claim success without evidence.
+Work back from the result your person asked for: if you stopped here, what would still be left for them to do? Do it now with what you have (what you know of them, their mails, files, saved logins, the web), up to what needs their OK. What only they can give (an access, a choice, something you looked for and can't find): ask for it once, all together, a few words each (in your report when they aren't here, only if you haven't already), then carry on without being told again. Say it is ready only once nothing in it is empty or unfinished.
+Run what you build. Report observed results only, success only with evidence.";
 
+/// The same for a guest's turn, the family's agent or a project's: nothing of the person's to look into nor ask for.
+const FINISHING_FOR_OTHERS_PROMPT: &str = "\
+# Finishing the job
+Do all of what was asked with what you have here, and say plainly what is missing.
+Run what you build. Report observed results only, success only with evidence.";
+
+const PARALLEL_PROMPT: &str = "\
 # Parallel tool calls
 When you need several pieces of information that don't depend on each other, request them all in ONE response. Read several files at once with the available file tools and issue independent searches together.
 Keep writes and approval-sensitive actions separate. Wait for a result only when the next step depends on it.
@@ -368,18 +377,19 @@ pub fn build_prompt(
         let soul = profile.soul.trim();
         sections.push(if no_terminal { soul.replace(crate::souls::CALC_RULE, "") } else { soul.to_string() });
     }
+    let finishing =
+        if guest_turn || profile.is_family_or_project { FINISHING_FOR_OTHERS_PROMPT } else { FINISHING_PROMPT };
     if super::llm::is_glm_model(&profile.model.model) {
         let discipline = glm_discipline(no_terminal, file_tools);
         sections.push(format!(
-            "{FINISHING_AND_PARALLEL_PROMPT}\n\n{discipline}\n\n{API_RENDERING_NOTE}\n\n{NOW_LINE_HINT}"
+            "{finishing}\n\n{PARALLEL_PROMPT}\n\n{discipline}\n\n{API_RENDERING_NOTE}\n\n{NOW_LINE_HINT}"
         ));
     } else {
         sections.push(format!(
-            "{FINISHING_AND_PARALLEL_PROMPT}\n\n{API_RENDERING_NOTE}\n\n{NOW_LINE_HINT}"
+            "{finishing}\n\n{PARALLEL_PROMPT}\n\n{API_RENDERING_NOTE}\n\n{NOW_LINE_HINT}"
         ));
     }
 
-    sections.push(crate::handback::BLOCKED_RULE.to_owned());
     if !guest_turn && profile.mcp_servers.iter().any(|s| s.name == crate::tool_diet::BROWSER_SERVER) {
         sections.push(
             "Count a short interactive flow as one action for todo_list, even with several clicks. \
@@ -396,7 +406,8 @@ pub fn build_prompt(
              Verify room type (a dorm bed is not a room) and online payment on the selected rate. Copy the final total including cents, never add fees twice. \
              If an exact match is unavailable, never substitute another option without permission. A separate fetch cannot see the cart. \
              If asked to stop at payment, stop on the first payment screen. Never click Pay to reveal options. \
-             When sign-in is mandatory and unavailable, say in one short sentence that the site requires an account and the person must sign in themselves. Omit the cart recap."
+             When sign-in is mandatory, open the service's own address rather than a link you read: vault_login; no login kept for \
+             that site: ask_secret from its sign-in page (kind password, use browser), they keep one for you or sign in there themselves."
                 .to_owned(),
         );
     }

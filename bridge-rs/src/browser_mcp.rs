@@ -160,7 +160,7 @@ pub const AROUND_A_WORD: &str =
 
 /// A page read refused during the brake's rescue turn.
 pub const RESCUE_REFUSED: &str = "Refused: you were stopped for going round in circles, so your browser reads no page \
-in this turn. Answer your person now with what you already have. In one short sentence, say what blocks you and what you need.";
+in this turn. Answer your person now with what you already have. In a few words, say what is ready, what blocks you and everything you need.";
 
 // --- a bot check that still blocks: the person's hand (antibot-guard, 22/11) --------------------------------------
 //

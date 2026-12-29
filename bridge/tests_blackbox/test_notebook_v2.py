@@ -36,7 +36,7 @@ def test_a_turn_reads_six_pages_and_its_line_is_under_the_answer(bridges, fakes)
     for n in range(6):
         assert text_of(mcp_call(bridge, "notebook_read", {"page": f"Sujet {n}"})).startswith(f"# Sujet {n}\n")
     assert text_of(mcp_call(bridge, "notebook_read", {"page": "Sujet 0", "section": "decisions"})).startswith("# Sujet 0")
-    assert text_of(mcp_call(bridge, "notebook_read", {"page": "Sujet 6"})) == "Limit reached: ask the person which page to read."
+    assert text_of(mcp_call(bridge, "notebook_read", {"page": "Sujet 6"})) == "You have read enough pages this turn: answer with them."
     wrote = mcp_call(bridge, "notebook_write", {"page": "Sujet 0", "section": "decisions", "facts": ["Devis signé"]})
     assert text_of(wrote) == "Saved: Sujet 0 › decisions (1 fact)."
     gate.set()

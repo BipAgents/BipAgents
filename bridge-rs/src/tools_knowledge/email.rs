@@ -534,6 +534,8 @@ pub fn addresses(raw: &str) -> String {
 pub struct Walked {
     pub plain: Option<String>,
     pub html: Option<String>,
+    /// Every text part, in order (true: HTML): `plain` and `html` are only the first of each.
+    pub texts: Vec<(bool, String)>,
     pub files: Vec<String>,
 }
 
@@ -563,6 +565,7 @@ fn walk(message: &mail_parser::Message, id: usize, out: &mut Walked, depth: usiz
                 _ => None,
             };
             if let Some(text) = text {
+                out.texts.push((content_type == "text/html", text.clone()));
                 if content_type == "text/plain" && out.plain.is_none() {
                     out.plain = Some(text);
                 } else if content_type == "text/html" && out.html.is_none() {
@@ -825,8 +828,10 @@ fn normal_base64(data: &[u8]) -> String {
 }
 
 /// The draft `EmailMessage` mailbox.py makes, as `as_bytes(policy=SMTP)` writes it. Err: a header value with a
-/// line break (Python's ValueError).
-pub fn draft_bytes(from: &str, to: &str, subject: &str, in_reply_to: &str, body: &str) -> anyhow::Result<Vec<u8>> {
+/// line break (Python's ValueError). With `files`, a multipart: the text, then each file.
+pub fn draft_bytes(
+    from: &str, to: &str, subject: &str, in_reply_to: &str, body: &str, files: &[Attachment],
+) -> anyhow::Result<Vec<u8>> {
     let date = formatdate_local();
     let message_id = make_msgid();
     let mut fields: Vec<(&str, &str)> =
@@ -842,15 +847,31 @@ pub fn draft_bytes(from: &str, to: &str, subject: &str, in_reply_to: &str, body:
         }
         out.push_str(&header_line(name, value));
     }
+    let boundary = format!("=_{}", uuid::Uuid::new_v4().simple());
+    if !files.is_empty() {
+        out.push_str(&format!("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n"));
+    }
     let (cte, data) = text_body(body);
     out.push_str("Content-Type: text/plain; charset=\"utf-8\"\r\n");
     out.push_str(&format!("Content-Transfer-Encoding: {cte}\r\n"));
-    out.push_str("MIME-Version: 1.0\r\n\r\n");
+    out.push_str(if files.is_empty() { "MIME-Version: 1.0\r\n\r\n" } else { "\r\n" });
     let mut bytes = out.into_bytes();
     // the body's line ends as CRLF
     for line in byte_lines(&data) {
         bytes.extend_from_slice(line);
         bytes.extend_from_slice(b"\r\n");
+    }
+    for file in files {
+        // the name as RFC 2231 writes it: any letter, and never a way out of its header
+        let name = percent_encoding::utf8_percent_encode(&file.name, percent_encoding::NON_ALPHANUMERIC);
+        bytes.extend(format!(
+            "--{boundary}\r\nContent-Type: {}\r\nContent-Transfer-Encoding: base64\r\n\
+             Content-Disposition: attachment; filename*=utf-8''{name}\r\n\r\n{}",
+            file.content_type, normal_base64(&file.data).replace('\n', "\r\n")
+        ).into_bytes());
+    }
+    if !files.is_empty() {
+        bytes.extend(format!("--{boundary}--\r\n").into_bytes());
     }
     Ok(bytes)
 }
@@ -890,7 +911,7 @@ mod tests {
     #[test]
     fn a_draft() {
         let raw =
-            draft_bytes("alex@gmail.com", "Léa <lea@x.fr>", "Re: Repas", "<s1@example.com>", "Oui, avec plaisir !")
+            draft_bytes("alex@gmail.com", "Léa <lea@x.fr>", "Re: Repas", "<s1@example.com>", "Oui, avec plaisir !", &[])
                 .unwrap();
         let text = String::from_utf8(raw).unwrap();
         assert!(text.starts_with(

@@ -114,6 +114,8 @@ pub struct LoadedProfile {
     pub instructions_as_note: bool,
     pub clarify_timeout_secs: u64,
     pub browser_vault_only: bool,
+    /// A conversation's turn, whose browser works in tasks: `browser_vault` only lists what is kept.
+    pub(super) vault_list_only: bool,
     pub browser_cdp_url: Option<String>,
     pub order_first: Vec<String>,
     pub defer_rules: Vec<String>,
@@ -967,6 +969,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         instructions_as_note,
         clarify_timeout_secs,
         browser_vault_only,
+        vault_list_only: false,
         browser_cdp_url,
         order_first,
         defer_rules,

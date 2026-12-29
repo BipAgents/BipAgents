@@ -1887,7 +1887,7 @@ impl RustAgentRuntime {
         }
         if apart {
             profile.mcp_servers.retain(|s| !navigation::PAGE_SERVERS.contains(&s.name.as_str()));
-            profile.browser_vault_only = false;
+            profile.vault_list_only = true;
         }
         let closed_tools = ClosedTools::from_model_options(model_options.as_ref());
         if routine && (guest_turn || !crate::threads::lab::enabled() || profile.coexist_hermes
@@ -2860,8 +2860,10 @@ impl RustAgentRuntime {
                 if crate::vault_line::wrapped_call(&tc.name, &tc.arguments).0.strip_prefix("mcp__bipagents__")
                     == Some(crate::plans::offers::daily::TOOL));
             let mut step_failed = false;
-            // The work goes on in a task: the sentence that came with the call ends this turn, without a model call.
-            let said = apart.then(|| navigation::said(&resp.tool_calls, &resp.content)).flatten();
+            // The work goes on in a task, or waits for a card: the words that came with the call end this turn, without a
+            // model call.
+            let said = apart.then(|| navigation::said(&resp.tool_calls, &resp.content)).flatten()
+                .or_else(|| theirs.then(|| navigation::offered(&resp.tool_calls, &resp.content)).flatten());
             // Persist assistant tool-calling turn.
             let tc_json: Vec<Value> = resp
                 .tool_calls
@@ -2887,6 +2889,7 @@ impl RustAgentRuntime {
                 (flash || !resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
                 None,
             );
+            let row = stored.as_ref().ok().copied();
             if !handle.tool_stored(stored, "tool_call_storage_failed") {
                 return;
             }
@@ -2904,7 +2907,7 @@ impl RustAgentRuntime {
             let calls = &resp.tool_calls;
             let kinds: Vec<_> = calls.iter().map(|tc| call_kind(&toolset, tc)).collect();
             let reads = kinds.iter().all(|k| matches!(k, CallKind::Read | CallKind::Todo));
-            let serial = kinds.contains(&CallKind::Clarify) || kinds.contains(&CallKind::Other);
+            let serial = one_by_one(&kinds);
             let width = if serial { 1 } else { calls.len() };
             let mut batches = calls.chunks(width).zip(kinds.chunks(width));
             while let Some((batch, kinds)) = batches.next() {
@@ -3085,14 +3088,19 @@ impl RustAgentRuntime {
                 .any(|(words, _)| crate::threads::timeline::person_text(words).is_some());
             let taken = || matches!(resp.tool_calls.as_slice(), [call] if messages.last()
                 .is_some_and(|m| navigation::taken(&call.name, m["content"].as_str().unwrap_or_default())));
-            if let Some(line) = said.filter(|_| !step_failed && !more && taken()) {
-                if resp.content.trim().is_empty() {
-                    handle.say(line.clone());
+            if let Some(line) = said {
+                if !step_failed && !more && taken() {
+                    if resp.content.trim().is_empty() {
+                        handle.say(line.clone());
+                    }
+                    let stored = db.append_reply(&session_id, reply_uid(), &line, Some("stop"), None, None);
+                    self.record_real_turn_ok(&agent.name);
+                    handle.finish_reply(stored.map(Some), line, None);
+                    return;
                 }
-                let stored = db.append_reply(&session_id, reply_uid(), &line, Some("stop"), None, None);
-                self.record_real_turn_ok(&agent.name);
-                handle.finish_reply(stored.map(Some), line, None);
-                return;
+                if let Some(row) = row.filter(|_| !resp.content.is_empty()) {
+                    let _ = db.keep_words(row, &resp.content);
+                }
             }
 
             if let Some(url) = frame {
@@ -4069,7 +4077,14 @@ fn independent_read(tools: &tools::ResolvedToolset, name: &str) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CallKind { Read, Todo, Clarify, Delegate, Other }
+enum CallKind { Read, Todo, Clarify, Delegate, Ask, Other }
+
+/// Accesses asked for in one message are asked together, a card each, but beside no other call: a card is placed in the
+/// conversation by the one tool its turn has open (runs.rs `turn_of`).
+fn one_by_one(kinds: &[CallKind]) -> bool {
+    let has = |kind| kinds.contains(&kind);
+    has(CallKind::Clarify) || has(CallKind::Other) || has(CallKind::Ask) && kinds.iter().any(|k| *k != CallKind::Ask)
+}
 
 fn call_kind(tools: &tools::ResolvedToolset, tc: &llm::ToolCall) -> CallKind {
     if tc.name == "tool_call" {
@@ -4088,6 +4103,7 @@ fn call_kind(tools: &tools::ResolvedToolset, tc: &llm::ToolCall) -> CallKind {
         "clarify" => CallKind::Clarify,
         "todo_list" => CallKind::Todo,
         "delegate_task" => CallKind::Delegate,
+        "mcp__bipagents_connectors__ask_secret" => CallKind::Ask,
         name if independent_read(tools, name) => CallKind::Read,
         _ => CallKind::Other,
     }
@@ -4171,8 +4187,8 @@ fn needs_blocker_hint(name: &str, is_error: bool, output: &str) -> bool {
 /// Keep the failure format close to the latest observation. The request tail shares the
 /// clock slot, never changes history or the cached prefix and never starts another turn.
 fn reply_hint(clock: Option<String>, may_be_blocked: bool) -> Option<String> {
-    const BRIEF: &str = "[System: If you cannot complete the request, reply ONLY with what blocks you and what you \
-        need in one plain sentence under 20 words. No recap or extra details.]";
+    const BRIEF: &str = "[System: First finish what doesn't depend on this. If you still cannot complete the request, \
+        say in a few words what is ready, what blocks you and everything you need.]";
     if !may_be_blocked {
         return clock;
     }

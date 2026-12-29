@@ -2388,6 +2388,18 @@ terminal:
     .await
     .unwrap();
     assert!(listed.contains("Shop"), "granted login must appear in browser_vault list");
+    // (29/12) in a conversation, whose browser works in tasks: the same list, never a secret, and nothing typed
+    let mut chat = prof.clone();
+    chat.vault_list_only = true;
+    let vault = |v: Value| v.as_object().unwrap().clone();
+    let http = reqwest::Client::new();
+    let seen = super::browser_vault::exec_browser_vault(&http, &cfg, &chat, &vault(json!({"action": "list"}))).await.unwrap();
+    assert!(seen == listed && seen.contains("https://shop.test") && !seen.contains("Pass2!"), "{seen}");
+    let code = vault(json!({"action": "enter_code", "handle": "h3"}));
+    assert!(super::browser_vault::exec_browser_vault(&http, &cfg, &chat, &code).await.unwrap_err().contains("unsupported"));
+    let tool = super::builtin_tools::builtin_tool_defs(&chat).into_iter().find(|t| t.name == "browser_vault").unwrap();
+    assert_eq!(tool.input_schema["properties"], json!({"action": {"type": "string", "enum": ["list"]}}));
+    assert!(tool.description.len() < 200, "paid on every call: {}", tool.description);
     // Revoke by removing `bip` from master vault items -> IMMEDIATELY gone from browser_vault!
     let items_before = master.items_for_agent("bip").unwrap();
     assert_eq!(items_before.len(), 2);
@@ -6544,11 +6556,14 @@ fn navigation_guidance_keeps_short_actions_inline_and_uses_page_state() {
         "site's own links",
         "same tab",
         "never substitute",
-        "sign in themselves",
+        "ask_secret",
+        "open the service's own address rather than a link you read",
         "one action for todo_list",
     ] {
         assert!(system.contains(rule), "{rule}");
     }
+    // (29/12) an access is asked for, never the reason to stop
+    assert!(!system.contains("the person must sign in themselves"));
     assert!(!crate::tool_diet::BROWSER_DIRECT.contains(&"spawn_browser"));
     assert!(crate::tool_diet::BROWSER_DIRECT.contains(&"navigate"));
 }
@@ -6559,17 +6574,46 @@ fn navigation_blocker_is_explained_once_even_on_rescue_and_handback() {
     let tmp = tempfile::tempdir().unwrap();
     let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
     let profile = load_profile(&cfg, &agent);
+    // (29/12) in a conversation what is missing is asked for all together (`finishing…`): no reply cut to one sentence
+    assert!(!build_prompt(&profile, None, false, &HashSet::new()).system_prompt.contains(handback::BLOCKED_RULE));
     for text in [
-        build_prompt(&profile, None, false, &HashSet::new()).system_prompt,
         handback::stopped_note("Order", "loop", "", &[], &[]),
         handback::note("task", "Order", "A login is required.", &[], &[]),
         handback::note("task", "Order", "", &["/bipagents/pages/test/p.html".into()], &[]),
         loop_brake::rescue_input_said(&loop_brake::Over::PageReads, "fr", &[], None),
     ] {
-        for rule in ["one short sentence", "what is missing", "never guess", "do not repeat", "20 words", "No recap"] {
+        // two papers found out of three: said, then the third asked for
+        for rule in ["what is ready", "everything you need", "never guess", "never repeat"] {
             assert!(text.contains(rule), "{rule} missing from {text}");
         }
+        for cut in ["20 words", "one short sentence", "ONE line", "No list"] {
+            assert!(!text.contains(cut), "{cut} in {text}");
+        }
         assert!(!text.contains("propose one or two concrete ways"));
+    }
+}
+
+/// 29/12: an agent works back from what its person wants, asks once for all that only they can give, and never hands
+/// over something empty. Its person's matters stay out of what a guest, the family's or a project's agent reads.
+#[test]
+fn finishing_goes_to_the_result_and_is_the_persons_own_agents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
+    for model in ["glm-5.3-flash", "deepseek-flash", "mistral-5-flash"] {
+        let mut profile = load_profile(&cfg, &agent);
+        profile.model.model = model.into();
+        let own = build_prompt(&profile, None, false, &HashSet::new()).system_prompt;
+        assert_eq!(own.matches("# Finishing the job").count(), 1, "{model}");
+        for rule in ["still be left for them to do", "all together", "only if you haven't already", "ready only once nothing in it is empty", "only with evidence"] {
+            assert!(own.contains(rule), "{model}: {rule}");
+        }
+        let guest = build_prompt(&profile, None, true, &HashSet::new()).system_prompt;
+        profile.is_family_or_project = true;
+        let shared = build_prompt(&profile, None, false, &HashSet::new()).system_prompt;
+        for text in [guest, shared] {
+            assert!(text.contains("# Finishing the job") && text.contains("only with evidence"), "{model}");
+            assert!(!text.contains("saved logins") && !text.contains("ask for it once"), "{model}");
+        }
     }
 }
 
@@ -6716,6 +6760,11 @@ fn navigation_handoff_waits_for_preceding_actions_but_independent_reads_overlap(
     for name in ["web_search", "read_file"] {
         assert!(super::call_kind(&set, &call(name, json!({}))) == super::CallKind::Read, "{name}");
     }
+    // (29/12) the accesses asked for in one message are asked together: a card each, all there at once
+    let kinds = |names: &[&str]| names.iter().map(|n| super::call_kind(&set, &call(n, json!({})))).collect::<Vec<_>>();
+    let ask = "mcp__bipagents_connectors__ask_secret";
+    assert!(!super::one_by_one(&kinds(&[ask, ask, ask])) && !super::one_by_one(&kinds(&["web_search", "read_file"])));
+    assert!(super::one_by_one(&kinds(&[ask, "web_search"])), "its card would go to the wrong conversation");
 }
 
 #[tokio::test]
@@ -6819,7 +6868,7 @@ fn navigation_reply_hint_is_transient_and_preserves_the_clock_and_cache_prefix()
         assert_eq!(&wire[..history.len()], history.as_slice());
         assert_eq!(wire.len(), history.len() + 1);
         let hint = wire.last().unwrap()["content"].as_str().unwrap();
-        assert!(hint.contains("one plain sentence") && hint.contains("what you need"));
+        assert!(hint.contains("First finish") && hint.contains("everything you need"));
         assert_eq!(hint.contains(clock), update.is_some());
     }
 }
@@ -9100,5 +9149,57 @@ echo '{"id":3,"result":{"content":[{"type":"text","text":"ready"}]}}'"#).unwrap(
         let guide = json!({"name":"visible-browser"});
         let text = crate::agent_runtime::builtin_tools::exec_skill_view(&cfg, &p, guide.as_object().unwrap()).await.unwrap();
         assert!(text.contains("Details here.") && !text.contains(p.profile_dir.to_str().unwrap()));
+    }
+}
+
+/// The answer beside an offer card is the turn's last; a card refused lets the turn go on, those words kept (29/12).
+#[tokio::test]
+async fn an_answer_beside_an_offer_card_is_said_once() {
+    for (told, calls) in [("Offer card made: « La liste ? ». It waits.", 1), ("Not offered: they just refused it.", 2)] {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        let server = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+            let count = count.clone();
+            async move {
+                if body["tools"].is_null() {
+                    return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
+                }
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                let delta = if first {
+                    json!({"content":"Un bibimbap végétarien.","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"mcp__bipagents__offer_act","arguments":"{\"label\":\"La liste ?\"}"}}]})
+                } else {
+                    json!({"content":"Voilà."})
+                };
+                let data = json!({"choices":[{"delta":delta,"finish_reason":if first {"tool_calls"} else {"stop"}}]});
+                Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(format!("data: {data}\n\ndata: [DONE]\n\n"))).unwrap()
+            }
+        }));
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", socket.local_addr().unwrap());
+        let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, agent) = make_test_place(&tmp, &url, "glm-5.3-flash");
+        let dir = profile::resolve_profile_dir(&cfg, &agent).0;
+        let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+        rt.attach_mcp_router(Router::new().route("/v1/agent-tools/mcp", post(move |axum::Json(msg): axum::Json<Value>| async move {
+            let result = match msg["method"].as_str() {
+                Some("tools/list") => json!({"tools":[{"name":"offer_act"}]}),
+                Some("tools/call") => json!({"content":[{"type":"text","text":told}]}),
+                _ => json!({"capabilities":{}}),
+            };
+            axum::Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result}))
+        })));
+        let id = rt.start_run(&agent, json!("Karim vient dîner"), "offer_once", None, None, None).unwrap();
+        let mut events = rt.run_events(&id).unwrap();
+        while let Some(Ok(ev)) = events.next().await {
+            if ev.r#type == "run.completed" { break; }
+            assert_ne!(ev.r#type, "run.failed", "{:?}", ev.data);
+        }
+        srv.abort();
+        assert_eq!(seen.load(Ordering::SeqCst), calls, "{told}");
+        let words: Vec<String> = StateDb::open(&dir).unwrap().load_active_messages("offer_once").unwrap().iter()
+            .filter(|m| m.role == "assistant").filter_map(|m| m.content.clone()).filter(|c| !c.is_empty()).collect();
+        assert_eq!(words, if calls == 1 { vec!["Un bibimbap végétarien."] } else { vec!["Un bibimbap végétarien.", "Voilà."] });
     }
 }

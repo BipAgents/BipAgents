@@ -29,7 +29,7 @@ pub(super) const PAGE_SERVERS: [&str; 4] = [
 /// A tool that opens a page or acts on the one open. The vault's contact details stay: read and kept in a conversation too.
 pub(super) fn on_page(name: &str) -> bool {
     let Some((server, tool)) = name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) else {
-        return name == "browser_vault";
+        return false;
     };
     PAGE_SERVERS.contains(&server)
         || (server == crate::vault_logins::SERVER_NAME
@@ -101,9 +101,19 @@ pub(super) fn said(calls: &[ToolCall], words: &str) -> Option<String> {
     Some(Some(words.trim()).filter(|w| !w.is_empty()).unwrap_or(say).to_owned())
 }
 
-/// The call's answer says a task has the work.
+/// The answer written beside an offer card, its turn's last words: asked again after the card, the model said it a
+/// second time (29/12: each of the 23 answers read had been whole beside the call).
+pub(super) fn offered(calls: &[ToolCall], words: &str) -> Option<String> {
+    let [call] = calls else { return None };
+    let (name, _) = crate::vault_line::wrapped_call(&call.name, &call.arguments);
+    let offer = name.strip_prefix("mcp__bipagents__") == Some(crate::plans::offers::TOOL_NAME);
+    Some(words.trim()).filter(|w| offer && !w.is_empty()).map(str::to_owned)
+}
+
+/// The call's answer says a task has the work, or that the card is made.
 pub(super) fn taken(name: &str, answer: &str) -> bool {
-    crate::jobs::taken(super::tools::protected_result(name, answer).unwrap_or(answer).trim_start())
+    let answer = super::tools::protected_result(name, answer).unwrap_or(answer).trim_start();
+    crate::jobs::taken(answer) || answer.starts_with(crate::plans::offers::MADE)
 }
 
 /// Reasoning follows actual gestures. Skip a whole bookkeeping batch, including
@@ -142,12 +152,12 @@ mod tests {
 
     #[test]
     fn what_acts_on_a_page_is_told_from_the_rest() {
-        for name in [NAVIGATE, "mcp__stealth__click_element", "browser_vault", "mcp__bipagents_vault__vault_login",
+        for name in [NAVIGATE, "mcp__stealth__click_element", "mcp__bipagents_vault__vault_login",
                      "mcp__bipagents_pay__pay_with_card",
                      "mcp__bipagents_checkout__hand_over_payment", "mcp__bipagents_link__pay_with_link"] {
             assert!(on_page(name), "{name}");
         }
-        for name in [START, "web_search", "web_extract", "mcp__bipagents_vault__vault_contact_details",
+        for name in [START, "browser_vault", "web_search", "web_extract", "mcp__bipagents_vault__vault_contact_details",
                      "mcp__bipagents_vault__vault_save_contact_details", "mcp__bipagents_connectors__ask_secret"] {
             assert!(!on_page(name), "{name}");
         }
@@ -164,6 +174,18 @@ mod tests {
         assert_eq!(said(&[start.clone(), call("web_search", json!({}))], ""), None);
         assert_eq!(said(&[call(START, json!({"title":"Trains"}))], "Je cherche."), None);
         assert_eq!(said(&[call("web_search", json!({"say":"x"}))], ""), None);
+    }
+
+    #[test]
+    fn a_turn_ends_on_the_answer_written_beside_an_offer_card() {
+        let call = |name: &str| ToolCall { id: "c".into(), name: name.into(), arguments: "{}".into() };
+        let offer = call("mcp__bipagents__offer_act");
+        assert_eq!(offered(std::slice::from_ref(&offer), " Un bibimbap. ").as_deref(), Some("Un bibimbap."));
+        for (calls, words) in [(vec![offer.clone()], "  "), (vec![offer, call("web_search")], "Je note."), (vec![call("web_search")], "Je cherche.")] {
+            assert_eq!(offered(&calls, words), None);
+        }
+        assert!(taken("mcp__bipagents__offer_act", "Offer card made: « La liste ? ». It waits"));
+        assert!(!taken("mcp__bipagents__offer_act", "Not offered: they just refused it."));
     }
 
     #[test]

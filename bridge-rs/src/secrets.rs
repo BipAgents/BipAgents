@@ -66,7 +66,7 @@ pub const EDIT_TTL: f64 = 3600.0;
 /// A one-time code waits so long for the run that uses it.
 pub const CODE_TTL: Duration = Duration::from_secs(600);
 /// Cards waiting at once, per agent.
-pub const MAX_WAITING: usize = 2;
+pub const MAX_WAITING: usize = 4;
 /// Cards an agent may raise per hour.
 pub const MAX_PER_HOUR: usize = 10;
 pub const MAX_VALUE: usize = 4096;
@@ -301,9 +301,10 @@ pub const SELF: &str = "self";
 /// navigateur de l'agent », handover.rs).
 pub const HAND_WAIT: Duration = Duration::from_secs(600);
 /// What the agent reads once the person signed in themselves and handed its browser back (design §1.5).
-pub const HANDED_BACK: &str = "The person signed in themselves in your browser and handed it back. Read the page: signed \
-in, go on; the sign-in page still there, tell them in one sentence what you see. Nothing was kept in the vault: don't \
-ask for this site again in this conversation.";
+/// One hand taken may answer two cards (29/12: signed in on one site, not on the other): each looks at its own page.
+pub const HANDED_BACK: &str = "The person took your browser over to sign in and handed it back. Check this site's page: \
+signed in, go on, and don't ask for this site again in this conversation; if it still asks to sign in, tell them in one \
+sentence. Nothing was kept in the vault.";
 /// What it reads when nobody took its browser while it waited: the answer is closed, nothing tells it later (review,
 /// 17/11).
 pub const NOT_TAKEN: &str = "The person chose to sign in themselves in your browser but didn't take it over: nothing \
@@ -1037,10 +1038,12 @@ mod tests {
         let request = |name: &str| Request { name: name.into(), kind: "password".into(), ..Default::default() };
         let a = open("unit-a", request("garmin")).unwrap();
         assert!(open("unit-a", request("garmin")).unwrap_err().contains("already waiting"));
-        let _b = open("unit-a", request("strava")).unwrap();
+        for name in ["strava", "impots", "caf"] {
+            open("unit-a", request(name)).unwrap();
+        }
         assert!(open("unit-a", request("ovh")).unwrap_err().contains("Several cards"));
         assert!(cards().get(&a).unwrap().request.identifier_required());
-        assert_eq!(cards().values().filter(|c| c.agent == "unit-a").count(), 2);
+        assert_eq!(cards().values().filter(|c| c.agent == "unit-a").count(), 4);
         cards().retain(|_, c| c.agent != "unit-a");
     }
 
@@ -1191,9 +1194,9 @@ mod tests {
     fn the_agent_reads_where_the_person_is() {
         assert_eq!(
             HANDED_BACK,
-            "The person signed in themselves in your browser and handed it back. Read the page: signed in, go on; the \
-             sign-in page still there, tell them in one sentence what you see. Nothing was kept in the vault: don't \
-             ask for this site again in this conversation."
+            "The person took your browser over to sign in and handed it back. Check this site's page: signed in, go on, and \
+             don't ask for this site again in this conversation; if it still asks to sign in, tell them in one sentence. \
+             Nothing was kept in the vault."
         );
         assert_eq!(
             NOT_BACK,
@@ -1203,7 +1206,7 @@ mod tests {
         // told in a later turn, once the hand is back (card_place.rs)
         let late = resume_words("bip-secret-abc", SELF, "Vie a besoin de ton accès Fournisseur (fournisseur.example)").unwrap();
         assert!(late.starts_with("« Vie a besoin de ton accès Fournisseur (fournisseur.example) » — "), "{late}");
-        assert!(late.contains("signed in themselves in your browser and handed it back"), "{late}");
+        assert!(late.contains("took your browser over to sign in and handed it back"), "{late}");
         assert!(late.contains("don't ask for this site again"), "{late}");
         assert_eq!(resume_words("bip-secret-abc", "once", "x"), None);
         assert_eq!(resume_words("bip-site-abc", SELF, "x"), None);

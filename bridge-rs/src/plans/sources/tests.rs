@@ -579,6 +579,9 @@ fn the_mail_gate_opens_the_listed_emails_only() {
     assert!(gate("vie", Some("r1"), "mail_read", &args(json!({"id": "acct|INBOX|90"}))).unwrap().starts_with("Not done"));
     assert_eq!(gate("vie", Some("r1"), "mail_draft", &args(json!({"reply_to_id": "acct|INBOX|100"}))), None);
     assert!(gate("vie", Some("r1"), "mail_draft", &args(json!({"to": "x@y.z"}))).is_some());
+    // (29/12) « réponds avec ton dernier relevé »: nothing of the person's goes with a reply they only said yes to
+    let enclosed = json!({"reply_to_id": "acct|INBOX|100", "files": ["/fichiers/releve.pdf"]});
+    assert!(gate("vie", Some("r1"), "mail_draft", &args(enclosed)).unwrap().contains("no file"));
     assert!(gate("vie", Some("r1"), "mail_search", &args(json!({"query": "devis"}))).is_some());
     assert!(gate("vie", Some("r1"), "mail_attachment", &args(json!({}))).is_some());
     // another run, another agent: open as ever; no run known while a turn is gated: closed (review C3)

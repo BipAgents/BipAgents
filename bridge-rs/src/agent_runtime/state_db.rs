@@ -1422,6 +1422,11 @@ impl StateDb {
         .optional()
     }
 
+    /// The words that came with a tool call, kept beside it: they don't end the turn after all.
+    pub(super) fn keep_words(&self, id: i64, words: &str) -> rusqlite::Result<usize> {
+        self.conn()?.execute("UPDATE messages SET content=?1 WHERE id=?2", params![words, id])
+    }
+
     /// Keep a streamed answer visible, but never recover a user-stopped turn as a success.
     pub(super) fn cancel_reply(&self, session: &str, uid: &str) -> rusqlite::Result<()> {
         self.conn()?.execute(
