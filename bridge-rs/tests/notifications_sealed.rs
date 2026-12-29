@@ -10,6 +10,8 @@
 //!
 //! `UPDATE_SEALED=1 cargo test --test notifications_sealed` writes sealed.json again from the code (new random boxes).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -284,6 +286,72 @@ fn every_variant_fits_with_a_huge_text() {
     eprintln!("{}", report.join("\n"));
 }
 
+/// Two servers may each have a « Vie »: the box says which one sent it, by the key that phone holds there (the bridge
+/// key, or its own), and nothing in clear does.
+#[tokio::test]
+async fn the_box_says_which_install_sent_it() {
+    use axum::{routing::post, Json, Router};
+    let dir = tempfile::tempdir().unwrap();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let record = sent.clone();
+    let url = common::spawn_fake(Router::new().fallback(post(move |Json(push): Json<Value>| async move {
+        record.lock().unwrap().push(push);
+        Json(json!({"status": 200, "apns_id": "x"}))
+    })))
+    .await;
+    let mut data = common::config_dict(dir.path(), &common::Urls::default());
+    data["push"] = json!({"service_url": url});
+    let mut config = bipbridge::config::parse_config(&data, None).unwrap();
+    let source = dir.path().join("bridge.toml");
+    std::fs::write(&source, format!("bridge_key = \"{}\"\n", config.bridge_key)).unwrap();
+    config.source_path = Some(source.to_string_lossy().into_owned());
+    let app = common::TestApp::new(config);
+    let (k, phone) = common::auth();
+    let tablet = app.send_json("POST", "/v1/device-keys", &[(k, phone.as_str())], &json!({"name": "iPad"})).await.json();
+    let tablet = format!("Bearer {}", tablet["key"].as_str().unwrap());
+    let other = SecretKey::from_slice(&Sha256::digest(b"the tablet")).unwrap();
+    for (bearer, token, key) in [(&phone, "p", &test_key()), (&tablet, "t", &other)] {
+        let public = STD.encode(key.public_key().to_encoded_point(false).as_bytes());
+        let body = json!({"token": format!("r2.{}", token.repeat(60)), "environment": "relay", "push_key": public});
+        let answer = app.send_json("POST", "/v1/devices", &[(k, bearer.as_str())], &body).await;
+        assert_eq!(answer.status, 200, "{}", answer.text());
+        assert!(answer.json().get("device_id").is_none());
+    }
+    let check = |out: &'static str, count: usize| {
+        let (push, sent) = (app.app.state.push.clone(), sent.clone());
+        let phones = [(phone.clone(), "r2.p", test_key()), (tablet.clone(), "r2.t", other.clone())];
+        async move {
+            let from = bipbridge::notifications::BoiteFrom::Other;
+            assert_eq!(push.notify_message("wellness", out, "Le train part", None, from, true, false).await, count);
+            let sent = std::mem::take(&mut *sent.lock().unwrap());
+            for (bearer, token, key) in phones.iter().rev().take(count) {
+                let push = &sent.iter().find(|p| p["token"].as_str().unwrap().starts_with(token)).unwrap()["payload"];
+                let plain = open(push["enc"].as_str().unwrap(), "wellness", key).unwrap();
+                let mark = hex::encode(Sha256::digest(bearer.trim_start_matches("Bearer ")))[..16].to_string();
+                assert_eq!(serde_json::from_slice::<Value>(&plain).unwrap()["from"], json!(mark), "{out} {token}");
+                assert!(!push.to_string().contains(&mark));
+            }
+        }
+    };
+    check("out-1", 2).await;
+
+    // the computer linked to the account: it takes another key, the phone keeps the one it scanned
+    let guichet = common::spawn_fake(Router::new().fallback(|| async {
+        Json(json!({"name": "Pixel", "device": "phone-1", "account": "a", "active": ["phone-1"]}))
+    }))
+    .await;
+    std::env::set_var("BIP_TEST_HOME_GUICHET_PORT", guichet.rsplit(':').next().unwrap());
+    let linked = app.send_json("POST", "/v1/device-keys/account", &[(k, phone.as_str())], &json!({"once": "o".repeat(43)})).await;
+    assert_eq!(linked.status, 200, "{}", linked.text());
+    check("out-2", 2).await;
+
+    // that phone taken off before it registers again: told nothing more
+    let listed = app.get("/v1/device-keys", &[(k, tablet.as_str())]).await.json();
+    let id = listed["devices"].as_array().unwrap().iter().find(|d| d["name"] == "Pixel").unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(app.request("DELETE", &format!("/v1/device-keys/{id}"), &[(k, tablet.as_str())], None).await.status, 200);
+    check("out-3", 1).await;
+}
+
 fn write(payloads: Vec<Value>) {
     let key = test_key();
     let public = test_public();
@@ -323,7 +391,7 @@ fn write(payloads: Vec<Value>) {
             "enc": "base64( E (65, uncompressed P-256 ephemeral public key) · nonce (12) · AES-256-GCM ciphertext · tag (16) )",
             "aes_key": "HKDF-SHA256(ikm = ECDH(e, device) x-coordinate (32), salt = E · device public key (65+65), info = \"bipagents-notif-v1\", length 32)",
             "aad": "the push's `agent` value, UTF-8",
-            "plaintext": "JSON {v: 1, t: <type, loc-keys.json without notif.>, title, body (≤ 1000 characters, may be empty: show the neutral line), sub?}",
+            "plaintext": "JSON {v: 1, t: <type, loc-keys.json without notif.>, title, body (≤ 1000 characters, may be empty: show the neutral line), sub?, from? (the install: first 16 hex of the SHA-256 of the phone's key there)}",
             "clear": "aps.alert = {loc-key: notif.<t>, body: notif.<t>}, no title; ids next to aps unchanged",
             "limits": {"enc_max_chars": seal::ENC_MAX, "payload_max_bytes": seal::PAYLOAD_MAX, "body_max_chars": seal::BODY_MAX}
         },

@@ -650,7 +650,7 @@ impl PushService {
         }
         let payloads: Vec<Value> = devices
             .iter()
-            .map(|(device, _)| Value::Object(Self::payload_for(device, &payload, sealed, agent)))
+            .map(|(device, _)| Value::Object(self.payload_for(device, &payload, sealed, agent)))
             .collect();
         let sends = devices.iter().zip(&payloads).map(|((device, sender), payload)| {
             let options = SendOptions {
@@ -686,10 +686,11 @@ impl PushService {
     }
 
     /// The push one device gets: sealed for its key when it gave one, else `payload` (the neutral line) as built.
-    fn payload_for(device: &Row, payload: &Dict, sealed: Option<&seal::Sealed>, agent: &str) -> Dict {
+    fn payload_for(&self, device: &Row, payload: &Dict, sealed: Option<&seal::Sealed>, agent: &str) -> Dict {
         let key = device.get("push_key").and_then(Value::as_str).and_then(seal::stored_key);
         let (Some(key), Some(sealed)) = (key, sealed) else { return payload.clone() };
-        seal::for_device(payload, sealed, agent, &key).unwrap_or_else(|exc| {
+        let from = crate::device_keys::mark(&self.config.get(), device.get("device_id").and_then(Value::as_str));
+        seal::for_device(payload, &seal::Sealed { from, ..sealed.clone() }, agent, &key).unwrap_or_else(|exc| {
             tracing::warn!(exc = %format!("{exc:#}"), agent = %agent, "push not sealed: neutral line only");
             payload.clone()
         })

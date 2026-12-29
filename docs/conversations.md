@@ -957,9 +957,10 @@ ship right after): the push carries the pointer only, no legacy field (`run_id` 
 - FCM gets the same fields as data (strings).
 - The deep link the apps build from it: `bipagents://open?agent=<a>&c=<c>&m=<m>&n=<n>&t=<t>`.
 - Sealed text (phase 5 of the refonte, `bridge-rs/src/push_runs/seal.rs`): a device registered with its key
-  (`POST /v1/devices {push_key}`, P-256 public key, base64) gets the words only in `enc` (`{v, t, title, body, sub?}`
+  (`POST /v1/devices {push_key}`, P-256 public key, base64) gets the words only in `enc` (`{v, t, title, body, sub?, from?}`
   sealed for it: ECDH P-256 + HKDF-SHA256 « bipagents-notif-v1 » + AES-256-GCM, AAD = `agent`) and, in clear, the
   neutral `loc-key` `notif.<type>` (contracts/notifications/loc-keys.json), no title. Its phone opens it offline.
+  `from` (1.3.3): which install sent it, the first 16 hex digits of the SHA-256 of the key that phone holds for it.
   A device without a key gets the neutral line only (no compatibility window: `[push] previews` is gone). `emit`
   stays the only place a push is built. Vectors: contracts/notifications/sealed.json.
 

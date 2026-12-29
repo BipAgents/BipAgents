@@ -726,6 +726,12 @@ impl Store {
         Ok(())
     }
 
+    /// The phones registered with the bridge key, once that key became the device `id`'s (home_link.rs).
+    pub(crate) fn own_devices(&self, id: &str) -> anyhow::Result<()> {
+        self.count_sync("UPDATE devices SET device_id=? WHERE device_id=''", &[text(id)])?;
+        Ok(())
+    }
+
     pub async fn get_device(&self, token: &str) -> anyhow::Result<Option<Row>> {
         let rows = self.run("SELECT * FROM devices WHERE token=?", vec![text(token)]).await?;
         Ok(rows.first().map(Self::device))
@@ -775,8 +781,10 @@ impl Store {
         out.insert("agent_ids".into(), ids);
         out.insert("created_at".into(), row["created_at"].clone());
         out.insert("updated_at".into(), row["updated_at"].clone());
-        if let Some(key) = row.get("push_key").filter(|k| k.is_string()) {
-            out.insert("push_key".into(), key.clone());
+        for name in ["push_key", "device_id"] {
+            if let Some(value) = row.get(name).filter(|v| v.is_string()) {
+                out.insert(name.into(), value.clone());
+            }
         }
         out
     }

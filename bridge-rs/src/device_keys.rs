@@ -52,6 +52,17 @@ fn hash(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
+/// This install as one phone knows it, for the pushes sealed to it: the start of the SHA-256 of the key it holds here
+/// (`owner`: its registration's, "" the bridge key). The phone makes it from its own key: nothing to learn, and no other
+/// install can say it. None: a registration from before its owner was noted.
+pub(crate) fn mark(config: &Config, owner: Option<&str>) -> Option<String> {
+    let hash = match owner? {
+        "" => hash(&config.bridge_key),
+        id => of(config).read().iter().find(|r| r["id"] == *id)?["hash"].as_str()?.to_owned(),
+    };
+    hash.get(..16).map(str::to_owned)
+}
+
 static LOCK: Mutex<()> = Mutex::new(());
 
 /// A slow request can pass authentication before a removal and finish after it. Check again
