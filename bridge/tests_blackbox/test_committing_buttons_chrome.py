@@ -167,7 +167,7 @@ def test_a_card_is_paid_once_after_the_yes(shop, orders, bridges, fakes, kind):
 
 def test_nothing_of_the_agent_s_waits_in_the_page_for_the_card(shop, orders, bridges, fakes):
     """The audit of 11/11 (BV-1), without the reload: a script that would wait for the card never runs, and the page stays
-    as approved. Only text typed into a page that shows it as HTML still runs there: that page is loaded again first."""
+    as approved."""
     base, received = orders
     shop.port = json.loads((shop.dir / "config.json").read_text())["cdp_port"]
     wait = ("document.addEventListener('input', e => sessionStorage.stash = (sessionStorage.stash || '') + e.target.value, true);"
@@ -180,20 +180,8 @@ def test_nothing_of_the_agent_s_waits_in_the_page_for_the_card(shop, orders, bri
     for script in (wait, f"setTimeout(() => {{ {wait} }}, 1)", f"location.href = `javascript:{wait}`"):
         assert "Not done" in shop.tool("execute_script", script=script), script
     shop.tool("type_text", selector="#note", text="Arrivée à 18 h, l'ascenseur est-il prêt ?")
-    notes = shop.dir / "scripts.jsonl"
-    seen = bridge.data / "browsers" / "vie" / "scripts.jsonl"
-    shop.tool("execute_script", script="document.title")
-    assert not notes.exists(), "a script that only reads leaves nothing: « Prendre la main » keeps the page as filled"
     assert pay(bridge, ARGS)[0]["isError"] is False
     assert shop.page(look) == ["navigate", "", False] and shop.page("numero.value").replace(" ", "") == CARD["number"].replace(" ", "")
-    tool(bridge, "cancel_payment")
-    shop.tool("navigate", url=f"{base}/live-note")
-    shop.tool("type_text", selector="#note", text=f'<img src=x onerror="{wait}">')
-    assert wait_until(lambda: shop.page(look)[2], timeout=5), "the typed code runs in this page"
-    seen.write_text(notes.read_text())
-    assert pay(bridge, ARGS)[0]["isError"] is False
-    kind, stash, mine = shop.page(look)
-    assert kind == "reload" and not mine and "4242" not in stash
     assert received == []
 
 

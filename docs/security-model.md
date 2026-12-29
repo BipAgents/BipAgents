@@ -584,7 +584,8 @@ flowchart TD
    connections get through, so neither a page read nor a screenshot reaches the card's fields. Nothing of
    the agent's waits in that page: its scripts only read (V8 proves it). Other tabs are closed and the page the person
    approved is checked again (same page, site and total, https, a card field in a frame the card may go to); then the card
-   is typed. Where the agent typed text a page could run as code, the page is reloaded from the network first.
+   is typed. (Until 1.3.3 a page where the agent had typed text that could run as code was reloaded first: a checkout of
+   one page came back empty. Given up: a shop that runs what is typed into it.)
 5. The agent asks the bridge to press the pay button; the bridge clicks and watches. When the page moves on, or after
    5 minutes, the card's fields are emptied and the browser given back. A bank confirmation (3-D Secure) is the
    person's, in their bank's app or by taking over the browser.

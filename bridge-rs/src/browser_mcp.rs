@@ -685,13 +685,6 @@ pub fn typed_text(tool: &str, args: &Dict) -> String {
     }
 }
 
-/// Text a page that shows it as HTML, a template or an attribute would run (« <img onerror=… », « {{…}} »): the payment
-/// page is then loaded again before the card goes in (card_pay.rs `code_typed`).
-fn types_code(text: &str) -> bool {
-    static CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)[<{`]|^["']$|javascript:|["'].*="#).expect("code"));
-    CODE.is_match(text)
-}
-
 /// Every card number in a tool's answer replaced (`card_details::hide_card_numbers`), images' data left alone: true
 /// when one was.
 pub fn hide_cards(response: &mut Dict) -> bool {
@@ -2942,11 +2935,6 @@ pub const TAB_KEEPING: [&str; 2] = ["execute_script", "get_active_tab"];
 pub fn loads_a_page(tool: &str) -> bool {
     matches!(tool, "navigate" | "click_element" | "go_back" | "go_forward" | "reload_page")
 }
-
-/// Where bip-browser-mcp writes down the code the agent typed (`note_code`), beside the browser's `busy` file.
-pub const SCRIPTS_FILE: &str = "scripts.jsonl";
-/// Kept at about its last 200 lines past this size.
-const SCRIPTS_MAX: u64 = 64 * 1024;
 
 /// The only `spawn_browser` arguments the agent's call keeps (audit 11/11, BV-3): the window's size and what pages
 /// not to load. Everything else changes how Chrome is launched, and the agent is the model a page or an e-mail may
@@ -7495,10 +7483,6 @@ impl Proxy {
                 return Some(refused(&crate::send_check::typing_refusal(kind)));
             }
         }
-        let pasting = tool == "press_key" && !typing && args.get("key").is_some_and(|k| ["v", "V", "Insert"].iter().any(|p| k == p));
-        if pasting || typing && types_code(&typed_text(tool, args)) {
-            self.note_code(before);
-        }
         // the person's own e-mail, phone or address about to be typed with no page to look at: refused, to try again
         // (review #31); with one, checked against the field's page and form below
         let contact_typing = matches!(tool, "type_text" | "paste_text");
@@ -9246,36 +9230,6 @@ impl Proxy {
             log(&format!("{cleared} card field(s) held a card's details before the call: emptied"));
         }
         before
-    }
-
-    /// The agent typed what a page could run as code (`types_code`): the page's origin and the time written down
-    /// (`scripts.jsonl` beside `busy`, the `scripts` setting), for card_pay.rs `code_typed` and the person's take-over
-    /// (browsers.rs), which load that site's page again. Its scripts only read (`read_only`): never written down, or
-    /// « Prendre la main » would empty what it filled. The page's origin unknown: « unknown » (any site).
-    fn note_code(&self, before: Option<&Value>) {
-        let origin = before.and_then(|b| b.get("origin")).and_then(Value::as_str).unwrap_or("unknown");
-        let path = match self.config.get("scripts").and_then(Value::as_str).filter(|p| !p.is_empty()) {
-            Some(path) => PathBuf::from(path),
-            None => match self.config.get("busy").and_then(Value::as_str).filter(|p| !p.is_empty()) {
-                Some(busy) => Path::new(busy).with_file_name(SCRIPTS_FILE),
-                None => return,
-            },
-        };
-        let line = json!({"t": crate::py::time_time(), "origin": origin, "code": true});
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > SCRIPTS_MAX) {
-            let kept = std::fs::read_to_string(&path).unwrap_or_default();
-            let lines: Vec<&str> = kept.lines().collect();
-            let tail = lines[lines.len().saturating_sub(200)..].join("\n");
-            let _ = std::fs::write(&path, format!("{tail}\n"));
-        }
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| writeln!(f, "{line}"));
-        if written.is_err() {
-            log("a script's record could not be written");
-        }
     }
 
     /// The guard's own look at the page (`guard_before_in`, `target_script`, `guard_after`, `shows_password_with`): in a world
@@ -11251,12 +11205,6 @@ themselves). Do not use the browser until they hand it back: tell them you are w
     #[test]
     fn a_character_typed_is_told_from_a_key() {
         assert!(presses_a_character(&dict(json!({"key": "a"}))));
-        for code in ["<img src=x onerror=alert(1)>", "{{constructor}}", "\" onfocus=\"alert(1)", "javascript:alert(1)", "<", "\""] {
-            assert!(types_code(code), "{code}");
-        }
-        for words in ["Marie Test", "06 12 34 56 78", "l'ascenseur est-il prêt ?", "marie+test@example.org", "2 = deux lits"] {
-            assert!(!types_code(words), "{words}");
-        }
         assert!(presses_a_character(&dict(json!({"key": "é", "modifiers": []}))));
         assert!(presses_a_character(&dict(json!({"key": "p", "modifiers": ["Shift"]}))), "« P » (review 13/11)");
         assert!(!presses_a_character(&dict(json!({"key": "Enter"}))));

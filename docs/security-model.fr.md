@@ -606,8 +606,9 @@ flowchart TD
    les connexions DevTools du bridge passent, si bien que ni une lecture de page ni une capture n'atteint les champs de
    la carte. Rien de l'agent n'attend dans cette page : ses scripts ne font que lire (V8 le prouve). Les autres onglets
    sont fermés et la page que tu as acceptée est revérifiée (même page, même site, même total, https, un champ de carte
-   dans un cadre où la carte a le droit d'aller) ; ensuite seulement la carte est tapée. Si l'agent a tapé un texte que la
-   page pourrait exécuter comme du code, elle est d'abord rechargée depuis le réseau.
+   dans un cadre où la carte a le droit d'aller) ; ensuite seulement la carte est tapée. (Jusqu'à la 1.3.3, une page
+   où l'agent avait tapé un texte exécutable comme du code était d'abord rechargée : un paiement tenu sur une seule page
+   revenait vide. Ce qu'on perd : une boutique qui exécute ce qu'on tape chez elle.)
 5. L'agent demande au bridge d'appuyer sur le bouton de paiement ; le bridge clique et surveille. Quand la page avance,
    ou au bout de 5 minutes, les champs de la carte sont vidés et le navigateur rendu. Une confirmation de la banque
    (3-D Secure) te revient, dans l'app de ta banque ou en prenant la main sur le navigateur.
