@@ -127,7 +127,7 @@ de l’offre tout compris. Tout ce qui est personnel va ici, avec la clé de ce 
   par la longue attente que le bridge de la maison garde ouverte vers lui. Jamais par les serveurs de Kerfy Studio.
   **L’agent de la famille** : les messages, photos et fichiers de la personne y vont, dans une conversation commune
   aux membres choisis par celui qui l’a créé (leur prénom sur leurs messages), ses fichiers gardés là-bas (30 jours
-  par défaut) ; pour un PDF scanné, les mots que le téléphone a lus sur ses pages vont avec (iOS : Vision, sur le
+  par défaut, ou tant qu’une routine de l’agent s’en sert) ; pour un PDF scanné, les mots que le téléphone a lus sur ses pages vont avec (iOS : Vision, sur le
   téléphone ; Android : reconnaissance de texte ML Kit, §4). **Un agent personnel qu’un proche partage** : en lecture
   seule, le téléphone ne fait que lire les conversations du propriétaire avec lui (depuis le partage, ou aussi
   celles d’avant si le propriétaire l’a choisi), jamais sa mémoire. Les notifications des membres viennent de leur

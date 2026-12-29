@@ -20,5 +20,5 @@ Decision of 2026-10-04: the app must send **all file types**, as Telegram does t
    Implemented in both apps.
 
 ## On the server side (bridge)
-- Route `POST /v1/files`: size limit (e.g. 50 MB), sanitized file names, 640 permissions, purge after 30 days.
+- Route `POST /v1/files`: size limit (e.g. 50 MB), sanitized file names, 640 permissions, purge after 30 days (not a file a routine uses).
 - Images are still sent inline (`image_url` data URI ≤ 1600 px), without going through the bridge.

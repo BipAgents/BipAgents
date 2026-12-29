@@ -20,5 +20,5 @@ Décision du 2026-10-04 : l'app doit envoyer **tous types de fichiers**, comme T
    Implémenté dans les deux apps.
 
 ## Côté serveur (bridge)
-- Route `POST /v1/files` : limite de taille (ex. 50 Mo), noms de fichiers assainis, permissions 640, purge > 30 jours.
+- Route `POST /v1/files` : limite de taille (ex. 50 Mo), noms de fichiers assainis, permissions 640, purge > 30 jours (sauf un fichier dont une routine se sert).
 - Les images continuent d'être envoyées en ligne (`image_url` data URI ≤ 1600 px), sans passer par le bridge.
