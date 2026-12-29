@@ -771,12 +771,6 @@ fn web_limit(config: &crate::config::Config, job: &Dict) -> f64 {
     config.jobs.browser_limit_eur * if browses(job) { 3.0 } else { 1.0 }
 }
 
-/// The same web ceiling applies to a background read and a browsing task.
-pub(crate) fn web_task_budget(config: &crate::config::Config, budget: f64) -> f64 {
-    browser_budget(crate::handover::on_offer(), config.jobs.browser_limit_eur, 0.0)
-        .map_or(budget, |limit| budget.min(limit))
-}
-
 /// What the task took so far, in euros (task_cost.rs).
 pub fn eur_spent(config: &crate::config::Config, job: &Dict) -> f64 {
     job.get("mixed_eur").and_then(Value::as_f64)

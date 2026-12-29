@@ -73,12 +73,8 @@ impl Subject {
         {
             return true;
         }
-        // Cards have a complete title. In particular two appointments can
-        // share even several words without being the same appointment.
-        if self.title.is_some() || other.title.is_some() {
-            return self.title.as_ref().unwrap_or(&self.exact) == other.title.as_ref().unwrap_or(&other.exact);
-        }
-        same_words(&self.words, &[], &other.words, &[])
+        // Two appointments can share even several words without being the same.
+        self.title.as_ref().unwrap_or(&self.exact) == other.title.as_ref().unwrap_or(&other.exact)
     }
 
     pub(super) fn recent(&self, s: &Store, now: f64) -> bool {
@@ -111,14 +107,12 @@ mod tests {
     }
 
     #[test]
-    fn same_event_place_or_topic_even_with_different_wording() {
+    fn same_place_or_title_even_with_different_wording() {
         let key = WordKey::default();
         let subject = |s| Subject::new(&key, s);
         for (one, two) in [
             ("Dimanche, visite l’exposition à la Fondation Bullukian", "Visite guidée chez Bullukian"),
-            ("Samedi, le LOU reçoit Toulon à Gerland", "Dimanche, Toulon affronte le LOU"),
-            ("marché de noël", "un autre marché de Noël"),
-            ("Recette de pâtes", "Pates pour quatre"),
+            ("marché de noël", "Marché de Noël"),
         ] {
             assert!(subject(one).matches(&subject(two)), "{one} / {two}");
         }
