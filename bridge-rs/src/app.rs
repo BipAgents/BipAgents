@@ -976,6 +976,7 @@ async fn register_device(
     if device.remove("push_key").is_some() {
         device.insert("sealed".into(), Value::Bool(true));
     }
+    device.remove("device_id");
     tracing::info!(token = %redact6(&token), env = %environment, agents = ?J(&agent_ids), "device registered");
     let reachable = match environment.as_str() {
         "relay" => state.push_service.is_some(),

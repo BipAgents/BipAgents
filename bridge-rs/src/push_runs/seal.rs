@@ -6,8 +6,8 @@
 //!
 //! - in clear, a neutral line chosen by type (`aps.alert.loc-key` = `notif.<type>`, translated by both apps' catalogs,
 //!   no title, no words of the agent);
-//! - `enc`: `{v, t, title, body, sub?}` sealed for that device only. The phone opens it offline and shows the real
-//!   text; when it can't, the neutral line stays.
+//! - `enc`: `{v, t, title, body, sub?, from?}` sealed for that device only. The phone opens it offline and shows the
+//!   real text; when it can't, the neutral line stays. `from` says which install sent it (device_keys.rs `mark`).
 //!
 //! The box (contracts/notifications/sealed.json has the vectors the three sides check):
 //!
@@ -79,11 +79,13 @@ pub struct Sealed {
     pub body: String,
     /// A Boîte message's own title, when it has one.
     pub sub: Option<String>,
+    /// This install, as that phone knows it (device_keys.rs `mark`).
+    pub from: Option<String>,
 }
 
 impl Sealed {
     pub fn new(kind: &'static str, title: &str, body: &str) -> Self {
-        Sealed { kind, title: short(title, TITLE_MAX), body: clean(body), sub: None }
+        Sealed { kind, title: short(title, TITLE_MAX), body: clean(body), sub: None, from: None }
     }
 
     /// The plaintext inside the box, its body cut to `chars` characters at most.
@@ -99,6 +101,9 @@ impl Sealed {
         doc.insert("body".into(), json!(body));
         if let Some(sub) = self.sub.as_deref().filter(|s| !s.is_empty()) {
             doc.insert("sub".into(), json!(sub));
+        }
+        if let Some(from) = &self.from {
+            doc.insert("from".into(), json!(from));
         }
         serde_json::to_vec(&Value::Object(doc)).expect("JSON")
     }

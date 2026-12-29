@@ -775,8 +775,10 @@ impl Store {
         out.insert("agent_ids".into(), ids);
         out.insert("created_at".into(), row["created_at"].clone());
         out.insert("updated_at".into(), row["updated_at"].clone());
-        if let Some(key) = row.get("push_key").filter(|k| k.is_string()) {
-            out.insert("push_key".into(), key.clone());
+        for name in ["push_key", "device_id"] {
+            if let Some(value) = row.get(name).filter(|v| v.is_string()) {
+                out.insert(name.into(), value.clone());
+            }
         }
         out
     }
