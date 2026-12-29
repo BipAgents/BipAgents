@@ -125,6 +125,7 @@ fn graphs_long_ids_become_short_numbers_and_back() {
     assert_eq!(mail, format!("outlook|Boîte_de_réception/x|{}", ids[0]), "one word");
     assert!(crate::mailbox::is_mail_id(&mail), "shaped as the IMAP boxes' ids");
     assert_eq!(crate::outlook_mail::graph_id(&config, &mail), Some((FIRST, "AAMk-1".to_string())));
+    assert_eq!(crate::outlook_mail::graph_id(&config, &format!("\"{mail}\"")), Some((FIRST, "AAMk-1".to_string())), "its quotes kept");
     assert!(crate::outlook_mail::graph_id(&config, "abc123|INBOX|1").is_none());
     assert!(crate::outlook_mail::is_ours(&mail) && !crate::outlook_mail::is_ours("abc|INBOX|1"));
     // written by a lot, in the background; the file is the place's own, 0600

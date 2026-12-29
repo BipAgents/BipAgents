@@ -1427,9 +1427,9 @@ fn box_lock(account_id: &str) -> Arc<std::sync::Mutex<()>> {
     locks.entry(account_id.to_string()).or_default().clone()
 }
 
-/// `(text.split("|") + ["", "", ""])[:3]`.
+/// `(text.split("|") + ["", "", ""])[:3]`, the quotes it was given between left out.
 fn split_id(text: &str) -> (String, String, String) {
-    let mut parts: Vec<String> = text.split('|').map(str::to_string).collect();
+    let mut parts: Vec<String> = text.trim_matches('"').split('|').map(str::to_string).collect();
     parts.extend(["".to_string(), "".to_string(), "".to_string()]);
     (parts[0].clone(), parts[1].clone(), parts[2].clone())
 }
@@ -2077,6 +2077,11 @@ mod tests {
     use super::*;
 
     /// « Port de Proton » (Alex 8/12): 1143 until set; set, every Proton mailbox moves to it, the others stay.
+    #[test]
+    fn an_id_given_back_with_its_quotes_is_the_same() {
+        assert_eq!(split_id("\"acct|INBOX|12\""), split_id("acct|INBOX|12"));
+    }
+
     #[test]
     fn the_proton_port_is_one_for_every_proton_mailbox() {
         let dir = tempfile::tempdir().unwrap();

@@ -72,7 +72,7 @@ const WELL_KNOWN: [(&str, &[&str]); 6] = [
 
 /// Whether a mail id is one of Outlook's (`outlook|…`).
 pub fn is_ours(id: &str) -> bool {
-    id.trim().to_lowercase().starts_with(&format!("{}|", outlook::BOX_ID))
+    id.trim().trim_matches('"').to_lowercase().starts_with(&format!("{}|", outlook::BOX_ID))
 }
 
 /// Whether `wanted` (a `mailbox` argument) names Outlook: « Outlook », « … (Outlook) », an account's address or its
@@ -268,7 +268,7 @@ pub fn mail_ref(config: &Config, account: AccountId, folder: &str, graph_id: &st
 
 /// The account and Graph's id of an agent's mail id. None: not one of Outlook's known ones.
 pub fn graph_id(config: &Config, id: &str) -> Option<(AccountId, String)> {
-    let mut parts = id.trim().split('|');
+    let mut parts = id.trim().trim_matches('"').split('|');
     let (boxed, _, n) = (parts.next()?, parts.next()?, parts.next()?);
     if !boxed.eq_ignore_ascii_case(outlook::BOX_ID) || parts.next().is_some() {
         return None;
