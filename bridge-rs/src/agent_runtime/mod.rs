@@ -2906,8 +2906,7 @@ impl RustAgentRuntime {
             let calls = &resp.tool_calls;
             let kinds: Vec<_> = calls.iter().map(|tc| call_kind(&toolset, tc)).collect();
             let reads = kinds.iter().all(|k| matches!(k, CallKind::Read | CallKind::Todo));
-            // The accesses asked for in one message are asked together, a card each: every call waits for its own answer.
-            let serial = kinds.contains(&CallKind::Clarify) || kinds.contains(&CallKind::Other);
+            let serial = one_by_one(&kinds);
             let width = if serial { 1 } else { calls.len() };
             let mut batches = calls.chunks(width).zip(kinds.chunks(width));
             while let Some((batch, kinds)) = batches.next() {
@@ -4088,6 +4087,13 @@ fn independent_read(tools: &tools::ResolvedToolset, name: &str) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CallKind { Read, Todo, Clarify, Delegate, Ask, Other }
+
+/// Accesses asked for in one message are asked together, a card each, but beside no other call: a card is placed in the
+/// conversation by the one tool its turn has open (runs.rs `turn_of`).
+fn one_by_one(kinds: &[CallKind]) -> bool {
+    let has = |kind| kinds.contains(&kind);
+    has(CallKind::Clarify) || has(CallKind::Other) || has(CallKind::Ask) && kinds.iter().any(|k| *k != CallKind::Ask)
+}
 
 fn call_kind(tools: &tools::ResolvedToolset, tc: &llm::ToolCall) -> CallKind {
     if tc.name == "tool_call" {

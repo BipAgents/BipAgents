@@ -301,9 +301,10 @@ pub const SELF: &str = "self";
 /// navigateur de l'agent », handover.rs).
 pub const HAND_WAIT: Duration = Duration::from_secs(600);
 /// What the agent reads once the person signed in themselves and handed its browser back (design §1.5).
-pub const HANDED_BACK: &str = "The person signed in themselves in your browser and handed it back. Read the page: signed \
-in, go on; the sign-in page still there, tell them in one sentence what you see. Nothing was kept in the vault: don't \
-ask for this site again in this conversation.";
+/// One hand taken may answer two cards (29/12: signed in on one site, not on the other): each looks at its own page.
+pub const HANDED_BACK: &str = "The person took your browser over to sign in and handed it back. Check this site's page: \
+signed in, go on, and don't ask for this site again in this conversation; if it still asks to sign in, tell them in one \
+sentence. Nothing was kept in the vault.";
 /// What it reads when nobody took its browser while it waited: the answer is closed, nothing tells it later (review,
 /// 17/11).
 pub const NOT_TAKEN: &str = "The person chose to sign in themselves in your browser but didn't take it over: nothing \
@@ -666,11 +667,6 @@ pub fn open(agent: &str, request: Request) -> Result<String, String> {
     );
     drop(table);
     Ok(id)
-}
-
-/// Whether the card `run_id` still waits for the person.
-pub fn waits(run_id: &str) -> bool {
-    run_id.strip_prefix(RUN_PREFIX).is_some_and(|id| cards().get(id).is_some_and(|c| c.answer.is_none()))
 }
 
 /// The person's answer to card `id` (None: no answer in time). The card goes either way.
@@ -1198,9 +1194,9 @@ mod tests {
     fn the_agent_reads_where_the_person_is() {
         assert_eq!(
             HANDED_BACK,
-            "The person signed in themselves in your browser and handed it back. Read the page: signed in, go on; the \
-             sign-in page still there, tell them in one sentence what you see. Nothing was kept in the vault: don't \
-             ask for this site again in this conversation."
+            "The person took your browser over to sign in and handed it back. Check this site's page: signed in, go on, and \
+             don't ask for this site again in this conversation; if it still asks to sign in, tell them in one sentence. \
+             Nothing was kept in the vault."
         );
         assert_eq!(
             NOT_BACK,
@@ -1210,7 +1206,7 @@ mod tests {
         // told in a later turn, once the hand is back (card_place.rs)
         let late = resume_words("bip-secret-abc", SELF, "Vie a besoin de ton accès Fournisseur (fournisseur.example)").unwrap();
         assert!(late.starts_with("« Vie a besoin de ton accès Fournisseur (fournisseur.example) » — "), "{late}");
-        assert!(late.contains("signed in themselves in your browser and handed it back"), "{late}");
+        assert!(late.contains("took your browser over to sign in and handed it back"), "{late}");
         assert!(late.contains("don't ask for this site again"), "{late}");
         assert_eq!(resume_words("bip-secret-abc", "once", "x"), None);
         assert_eq!(resume_words("bip-site-abc", SELF, "x"), None);

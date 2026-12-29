@@ -6756,7 +6756,10 @@ fn navigation_handoff_waits_for_preceding_actions_but_independent_reads_overlap(
         assert!(super::call_kind(&set, &call(name, json!({}))) == super::CallKind::Read, "{name}");
     }
     // (29/12) the accesses asked for in one message are asked together: a card each, all there at once
-    assert!(super::call_kind(&set, &call("mcp__bipagents_connectors__ask_secret", json!({}))) != super::CallKind::Other);
+    let kinds = |names: &[&str]| names.iter().map(|n| super::call_kind(&set, &call(n, json!({})))).collect::<Vec<_>>();
+    let ask = "mcp__bipagents_connectors__ask_secret";
+    assert!(!super::one_by_one(&kinds(&[ask, ask, ask])) && !super::one_by_one(&kinds(&["web_search", "read_file"])));
+    assert!(super::one_by_one(&kinds(&[ask, "web_search"])), "its card would go to the wrong conversation");
 }
 
 #[tokio::test]

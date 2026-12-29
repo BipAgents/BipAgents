@@ -856,20 +856,6 @@ fn take_grace(card: &str, place: &Place) -> f64 {
         TAKE_GRACE
     }
 }
-/// Accesses asked together are told together: an answer waits for those still asked in its conversation, at most this long
-/// after the last one given (then the agent goes on with what it has).
-const SISTERS_WAIT: f64 = 120.0;
-
-fn sisters_wait(places: &BTreeMap<String, Place>, place: &Place, now: f64, waits: impl Fn(&str) -> bool) -> bool {
-    let sisters = || {
-        places.iter().filter(|(card, p)| {
-            card.starts_with(crate::secrets::RUN_PREFIX) && p.agent == place.agent && p.session == place.session
-        })
-    };
-    let last = sisters().filter_map(|(_, p)| p.decided.as_ref()).map(|d| d.at).fold(0.0, f64::max);
-    now - last < SISTERS_WAIT && sisters().any(|(card, p)| p.decided.is_none() && !p.taken && waits(card))
-}
-
 /// Seconds between two questions to Hermes about a turn the hub no longer follows.
 const ASK_HERMES_EVERY: f64 = 10.0;
 
@@ -1166,8 +1152,8 @@ async fn settle(state: &AppState) {
         }
     }
     let open: Vec<(String, Place, Decision)> = places
-        .iter()
-        .filter_map(|(run, place)| place.decided.clone().map(|d| (run.clone(), place.clone(), d)))
+        .into_iter()
+        .filter_map(|(run, place)| place.decided.clone().map(|d| (run, place, d)))
         .collect();
     for (card, place, decision) in open {
         if decision.resuming.as_deref() == Some(BOOT.as_str()) {
@@ -1185,9 +1171,7 @@ async fn settle(state: &AppState) {
             forget(&config, &card);
             continue;
         }
-        if now - decision.at < take_grace(&card, &place)
-            || card.starts_with(crate::secrets::RUN_PREFIX) && sisters_wait(&places, &place, now, crate::secrets::waits)
-        {
+        if now - decision.at < take_grace(&card, &place) {
             continue;
         }
         // « Je le taperai moi-même »: once the person has taken the agent's browser and handed it back (secrets.rs)
@@ -1883,16 +1867,6 @@ mod tests {
         let turnless = Place { run: None, ..place.clone() };
         assert_eq!(take_grace("bip-secret-b", &place), TAKE_GRACE);
         assert_eq!(take_grace("bip-secret-b", &turnless), TAKE_GRACE_NO_TURN);
-        // three accesses asked together: the first answer waits for the others, not for ever, nor for another conversation's
-        let at = |t: Option<f64>, session: &str| Place {
-            agent: "vie".into(), session: Some(session.into()), decided: t.map(|at| Decision { at, ..decision(0.0, 0) }), ..Place::default()
-        };
-        let all: BTreeMap<String, Place> = [("bip-secret-1", at(Some(10.0), "s")), ("bip-secret-2", at(Some(60.0), "s")),
-            ("bip-secret-3", at(None, "s")), ("bip-secret-4", at(Some(10.0), "other"))]
-            .into_iter().map(|(card, p)| (card.to_string(), p)).collect();
-        let wait = |card: &str, now: f64, waits: bool| sisters_wait(&all, &all[card], now, |_| waits);
-        assert!(wait("bip-secret-1", 170.0, true) && wait("bip-secret-2", 170.0, true), "after the last answer");
-        assert!(!wait("bip-secret-1", 181.0, true) && !wait("bip-secret-1", 70.0, false) && !wait("bip-secret-4", 12.0, true));
         assert_eq!(take_grace("bip-conn-c", &turnless), TAKE_GRACE_NO_TURN);
         assert_eq!(take_grace("bip-site-a", &turnless), TAKE_GRACE);
         assert_eq!(take_grace("bip-mail-d", &turnless), TAKE_GRACE);

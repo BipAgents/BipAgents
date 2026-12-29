@@ -394,19 +394,9 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
     }
 
     // Browser vault tool (patch 0007 + Claude Re-measurement #10): exact Hermes v0.23.6 schema gated behind `browser` toolset!
-    if allowed("browser") && profile.vault_list_only {
-        tools.push(ToolDef {
-            name: "browser_vault".into(),
-            description: "The accesses your person already keeps for you (action list): their sites and names, never a \
-                          secret. Look here before asking for one; a browser task logs in with it."
-                .into(),
-            input_schema: json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["list"]}},
-                                 "required": ["action"]}),
-            source: ToolSource::Builtin,
-            untrusted: false,
-            read_only_hint: true,
-        });
-    } else if allowed("browser") && profile.browser_vault_only {
+    // In a conversation, whose browser works in tasks, it only lists.
+    if allowed("browser") && profile.browser_vault_only {
+        let actions: &[&str] = if profile.vault_list_only { &["list"] } else { &["list", "enter_code"] };
         tools.push(ToolDef {
             name: "browser_vault".into(),
             description: "What your person's vault holds for you, and the 2FA code of a saved login. Secrets never enter the conversation. Actions: list (their logins as handles, with when to use each); enter_code (after the password, on that login's own site: types the code made from its saved authenticator key; no_code_field: approve on their device). To log in, use `vault_login`. A code the site sent by SMS or e-mail: your person takes over your browser and types it on the page themselves. For payment cards, use `pay_with_card`.".into(),
@@ -415,7 +405,7 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "enter_code"]
+                        "enum": actions
                     },
                     "handle": {
                         "type": "string",

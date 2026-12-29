@@ -119,9 +119,9 @@ pub const SENDING_RULE: &str = concat!(
 /// A site that checks for a human (Alex, 22/11, passation-pro briefs/enquete-antibot-1122.md: GLM met Cloudflare's wall
 /// on a shop, then set out to pass it with headless Playwright and the proxy's credentials). One principle since 29/12:
 /// written as a list of what is forbidden, it made an agent refuse beforehand, with no check met, the person's own data
-/// through a service's unofficial access (Alex: « générale et intelligente, pas bloquante »). The limits are the code's:
-/// its browser hands a check over by itself (browser_mcp.rs `check_stop_text`), its programs reach neither check hosts nor
-/// captcha services (sandbox_sites.rs, the proxy). In tests/golden/souls.json (`GOLDEN_SOULS_OUT`).
+/// through a service's unofficial access (Alex: « générale et intelligente, pas bloquante »). The code keeps
+/// some limits, not all: its browser hands a check over by itself (browser_mcp.rs `check_stop_text`), its programs don't
+/// reach the check hosts and captcha services listed in bot_hosts.rs. In tests/golden/souls.json (`GOLDEN_SOULS_OUT`).
 pub const BOT_CHECK_RULE: &str = concat!(
     "Try what your person asks. If a site really stops you to check that you are human, open it in your browser; if it ",
     "still asks there, they do that step (« Prendre la main ») and you go on. Don't fight the check."
@@ -1140,7 +1140,7 @@ mod tests {
             assert!(BOT_CHECK_RULE.contains(needed), "missing {needed}");
         }
         // (29/12) one principle: a list of what is forbidden made an agent refuse beforehand. The limits are the code's
-        // (browser_mcp.rs `check_stop_text`, sandbox_sites.rs)
+        // (browser_mcp.rs `check_stop_text`, bot_hosts.rs)
         for listed in ["never", "nothing else", "captcha", "proxy"] {
             assert!(!BOT_CHECK_RULE.contains(listed), "{listed}");
         }
