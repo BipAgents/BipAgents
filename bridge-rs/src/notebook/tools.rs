@@ -387,6 +387,18 @@ fn search(config: &Config, agent: &str, arguments: &Dict, turn: &Turn, health: b
     let mut pages: Vec<super::Hit> =
         super::search(config, &parts, &words, &kind).into_iter().filter(|(_, _, page, _)| reachable(page)).collect();
     pages.sort_by_key(|(_, _, page, _)| !names_it(page));
+    // « vacances », « voyage »: a trip's page is named by its place (29/12: « vacances valise » found nothing, with
+    // « Lisbonne, février 2027 » there); the two latest, their first facts shown
+    if kind.is_empty() && super::trip::said(&words) {
+        let mut trips = super::search(config, &parts, "", "trip");
+        trips.retain(|(_, path, _, _)| !pages.iter().any(|(_, known, _, _)| known == path));
+        trips.sort_by_key(|(_, _, page, _)| std::cmp::Reverse(super::trip::dates_of(page).0));
+        for (_, _, page, lines) in &mut trips {
+            lines.extend(page.body.lines().filter(|l| l.starts_with("- ")).take(LINES).map(str::to_string));
+        }
+        let at = pages.iter().take_while(|(_, _, page, _)| names_it(page)).count();
+        pages.splice(at..at, trips.into_iter().take(2));
+    }
     pages.truncate(PAGES);
     if found.is_empty() && pages.is_empty() {
         return Ok(tool_text("Nothing found in the Carnet.", false));
@@ -1403,6 +1415,29 @@ mod tests {
         assert!(said.starts_with("Saved: Paul Durand"), "{said}");
         w(json!({"page": "Paul Durand", "kind": "person", "facts": ["Joue au tennis"]}));
         assert!(!pages(&config).iter().any(|p| p.ends_with(" 2.md")), "{:?}", pages(&config));
+    }
+
+    #[test]
+    fn holidays_find_the_trips_named_by_their_place() {
+        let (_dir, config) = setup();
+        let t = turn("run_trips");
+        // no trip: nothing found, as before
+        run(&config, "quotidien", WRITE, json!({"page": "Léa Martin", "kind": "person", "facts": ["Aime le jazz"]}), &t);
+        let (found, _) = run(&config, "quotidien", SEARCH, json!({"words": "vacances valise"}), &turn("none"));
+        assert_eq!(found, "Nothing found in the Carnet.");
+        for (page, day) in [("Rome, mai 2025", "3 mai 2025"), ("Porto, juin 2026", "4 juin 2026"), ("Lisbonne, février 2027", "13 février 2027")] {
+            run(&config, "quotidien", WRITE, json!({"page": page, "kind": "trip", "section": "dates", "facts": [format!("Départ le {day}")]}), &t);
+        }
+        for words in ["vacances valise", "voyage", "valise", "nos vacances en famille"] {
+            let (found, _) = run(&config, "quotidien", SEARCH, json!({"words": words}), &turn(words));
+            assert!(found.contains("Lisbonne, février 2027") && found.contains("Départ le 13 février 2027"), "{words}: {found}");
+            assert!(found.contains("Porto") && !found.contains("Rome"), "the two latest: {found}");
+        }
+        // named: that one first; another subject: none of them
+        let (found, _) = run(&config, "quotidien", SEARCH, json!({"words": "voyage Rome"}), &turn("rome"));
+        assert!(found.find("Rome").unwrap() < found.find("Lisbonne").unwrap(), "{found}");
+        let (found, _) = run(&config, "quotidien", SEARCH, json!({"words": "plombier"}), &turn("case"));
+        assert_eq!(found, "Nothing found in the Carnet.");
     }
 
     #[test]
