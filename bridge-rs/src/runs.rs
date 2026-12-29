@@ -3813,7 +3813,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
     }
 
     /// `agent`'s run `run_id` when nobody can answer it now (`nobody_there`): Some(its session), else None. A bridge
-    /// tool that would ask the person holds its card instead (terms_consent.rs, held_approvals.rs).
+    /// tool that would ask the person holds its card instead (held_approvals.rs).
     pub fn nobody_there_for(&self, agent: &str, run_id: &str) -> Option<Option<String>> {
         let sub = lock(&self.inner).subs.get(&(agent.to_string(), run_id.to_string())).cloned()?;
         let st = lock(&sub.state);

@@ -104,7 +104,6 @@ pub const TABLE: &[Rule] = &[
     rule("files_write", false, false, "Hermes: bipagents_files (not delete)", "files in the agent's own space"),
     rule("contacts_write", false, false, "bip-ok- contacts_write (outlook_contacts.rs)", "Alex 24/11: adds a contact to the person's Outlook contacts or changes one (only the fields given, phones and e-mails added, never removed); never deletes; as a write in their own service"),
     rule("drive_write", false, true, "bip-ok- drive_write (drives_write.rs)", "Alex 23/11: a NEW file in a folder of the person's online documents they let this agent write in; nothing replaced, nothing deleted; undone by putting that new file in the service's bin"),
-    rule("terms_consent", false, false, "accept_terms (terms_consent.rs)", "owner 09/12 (Terra Moka, one card at most and only at the payment): a site's terms or consent box in a form the agent fills, ticked by the bridge with no card; was a card since 13/11"),
     rule("vault_account", false, false, "vault_create_login (vault_logins.rs)", "owner 09/12: an account made on a site with a password of the vault (never seen by the agent), no card; was the `vault_login` card since 23/10"),
     // owner 10/12 (one rule): no card any more, the agent does it and says so
     rule("notes_change", false, false, "bip-ok- notes_change (obsidian.rs)", "owner 10/12: changes text already in one of the person's Obsidian notes (a copy is kept first); was critical since 20/11"),
@@ -1323,7 +1322,7 @@ mod tests {
         }
         // everything else the agent just does: its own services, mail filed, notes and files in its space
         for kind in ["mail_archive", "mail_move", "mail_mark_read", "mail_rule", "files_write", "service_write",
-                     "contacts_write", "drive_write", "drive_replace", "notes_change", "terms_consent", "vault_account"] {
+                     "contacts_write", "drive_write", "drive_replace", "notes_change", "vault_account"] {
             assert!(!rule_of(kind).critical, "{kind}");
         }
         assert!(rule_of("never heard of").critical);

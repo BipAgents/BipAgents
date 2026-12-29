@@ -2844,11 +2844,8 @@ async fn serve_call(
             Ok(web::json_response(200, &rpc(&id, busy)))
         }
         // the vault's keys sealed and not reopened yet (sealed_keys.rs): cards, connectors, logins and contact details
-        // wait, in plain words; a site's terms (ticked by the bridge) don't need it
-        "tools/call"
-            if params.get("name").and_then(Value::as_str) != Some(crate::terms_consent::TOOL)
-                && crate::sealed_keys::closed(&config) =>
-        {
+        // wait, in plain words
+        "tools/call" if crate::sealed_keys::closed(&config) => {
             let closed = crate::sealed_keys::closed_result(&config, &crate::handback::language_of(&config, &agent));
             let closed = crate::tool_answers::settle_value_for(&state.hub, None, server.name, &agent.name, closed);
             Ok(web::json_response(200, &rpc(&id, closed)))

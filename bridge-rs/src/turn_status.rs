@@ -1182,7 +1182,7 @@ mod tests {
     }
 
     /// Review (17/11, blocking): the merge fix made `ask_for_tool` and `ask_secret` the person's wait; the bridge's
-    /// other cards hold the agent's call just as long for the person (connectors.rs; vault_logins.rs and terms_consent.rs until 09/12:
+    /// other cards hold the agent's call just as long for the person (connectors.rs; vault_logins.rs until 09/12:
     /// 330 s): « Créer un compte : ça prend du temps » in amber, with « Arrêter », beside the card, and the person's time
     /// counted as the tool's in `took`.
     #[test]

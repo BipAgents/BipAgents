@@ -322,7 +322,7 @@ fn presentation(
     Held {
         id: py::token_hex(6),
         agent: agent.to_string(),
-        // the bridge's own cards say their kind (`bip_kind`: person_ok.rs, terms_consent.rs; review R3, 18/11)
+        // the bridge's own cards say their kind (`bip_kind`: person_ok.rs; review R3, 18/11)
         kind: data
             .get("bip_kind")
             .and_then(Value::as_str)

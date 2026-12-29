@@ -217,11 +217,10 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
 - **A purchase or a browse asks one card at most: the payment** (owner decision 09/12/2026, after a gift card bought
   on a café's site showed seven « Accordé » lines, three site cards and two asks in words: « 1 carte au maximum et
   seulement au paiement. Je veux qu'on arrête de bloquer autant »). On the way to the payment nothing asks: no site
-  card (above), a site's **terms or consent box** ticked by the agent's own click (since 26/12/2026; until then its browser
-  refused the click and `accept_terms`, `terms_consent.rs`, ticked the same box), an **account made with a vault
+  card (above), a site's **terms or consent box** ticked by the agent's own click (since 26/12/2026),
+  an **account made with a vault
   password** (`vault_create_login`, `vault_logins.rs`) typed and kept without a card. The account leaves a line in « Ce
-  que tes agents font tout seuls » (kind `vault_account`), never in the conversation, and so does a box ticked through
-  `accept_terms` (`terms_consent`), not one the agent clicked; an approval the
+  que tes agents font tout seuls » (kind `vault_account`), never in the conversation; an approval the
   bridge let through by itself is never a line in the conversation either (`threads/mod.rs` `answered_line_shown`).
   The payment card stays, one per payment, never asked twice (the agents' rule: what a card asks is never asked in
   words too). The file checks above still apply to commands and scripts in the Rust runtime’s sandbox. What still asks the person on the way: a password the vault doesn't

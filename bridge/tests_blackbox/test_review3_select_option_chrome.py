@@ -57,7 +57,7 @@ def choose(browser, ident, text):
     ("on", "Oui", "1"), ("de", "Ja", "1"), ("en3", "Yes", "y"), ("es3", "Sí, acepto", "s"),
 ])
 def test_an_accepting_choice_is_the_agents_to_make(browser, ident, text, expected):
-    # refused until 26/12, while accept_terms ticked the box of the same label at once
+    # refused until 26/12
     said, value = choose(browser, ident, text)
     assert value == expected and said.startswith("Chosen in that list"), (ident, value, said)
 

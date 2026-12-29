@@ -37,7 +37,7 @@ def test_a_terms_box_drawn_by_a_web_component_is_the_agents_to_tick(browser):
 
 
 def test_a_terms_box_in_the_sites_own_frame_is_never_ticked_by_a_script(browser):
-    # the shop's sign-up form in a frame of the shop (accept_terms looks into such frames; the browser's checks don't)
+    # the shop's sign-up form in a frame of the shop (the browser's checks don't look into it)
     browser.tool("navigate", url=f"{browser.base}/frame_host.html")
     time.sleep(1)
     said = browser.tool("execute_script", script="document.querySelector('#signup-frame').contentDocument"
