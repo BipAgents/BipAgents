@@ -3583,7 +3583,11 @@ impl RustAgentRuntime {
         if llm::is_deepseek_flash(&model.model) {
             model.extra_body.insert("temperature".into(), json!(0)); // as measured
         }
-        let answer = tokio::time::timeout(look::LOOK, llm::short_answer(&self.http, &model, true, look::RULES, &question)).await;
+        let ask = || tokio::time::timeout(look::LOOK, llm::short_answer(&self.http, &model, true, look::RULES, &question));
+        let mut answer = ask().await;
+        if answer.is_err() {
+            answer = ask().await;
+        }
         let Ok(Ok(answer)) = answer else {
             tracing::info!(agent = %profile.agent_name, "a press: no second look in time");
             return json!({});

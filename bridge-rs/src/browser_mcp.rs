@@ -4859,7 +4859,7 @@ impl Proxy {
                 Some(look) => Some(look),
                 None => {
                     let asked = json!({"step": "look", "page": press.page, "label": press.label, "prices": press.prices});
-                    let look = self.ask_engine(asked, crate::second_look::LOOK + Duration::from_secs(1)).await;
+                    let look = self.ask_engine(asked, crate::second_look::LOOK * 2 + Duration::from_secs(1)).await;
                     if let Some(look) = look.as_ref().filter(|l| l["press"].is_string()) {
                         kept().looked = Some((question, look.clone()));
                     }

@@ -10,9 +10,9 @@
 //! - the page takes a card: pay_with_card's own approval, never this one (browser_mcp.rs `may_press`).
 //!
 //! The agent's browser (another process, browser_mcp.rs) asks over its own MCP pipe, in the middle of the call that
-//! presses (`METHOD`; agent_runtime/mcp_bridge.rs hands it to that call). A model that says nothing in `LOOK` seconds, or
-//! an engine that doesn't know the question: the few buttons that can only end an order (`lastButton`) are held, the rest
-//! is pressed. Otherwise the model alone decides.
+//! presses (`METHOD`; agent_runtime/mcp_bridge.rs hands it to that call). A model that says nothing in `LOOK` seconds, twice,
+//! or an engine that doesn't know the question: the few buttons that can only end an order (`lastButton`) are held, the
+//! rest is pressed. Otherwise the model alone decides.
 
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -30,7 +30,8 @@ pub const METHOD: &str = "bipagents/press";
 pub const KIND: &str = "press";
 /// The call that presses, for the held cards (held_approvals.rs).
 const TOOL: &str = "click_element";
-/// How long the model has: Mistral 5 Flash took 2.2 s, one answer in five over 3 s, 4.9 s at the 95th percentile (27/12).
+/// How long the model has, each of the two times it may be asked: Mistral 5 Flash took 2.2 s, one answer in five over
+/// 3 s, 4.9 s at the 95th percentile (27/12).
 pub const LOOK: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// Measured on 380 pages in seven languages (27/12), DeepSeek V4.1 Flash without thinking.
