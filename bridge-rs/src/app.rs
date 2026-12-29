@@ -290,7 +290,6 @@ impl AppState {
     /// Python's `start_background()`.
     pub fn start_background(&self) {
         let config = self.config();
-        crate::authored_files::at_start(&config);
         crate::start_over::empty(&config);
         crate::beta_measures::start(&config);
         if config.cron_watch {
@@ -2227,8 +2226,9 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     crate::jobs::repair_reports(&config); // reports kept with their hidden spoken version (25/11)
     crate::jobs::forget_shown_tasks(&config); // 1.2: no proposal, no budget pause left (sub-tasks hidden)
     // 1.3.3: nothing reads them any more
-    for gone in ["drive-undo.json", "contact-sites.json"] {
-        let _ = std::fs::remove_file(std::path::Path::new(&config.data_dir()).join(gone));
+    for gone in ["drive-undo.json", "contact-sites.json", "mounted-outputs", "authored-shares"] {
+        let at = std::path::Path::new(&config.data_dir()).join(gone);
+        let _ = std::fs::remove_file(&at).or_else(|_| std::fs::remove_dir_all(at));
     }
     if options.start_background {
         if let Err(error) = state.outbox.resume() {

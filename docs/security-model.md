@@ -136,7 +136,7 @@ the person answers in the app; the agent waits (or, when nobody follows the turn
 turn ends). One table in `bridge-rs/src/approval_level.rs` (`TABLE`) classifies every kind of approval, the bridge's
 own cards and engine requests. Critical: paying or using a card; writing to someone in the person's name (mail to a new
 address, a message to the family, sharing their free time with another household, an outside service's tool that
-sends, posts or isn't recognised); deleting (mail to the trash, a trash rule, an event, a file of a shared folder, a
+sends, posts or isn't recognised); deleting (mail to the trash, a trash rule, an event, a
 delete in an outside service); a password or a secret typed for the agent; a connector or watcher that uses one of the
 person's secrets (or comes from a template); the phone exit (each time); the calendars' adds and changes (as before);
 on older installations without isolation, the gateway's card before a risky command or code; a routine, a trigger or a watcher its
@@ -144,52 +144,22 @@ agent makes or changes outside the person's own conversation (below); the person
 repair) and the agents' questions. No site needs the person's OK otherwise (since 09/12/2026: see
 [prompt injection](#%EF%B8%8F-prompt-injection)).
 
-- **Files in 1.3.2.** The agent can delete private drafts without asking. It asks before deleting files you
-  gave it, received from it, shared or keep in a service. It also asks before replacing or emptying a received
-  file. It can rewrite its own report, even after sending it to you. The card distinguishes “replace” from “delete”.
-
-  The bridge treats the private workspace as the agent’s own. It cannot identify a file you put there by hand.
-  In a shared folder it recognizes the version the agent wrote with `shared_files_write`, `file_change` or FUSE. If it cannot identify
-  that version, replacement asks for approval. Replacing a skill received from the library also asks. An old local
-  skill with no creation record can be edited, but deleting it asks.
+- **Files.** In its sandbox an agent writes, replaces and deletes with no card (owner decision 28/12/2026) in its own
+  folders (its workspace, `/envoi`, its shared folder `/partage`) and in every folder the person mounted writable. The
+  mounts decide: the files the person sent (`/fichiers`), other agents' shared folders (`/lecture`) and every folder
+  mounted read-only stay read-only, whatever a program computes. Its file tools ask before changing a file the person
+  sent, when a hand-written configuration keeps those in the workspace, and before replacing or deleting a skill it did
+  not write.
+  **What we give up:** an agent can overwrite or delete its earlier exports in `/partage`, or a file the person keeps in
+  a folder opened to it for writing, without asking. (From 1.3.1 to 1.3.2 a guarded view refused it for a file changed by
+  anyone else: a database the person's own programs wrote too became read-only.)
 
   Opening an attachment kept by the bridge returns the saved copy even if the working file changed or disappeared.
   A new delivery by the same agent at the same path updates that copy. A delivery record survives expiry of the copy.
   Reopening the message after expiry can rebuild the copy from the current working file, which may have changed.
 
-  On Linux with local Podman, the Rust runtime exposes `/envoi` and `/partage` through FUSE. If the mount fails,
-  the sandbox does not start. Programs can create, edit and delete their own files. If you edit a file,
-  the agent’s version no longer matches. Even programs that compute its path can only read it or append
-  to it. Read-only folders stay read-only.
-
-  Any other folder you mount writable is the agent’s own, wherever it is mounted: its tools and programs write,
-  replace and rename there without asking, whatever wrote the file first. A delete command the bridge recognizes
-  still asks. A program that computes its target can delete there without approval.
-
-  When the guard first runs, the bridge recognizes existing drafts in the agent’s own Podman volumes
-  (`/envoi` and `/partage`). It skips received files and manually mounted folders. The agent can rewrite a
-  report in `/envoi` after delivery. To delete it, the agent must ask for approval through `file_change`.
-
-  One exception applies only to home Linux installations with isolated sandboxes. If a local program
-  put a file in `/partage` before the update, or before that folder was made again (a move or a
-  restore), the bridge treats it as the agent’s file until that program rewrites it.
-
-  Docker keeps the direct mounts and command approvals from 1.3.1, except to write or replace in your own
-  folders. The bridge checks commands it recognizes.
-  A program that computes its target can change mounted files without approval.
-
-  On macOS, Seatbelt allows reads and creation in a folder mounted at `/partage` or `/envoi`. The bridge tracks new files during
-  the command. The agent can update them without approval through `file_change`, using either the Mac path
-  or the mount path. Appends also use this tool. Its private workspace stays writable. A blocked
-  program receives an error. To delete or replace a protected file, the agent uses `file_change`. The bridge
-  shows the file name, origin and date. After approval, it checks the revision again and performs that
-  operation itself.
-
-  On a Mac, another app may create a file in a mounted folder while the agent runs a command.
-  The agent can then replace that new file without an approval card. This never applies to a file
-  that was already there.
-
-  Without a sandbox the bridge checks tools and recognized commands. A program that computes its target
+  Without a sandbox (a computer of the person's own, no account linked) the card before a risky command stays: the
+  bridge checks tools and recognized commands. A program that computes its target
   can still change or delete files writable by the account without approval.
   The legacy Hermes gateway decides which commands to submit to the bridge.
 
@@ -227,8 +197,7 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   (with a strong vault password, their e-mail or details from « Coordonnées ») without the person seeing it before;
   they see the account afterwards in their vault. The cards that protect irreversible acts on the
   person's own data keep their behaviour outside a purchase: an event deleted from their calendar
-  (`calendar_delete`), mail to the trash (`mail_trash`, `mail_rule_trash`), a deletion in a shared folder
-  (`files_delete`), mail in their name to a new address (`held_mail`), a message to the family, a connector with a
+  (`calendar_delete`), mail to the trash (`mail_trash`, `mail_rule_trash`), mail in their name to a new address (`held_mail`), a message to the family, a connector with a
   secret, a password typed, a payment.
 
 - **Everything else the agent just does** (owner decision 10/12/2026). What is not critical is answered by the bridge

@@ -271,28 +271,6 @@ impl FileSpace<'_> {
         })
     }
 
-    pub fn outbox_delivery(&self, path: &Path) -> bool {
-        let delivered = |p: &Path| -> io::Result<bool> { Ok(handed_over(self.config, self.agent, self.cwd, p)?.is_some()) };
-        if delivered(path).unwrap_or(true) { return true; }
-        let Some((base, rel)) = self.location(path) else { return false };
-        if self.kind(path) != Some(Kind::Dir) { return false; }
-        !Dir::open(&base).and_then(|dir| {
-            let paths = if rel.as_os_str().is_empty() {
-                let (entries, more) = dir.entries_at_most(4096)?;
-                if more { return Ok(false); }
-                entries.into_keys().map(PathBuf::from).collect()
-            } else { vec![rel] };
-            check_tree(&dir, &paths, true, |child| delivered(&Path::new("/envoi").join(child)))
-        }).unwrap_or(false)
-    }
-
-    pub fn own_shared_output(&self, path: &Path) -> bool {
-        self.mount(path).is_some_and(|(src, dst)| {
-            dst == Path::new("/partage") && src == crate::shares::volume_name(self.agent)
-                && path.strip_prefix(dst).is_ok_and(|rel| crate::sandbox::own_shared_output(self.config, self.agent, rel))
-        })
-    }
-
     fn mount(&self, path: &Path) -> Option<(&str, &Path)> {
         let mut mounts = self.volumes.iter().filter_map(|spec| {
             let mut fields = spec.split(':');
@@ -617,14 +595,17 @@ fn operands(source: &str, check_appends: bool) -> Vec<Operand> {
 
 /// Only an existing target can lose data. A held answer is for that file at that
 /// revision, whatever content comes: a model never writes it twice the same.
-pub(super) fn replacement(config: &Config, profile: &LoadedProfile, tool: &str, args: &crate::Dict) -> Option<String> {
+/// `confined`: in a sandbox only a file the person sent, kept in the workspace, is not the agent's to change.
+pub(super) fn replacement(config: &Config, profile: &LoadedProfile, tool: &str, args: &crate::Dict, confined: bool) -> Option<String> {
     let (path, st) = match tool {
         "skill_manage" => super::skill_files::protected_change(config, profile, args)?,
         "write_file" | "patch" => {
             let path = args.get("path")?.as_str()?;
             let rel = super::builtin_tools::workspace_relative(profile, path)?;
             // A folder mounted there is the agent's own, or read-only: the tool itself refuses.
-            if super::file_change::Volume::at(profile, &Path::new("/workspace").join(&rel)).is_some() { return None; }
+            if super::volume::Volume::at(profile, &Path::new("/workspace").join(&rel)).is_some() { return None; }
+            let at = profile.terminal.cwd.join(&rel);
+            if confined && !profile.read_only_paths.iter().any(|dir| at.starts_with(dir)) { return None; }
             let root = profile.workspace().ok()?;
             let (parent, leaf) = root.parent_of(&rel).ok()?;
             let st = parent.stat(&leaf).ok()?;

@@ -248,7 +248,6 @@ fn fill_agent(data: &Data, a: &str) {
     }
     data.store(&format!("whatsapp-import/pending/u-{a}.json"), entry("whatsapp-pending"));
     data.text(&format!("workspaces/{}/note.txt", hex::encode(a)), &w("workspaces"));
-    data.text(&format!("mounted-outputs/{}/1-2", hex::encode(a)), &w("mounted-outputs"));
     data.store("templates/routines.json", by_name("templates"));
     data.store("agent_proactive.json", json!({"levels": by_name("proactive")}));
     data.store("agent_groups.json", json!({"agents": {a: w("groups")}}));

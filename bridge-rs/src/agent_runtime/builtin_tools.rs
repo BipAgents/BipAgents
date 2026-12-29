@@ -96,24 +96,6 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
         });
     }
 
-    if (allowed("terminal") || allowed("code_execution")) && profile.terminal.docker_volumes.iter()
-        .any(|s| super::file_change::Volume::parse(s).is_ok_and(|v| !v.readonly)) {
-        tools.push(ToolDef {
-            name: "file_change".into(),
-            description: "Change one file in a writable mounted folder. Use the mount path, e.g. /partage/report.txt. Create and append are free. Delete (file or empty folder) and replace need the person's OK only for protected files. For binary files supply a workspace source instead of content.".into(),
-            input_schema: json!({
-                "type":"object", "required":["action","path"], "additionalProperties":false,
-                "properties":{
-                    "action":{"type":"string","enum":["create","append","delete","replace"]},
-                    "path":{"type":"string"}, "content":{"type":"string"}, "source":{"type":"string"}
-                }
-            }),
-            source: ToolSource::Builtin,
-            untrusted: false,
-            read_only_hint: false,
-        });
-    }
-
     if allowed("terminal") {
         tools.push(ToolDef {
             name: "terminal".into(),
@@ -1097,13 +1079,12 @@ pub(super) fn placed(profile: &LoadedProfile, raw: &str, write: bool) -> Result<
     let refused = || format!("path `{raw}` escapes the {}agent workspace", if write { "writable " } else { "" });
     let inside = workspace_relative(profile, raw);
     let path = inside.as_ref().map_or_else(|| raw.trim().into(), |rel| Path::new("/workspace").join(rel));
-    let (dir, rel) = if let Some(v) = super::file_change::Volume::at(profile, &path) {
+    let (dir, rel) = if let Some(v) = super::volume::Volume::at(profile, &path) {
         // The bridge's own named volumes are only read in the container.
         if profile.coexist_without_sandbox() || !(v.own() || (!write && v.source.starts_with('/'))) {
             return Err(refused());
         }
-        let outputs = crate::authored_files::Outputs::new(&profile.data_dir, &profile.agent_name);
-        let dir = v.folder(&profile.agent_name, &outputs)
+        let dir = v.folder()
             .and_then(|folder| super::work_folder::follow(profile, &folder).map_err(|e| format!("mount root invalid: {e}")))?;
         (dir, path.strip_prefix(v.target).map_err(|e| e.to_string())?.to_owned())
     } else {
@@ -1325,7 +1306,7 @@ pub async fn exec_search_files(profile: &LoadedProfile, args: &Map<String, Value
         // The folders mounted below, by their name from there: searched in place of what they hide.
         let start = Path::new("/workspace").join(workspace_relative(&prof, &sub).unwrap_or_else(|| sub.trim().into()));
         let mounts: Vec<_> = prof.terminal.docker_volumes.iter().filter_map(|spec| {
-            let target = super::file_change::Volume::parse(spec).ok()?.target;
+            let target = super::volume::Volume::parse(spec).ok()?.target;
             Some((target.strip_prefix(&start).ok()?.to_owned(), placed(&prof, target.to_str()?, false).ok()?.0))
         }).collect();
         walk_search_beneath(&start_dir, "", &mounts, &re, &mut hits, 0);
