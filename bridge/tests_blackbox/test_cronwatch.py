@@ -232,7 +232,8 @@ def a_tasks_sub_agent_scene(bridges, fakes, **task):
     """The lab's scene of 04/12 (`test_a_tasks_sub_agent_is_told_where_the_task_was_asked`), the task asked in
     `api_asked`, its file as `task` says: the bridge started, the task's conversation seen before its sub-agent's
     report. A task said running runs on Hermes (`task-run`) until the test ends it."""
-    bridge = bridges.new(change=lambda c: c.update(cron={"watch": True, "interval_seconds": 0.3, "window_hours": 12}))
+    bridge = bridges.new(change=lambda c: (c["agents"]["Wellness"].update(shares="external"), c.update(
+        cron={"watch": True, "interval_seconds": 0.3, "window_hours": 12})))
     bridge.seed_db([("INSERT INTO devices (token, environment, agent_ids, created_at, updated_at) VALUES (?,?,?,?,?)",
                      (TOKEN, "sandbox", '["wellness"]', NOW, NOW))])
     hermes = fakes.hermes
@@ -256,12 +257,28 @@ def a_tasks_sub_agent_scene(bridges, fakes, **task):
     return bridge, hermes
 
 
-def the_report_comes(hermes):
+def the_report_comes(hermes, said="Three rabbit names: Noisette, Caramel, Pompon.", session="api_task"):
     """The sub-agent's report, stored by Hermes as the last (user) turn of the task's conversation, which moves now."""
-    hermes.messages[("", "api_task")].append(
-        {"role": "user", "content": "[ASYNC DELEGATION RESULT] Three rabbit names: Noisette, Caramel, Pompon."})
-    hermes.sessions[""]["api_task"]["message_count"] = 3
-    hermes.sessions[""]["api_task"]["last_active"] = time.time()
+    hermes.messages[("", session)].append({"role": "user", "content": f"[ASYNC DELEGATION RESULT] {said}"})
+    hermes.sessions[""][session]["message_count"] = 3
+    hermes.sessions[""][session]["last_active"] = time.time()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("session", ["api_task", "api_asked"])
+def test_a_sub_agent_that_only_says_where_its_report_is(bridges, fakes, session):
+    """Review of 29/12: a sub-agent (a task's, or the conversation's own) wrote its report in a file and only said
+    where: the note gives its text, as a task's does; the file its `MEDIA:` line hands over goes with the message."""
+    bridge, hermes = a_tasks_sub_agent_scene(bridges, fakes)
+    folder = bridge.state_dir / "shares" / "wellness"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "lapins.md").write_text("# Lapins\n- Noisette\n- Caramel\n")
+    the_report_comes(hermes, "C'est écrit dans /partage/lapins.md.\nMEDIA:/partage/portrait.png", session)
+    assert wait_until(lambda: "r1" in hermes.started, timeout=20)
+    turn = hermes.started["r1"]
+    assert turn["session_id"] == "api_asked"
+    assert "/partage/lapins.md:\n# Lapins\n- Noisette\n- Caramel\n---\n" in turn["input"], turn["input"]
+    assert "End your message with these lines:\nMEDIA:/partage/portrait.png\nThis work also left" in turn["input"]
 
 
 @pytest.mark.slow

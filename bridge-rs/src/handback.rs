@@ -576,13 +576,13 @@ pub fn template(lang: &str, title: &str, body: &str, links: &[String]) -> String
     } else {
         out.push_str(&format!("\n\n{body}"));
     }
-    if !links.is_empty() {
-        out.push('\n');
-        for link in links {
-            out.push_str(&format!("\nMEDIA:{link}"));
-        }
-    }
-    out.trim_end().to_string()
+    format!("{out}\n{}", media_lines(links)).trim_end().to_string()
+}
+
+/// The `MEDIA:` lines of `files`, each after a new line; none for a name with a space, which no line can say (attached
+/// with the message all the same, `Request::links`).
+fn media_lines(files: &[String]) -> String {
+    files.iter().filter(|l| !l.contains(char::is_whitespace)).map(|l| format!("\nMEDIA:{l}")).collect()
 }
 
 /// A report's longest in a templated message (the apps fold it past about twelve lines).
@@ -636,8 +636,7 @@ pub fn subtask_template(lang: &str, links: &[String]) -> String {
         "es" => "Una subtarea ha terminado: su resultado está en la conversación.",
         _ => "A sub-task is done: its result is in the conversation.",
     };
-    let lines: String = links.iter().map(|l| format!("\nMEDIA:{l}")).collect();
-    format!("{words}{lines}")
+    format!("{words}{}", media_lines(links))
 }
 
 /// The note the agent's turn is fed with (hidden in the apps).
@@ -648,17 +647,17 @@ pub fn note(kind: &str, title: &str, report: &str, links: &[String], left: &[Str
 /// The files of a finished work in its note: `links` go with the message whatever it says; `left` (what else it wrote or
 /// cites) only when the agent adds their line (Alex 29/12: five working files under a message, « pas intéressant »).
 pub fn files_rule(links: &[String], left: &[String]) -> String {
-    let lines = |files: &[String]| files.iter().map(|l| format!("\nMEDIA:{l}")).collect::<String>();
+    let (links, left) = (media_lines(links), media_lines(left));
     let mut out = String::new();
     if !links.is_empty() {
-        out.push_str(&format!("End your message with these lines:{}\n", lines(links)));
+        out.push_str(&format!("End your message with these lines:{links}\n"));
     }
     if !left.is_empty() {
         out.push_str(&format!(
             "This work also left these files, which your person does not get:{}\nThey are most often working files \
 (notes, checks, exports, scripts, data): leave them out without a word. Only when one is the document, the picture or \
 the spreadsheet your person asked for, end your message with its line, copied from above.\n",
-            tk::in_note(&lines(left))
+            tk::in_note(&left)
         ));
     }
     out
@@ -729,7 +728,7 @@ pub(crate) fn browser_stop(lang: &str, title: &str, why: &str, step: Option<&str
         let s = cut(&s, POINT_CHARS);
         s.trim_end_matches(['.', '!', '?', '…']).to_string()
     });
-    let mut out = match (lang, why, step) {
+    let out = match (lang, why, step) {
         ("fr", "loop", Some(s)) => format!("Je n’avançais plus sur « {title} ». Bloqué à : {s}. Indique-moi une autre piste."),
         ("fr", "loop", None) => format!("Je n’avançais plus sur « {title} ». Indique-moi une autre piste."),
         ("fr", _, _) => format!("J’ai arrêté « {title} » car la tâche coûtait plus que prévu. Relance-la ou demande-moi une étape à la fois."),
@@ -743,16 +742,13 @@ pub(crate) fn browser_stop(lang: &str, title: &str, why: &str, step: Option<&str
         (_, "loop", None) => format!("I got stuck on “{title}”. Suggest another way to proceed."),
         _ => format!("I stopped “{title}” because it cost more than planned. Try again or split the task into steps."),
     };
-    for link in links {
-        out.push_str(&format!("\nMEDIA:{link}"));
-    }
-    out
+    out + &media_lines(links)
 }
 
 /// No model answer and no reliable diagnosis beyond the stop reason. Do not invent a
 /// missing account, an outage or a request for the person, or echo a partial report as success.
 pub fn stopped_template(lang: &str, why: &str, links: &[String]) -> String {
-    let mut out = match (lang, why) {
+    let out = match (lang, why) {
         ("fr", "steps") => "J’ai atteint la limite d’étapes avant de pouvoir vérifier le résultat.",
         ("fr", "loop") => "Mes essais n’ont pas abouti et il me faut une autre façon de continuer.",
         ("fr", "time") => "Je n’ai pas eu assez de temps pour aller au bout.",
@@ -772,10 +768,7 @@ pub fn stopped_template(lang: &str, why: &str, links: &[String]) -> String {
         _ => "Work stopped before I could check the result.",
     }
     .to_owned();
-    for link in links {
-        out.push_str(&format!("\nMEDIA:{link}"));
-    }
-    out
+    out + &media_lines(links)
 }
 
 /// The report joined to the conversation's next message when the agent could not write (the template went out).
@@ -840,10 +833,7 @@ impl Request {
             "es" => "Tuve que parar. Resultados parciales",
             _ => "I had to stop. Partial results",
         };
-        self.fallback = format!("{line} — {} — {}", tk::squeeze(&self.title), cut(&words, 250));
-        for link in links {
-            self.fallback.push_str(&format!("\nMEDIA:{link}"));
-        }
+        self.fallback = format!("{line} — {} — {}{}", tk::squeeze(&self.title), cut(&words, 250), media_lines(links));
     }
 
     pub fn new(agent: &AgentConfig, session: &str, key: impl Into<String>, title: &str, note: String) -> Self {
@@ -1259,6 +1249,9 @@ calendrier Garmin).\nAncien workout 1742300001 supprimé, `delete_workout` → H
     #[test]
     fn a_work_s_other_files_are_told_never_imposed() {
         let left = ["/workspace/validation.txt".to_string(), "/workspace/budget.xlsx".to_string()];
+        // a name with a space: attached with the message, never as a line the agent would copy in vain
+        let spaced = ["/envoi/mon\u{a0}plan.pdf".to_string()];
+        assert!(files_rule(&spaced, &[]).is_empty() && !template("fr", "Budget", "Fait.", &spaced).contains("MEDIA:"));
         let told = note("task", "Budget", "Fait.", &["/envoi/bilan.pdf".into()], &left);
         assert!(told.contains("End your message with these lines:\nMEDIA:/envoi/bilan.pdf\nThis work also left"), "{told}");
         assert!(told.contains(":\nMEDIA:/workspace/validation.txt\nMEDIA:/workspace/budget.xlsx\nThey are most often"));
