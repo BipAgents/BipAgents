@@ -60,12 +60,13 @@ fn check(profile: &LoadedProfile, dir: &Dir) -> io::Result<PathBuf> {
     Ok(at)
 }
 
-/// A folder of the person's by its path: their links are followed, never one an agent could have made.
+/// A folder of the person's by its path: their links are followed, never one an agent could have made. That refusal alone
+/// has no system error code.
 pub(super) fn follow(profile: &LoadedProfile, path: &Path) -> io::Result<Dir> {
     Dir::open_following(path, |holder| {
         if agents_write_in(profile, holder) {
             return Err(io::Error::other(format!(
-                "the working folder {} goes through a link in {}, where an agent can write. Make it lead straight to the folder you want",
+                "the folder {} goes through a link or a closed folder in {}, where an agent can write. Make it lead straight to the folder you want",
                 path.display(), holder.display()
             )));
         }
@@ -73,17 +74,23 @@ pub(super) fn follow(profile: &LoadedProfile, path: &Path) -> io::Result<Dir> {
     })
 }
 
-/// Each folder or file mounted by its path, before a sandbox opens it: the same check. What isn't there is the engine's
-/// to say.
-pub(super) fn check_mounts(profile: &LoadedProfile) -> Result<(), String> {
-    for (source, _) in mounts_of(&profile.terminal.docker_volumes) {
-        match follow(profile, &source) {
-            // every link on the way was seen, and a file is at the end
-            Err(e) if !matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ENOENT)) => return Err(format!("terminal: {e}")),
-            _ => {}
+/// Mounted from a place only a link of an agent's may lead to: left aside. Any other error is the engine's to say, which may
+/// see what this account can't (a closed folder, a share that answers badly).
+pub(super) fn left_aside(profile: &LoadedProfile, source: &str) -> bool {
+    source.starts_with('/') && follow(profile, Path::new(source)).is_err_and(|e| e.raw_os_error().is_none())
+}
+
+/// What a sandbox opens: the agent's settings without those mounts. The rest works as before, the workspace included.
+pub(super) fn safe_mounts(profile: &LoadedProfile) -> LoadedProfile {
+    let mut safe = profile.clone();
+    safe.terminal.docker_volumes.retain(|spec| {
+        let aside = left_aside(profile, spec.split(':').next().unwrap_or(""));
+        if aside {
+            tracing::warn!(agent = %profile.agent_name, mount = %spec, "goes through a link where an agent can write: left out of its sandbox");
         }
-    }
-    Ok(())
+        !aside
+    });
+    safe
 }
 
 pub(super) fn open(profile: &LoadedProfile) -> io::Result<Dir> {

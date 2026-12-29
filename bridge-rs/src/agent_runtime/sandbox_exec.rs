@@ -748,6 +748,7 @@ fn workspace_mount(
 async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedProfile, root: &crate::beneath::Dir,
                                             cname: &str) -> Result<String, String> {
     let _guard = lifecycle_lock(cname).await;
+    let profile = &super::work_folder::safe_mounts(profile);
     let bin = &profile.terminal.docker_binary;
     let (skills, version) = refresh_skills(profile).await?;
     // Reject changed profiles, and containers made with the FUSE views of 1.3.1 and 1.3.2.
@@ -909,7 +910,6 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     let target = super::skill_files::MOUNT;
     let access = if cfg!(target_os = "linux") { "ro,Z" } else { "ro" };
     start.args(["--label", &format!("bipagents.skills={version}"), "-v", &format!("{}:{target}:{access}", skills.display())]);
-    super::work_folder::check_mounts(profile)?;
     for spec in &profile.terminal.docker_volumes {
         let volume = super::volume::Volume::parse(spec)?;
         if volume.target.starts_with(target) { continue; }
@@ -1100,8 +1100,7 @@ pub(super) async fn exec_local_or_sandboxed(
         SandboxMode::MacSeatbelt => {
             let at = root.real_path().map_err(|e| format!("terminal: workspace invalid: {e}"))?;
             let agent_tmp = private_temp(&root)?;
-            super::work_folder::check_mounts(profile)?;
-            let shares = shared_folder_mounts(profile);
+            let shares = shared_folder_mounts(&super::work_folder::safe_mounts(profile));
             let (skills, _) = refresh_skills(profile).await?;
             let mut sbpl = build_macos_seatbelt_profile(&profile.terminal.cwd, &at, &agent_tmp, &shares, false);
             sbpl.push_str(&format!("(allow file-read* (subpath \"{}\"))\n", sbpl_escape(&skills)));

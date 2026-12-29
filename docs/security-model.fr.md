@@ -181,8 +181,8 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   changent pas. Il est refusé s’il mène à un dossier privé (BipAgents, Hermes, clés, ton dossier personnel) ou passe
   par un dossier où un agent peut écrire. Sur un système avec SELinux (Fedora), le conteneur de cet agent-là tourne sans
   l’étiquetage SELinux, pour ne pas réétiqueter ton dossier ; ses autres limites restent.
-  Chaque dossier ou fichier que tu montes dans son bac à sable suit la seconde règle : le bac à sable ne démarre pas si
-  l’un d’eux passe par un lien placé dans un dossier où un agent peut écrire.
+  Chaque dossier ou fichier que tu montes dans son bac à sable suit la seconde règle : celui qui passe par un lien
+  placé dans un dossier où un agent peut écrire est laissé de côté, et le bac à sable démarre avec les autres.
 
   **Outils locaux installés à la main.** Les serveurs MCP stdio du profil restent utilisables et testables
   sur un ordinateur lié. Ils conservent leurs sessions et s’exécutent avec les droits de ton compte local.

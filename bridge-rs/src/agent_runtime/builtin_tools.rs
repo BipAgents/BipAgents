@@ -1080,7 +1080,9 @@ pub(super) fn placed(profile: &LoadedProfile, raw: &str, write: bool) -> Result<
     let refused = || format!("path `{raw}` escapes the {}agent workspace", if write { "writable " } else { "" });
     let inside = workspace_relative(profile, raw);
     let path = inside.as_ref().map_or_else(|| raw.trim().into(), |rel| Path::new("/workspace").join(rel));
-    let (dir, rel) = if let Some(v) = super::volume::Volume::at(profile, &path) {
+    let volume = super::volume::Volume::at(profile, &path)
+        .filter(|v| v.target != Path::new("/workspace") || !super::work_folder::left_aside(profile, v.source));
+    let (dir, rel) = if let Some(v) = volume {
         // The bridge's own named volumes are only read in the container.
         if profile.coexist_without_sandbox() || !(v.own() || (!write && v.source.starts_with('/'))) {
             return Err(refused());

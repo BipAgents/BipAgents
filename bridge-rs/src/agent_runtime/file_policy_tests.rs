@@ -336,40 +336,102 @@ async fn a_mounted_folder_swapped_for_a_link_by_the_agent_is_refused() {
     }
 }
 
-/// The same before a sandbox opens them, a file mounted alone and a read-only folder included: `podman`, and on a Mac
-/// Seatbelt for the other one. A link of the person's own is followed, to a file as to a folder.
+/// The engine's fake: what each `run` was given goes to `runs`. Then what the last one mounted.
+fn engine(base: &std::path::Path, p: &mut crate::agent_runtime::profile::LoadedProfile) -> impl Fn() -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let (fake, runs) = (base.join("podman"), base.join("runs"));
+    fs::write(&fake, format!("#!/bin/sh\ncase $1 in container) echo no such container >&2; exit 125 ;; run) echo \"$*\" >> '{}'; echo id ;; esac\n",
+        runs.display())).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    p.terminal.docker_binary = fake.to_str().unwrap().into();
+    p.terminal.docker_image = "test".into();
+    p.terminal.backend = "podman".into();
+    move || fs::read_to_string(&runs).unwrap().lines().last().unwrap().to_owned()
+}
+
+/// Before a sandbox opens them too: only the mount behind an agent's link is left out, the commands go on with the rest,
+/// and it comes back with the folder. A file mounted alone, a read-only folder and the workspace included.
 #[tokio::test]
-async fn a_sandbox_never_opens_a_mount_swapped_for_a_link_by_the_agent() {
+async fn a_mount_swapped_for_a_link_by_the_agent_is_left_out_of_its_sandbox() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let tmp = tempfile::tempdir().unwrap();
     let (cfg, mut p, mail) = mail_folder(&tmp);
     let base = mail.parent().unwrap().to_owned();
-    let engine = base.join("podman");
-    fs::write(&engine, "#!/bin/sh\ncase $1 in container) echo no such container >&2; exit 125 ;; run) echo id ;; esac\n").unwrap();
-    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
-    p.terminal.docker_binary = engine.to_str().unwrap().into();
-    p.terminal.docker_image = "test".into();
+    let mounted = engine(&base, &mut p);
     fs::write(mail.join("token.json"), "theirs").unwrap();
-    symlink(base.join("reference/law.txt"), base.join("law")).unwrap();
-    symlink(&mail, base.join("shortcut")).unwrap();
+    fs::write(base.join("reference/notes.md"), "private").unwrap();
+    symlink(&mail, base.join("shortcut")).unwrap(); // the person's own link: followed
     let outer = format!("{}:/data", base.join("shortcut").display());
-    for backend in ["podman", "local"] {
-        p.terminal.backend = backend.into();
-        for (name, target) in [("token.json", "/token.json"), ("scripts", "/scripts"), ("ref", "/lecture/ref:ro")] {
-            let (inner, aside) = (mail.join(name), mail.join("aside"));
-            p.terminal.docker_volumes = vec![outer.clone(), format!("{}:/law", base.join("law").display()),
-                                             format!("{}:{target}", inner.display())];
-            let args = json!({"command": "true"});
-            let run = || sandbox_exec::exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None);
-            assert_eq!(run().await.unwrap(), "exit_code: 0\n", "{backend} {name}");
-            fs::rename(&inner, &aside).unwrap();
-            symlink(base.join(if name == "token.json" { "reference/law.txt" } else { "reference" }), &inner).unwrap();
-            let refused = run().await.unwrap_err();
-            assert!(refused.contains("where an agent can write"), "{backend} {name}: {refused}");
-            fs::remove_file(&inner).unwrap();
-            fs::rename(&aside, &inner).unwrap();
+    let args = json!({"command": "true"});
+    for (name, target) in [("token.json", "/token.json"), ("scripts", "/scripts"), ("ref", "/lecture/ref:ro"), ("scripts", "/workspace")] {
+        let (inner, aside) = (mail.join(name), mail.join("aside"));
+        let spec = format!("{}:{target}", inner.display());
+        p.terminal.docker_volumes = vec![outer.clone(), spec.clone()];
+        let run = || sandbox_exec::exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None);
+        assert_eq!(run().await.unwrap(), "exit_code: 0\n");
+        assert!(mounted().contains(&spec) && mounted().contains(&outer), "{}", mounted());
+        fs::rename(&inner, &aside).unwrap();
+        let to = if name == "token.json" { "reference/law.txt" } else { "reference" };
+        symlink(base.join(to), &inner).unwrap();
+        assert_eq!(run().await.unwrap(), "exit_code: 0\n");
+        assert!(!mounted().contains(&spec) && mounted().contains(&outer), "{}", mounted());
+        if target == "/workspace" { // its own folder instead, for its programs and its file tools
+            assert!(mounted().contains(&format!("{}:/workspace:", p.terminal.cwd.canonicalize().unwrap().display())), "{}", mounted());
+            let args = json!({"path": "/workspace/notes.md", "content": "mine"});
+            builtin_tools::exec_write_file(&p, args.as_object().unwrap()).await.unwrap();
+            assert_eq!(fs::read_to_string(p.terminal.cwd.join("notes.md")).unwrap(), "mine");
+            assert_eq!(fs::read_to_string(base.join("reference/notes.md")).unwrap(), "private");
+        }
+        fs::remove_file(&inner).unwrap();
+        fs::rename(&aside, &inner).unwrap();
+        run().await.unwrap();
+        assert!(mounted().contains(&spec), "{}", mounted());
+    }
+    // hidden behind a folder the agent closed
+    fs::create_dir(mail.join("closed")).unwrap();
+    symlink(base.join("reference"), mail.join("closed/ref")).unwrap();
+    let spec = format!("{}:/ref", mail.join("closed/ref").display());
+    p.terminal.docker_volumes = vec![outer, spec.clone()];
+    fs::set_permissions(mail.join("closed"), fs::Permissions::from_mode(0o000)).unwrap();
+    let ran = sandbox_exec::exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None).await;
+    fs::set_permissions(mail.join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(ran.is_ok() && !mounted().contains(&spec), "{ran:?} {}", mounted());
+}
+
+/// Sound installations keep their commands (29/12), and every mount the bridge can't tell about goes to the engine.
+#[tokio::test]
+async fn a_mount_that_is_odd_never_stops_the_sandbox() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, mut p, mail) = mail_folder(&tmp);
+    let base = mail.parent().unwrap().to_owned();
+    let mounted = engine(&base, &mut p);
+    fs::write(base.join("runs"), "none\n").unwrap();
+    for dir in ["nas/photos", "srv/site", "nextcloud/data/files", "projets"] { fs::create_dir_all(base.join(dir)).unwrap(); }
+    symlink(base.join("nas/photos"), mail.join("Photos")).unwrap();
+    symlink(base.join("srv/site"), base.join("projets/site")).unwrap();
+    let open = |on: bool| fs::set_permissions(base.join("nextcloud"), fs::Permissions::from_mode(if on { 0o700 } else { 0o000 })).unwrap();
+    let odd = "x".repeat(300); // no name can be that long: an error that is neither « absent » nor « closed », as a NAS's
+    let (mail, projects) = (format!("{}:/data", mail.display()), format!("{}:/projets", base.join("projets").display()));
+    let mut wrong = vec![];
+    for (case, outer, source, kept) in [
+        ("the person's link in a folder open to the agent", &mail, "mail/Photos", false),
+        ("a project linked elsewhere", &projects, "projets/site", false),
+        ("the same, its parent closed to agents", &mail, "projets/site", true),
+        ("a folder this account can't go through, or macOS refuses", &mail, "nextcloud/data/files", true),
+        ("a share that answers badly", &mail, odd.as_str(), true),
+        ("a folder gone", &mail, "gone", true),
+    ] {
+        let spec = format!("{}:/other", base.join(source).display());
+        p.terminal.docker_volumes = vec![outer.clone(), spec.clone()];
+        open(false);
+        let ran = sandbox_exec::exec_sandboxed_terminal(&cfg, &p, json!({"command": "true"}).as_object().unwrap(), None).await;
+        open(true);
+        if ran.is_err() || !mounted().contains(outer) || mounted().contains(&spec) != kept {
+            wrong.push((case, ran));
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// GLM, 29/12: to check a PDF just sent it called vision_analyze (the provider's 400), then eight commands. Whichever tool
