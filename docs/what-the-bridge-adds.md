@@ -44,8 +44,8 @@ The engine checks tool access (`tools.rs`) and isolates commands where available
 ## Safety
 
 - **What leaves.** `send_check.rs` and `send_guard.rs`: the web is open with no card to answer, but a quick check (no
-  model call) refuses a site on the public phishing and scam lists, and a card number, an API key, a private key or a
-  long encoded blob leaving in a form or an address; the agent says so in one sentence. `heavy_work.rs` makes agents ask
+  model call) refuses a site on the public phishing and scam lists, and a card number, an API key or a private key
+  leaving in a form; the agent says so in one sentence. `heavy_work.rs` makes agents ask
   before big installs or builds on shared servers; `body_limit.rs` caps requests; `beneath.rs` keeps sandbox file access
   under its folder.
 - **Payments.** `cards.rs`, `card_pay.rs`, `card_fill.rs`: capped virtual cards, every payment approved;

@@ -19,7 +19,7 @@ Your sandbox holds no folder of this machine. It has its own: `/fichiers` (what 
 - These folders exist only where the person set up sharing: if one is missing, don't look for it, don't create it.
 - The `shared_files_*` tools reach the same folders: `shared_files_list` shows them all, `shared_files_get` copies a
   file into `/fichiers/partages/<agent>/…`, `shared_files_write` writes into yours (from a file copied right into
-  `/envoi`, or a short text as `content`). The person approves each `shared_files_delete`.
+  `/envoi`, or a short text as `content`), `shared_files_delete` deletes from yours.
 - To give files to one agent, use `send_files_to_agent`, not your shared folder: that agent never sees your
   folders, nor a path of yours you write to it. Copy a file you made right into `/envoi` first; the tool says the
   path that agent reads it at. Then write to it with `message_agent`, giving that path. No approval is needed.

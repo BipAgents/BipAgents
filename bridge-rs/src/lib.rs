@@ -30,7 +30,6 @@ pub mod app;
 pub mod app_floor;
 pub mod app_help;
 pub mod auth;
-mod authored_files;
 pub mod config;
 pub mod guard;
 pub mod hermes;
@@ -164,7 +163,6 @@ pub mod sandbox;
 pub mod sandbox_adopt;
 pub mod sandbox_sites;
 pub mod send_check;
-pub mod contact_sites;
 pub mod send_guard;
 pub mod sent_files;
 pub mod service_files;
@@ -189,7 +187,6 @@ pub mod turn_thinking;
 pub mod turn_status;
 /// A message sent mid-turn before the agent acted: the turn started again with it.
 pub mod turn_restart;
-pub mod terms_consent;
 /// A card « Oui / Non » while an agent's call waits: a form to a new site, an event deleted (audit 17/11).
 pub mod person_ok;
 /// The bridge's own words for a person in their language: the class guard (tracker row `bridge-texts-language`).

@@ -86,7 +86,7 @@ def works(b, agent, word):
     """A command, a file written then read again, one kept in its shared folder, one given to the person."""
     b.model.steps[:] = [
         tool("terminal", command=f"echo {word} > note.txt; echo {word} > /envoi/{word}.txt"),
-        tool("file_change", action="create", path=f"/partage/{word}.txt", content=word),
+        tool("terminal", command=f"echo {word} > /partage/{word}.txt"),
         tool("terminal", command=f"cat note.txt /partage/{word}.txt"),
         tool("read_file", path="/workspace/note.txt"),
         {"content": f"C'est dans /envoi/{word}.txt"}]

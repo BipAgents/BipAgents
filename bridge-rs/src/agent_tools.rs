@@ -1691,20 +1691,6 @@ async fn delete_card(state: &AppState, agent: &AgentConfig, arguments: &Dict) ->
     }
 }
 
-/// A mail the agent read (`mail_read`): its links written down for its browser's quick check (browsers.rs
-/// `seen_links`, review 09/12), so opening one is not refused as an address it made up.
-fn mail_links_seen(config: &Config, agent: &str, name: &str, result: &Dict) {
-    if name != "mail_read" {
-        return;
-    }
-    let text: String = result
-        .get("content")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(|i| i.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"))
-        .unwrap_or_default();
-    crate::browsers::seen_links(config, agent, &text);
-}
-
 /// What a proposing tool answers in a background task's run.
 pub const TASK_PROPOSES_NOTHING: &str = "Not now: a background task proposes nothing on its own. If it is worth it, \
 say it in one line of your report.";
@@ -1909,12 +1895,10 @@ BipAgents app (Applis et outils › « Santé »).",
         let also = (name == "mail_search" && crate::outlook::mail_for(&config, &agent.name))
             .then(|| crate::outlook_mail::also_line(&config, &agent.name, None))
             .filter(|line| !line.is_empty());
-        let config_c = config.clone();
         let mut result = blocking(move || {
             mailbox::call(&config, &agent_c.name, &name_c, &arguments_c, &mailbox::default_connect())
         })
         .await?;
-        mail_links_seen(&config_c, &agent.name, name, &result);
         if let Some(also) = also {
             // the person's Outlook mailboxes too (outlook_mail.rs): named, or the agent would not know they are there
             if let Some(Value::String(said)) = result.get_mut("content").and_then(|c| c.get_mut(0)).and_then(|c| c.get_mut("text")) {
@@ -2835,13 +2819,10 @@ async fn mcp_call(
             if crate::outlook_mail::takes(&state.config(), &agent.name, &name, &arguments, boxes) {
                 let cards_before = crate::card_place::waiting(&state, &agent.name);
                 let mut result = crate::outlook_mail::call(&state, &agent, &name, &arguments).await;
-                mail_links_seen(&state.config(), &agent.name, &name, &result);
                 // a standing rule's card it made (outlook_rules.rs: the IMAP boxes' `bip-mailrule-`), as theirs: in this
                 // turn's conversation, let through by the person's level (`settle_new`), else pushed
                 crate::card_place::place_new(&state, &agent, &cards_before, turn_run.as_deref()).await;
-                let session =
-                    turn_run.as_deref().and_then(|r| state.hub.subscription(&agent.name, r)).and_then(|s| s.session_id());
-                let auto = crate::approval_level::settle_new(&state, &agent, &cards_before, session.as_deref(), turn_run.as_deref()).await;
+                let auto = crate::approval_level::settle_new(&state, &agent, &cards_before, turn_run.as_deref()).await;
                 if !auto.is_empty() {
                     crate::loop_brake::add_note(&mut result, &crate::approval_level::told(&auto));
                 }
@@ -2967,9 +2948,8 @@ async fn mcp_call(
         };
         crate::card_place::place_new(&card_state, &agent, &cards_before, turn_run.as_deref()).await;
         // the cards the person's level approves at once (approval_level.rs): answered, told in the result
-        let session = turn_run.as_deref().and_then(|r| card_state.hub.subscription(&agent.name, r)).and_then(|s| s.session_id());
         let auto =
-            crate::approval_level::settle_new(&card_state, &agent, &cards_before, session.as_deref(), turn_run.as_deref()).await;
+            crate::approval_level::settle_new(&card_state, &agent, &cards_before, turn_run.as_deref()).await;
         if let (Ok(done), false) = (&mut result, auto.is_empty()) {
             crate::loop_brake::add_note(done, &crate::approval_level::told(&auto));
         }

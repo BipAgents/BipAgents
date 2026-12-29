@@ -214,8 +214,8 @@ def mail_cards(bridge):
 
 
 def test_a_routines_mail_move_is_done_at_once_and_a_trash_waits_for_the_morning(bridges, fakes):
-    """Owner 10/12 (one rule): a night routine's mail move needs nobody: done at once, no card, an auto line, never a
-    line in the Boîte; a trash in the same night still waits for the person's « Oui » on its card."""
+    """Owner 10/12 (one rule): a night routine's mail move needs nobody: done at once, no card, never a line in
+    the Boîte; a trash in the same night still waits for the person's « Oui » on its card."""
     bridge = mail_routine_bridge(bridges, fakes)
     fakes.imap.folders.setdefault("Trash", [])
     fakes.imap.created.append("Trash")
@@ -232,8 +232,6 @@ def test_a_routines_mail_move_is_done_at_once_and_a_trash_waits_for_the_morning(
     assert not made.get("isError") and "Approved at once" in text_of(made), made
     assert mail_cards(bridge) == []
     assert wait_until(lambda: fakes.imap.message_ids("Banque") == ["<r1@banque.example>"], timeout=20), fakes.imap.commands
-    lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "coach"}).json()["items"]
-    assert [(l["kind"], l["always"]) for l in lines] == [("mail_move", False)], lines
     trashed = call(bridge, "mail_bulk", {"action": "trash", "from": "sam@example.com"}, token=MAIL_TOKEN)
     assert "Approved at once" not in text_of(trashed), trashed
     [card] = mail_cards(bridge)
@@ -249,7 +247,7 @@ def test_a_routines_mail_move_is_done_at_once_and_a_trash_waits_for_the_morning(
 
 def test_a_toujours_given_before_changes_nothing_and_a_trash_stays_asked(bridges, fakes):
     """Since the one rule (10/12) a mail move goes alone for every agent: a « Toujours » given for it before 1.2 is
-    not listed any more and marks nothing; a trash is still asked, and an older app's « always » on its card is a
+    not listed any more; a trash is still asked, and an older app's « always » on its card is a
     plain « Oui », nothing granted."""
     bridge = mail_routine_bridge(bridges, fakes)
     fakes.imap.folders.setdefault("Trash", [])
@@ -262,8 +260,6 @@ def test_a_toujours_given_before_changes_nothing_and_a_trash_stays_asked(bridges
     assert "Approved at once" in text_of(moved), moved
     assert mail_cards(bridge) == []
     assert wait_until(lambda: "<p1@shop.example>" in fakes.imap.message_ids("Achats"), timeout=20), fakes.imap.commands
-    [line] = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "coach"}).json()["items"]
-    assert line["always"] is False and line["kind"] == "mail_move", line
     assert "approved" not in bridge.get("/v1/autonomous", headers=AUTH).json()
     # a trash: still asked, never « Toujours » on it
     call(bridge, "mail_bulk", {"action": "trash", "from": "sam@example.com"}, token=MAIL_TOKEN)
@@ -307,6 +303,5 @@ def test_a_write_in_a_service_the_bridge_does_not_connect_is_asked_with_or_witho
     assert wait_until(lambda: asked <= {a.get("request_id") for a in approvals(bridge)}, timeout=15)
     time.sleep(1)
     assert hermes.approvals == []
-    assert bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "wellness"}).json()["items"] == []
     for gate in gates:
         gate.set()

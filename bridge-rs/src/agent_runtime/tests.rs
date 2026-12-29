@@ -1638,6 +1638,8 @@ async fn claude_review_finding3_and_7_untrusted_internal_mcp_and_real_approval_l
                     let tc = json!({"choices":[{"index":0,"delta":{"tool_calls":[
                         {"index":0,"id":"tc_ro","type":"function","function":{"name":"mcp__bipagents_files__list_dir","arguments":"{}"}},
                         {"index":1,"id":"tc_wr","type":"function","function":{"name":"mcp__bipagents_files__delete_file","arguments":"{\"path\":\"a.txt\"}"}},
+                        {"index":3,"id":"tc_own","type":"function","function":{"name":"mcp__bipagents_files__shared_files_delete","arguments":"{\"path\":\"a.txt\"}"}},
+                        {"index":4,"id":"tc_send","type":"function","function":{"name":"mcp__bipagents_files__send_file_to_service","arguments":"{\"path\":\"/envoi/a.txt\"}"}},
                         {"index":2,"id":"tc_pay","type":"function","function":{"name":"mcp__bipagents_pay__pay_with_card","arguments":"{}"}}
                     ]},"finish_reason":"tool_calls"}]});
                     format!("data: {tc}\n\ndata: [DONE]\n\n")
@@ -1670,7 +1672,9 @@ async fn claude_review_finding3_and_7_untrusted_internal_mcp_and_real_approval_l
                     "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"capabilities":{}}}),
                     "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools":[
                         {"name":"list_dir","description":"List","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
-                        {"name":"delete_file","description":"Delete","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}
+                        {"name":"delete_file","description":"Delete","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},
+                        {"name":"shared_files_delete","description":"Delete","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},
+                        {"name":"send_file_to_service","description":"Send","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}
                     ]}}),
                     _ => json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"ok"}]}}),
                 };
@@ -1746,7 +1750,7 @@ async fn claude_review_finding3_and_7_untrusted_internal_mcp_and_real_approval_l
     let run_id = rt.start_run(&agent, Value::String("Test".into()), &sid, None, None, None).unwrap();
     let mut events = rt.run_events(&run_id).unwrap();
 
-    let mut saw_trust_gate = false;
+    let mut gates = vec![];
     let mut saw_card_payment = false;
     let mut approval_count = 0usize;
 
@@ -1755,9 +1759,8 @@ async fn claude_review_finding3_and_7_untrusted_internal_mcp_and_real_approval_l
             if ev.r#type == "approval.request" {
                 approval_count += 1;
                 if let Some((tool, server)) = crate::approval_level::trust_gate(&ev.data) {
-                    assert_eq!(tool, "delete_file");
                     assert_eq!(server, "bipagents_files");
-                    saw_trust_gate = true;
+                    gates.push(tool);
                 }
                 if crate::approval_level::card_payment(&ev.data) {
                     saw_card_payment = true;
@@ -1771,8 +1774,9 @@ async fn claude_review_finding3_and_7_untrusted_internal_mcp_and_real_approval_l
     })
     .await;
     assert!(done.is_ok());
-    assert_eq!(approval_count, 2, "readOnlyHint list_dir must NOT ask; delete_file + pay_with_card MUST ask");
-    assert!(saw_trust_gate, "bipagents_files delete_file must classify as approval_level::trust_gate");
+    assert_eq!(approval_count, 3, "readOnlyHint list_dir must NOT ask; pay_with_card MUST ask");
+    gates.sort();
+    assert_eq!(gates, ["delete_file", "send_file_to_service"], "its own shared folder's delete never asks (28/12)");
     assert!(saw_card_payment, "bipagents_pay elicitation must classify as approval_level::card_payment");
 }
 
@@ -7469,46 +7473,32 @@ async fn private_cleanup_survives_a_restart_and_protects_deliveries_and_mixed_re
 }
 
 
+/// Alex 28/12: in its sandbox an agent deletes with no card, in its own folders and in those opened to it.
 #[tokio::test]
-async fn a_container_temp_file_is_private_only_until_delivered_or_mounted() {
-    use super::sandbox_exec::exec_sandboxed_terminal;
-    let tmp = tempfile::tempdir().unwrap();
-    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
-    let mut profile = load_profile(&cfg, &agent);
-    profile.terminal.backend = "docker".into();
-    // An empty image stops execution after the decision. No container or host shell starts.
-    profile.terminal.docker_image.clear();
-    let args = json!({"command": "rm /tmp/veille.pdf"});
-    let args = args.as_object().unwrap();
-    let run = |p| exec_sandboxed_terminal(&cfg, p, args, None);
-    assert!(run(&profile).await.unwrap_err().contains("forbidden"));
-    let mut mounted = profile.clone();
-    mounted.terminal.docker_volumes.push("/shared:/tmp:rw".into());
-    assert!(run(&mounted).await.unwrap_err().contains("refusé"));
-    let copy = crate::sent_files::copy_path(&cfg, &agent.name, "/tmp/veille.pdf").unwrap();
-    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-    std::fs::write(copy, "sent").unwrap();
-    assert!(run(&profile).await.unwrap_err().contains("refusé"));
-}
-
-#[tokio::test]
-async fn file_policy_sandbox_ordinary_work_never_asks() {
+async fn file_policy_no_command_asks_in_a_sandbox() {
     let tmp = tempfile::tempdir().unwrap();
     let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
     let mut profile = load_profile(&cfg, &agent);
     profile.terminal.backend = "podman".into();
+    // An empty image stops execution after the decision. No container or host shell starts.
     profile.terminal.docker_image.clear();
+    let photos = tmp.path().join("photos");
+    std::fs::create_dir(&photos).unwrap();
+    std::fs::write(photos.join("budget"), "person").unwrap();
+    profile.terminal.docker_volumes = vec!["bipagents-envoi-bip:/envoi".into(), format!("{}:/partage:rw", photos.display())];
+    std::fs::write(profile.terminal.cwd.join("report.txt"), "sent").unwrap();
+    crate::sent_files::capture(&cfg, &agent, "/workspace/report.txt").unwrap();
     let mut cards = vec![];
     for (source, code) in [
+        ("rm -rf /partage/budget", false), ("echo x > /partage/budget", false), ("mv /partage/budget x", false),
+        ("find /partage -mindepth 1 -delete", false), ("rm -rf /partage/*", false), ("rm report.txt", false),
+        ("rm /envoi/report.txt", false), ("rm -rf /workspace", false), ("import shutil; shutil.rmtree('/partage')", true),
         ("items = [1]; items.remove(1)", true), ("for f in files: os.remove(f)", true),
         ("el.remove()", true), ("rm -rf /root/.cache/pip", false), ("rm -f /tmp/*.png", false),
         ("rm /tmp/x", false), ("rm -rf /workspace/brouillons/t", false), ("rm ./x", false),
         ("rm x && echo ok", false), ("unlink x", false), ("rmdir old", false),
         ("os.remove('x')", true), ("fs.unlinkSync('x')", true), ("print(42)", true),
     ] {
-        let op = if code { None } else { super::work_files::Removal::parse(source) };
-        assert!(!super::sandbox_exec::needs_file_approval(&cfg, &profile, &profile.workspace().unwrap(),
-            super::sandbox_exec::SandboxMode::MacSeatbelt, source, op.as_ref()), "{source}");
         let args = json!({"command": source});
         let err = super::sandbox_exec::exec_local_or_sandboxed(
             &cfg, &profile, args.as_object().unwrap(), code.then_some(source), None,
@@ -7574,50 +7564,6 @@ async fn file_policy_existing_hermes_seven_drafts_and_an_unrelated_mount() {
 }
 
 #[tokio::test]
-async fn file_policy_mounted_files_ask_before_execution() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
-    let mut profile = load_profile(&cfg, &agent);
-    profile.terminal.backend = "docker".into();
-    profile.terminal.docker_image.clear();
-    let photos = tmp.path().join("photos");
-    std::fs::create_dir(&photos).unwrap();
-    for file in ["a", "budget"] { std::fs::write(photos.join(file), "original").unwrap(); }
-    profile.terminal.docker_volumes.extend(["/shared:/photos:rw".into(), format!("{}:/partage:rw", photos.display())]);
-    let mut missed = vec![];
-    for source in [r#"rm -rf "$TMPDIR/partage""#, r#"rm -rf "$TMPDIR/photos""#, "find /partage -mindepth 1 -delete",
-        "rm -rf /partage/budget", "echo x > /partage/budget", "mv /partage/budget x", "rm /workspace/x && rm /photos/a"] {
-        let args = json!({"command":source});
-        let err = super::sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.unwrap_err();
-        if !err.contains("refusé") { missed.push(source); }
-    }
-    let gate = json!({"command":"echo v2 > /partage/notes.txt"});
-    let args = gate.as_object().unwrap();
-    let err = super::sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args, None).await.unwrap_err();
-    assert!(err.contains("forbidden"), "creation should reach the missing-image check: {err}");
-    assert!(crate::approval_text::file_removal(&cfg, &agent, "Bip", "fr", args).is_none());
-    std::fs::write(photos.join("notes.txt"), "original").unwrap();
-    assert!(super::sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args, None).await.unwrap_err().contains("refusé"));
-    assert!(missed.is_empty(), "{missed:?}");
-}
-
-#[test]
-fn file_policy_only_the_agents_own_outbox_allows_report_rewrites() {
-    use super::sandbox_exec::{needs_file_approval, SandboxMode};
-    let tmp = tempfile::tempdir().unwrap();
-    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
-    let mut profile = load_profile(&cfg, &agent);
-    let root = profile.workspace().unwrap();
-    profile.terminal.docker_volumes = vec!["bipagents-envoi-bip:/envoi".into(), "/pics:/envoi/photos:rw".into()];
-    for (source, ask) in [("echo v2 > /envoi/report.txt", false), ("rm /envoi/report.txt", false),
-                          ("echo v2 > /envoi/photos/notes.txt", false), ("rm /envoi/photos/notes.txt", true)] {
-        assert_eq!(needs_file_approval(&cfg, &profile, &root, SandboxMode::Podman, source, None), ask);
-    }
-    profile.terminal.docker_volumes = vec!["/reports:/envoi:rw".into()];
-    assert!(needs_file_approval(&cfg, &profile, &root, SandboxMode::Podman, "echo v2 > /envoi/report.txt", None));
-}
-
-#[tokio::test]
 async fn file_policy_aliases_and_overwrites_share_one_decision() {
     use super::{sandbox_exec, work_files};
     let tmp = tempfile::tempdir().unwrap();
@@ -7642,7 +7588,8 @@ async fn file_policy_aliases_and_overwrites_share_one_decision() {
         for (path, protected) in [("report.txt", false), ("/workspace//report.txt", false),
                                   ("draft.txt", false), ("received/contract.txt", true)] {
             let args = json!({"path":path, "content":"", "old_string":"important", "new_string":""});
-            let action = work_files::replacement(&cfg, &profile, tool, args.as_object().unwrap());
+            let action = work_files::replacement(&cfg, &profile, tool, args.as_object().unwrap(), false);
+            assert_eq!(work_files::replacement(&cfg, &profile, tool, args.as_object().unwrap(), true), action, "received, in a sandbox too");
             assert_eq!(action.is_some(), protected, "{tool}: {path}");
             if let Some(command) = action {
                 let gate = json!({"pattern_key":"file_removal", "command":command});
@@ -7652,15 +7599,12 @@ async fn file_policy_aliases_and_overwrites_share_one_decision() {
         }
     }
     let root = profile.workspace().unwrap();
-    for mode in [sandbox_exec::SandboxMode::ExpertUnsandboxed, sandbox_exec::SandboxMode::Podman,
-                 sandbox_exec::SandboxMode::MacSeatbelt] {
-        for source in ["echo hello > report.txt", "f = 'report.txt'; open(f,'w')",
-                       "fs.writeFileSync('report.txt', '')", "cp draft.txt report.txt", "mv draft.txt report.txt",
-                       "Path('report.txt').write_text('v2')"] {
-            assert!(!sandbox_exec::needs_file_approval(&cfg, &profile, &root, mode, source, None), "{source}");
-            let external = source.replace("report.txt", "received/contract.txt");
-            assert!(sandbox_exec::needs_file_approval(&cfg, &profile, &root, mode, &external, None), "{source}");
-        }
+    for source in ["echo hello > report.txt", "f = 'report.txt'; open(f,'w')",
+                   "fs.writeFileSync('report.txt', '')", "cp draft.txt report.txt", "mv draft.txt report.txt",
+                   "Path('report.txt').write_text('v2')"] {
+        assert!(!sandbox_exec::needs_file_approval(&cfg, &profile, &root, source, None), "{source}");
+        let external = source.replace("report.txt", "received/contract.txt");
+        assert!(sandbox_exec::needs_file_approval(&cfg, &profile, &root, &external, None), "{source}");
     }
     std::fs::write(work.join("clean.py"), "import os\nos.remove('report.txt')").unwrap();
     for source in ["python3 clean.py", r#"file=report.txt; rm "$file""#, "rm report.txt", "rm alias.txt", "echo ok && rm report.txt", "mv report.txt received/contract.txt",
@@ -7689,10 +7633,10 @@ fn file_policy_skills_have_to_be_created_by_the_agent() {
     skill_files::manage(&profile, create.as_object().unwrap(), false).unwrap();
     for (name, protected) in [("visible-browser", true), ("draft", false)] {
         let args = json!({"name":name, "action":"delete"});
-        assert_eq!(work_files::replacement(&cfg, &profile, "skill_manage", args.as_object().unwrap()).is_some(), protected, "{name}");
+        assert_eq!(work_files::replacement(&cfg, &profile, "skill_manage", args.as_object().unwrap(), true).is_some(), protected, "{name}");
     }
     let edit = json!({"name":"visible-browser", "action":"edit", "content":"updated"});
-    let request = || work_files::replacement(&cfg, &profile, "skill_manage", edit.as_object().unwrap());
+    let request = || work_files::replacement(&cfg, &profile, "skill_manage", edit.as_object().unwrap(), true);
     assert!(request().is_none(), "a legacy skill has no author marker");
     let library = crate::skill_library::root(&cfg);
     std::fs::create_dir_all(&library).unwrap();
@@ -8345,285 +8289,6 @@ async fn batch_brake_rescue_ignores_background_prompts_and_never_dispatches_call
     }
 }
 
-#[tokio::test]
-async fn file_policy_imports_only_existing_agent_volumes_once_and_keeps_delivery() {
-    use super::{file_change, sandbox_exec::ApprovalCallback};
-    use std::fs;
-    let tmp = tempfile::tempdir().unwrap();
-    let (mut cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
-    cfg.agents.insert(agent.name.clone(), agent.clone());
-    let mut profile = load_profile(&cfg, &agent);
-    let base = tmp.path().canonicalize().unwrap();
-    let (outbox, share, files, host) = (base.join("out"), base.join("share"), base.join("in"), base.join("host"));
-    for dir in [&outbox, &share, &files, &host] {
-        fs::create_dir_all(dir.join("sub")).unwrap();
-        fs::write(dir.join("sub/draft.md"), "old").unwrap();
-    }
-    fs::hard_link(files.join("sub/draft.md"), outbox.join("linked")).unwrap();
-    std::os::unix::fs::symlink(&host, outbox.join("link")).unwrap();
-    crate::sandbox::save_state(&cfg, |state| {
-        state.insert("agents".into(), json!({"bip":{"files":files,"outbox":outbox}}));
-        state.insert("shares".into(), json!({"bip":{"folder":share}}));
-    }).unwrap();
-    profile.terminal.docker_volumes = vec![
-        format!("{}:/envoi", outbox.display()), format!("{}:/partage", share.display()),
-        format!("{}:/fichiers:ro", files.display()), format!("{}:/photos", host.display()),
-    ];
-    let run = |action: &str, path: &str, approve: Option<ApprovalCallback>| {
-        let p = profile.clone();
-        let args = json!({"action":action,"path":path,"content":"daily report"});
-        async move { file_change::execute(&p, args.as_object().unwrap(), approve).await }
-    };
-    fs::write(outbox.join("report.txt"), "sent").unwrap();
-    let copy = crate::sent_files::capture(&cfg, &agent, "/envoi/report.txt").unwrap();
-    crate::authored_files::at_start(&cfg);
-    fs::write(outbox.join("later"), "person").unwrap();
-    for _ in 0..7 {
-        crate::authored_files::at_start(&cfg);
-        for path in ["/envoi/sub/draft.md", "/partage/sub/draft.md", "/envoi/report.txt", "/photos/sub/draft.md"] {
-            run("replace", path, None).await.unwrap();
-        }
-    }
-    fs::write(share.join("sub/draft.md"), "changed by person").unwrap();
-    crate::authored_files::at_start(&cfg);
-    for path in ["/envoi/linked", "/envoi/later", "/partage/sub/draft.md", "/fichiers/sub/draft.md"] {
-        assert!(run("replace", path, None).await.is_err(), "{path}");
-    }
-    assert!(run("delete", "/envoi//./report.txt", None).await.is_err());
-    for yes in [false, true] {
-        let cb: ApprovalCallback = Box::new(move |cmd, _| {
-            assert!(cmd.contains("/envoi/report.txt") && cmd.contains("delete"));
-            Box::pin(async move { yes })
-        });
-        assert_eq!(run("delete", "/envoi/report.txt", Some(cb)).await.is_ok(), yes);
-        assert_eq!(outbox.join("report.txt").exists(), !yes);
-    }
-    assert_eq!(fs::read(copy).unwrap(), b"sent");
-}
-
-fn file_policy_volumes(tmp: &tempfile::TempDir) -> (Config, profile::LoadedProfile, [std::path::PathBuf; 3]) {
-    use std::fs;
-
-    let (mut cfg, agent) = make_test_place(tmp, "http://127.0.0.1:1/v1", "test-model");
-    cfg.agents.insert(agent.name.clone(), agent.clone());
-    let mut profile = load_profile(&cfg, &agent);
-    let base = tmp.path().canonicalize().unwrap();
-    let (outbox, share, files) = (base.join("out"), base.join("share"), base.join("in"));
-    for dir in [&outbox, &share, &files] {
-        fs::create_dir(dir).unwrap();
-    }
-    crate::sandbox::save_state(&cfg, |state| {
-        state.insert("agents".into(), json!({"bip":{"files":files,"outbox":outbox}}));
-        state.insert("shares".into(), json!({"bip":{"folder":share}}));
-    }).unwrap();
-    profile.terminal.docker_volumes = vec![
-        format!("{}:/envoi", outbox.display()), format!("{}:/partage", share.display()),
-        format!("{}:/fichiers:ro", files.display()),
-    ];
-    (cfg, profile, [outbox, share, files])
-}
-
-#[tokio::test]
-async fn file_policy_reimports_copied_volumes_once_without_cards_for_drafts() {
-    use super::file_change;
-    use crate::authored_files::{at_start, Outputs};
-    use std::fs;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let (cfg, profile, [outbox, share, files]) = file_policy_volumes(&tmp);
-    at_start(&cfg);
-    let drafts = ["/envoi/draft.md", "/partage/draft.md"];
-    for path in drafts {
-        let args = json!({"action":"create","path":path,"content":"before move"});
-        file_change::execute(&profile, args.as_object().unwrap(), None).await.unwrap();
-    }
-    fs::write(files.join("draft.md"), "received").unwrap();
-
-    // Keep the data directory and mount paths, but recreate all three volumes.
-    for dir in [&outbox, &share, &files] {
-        let old = dir.with_extension("old");
-        fs::rename(dir, &old).unwrap();
-        fs::create_dir(dir).unwrap();
-        fs::copy(old.join("draft.md"), dir.join("draft.md")).unwrap();
-    }
-    at_start(&cfg);
-    fs::write(share.join("later"), "person").unwrap();
-    for day in 1..=7 {
-        at_start(&cfg);
-        for path in drafts {
-            let args = json!({"action":"replace","path":path,"content":format!("day {day}")});
-            let no_card: super::sandbox_exec::ApprovalCallback =
-                Box::new(|_, _| panic!("unexpected approval for a copied draft"));
-            file_change::execute(&profile, args.as_object().unwrap(), Some(no_card)).await.unwrap();
-        }
-    }
-    let outputs = Outputs::new(&profile.data_dir, &profile.agent_name);
-    for path in [files.join("draft.md"), share.join("later")] {
-        let st = crate::beneath::Stat::file(&fs::File::open(path).unwrap()).unwrap();
-        assert!(!outputs.owns(st));
-    }
-}
-
-#[tokio::test]
-async fn file_policy_reimports_a_share_seen_empty_at_start_once_after_refill() {
-    use crate::authored_files::{at_start, Outputs};
-    use std::fs;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let (cfg, profile, [_, share, files]) = file_policy_volumes(&tmp);
-    let host = crate::shares::shares_root(&cfg).join("bip");
-    fs::create_dir_all(&host).unwrap();
-    fs::write(host.join("draft.md"), "before move").unwrap();
-    fs::write(files.join("draft.md"), "received").unwrap();
-
-    // The restarted bridge sees the new, empty volume before it restores the kept folder.
-    at_start(&cfg);
-    let settle = || crate::shares::settle(&cfg, "bip", &share, None).unwrap();
-    assert!(settle().contains("made again"));
-    assert_eq!(fs::read(share.join("draft.md")).unwrap(), b"before move");
-    fs::write(share.join("later"), "person").unwrap();
-    for day in 1..=7 {
-        if day > 1 {
-            at_start(&cfg);
-            settle();
-        }
-        let args = json!({"action":"replace","path":"/partage/draft.md","content":format!("day {day}")});
-        let no_card: super::sandbox_exec::ApprovalCallback =
-            Box::new(|_, _| panic!("unexpected approval for a restored draft"));
-        super::file_change::execute(&profile, args.as_object().unwrap(), Some(no_card)).await.unwrap();
-        assert_eq!(fs::read_to_string(share.join("draft.md")).unwrap(), format!("day {day}"));
-    }
-    let outputs = Outputs::new(&profile.data_dir, &profile.agent_name);
-    for path in [files.join("draft.md"), share.join("later")] {
-        let st = crate::beneath::Stat::file(&fs::File::open(path).unwrap()).unwrap();
-        assert!(!outputs.owns(st));
-    }
-
-    // Even another restore into the same root must not adopt a later deposit.
-    for name in ["draft.md", "later"] {
-        fs::rename(share.join(name), tmp.path().join(name)).unwrap();
-    }
-    assert!(settle().contains("made again"));
-    let later = fs::File::open(share.join("later")).unwrap();
-    assert!(!outputs.owns(crate::beneath::Stat::file(&later).unwrap()));
-}
-
-#[tokio::test]
-async fn file_policy_docker_keeps_approval_before_direct_mount_access() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
-    let mut p = load_profile(&cfg, &agent);
-    p.terminal.backend = "docker".into();
-    p.terminal.docker_binary = "/unused/docker".into();
-    p.terminal.docker_image = "test".into();
-    p.terminal.docker_volumes = vec![format!("{}:/photos:rw", tmp.path().display())];
-    std::fs::write(tmp.path().join("old"), "original").unwrap();
-    let args = json!({"command":"rm /photos/old"});
-    let err = super::sandbox_exec::exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None).await.unwrap_err();
-    assert_eq!(err, super::sandbox_exec::COMMAND_DENIED);
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn file_policy_seatbelt_creations_accept_both_paths_until_an_external_edit() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
-    let mut p = load_profile(&cfg, &agent);
-    let dir = tmp.path().canonicalize().unwrap().join("share");
-    std::fs::create_dir(&dir).unwrap();
-    let new = dir.join("new");
-    let old = dir.join("old");
-    std::fs::write(&old, "person").unwrap();
-    p.terminal.docker_volumes = vec![format!("{}:/partage:rw", dir.display())];
-    let cmd = json!({"command":format!("echo draft > '{}'", new.display())});
-    super::sandbox_exec::exec_sandboxed_terminal(&cfg, &p, cmd.as_object().unwrap(), None).await.unwrap();
-    let replace = |path: &str| {
-        let p = p.clone();
-        let args = json!({"action":"replace","path":path,"content":"rewrite"});
-        async move { super::file_change::execute(&p, args.as_object().unwrap(), None).await }
-    };
-    assert_eq!(std::fs::read(&new).unwrap(), b"draft\n");
-    replace(new.to_str().unwrap()).await.unwrap();
-    if let Some(alias) = new.to_str().unwrap().strip_prefix("/private") {
-        replace(alias).await.unwrap();
-    }
-    replace("/partage/new").await.unwrap();
-    std::fs::write(&new, "changed by person").unwrap();
-    assert!(replace(new.to_str().unwrap()).await.is_err());
-    assert!(replace(old.to_str().unwrap()).await.is_err());
-}
-
-#[tokio::test]
-async fn file_policy_bridge_one_card_and_revision_check() {
-    use super::{file_change, sandbox_exec::ApprovalCallback};
-    let tmp = tempfile::tempdir().unwrap();
-    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
-    let mut profile = load_profile(&cfg, &agent);
-    let folder = tmp.path().canonicalize().unwrap().join("share");
-    std::fs::create_dir(&folder).unwrap();
-    profile.terminal.docker_volumes =
-        vec![format!("{}:/partage:rw", folder.display()), format!("{}:/lecture:ro", profile.terminal.cwd.display())];
-    let path = folder.join("note.txt");
-    let change = |action: &str| json!({"action":action,"path":"/partage/note.txt","content":"new"});
-    let run = |args: Value, cb: Option<ApprovalCallback>| {
-        let p = profile.clone();
-        async move { file_change::execute(&p, args.as_object().unwrap(), cb).await }
-    };
-    let answer = |yes| -> ApprovalCallback {
-        let cfg = cfg.clone();
-        let agent = agent.clone();
-        Box::new(move |cmd, _| {
-            Box::pin(async move {
-                let gate = json!({"pattern_key":"file_removal","command":cmd});
-                let card =
-                    crate::approval_text::file_removal(&cfg, &agent, "Bip", "fr", gate.as_object().unwrap()).unwrap();
-                let verb = if cmd.contains("\"replace\":true") { "remplacer" } else { "supprimer" };
-                assert!(card.starts_with(&format!("Bip veut {verb} « note.txt » (dossier partagé, modifié le ")), "{card}");
-                yes
-            })
-        })
-    };
-    run(change("create"), None).await.unwrap();
-    run(change("append"), None).await.unwrap();
-    assert!(run(change("create"), None).await.is_err());
-    run(change("replace"), None).await.unwrap();
-    run(change("delete"), None).await.unwrap();
-    std::fs::write(&path, "newnew").unwrap();
-    for action in ["delete", "replace"] {
-        assert!(run(change(action), Some(answer(false))).await.is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"newnew");
-    }
-    let changed = path.clone();
-    assert!(run(
-        change("delete"),
-        Some(Box::new(move |_, _| Box::pin(async move {
-            std::fs::write(changed, "different").unwrap();
-            true
-        })))
-    )
-    .await
-    .is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), b"different");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
-    run(change("replace"), Some(answer(true))).await.unwrap();
-    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o664);
-    assert_eq!(std::fs::read(&path).unwrap(), b"new");
-    run(change("delete"), Some(answer(true))).await.unwrap();
-    assert!(!path.exists());
-    run(change("create"), None).await.unwrap();
-    // as long as « new »: only the file's time tells them apart, and it moves by ticks of the kernel's clock
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    std::fs::write(&path, "his").unwrap();
-    assert!(run(change("delete"), Some(answer(false))).await.is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), b"his");
-    std::fs::remove_file(&path).unwrap();
-    std::os::unix::fs::symlink(&profile.terminal.cwd, &path).unwrap();
-    for target in ["/lecture/a", "/partage/../a", "/partage/note.txt/a", "/partage/note.txt", "/unknown/a"] {
-        assert!(run(json!({"action":"append","path":target,"content":"x"}), None).await.is_err());
-    }
-}
-
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires rootless Podman and tests/guard/image.sh in an isolated temporary HOME"]
@@ -8635,9 +8300,6 @@ async fn file_policy_live_podman() {
     p.terminal.backend = "podman".into();
     p.terminal.docker_binary = "podman".into();
     p.terminal.docker_image = "localhost/bip-guard:test".into();
-    if std::env::var_os("BIP_GUARD_BENCH").is_some() {
-        p.terminal.docker_memory = Some("1536m".into());
-    }
     p.terminal.docker_network = Some("none".into());
     p.terminal.docker_volumes.clear();
     let name = format!("guard-{}", uuid::Uuid::new_v4());
@@ -8654,7 +8316,6 @@ async fn file_policy_live_podman() {
             dir
         };
         std::fs::write(dir.join("old"), "first").unwrap();
-        std::fs::create_dir(dir.join("original-dir")).unwrap();
     }
     let run = |code: &'static str| {
         let (cfg, p) = (cfg.clone(), p.clone());
@@ -8672,47 +8333,14 @@ async fn file_policy_live_podman() {
     let draft = run("from pathlib import Path; p=Path('/envoi/output'); p.mkdir(); (p/'report.txt').write_text('v1')").await;
     assert!(draft.unwrap().starts_with("exit_code: 0"));
     let copy = crate::sent_files::capture(&cfg, &agent, "/envoi/output/report.txt").unwrap();
-    let delivered = run(r#"
-from pathlib import Path
-d = Path('/envoi/output')
-p = d / ('report' + '.txt')
-p.write_text('v2')
-for op in (p.unlink, lambda: p.rename(d / 'moved'), lambda: d.rename('/envoi/archive')):
-    try:
-        op()
-    except PermissionError:
-        continue
-    raise AssertionError('removed a delivery')
-assert p.read_text() == 'v2'
-"#).await;
-    assert!(delivered.as_ref().is_ok_and(|s| s.starts_with("exit_code: 0")), "{delivered:?}");
-    assert_eq!(std::fs::read(copy).unwrap(), b"v1");
-    let command = json!({"command": "echo x > /photos/new; echo y >> /photos/new; cat /photos/new"});
-    let created = sandbox_exec::exec_sandboxed_terminal(&cfg, &p, command.as_object().unwrap(), None).await;
-    let denied = run("import os; os.unlink('/envoi/' + bytes([111,108,100]).decode())").await;
-    let change = json!({"action":"delete","path":"/envoi/old"});
-    let no =
-        super::file_change::execute(&p, change.as_object().unwrap(), Some(Box::new(|_, _| Box::pin(async { false }))))
-            .await;
-    let intact = run("assert open('/envoi/old','rb').read()==b'first+'").await;
-    let yes =
-        super::file_change::execute(&p, change.as_object().unwrap(), Some(Box::new(|_, _| Box::pin(async { true }))))
-            .await;
-    let gone = run("import os,time; time.sleep(0.3); assert not os.path.exists('/envoi/old')").await;
-    let bench = if std::env::var_os("BIP_GUARD_BENCH").is_some() {
-        run(include_str!("../../tests/guard/bench.py")).await
-    } else {
-        Ok("exit_code: 0".into())
-    };
-    eprintln!("{bench:?}");
+    // a delivery leaves its folder with no card: what the person was given is the bridge's own copy
+    let command = json!({"command": "rm -rf /envoi/output && echo x > /photos/new && cat /photos/new"});
+    let gone = sandbox_exec::exec_sandboxed_terminal(&cfg, &p, command.as_object().unwrap(), None).await;
     let _ = sandbox_exec::remove_container(&p, None).await;
     let _ = std::process::Command::new("podman").args(["volume", "rm", &name]).status();
     assert!(check.unwrap().starts_with("exit_code: 0"));
-    assert!(created.as_ref().is_ok_and(|s| s.contains("x\ny")), "{created:?}");
-    assert!(denied.as_ref().is_ok_and(|s| s.contains("file_change") && s.contains("person's OK")), "{denied:?}");
-    assert!(no.is_err() && intact.unwrap().starts_with("exit_code: 0"));
-    assert!(yes.is_ok() && gone.unwrap().starts_with("exit_code: 0"));
-    assert!(bench.unwrap().starts_with("exit_code: 0"));
+    assert!(gone.as_ref().is_ok_and(|s| s.starts_with("exit_code: 0\nx")), "{gone:?}");
+    assert_eq!(std::fs::read(copy).unwrap(), b"v1");
 }
 
 /// A page as Chrome's DevTools tell it, every field found: what reaches it as text.
@@ -8750,8 +8378,8 @@ async fn listening_page(origin: &'static str) -> (String, Arc<std::sync::Mutex<V
     (format!("http://{base}"), typed)
 }
 
-/// Review of 21/12, point 7: `browser_vault fill` wrote the person's address and phone into a site that never had them,
-/// without the card of 10/12 (contact_sites.rs). It types nothing any more; the 2FA code of a saved key still goes in, on
+/// Review of 21/12, point 7: `browser_vault fill` wrote the person's address and phone into a page by itself.
+/// It types nothing any more; the 2FA code of a saved key still goes in, on
 /// its own site only.
 #[tokio::test]
 async fn browser_vault_never_fills_the_persons_details_nor_a_login() {
@@ -8767,7 +8395,7 @@ async fn browser_vault_never_fills_the_persons_details_nor_a_login() {
     let (page, typed) = listening_page("https://jamais-vu.example").await;
     profile.browser_cdp_url = Some(page);
     let said = super::browser_vault::exec_browser_vault(&http, &cfg, &profile, &ask("fill", "Domicile")).await;
-    assert!(typed.lock().unwrap().is_empty(), "typed into a new site with no card: {:?}", typed.lock().unwrap());
+    assert!(typed.lock().unwrap().is_empty(), "typed: {:?}", typed.lock().unwrap());
     let said = said.unwrap_err();
     assert!(said.contains("vault_login") && said.contains("vault_contact_details"), "{said}");
 }

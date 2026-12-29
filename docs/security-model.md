@@ -31,7 +31,7 @@ through BipAgents only. References to gateway keys, prompts and patches describe
 - 🔑 **The vault types your passwords and cards itself**, only on the site you saved them for. The agent never sees them.
 - 📦 **Each sandboxed agent runs commands in its own box.** Your vault passwords and saved cards never reach
   the model at all; a quick automatic check also stops a known-bad site, and the naive leaks of what the model does
-  know (a key, a card number or a block of encoded data it types or puts in an address). It is not a wall: what an
+  know (a key or a card number it types). It is not a wall: what an
   agent's programs send is opaque to it, apart from the phishing lists and names carrying data.
 - 🤝 **An agent only writes to the agents you linked**, and you are asked after 4 messages between them.
 - 👨‍👩‍👧 **People you share an agent with can't use its tools on your data.**
@@ -136,61 +136,30 @@ the person answers in the app; the agent waits (or, when nobody follows the turn
 turn ends). One table in `bridge-rs/src/approval_level.rs` (`TABLE`) classifies every kind of approval, the bridge's
 own cards and engine requests. Critical: paying or using a card; writing to someone in the person's name (mail to a new
 address, a message to the family, sharing their free time with another household, an outside service's tool that
-sends, posts or isn't recognised); deleting (mail to the trash, a trash rule, an event, a file of a shared folder, a
+sends, posts or isn't recognised); deleting (mail to the trash, a trash rule, an event, a
 delete in an outside service); a password or a secret typed for the agent; a connector or watcher that uses one of the
 person's secrets (or comes from a template); the phone exit (each time); the calendars' adds and changes (as before);
 on older installations without isolation, the gateway's card before a risky command or code; a routine, a trigger or a watcher its
-agent makes or changes outside the person's own conversation (below); the person's own e-mail, phone or postal address
-typed into a site that never had them, once per site (below); the person's choices (an agent, a plan, an offer, a
+agent makes or changes outside the person's own conversation (below); the person's choices (an agent, a plan, an offer, a
 repair) and the agents' questions. No site needs the person's OK otherwise (since 09/12/2026: see
 [prompt injection](#%EF%B8%8F-prompt-injection)).
 
-- **Files in 1.3.2.** The agent can delete private drafts without asking. It asks before deleting files you
-  gave it, received from it, shared or keep in a service. It also asks before replacing or emptying a received
-  file. It can rewrite its own report, even after sending it to you. The card distinguishes “replace” from “delete”.
-
-  The bridge treats the private workspace as the agent’s own. It cannot identify a file you put there by hand.
-  In a shared folder it recognizes the version the agent wrote with `shared_files_write`, `file_change` or FUSE. If it cannot identify
-  that version, replacement asks for approval. Replacing a skill received from the library also asks. An old local
-  skill with no creation record can be edited, but deleting it asks.
+- **Files.** In its sandbox an agent writes, replaces and deletes with no card (owner decision 28/12/2026) in its own
+  folders (its workspace, `/envoi`, its shared folder `/partage`) and in every folder the person mounted writable. The
+  mounts decide: the files the person sent (`/fichiers`), other agents' shared folders (`/lecture`) and every folder
+  mounted read-only stay read-only, whatever a program computes. Its file tools ask before changing a file the person
+  sent, when a hand-written configuration keeps those in the workspace, and before replacing or deleting a skill it did
+  not write.
+  **What we give up:** an agent can overwrite or delete its earlier exports in `/partage`, or a file the person keeps in
+  a folder opened to it for writing, without asking. (From 1.3.1 to 1.3.2 a guarded view refused it for a file changed by
+  anyone else: a database the person's own programs wrote too became read-only.)
 
   Opening an attachment kept by the bridge returns the saved copy even if the working file changed or disappeared.
   A new delivery by the same agent at the same path updates that copy. A delivery record survives expiry of the copy.
   Reopening the message after expiry can rebuild the copy from the current working file, which may have changed.
 
-  On Linux with local Podman, the Rust runtime exposes `/envoi` and `/partage` through FUSE. If the mount fails,
-  the sandbox does not start. Programs can create, edit and delete their own files. If you edit a file,
-  the agent’s version no longer matches. Even programs that compute its path can only read it or append
-  to it. Read-only folders stay read-only.
-
-  Any other folder you mount writable is the agent’s own, wherever it is mounted: its tools and programs write,
-  replace and rename there without asking, whatever wrote the file first. A delete command the bridge recognizes
-  still asks. A program that computes its target can delete there without approval.
-
-  When the guard first runs, the bridge recognizes existing drafts in the agent’s own Podman volumes
-  (`/envoi` and `/partage`). It skips received files and manually mounted folders. The agent can rewrite a
-  report in `/envoi` after delivery. To delete it, the agent must ask for approval through `file_change`.
-
-  One exception applies only to home Linux installations with isolated sandboxes. If a local program
-  put a file in `/partage` before the update, or before that folder was made again (a move or a
-  restore), the bridge treats it as the agent’s file until that program rewrites it.
-
-  Docker keeps the direct mounts and command approvals from 1.3.1, except to write or replace in your own
-  folders. The bridge checks commands it recognizes.
-  A program that computes its target can change mounted files without approval.
-
-  On macOS, Seatbelt allows reads and creation in a folder mounted at `/partage` or `/envoi`. The bridge tracks new files during
-  the command. The agent can update them without approval through `file_change`, using either the Mac path
-  or the mount path. Appends also use this tool. Its private workspace stays writable. A blocked
-  program receives an error. To delete or replace a protected file, the agent uses `file_change`. The bridge
-  shows the file name, origin and date. After approval, it checks the revision again and performs that
-  operation itself.
-
-  On a Mac, another app may create a file in a mounted folder while the agent runs a command.
-  The agent can then replace that new file without an approval card. This never applies to a file
-  that was already there.
-
-  Without a sandbox the bridge checks tools and recognized commands. A program that computes its target
+  Without a sandbox (a computer of the person's own, no account linked) the card before a risky command stays: the
+  bridge checks tools and recognized commands. A program that computes its target
   can still change or delete files writable by the account without approval.
   The legacy Hermes gateway decides which commands to submit to the bridge.
 
@@ -217,26 +186,23 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
 - **A purchase or a browse asks one card at most: the payment** (owner decision 09/12/2026, after a gift card bought
   on a café's site showed seven « Accordé » lines, three site cards and two asks in words: « 1 carte au maximum et
   seulement au paiement. Je veux qu'on arrête de bloquer autant »). On the way to the payment nothing asks: no site
-  card (above), a site's **terms or consent box** ticked by the agent's own click (since 26/12/2026; until then its browser
-  refused the click and `accept_terms`, `terms_consent.rs`, ticked the same box), an **account made with a vault
-  password** (`vault_create_login`, `vault_logins.rs`) typed and kept without a card. The account leaves a line in « Ce
-  que tes agents font tout seuls » (kind `vault_account`), never in the conversation, and so does a box ticked through
-  `accept_terms` (`terms_consent`), not one the agent clicked; an approval the
-  bridge let through by itself is never a line in the conversation either (`threads/mod.rs` `answered_line_shown`).
+  card (above), a site's **terms or consent box** ticked by the agent's own click (since 26/12/2026),
+  an **account made with a vault
+  password** (`vault_create_login`, `vault_logins.rs`) typed and kept without a card; an approval the
+  bridge let through by itself is never a line in the conversation (`threads/mod.rs` `answered_line_shown`).
   The payment card stays, one per payment, never asked twice (the agents' rule: what a card asks is never asked in
   words too). The file checks above still apply to commands and scripts in the Rust runtime’s sandbox. What still asks the person on the way: a password the vault doesn't
   have (`ask_secret`: the person types it, it is input, not an approval), a captcha (theirs to solve).
   **What we give up:** a steered agent can accept a site's terms or open an account there in the person's name
   (with a strong vault password, their e-mail or details from « Coordonnées ») without the person seeing it before;
-  they see the account afterwards in « Ce que tes agents font tout seuls ». The cards that protect irreversible acts on the
+  they see the account afterwards in their vault. The cards that protect irreversible acts on the
   person's own data keep their behaviour outside a purchase: an event deleted from their calendar
-  (`calendar_delete`), mail to the trash (`mail_trash`, `mail_rule_trash`), a deletion in a shared folder
-  (`files_delete`), mail in their name to a new address (`held_mail`), a message to the family, a connector with a
+  (`calendar_delete`), mail to the trash (`mail_trash`, `mail_rule_trash`), mail in their name to a new address (`held_mail`), a message to the family, a connector with a
   secret, a password typed, a payment.
 
 - **Everything else the agent just does** (owner decision 10/12/2026). What is not critical is answered by the bridge
   at once, through the same code as the person's « Oui »: no card, no notification, no « Annuler », never a line in the
-  conversation; one line in « Ce que tes agents font tout seuls » (the auto log). Among them: filing, labelling or
+  conversation. Among them: filing, labelling or
   moving mail into a folder (never into the trash: that is a delete) and a mail rule that doesn't delete; a plain
   write in Notion through the bridge's own connection for that agent (an ALLOWLIST, `PLAIN_WRITES`: creating a page,
   or changing one when the approval request shows the change whole and it neither archives, bins, empties nor replaces the
@@ -285,7 +251,7 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 |---|---|---|
 | Paying, passwords, sending in your name, deleting through protected tools | ✅ always a card | |
 | Vault passwords and saved cards reaching the model | ✅ never: the vault types them itself | |
-| A known-bad site; a key, card number or encoded blob the browser types or opens (naive leaks) | ✅ refused, the agent says it | |
+| A known-bad site; a key or a card number the browser types (naive leaks) | ✅ refused, the agent says it | |
 | What the sandbox's programs send (inside TLS) | ❌ opaque, apart from the phishing lists and data-carrying names | |
 | What else is sent to a site, in plain words | | ⚠️ personality rule |
 | Messages between agents | ✅ only along links, capped at 4 | |
@@ -308,16 +274,12 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
     one stays; with none, nothing is refused. Payment providers (the card providers' hosts) and big shop platforms
     (Stripe, PayPal, Adyen, Mollie, Shopify, Lightspeed…) are never refused by these lists; a shop below a shared
     platform (`*.myshopify.com`) still can be;
-  - what the agent **typed into a form's visible fields** or put **in an address's query** it opens (in its tab or a
-    new one; a key or a token in its path or user part too), when it holds a
+  - what the agent **typed into a form's visible fields**, when it holds a
     **card number** (Luhn), an **API key** of a known shape (OpenAI/Anthropic `sk-`, GitHub, GitLab, AWS, Google,
-    Slack, Stripe live keys), a **private key**, or, going to another site than the page's, an **access token** (JWT)
-    or a **long encoded blob** (200+ characters of random base64 or hex). Never an address's fragment (it never leaves
-    the browser), and never a link of the page the agent is on or of a mail it read in the last 30 minutes (click
-    tracking, a site's magic link: the bridge keeps digests of a read mail's links beside the browser); an identifier
-    the vault typed and a field labelled as another number (a SIRET, a client code) are not read as a card's number,
-    nor the own parameters of well-known signed links (S3 and Cloud Storage presigned links: an invoice, a ticket; a
-    Google Maps browser key) as a leak;
+    Slack, Stripe live keys), a **private key**, or, going to another site than the page's, an **access token** (JWT).
+    An identifier the vault typed and a field labelled as another number (a SIRET, a client code) are not read as a
+    card's number. In an address the agent opens, a card number, a private key and an
+    unmistakable key (`sk-`, GitHub, GitLab, Slack, Stripe live) are refused;
   - an **API key, token or private key typed** anywhere in a page (`type_text`, `paste_text`: a form's field, an
     editable area, a shadow root's, a field a script sends), as a card's number is;
   - a **host name carrying data** (a random 40+ character label: DNS exfiltration's shape), in the proxy.
@@ -347,28 +309,15 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   any turn the person didn't start, any turn after outside content): off until the person's « Oui » to its card
   « La démarrer ? », which shows all it will run (audit PI-6). The same for the agent's change of a routine or turning
   it back on. A watcher or a connector on a clock (a connector with `watch` or a schedule) that uses none of the
-  person's secrets follows the same rule; one that uses a secret, and a template's, keeps its card everywhere. Each
-  one made or changed: a line in « Ce que tes agents font tout seuls »; the person pauses or deletes it on its page.
+  person's secrets follows the same rule; one that uses a secret, and a template's, keeps its card everywhere.
+  Each is listed in the app; the person pauses or deletes it on its page.
   What still stands: the content rule below, a routine's runs with the same caps, budget and brakes as any turn, and
   the cards of what each run may then try (a payment, a message in the person's name, a deletion).
-- **The person's own contact details to a new site: one card** (owner decision 10/12/2026: « Une carte »;
-  `contact_sites.rs`). Before the agent's browser types the person's e-mail, phone number or postal address (those of
-  the vault's « Coordonnées » given to that agent, known to the browser as salted digests only) into a site (its
-  registrable domain) that never had them, the typing is refused and the agent asks `vault_give_contact_details`: a card
-  « Donner tes coordonnées à <site> ? »; « Oui » remembers the site. Other people's details the person asked it to
-  type never ask. The digests are written at the bridge's start and at each change of the vault, so details the agent
-  knows otherwise (its memory, a signature) are caught too. The site checked is the one that receives them: the
-  form's when the field is in a form that sends elsewhere, not only the page's; an address the agent opens with them
-  in its path or query asks too; the page's address unreadable: refused, to try again. The card names only what was
-  about to be typed, and only the person's own turns may ask it. Inside a purchase already under way (the agent's
-  browser clicked, really, a cart or buy button on that site within two hours: « Ajouter au panier », « Acheter »,
-  « Réserver »…, a `then_click` included; and the pages reached from it, such as its payment service on another
-  site; never words in the page's address), or in a booking's own form that sends to the page's site, no second card: the payment card says in one
-  short line which details went to this purchase's sites, and a site counts as given only once a payment card naming it is answered yes (a
-  refused one leaves the line for the next). A smart offer's « Oui » starts the routine its card showed only with
-  exactly the words the card showed. Given up: details typed key by key or set by a page script are not seen; a
-  purchase started with no such button asks the card beside the payment's; details given outside the browser (a
-  terminal, a web fetch, an outside service's tool) are not seen.
+- **The person's own contact details have no card** (owner decision 28/12/2026; a card « Donner tes coordonnées à
+  <site> ? » from 10/12 to 1.3.2). The agent types the person's e-mail, phone number or postal address where the task
+  needs them. Given up: the agent can leave the person's e-mail with a site that asks for it to show a price, without
+  asking. Known-bad sites stay refused. A smart offer's « Oui » starts the routine its card showed only with exactly the
+  words the card showed.
 - **A second look before a press** (`second_look.rs`, `browser_press.js`; owner decisions 24 and 26/12/2026). Where a page
   names an amount, an hour, a card field or a contact field, the browsing model is asked in one short call what pressing
   this very button does, before the agent's browser presses it (a click, Enter, Space). What orders, books, subscribes,
@@ -414,17 +363,17 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 >   tools (audit PI-6), or change one, with no card (anywhere else it asks); and write or change pages in their Notion
 >   (through the bridge's own connection), their notes and their
 >   documents, each kept in the service's history or a copy; such a write reaches nobody by itself (a page shared in
->   Notion shows the change to whoever it is shared with). The person sees it afterwards on the routine's page and in
->   « Ce que tes agents font tout seuls ».
+>   Notion shows the change to whoever it is shared with). The person sees it afterwards on the routine's page.
 > - **What we gave up on 09/12/2026**, with the site cards: a steered agent can send the person's mail, notes or
 >   Carnet text **in plain words** to any site not on the lists (a form, an address, an upload, a program's request):
->   the quick check catches secrets, card numbers, encoded blobs and known-bad sites, not readable text. There is no
+>   the quick check catches typed secrets, card numbers and known-bad sites, not readable text, nor encoded text
+>   (since 1.3.3: a trap only had to ask for plain words). There is no
 >   volume limit any more (the 64 KB / 256 KB budgets are gone), a fresh malicious site is not on the lists yet, and
 >   what a page's own scripts send (beacons, telemetry) is never looked at. What stays against it is the personality
 >   rule above and the cards for payments, passwords and sending in the person's name.
 > - **What we gave up on 09/12/2026**, for « one card per purchase, at the payment »: a steered agent can tick a site's
 >   terms or consent box and create an account on a site with a vault password, with no card; the person reads the
->   account afterwards in « Ce que tes agents font tout seuls », not the box (see [approvals](#-approvals)).
+>   account afterwards in their vault, not the box (see [approvals](#-approvals)).
 > - **An approved action can still be the wrong one.** If the person approves a card, the action happens. Cards say
 >   what is done, in plain words, so the person can judge it; a misleading but accurate request (« send this form to
 >   shop.example ») can still be approved.
@@ -473,8 +422,7 @@ agent the person gave an entry to can read it (to write a letter, fill a form).
   site's frame is never typed into (`login_fill.rs`).
 - `browser_vault` fills no login and no contact details: it lists what the agent may use and types the 2FA code of a
   saved key, on that login's own site only.
-- **Account creation** (`vault_create_login`): no card since 09/12/2026 (a line « Vie a créé un compte sur
-  example.com … avec un mot de passe du coffre » in « Ce que tes agents font tout seuls », see [approvals](#-approvals));
+- **Account creation** (`vault_create_login`): no card since 09/12/2026 (see [approvals](#-approvals));
   the bridge checks the page is on that site, makes a random password (20
   characters by default, within the site's rules), types it into the focused password field and its confirmation only,
   in a frame of that exact origin, and saves it.
@@ -592,7 +540,8 @@ flowchart TD
    connections get through, so neither a page read nor a screenshot reaches the card's fields. Nothing of
    the agent's waits in that page: its scripts only read (V8 proves it). Other tabs are closed and the page the person
    approved is checked again (same page, site and total, https, a card field in a frame the card may go to); then the card
-   is typed. Where the agent typed text a page could run as code, the page is reloaded from the network first.
+   is typed. (Until 1.3.3 a page where the agent had typed text that could run as code was reloaded first: a checkout of
+   one page came back empty. Given up: a shop that runs what is typed into it.)
 5. The agent asks the bridge to press the pay button; the bridge clicks and watches. When the page moves on, or after
    5 minutes, the card's fields are emptied and the browser given back. A bank confirmation (3-D Secure) is the
    person's, in their bank's app or by taking over the browser.
@@ -633,11 +582,11 @@ sees the site and can watch the live browser; the per-payment cap and the virtua
   can't be set up, the sandbox gets no network at all, never the open internet.
 - **No keys in the sandbox.** Agent and bridge keys, mailbox passwords and the vault stay outside.
   Mailboxes are reached through the bridge's tools, not from the sandbox (`mailbox.rs`).
-- **Commands and code.** The Rust engine can run commands without asking every time. The file checks
-  described above also apply inside the sandbox. Your `approvals.deny` rules still apply. A program can send
+- **Commands and code.** The Rust engine can run commands without asking every time. In its
+  sandbox, files are written and deleted with no card, as described above. Your `approvals.deny` rules still apply. A program can send
   what it reads to a website (see [prompt injection](#%EF%B8%8F-prompt-injection)). Protected actions such as
-  sending mail, paying, messaging another agent, using a protected connector or deleting through
-  `shared_files_delete` still require approval.
+  sending mail, paying, messaging another agent, using a protected connector or sending a file to a
+  service (`send_file_to_service`) still require approval.
 - Podman network restrictions do not apply with Docker or `isolate = "off"`. Local Mac profiles normally use
   Seatbelt. In side-by-side mode BipAgents disables commands and code without a sandbox. Agents can still work
   with files in their workspace. Unisolated profiles prevent use of the vault and live browser.

@@ -119,7 +119,7 @@ fn texts(lang: &str) -> Vec<(&'static str, String)> {
     add("watcher message", crate::watchers::template(lang, "Tickets", "", true));
     add("watcher message", crate::watchers::template(lang, "Tickets", "Back in stock", false));
 
-    // the cards of secrets, terms, accounts, event routines, proposals between households
+    // the cards of secrets, event routines, proposals between households
     for kind in ["password", "token", "code"] {
         let request = crate::secrets::Request {
             name: "garmin".into(),
@@ -129,8 +129,6 @@ fn texts(lang: &str) -> Vec<(&'static str, String)> {
         };
         add("secret card", crate::secrets::sentence(lang, "Sam", &request));
     }
-    add("terms line", crate::terms_consent::sentence(lang, "Sam", "shop.test", "I accept the terms"));
-    add("account line", crate::vault_logins::sentence(lang, "Sam", "shop.test", "sam@example.com"));
     let mail = crate::triggers::Trigger {
         agent: "sam".into(),
         name: "Bills".into(),

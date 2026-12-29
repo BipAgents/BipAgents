@@ -2,8 +2,7 @@
 //!
 //! The tool says what the vault holds for the agent (`list`) and types the 2FA code of a saved key on that login's own
 //! site (`enter_code`). It fills nothing else: `vault_login` types a login (vault_logins.rs), and the person's contact
-//! details are typed by the agent in its browser, which asks their card before a new site (contact_sites.rs); a fill
-//! here went round that card (review of 21/12).
+//! details are typed by the agent in its browser.
 //!
 //! Hardened to full Hermes parity (Claude Step 2 Review Finding #6):
 //! - Patch 0005: resolves `browser.cdp_url` (or `browser_mcp.json` `cdp_port`) fresh on every code typed.

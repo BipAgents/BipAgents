@@ -113,11 +113,6 @@ pdf-extract = "0.12"
 quick-xml = "0.42"
 calamine = { version = "0.39", default-features = false }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["net"] }
-fuser = { version = "0.16", features = ["abi-7-31"] }
-tempfile = "3"
-
 [dev-dependencies]
 # the guard's own page scripts parse (tests/vault_no_readback.rs)
 oxc_allocator = "0.158"

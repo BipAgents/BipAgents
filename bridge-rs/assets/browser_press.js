@@ -56,10 +56,6 @@ const readAll = closed => {
 const reach = 'tel|phone|telephone|(?<!mail )address|(?<!mail[- ])adresse(?! (?:e-?mail|mail|electronique|de courriel))|postal-code|postcode|zip';
 const isContact = e => shownHere(e) && !/^(?:checkbox|radio)$/.test(e.type) && new RegExp(`(?:^name\\b|\\b(?:given-name|family-name|first.?name|last.?name|prenom|nom|surname|e-?mail|${reach}))\\b`, 'i').test(
   plain([e.autocomplete,e.name,e.type,e.placeholder,e.getAttribute('aria-label'),e.labels?.[0]?.innerText].join(' ')));
-// Whether this field is in a booking's own form: the person's details go there with no card (contact_sites.rs).
-const books = /\b(?:(?:reserv|prenot|book(?!mark)|buch)\w*|rendez-vous|termin|cita|appointment|afspraak)\b/i;
-const bookingForm = e => [...(e.form || e.getRootNode()).querySelectorAll('button,[role=button],input[type=submit]')]
-  .some(b => labelsOf(b, false).some(s => books.test(plain(s))));
 // A link to another page.
 const opensPage = button => {
   const raw = (button.getAttribute('href') || '').trim();

@@ -188,8 +188,8 @@ pub(super) fn controlled_report(job: &Dict) -> bool {
     (purchase(job) && !job.contains_key("task_payment") && !job.contains_key("payments")) || blocked(job).is_some()
 }
 
-/// Keep the task's findings verbatim, but never relay a claim that the app sent an approval
-/// when the task never called the payment tool.
+/// The task's findings as they are, behind the one certain line: nothing was paid nor asked (it never called the payment
+/// tool).
 pub(super) fn without_request(lang: &str, report: &str, why: Option<&str>) -> String {
     let (notice, budget) = match lang {
         "fr" => ("Je n’ai rien payé, aucune demande de paiement n’est partie.", "J’ai atteint la limite de budget de cette tâche."),
@@ -207,22 +207,9 @@ pub(super) fn without_request(lang: &str, report: &str, why: Option<&str>) -> St
         };
         result.push_str(&format!("\n\n{line}"));
     }
-    let findings: String = report
-        .split_inclusive(['.', '!', '?', '\n'])
-        .filter(|sentence| {
-            let lower = sentence.to_lowercase();
-            let mentions = |words: &[&str]| words.iter().any(|word| lower.contains(word));
-            let approval = mentions(&[
-                "la validation", "validation du paiement", "demande de paiement", "approval", "payment request",
-                "freigabe", "zahlungsanfrage", "solicitud de pago", "autorización", "betaalverzoek", "goedkeuring",
-            ]);
-            let sent = mentions(&["envoy", "transmis", "attend dans", "sent", "waiting in", "gesendet", "enviad", "verstuurd"]);
-            !(approval && sent)
-        })
-        .collect();
-    if !findings.trim().is_empty() {
+    if !report.trim().is_empty() {
         result.push_str("\n\n");
-        result.push_str(findings.trim());
+        result.push_str(report.trim());
     }
     result
 }

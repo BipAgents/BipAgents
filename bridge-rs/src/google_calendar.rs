@@ -1191,8 +1191,6 @@ pub async fn write_call(state: &AppState, agent: &AgentConfig, name: &str, argum
     let may_always = !delete && planned.calendar_name.is_none();
     if may_always && crate::approval_level::granted(&config, &agent.name, crate::person_ok::CALENDAR_WRITE) {
         // the person's « Toujours » for this agent (never their level): no card, in routines too
-        let session = crate::runs::CALL_SESSION.try_with(|s| s.clone()).ok().flatten().filter(|s| !s.is_empty());
-        crate::approval_level::record_always(&config, &agent.name, crate::person_ok::CALENDAR_WRITE, &summary, session);
         tracing::info!(agent = %agent.name, tool = planned.tool, "google calendar: always allowed by the person");
         return Some(apply(&config, &api, &planned).await);
     }

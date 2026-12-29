@@ -296,8 +296,7 @@ def test_an_agent_proposes_and_the_person_turns_it_on(bridges, fakes):
 
 def test_in_the_persons_own_chat_a_trigger_is_on_at_once_and_after_a_page_its_card_asks(bridges, fakes):
     """Owner 10/12, read strictly: made in the person's own chat turn, a trigger is on at once, no card; the same chat
-    turn having read a web page first, its card asks (outside any turn: test_an_agent_proposes_…). Each one: a line in
-    « Ce que tes agents font tout seuls »."""
+    turn having read a web page first, its card asks (outside any turn: test_an_agent_proposes_…)."""
     from test_watchers import persons_turn
     bridge, _ = mail_setup(bridges, fakes)
     tool = "mcp_bipagents_routine_trigger"
@@ -313,8 +312,6 @@ def test_in_the_persons_own_chat_a_trigger_is_on_at_once_and_after_a_page_its_ca
     assert states == {"Raccourci": "active", "Formulaire": "waiting"}, states
     cards = [c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"] if c["run_id"].startswith("bip-trig-")]
     assert len(cards) == 1 and "Formulaire" in cards[0]["bip_summary"], cards
-    lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "coach"}).json()["items"]
-    assert [l["kind"] for l in lines] == ["trigger", "trigger"], lines
 
 
 def test_a_mailbox_the_agent_may_not_read_is_refused(bridges, fakes):

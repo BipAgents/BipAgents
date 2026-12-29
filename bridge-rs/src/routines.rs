@@ -3569,40 +3569,6 @@ pub async fn tell_done(state: &AppState, agent: &AgentConfig, r: &Routine, done:
     pipeline.deliver(&delivery).await
 }
 
-/// The line of a routine its agent made or changed (`made`), or proposed with a card (`asked`), in « Ce que tes agents
-/// font tout seuls » (approval_level.rs `record`), in its agent's language.
-fn log_line(config: &Config, r: &Routine, made: bool, asked: bool) {
-    let lang = crate::names::names(&crate::names::agent_language(config, &r.agent)).lang;
-    let (who, name) = (flat(&shown_agent(config, &r.agent), NAME_MAX), flat(&r.name, NAME_MAX));
-    let summary = match (made, asked) {
-        (true, _) => made_sentence(config, r),
-        (false, asked) => changed_sentence(lang, &who, &name, asked),
-    };
-    let kind = if made { "routine_way" } else { "routine_change" };
-    crate::approval_level::record(config, crate::approval_level::Line {
-        agent: r.agent.clone(),
-        kind: kind.into(),
-        summary,
-        session_id: (!r.origin.is_empty()).then(|| r.origin.clone()),
-        ..Default::default()
-    });
-}
-
-/// A routine its agent changed: « Vie a modifié la routine « Point du matin ». », or proposed to change on a card
-/// (`proposed`): « Vie propose de modifier la routine « Point du matin ». » (fr, en, de, es).
-pub fn changed_sentence(lang: &str, who: &str, name: &str, proposed: bool) -> String {
-    match (lang, proposed) {
-        ("fr", false) => format!("{who} a modifié la routine « {name} »."),
-        ("fr", true) => format!("{who} propose de modifier la routine « {name} »."),
-        ("de", false) => format!("{who} hat die Routine „{name}“ geändert."),
-        ("de", true) => format!("{who} schlägt vor, die Routine „{name}“ zu ändern."),
-        ("es", false) => format!("{who} ha cambiado la rutina «{name}»."),
-        ("es", true) => format!("{who} propone cambiar la rutina «{name}»."),
-        (_, false) => format!("{who} changed the routine “{name}”."),
-        (_, true) => format!("{who} suggests changing the routine “{name}”."),
-    }
-}
-
 /// Its frame as the agent gave it (task_frame.rs): `until`, `repeat`, `approx`. Err: the refusal's words.
 fn ask_of(arguments: &Dict, zone: Tz, asked: bool) -> Result<Ask, String> {
     let until = parse_until(&arg(arguments, "until"), zone)?;
@@ -3956,11 +3922,6 @@ they accept, it goes on exactly as before (if they refuse, nothing changes). Tel
         (other, _) => (format!("Unknown action « {other} »."), true, None),
     };
     let made = action == "create";
-    if let Some(r) = touched.as_ref().and_then(|id| get(config, id)) {
-        // review of fix-cards-rule-1012 (point 7): each routine its agent makes or changes, a line in « Ce que tes
-        // agents font tout seuls » (no card for it in the person's own turn, never a line in the conversation)
-        log_line(config, &r, made, card.is_some());
-    }
     Called { result: tool_text(&text, error), run, touched: touched.map(|id| (id, made)), card, notice }
 }
 
@@ -4830,13 +4791,11 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
 
     /// Owner 10/12 (« Une routine qui vient d'une page doit être validée. Si c'est dans le chat avec la personne, pas de
     /// validation. »): made or changed outside the person's own turn (`asked` false: a task's, a routine's, a trigger's
-    /// run), a card « La démarrer ? » or a proposal, nothing runs before « Oui »; in it, at once. Each one made or
-    /// changed: a line in « Ce que tes agents font tout seuls » (review point 7).
+    /// run), a card « La démarrer ? » or a proposal, nothing runs before « Oui »; in it, at once.
     #[test]
-    fn outside_the_persons_own_turn_a_routine_waits_for_its_card_and_each_one_is_a_line() {
+    fn outside_the_persons_own_turn_a_routine_waits_for_its_card() {
         let dir = tempfile::tempdir().unwrap();
         let config = fr_config(&dir);
-        let lines = || crate::approval_level::lines(&config, Some("vie"), 50);
         let make = json!({"action": "create", "name": "Veille", "schedule": "every day at 8:00", "prompt": "Regarde."});
         let called = call_for_household(&config, "vie", &args(make), Some("api_t"), false, false, None, None);
         let (line, card) = called.card.clone().expect("a card outside the person's turn");
@@ -4845,26 +4804,20 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         assert!(!r.enabled && r.awaits_start && r.next_run.is_none() && !due(&r, f64::MAX));
         assert!(text_of(&called).contains("starts only when your person says yes on its card"));
         assert_eq!(called.touched, Some((r.id.clone(), true)));
-        let [first] = lines().try_into().unwrap();
-        assert_eq!((first.kind.as_str(), first.summary.as_str()), ("routine_way", "vie a créé la routine « Veille » : chaque jour vers 8 h."));
         let started = try_answer(&config, "vie", &card, "once").unwrap().unwrap();
         assert!(started.enabled && started.next_run.is_some());
         // its change outside the person's turn: a proposal, the routine as approved meanwhile
         let change = json!({"action": "update", "name": "Veille", "prompt": "Regarde mieux."});
         let proposed = call_for_household(&config, "vie", &args(change.clone()), None, false, false, None, None);
         assert!(proposed.card.is_some() && get(&config, &r.id).unwrap().prompt == "Regarde.");
-        assert_eq!(lines()[0].summary, "vie propose de modifier la routine « Veille ».");
-        // in the person's own turn: at once, its proposal gone, a line
+        // in the person's own turn: at once, its proposal gone
         let applied = call_for_household(&config, "vie", &args(change), None, true, false, None, None);
         assert!(applied.card.is_none() && get(&config, &r.id).unwrap().prompt == "Regarde mieux.");
         assert!(get(&config, &r.id).unwrap().change.is_none() && pending_items(&config, Some("vie")).is_empty());
-        assert_eq!((lines()[0].kind.as_str(), lines()[0].summary.as_str()), ("routine_change", "vie a modifié la routine « Veille »."));
-        assert_eq!(lines().len(), 3);
-        // made in the person's own turn: on, no card, a line
+        // made in the person's own turn: on, no card
         let mine = call_for_household(&config, "vie", &args(json!({"action": "create", "name": "Météo", "schedule": "every day at 7:00",
                                                           "prompt": "Météo."})), None, true, false, None, None);
         assert!(mine.card.is_none() && list(&config, Some("vie")).iter().any(|r| r.name == "Météo" && r.enabled));
-        assert_eq!(lines().len(), 4);
         // in the person's own turn that read a web page first: its card all the same, asked by them (no default end)
         let paged = call_for_household(&config, "vie", &args(json!({"action": "create", "name": "Page", "schedule": "every day at 9:00",
                                                              "prompt": "Lis."})), None, true, true, None, None);

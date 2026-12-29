@@ -3,40 +3,11 @@
 //! Only published test numbers (Visa 4242…) and synthetic IBAN / NIR values with valid check digits.
 
 use bipbridge::browser_mcp::refused_address;
-use bipbridge::card_details::{asks_for_card, hide_card_numbers, shows_card_number};
+use bipbridge::card_details::{hide_card_numbers, shows_card_number};
 use serde_json::{json, Value};
 
 fn dict(v: Value) -> serde_json::Map<String, Value> {
     v.as_object().cloned().unwrap()
-}
-
-/// R1. ask_secret: Alex's rule is « never number / expiry / holder through a card ». Plain French (and other
-/// languages a model may use) gets through the word lists: the card is raised; for the number, only the value check
-/// at give() saves it; the expiry, the holder and the security code are kept as a secret.
-#[test]
-fn rv1_ask_secret_refuses_a_cards_details_however_worded() {
-    // (kind, [name, identifier_label, identifier, reason]) as connectors.rs passes them
-    let asked: &[(&str, [&str; 4])] = &[
-        ("password", ["visa", "", "", "Le numéro de ta Visa, pour finir la commande"]),
-        ("password", ["pharmacie", "Les 16 chiffres de ta carte", "", "Pour payer ta commande"]),
-        ("code", ["pharmacie_date", "", "", "Jusqu'à quand ta carte est valable ?"]),
-        ("code", ["pharmacie_nom", "", "", "Le nom imprimé sur ta carte"]),
-        ("code", ["pharmacie_code", "", "", "Les 3 chiffres derrière ta carte"]),
-        ("code", ["carte_fin", "", "", "Date de fin de ta carte"]),
-        ("password", ["mastercard", "", "", "Le numéro de ta Mastercard"]),
-        ("password", ["shop", "", "", "The long number on the front of your Visa"]),
-        ("password", ["negozio", "", "", "Numero della carta di credito"]),
-        ("password", ["loja", "", "", "Número do cartão de crédito"]),
-        ("password", ["winkel", "", "", "Kaartnummer van je bankpas"]),
-        // the meaning split over two fields, each harmless alone
-        ("password", ["carte", "Numéro", "", "Pour la pharmacie"]),
-    ];
-    let through: Vec<String> = asked
-        .iter()
-        .filter(|(kind, texts)| !asks_for_card(kind, texts))
-        .map(|(kind, texts)| format!("{kind} {texts:?}"))
-        .collect();
-    assert!(through.is_empty(), "ask_secret would raise a card for these ({}):\n{}", through.len(), through.join("\n"));
 }
 
 /// R2. False positives: a French IBAN written as usual (groups of 4) holds a « card number » in ~15 % of cases (a

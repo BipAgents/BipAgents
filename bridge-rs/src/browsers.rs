@@ -806,7 +806,7 @@ fn write_proxy_settings(path: &Path, settings: &Value) -> std::io::Result<()> {
 }
 
 /// A browser set up before the guard's own world (card-guards, 14/11): its `mcp.json` given the DevTools secret's
-/// file and where the agent's scripts are written down, as `proxy_config` writes them now (second review of 14/11:
+/// file, as `proxy_config` writes them now (second review of 14/11:
 /// without them the guard looked through the page's own world on every browser set up before). The proxy reads them
 /// at its next start (after an update: `stale_proxies`). Whether it changed.
 pub fn refresh_proxy_settings(config: &Config, agent: &str) -> bool {
@@ -814,7 +814,6 @@ pub fn refresh_proxy_settings(config: &Config, agent: &str) -> bool {
     let wanted = [
         ("site_memory", crate::site_memory::directory(config).to_string_lossy().to_string()),
         ("cdp_secret_file", place.join(CDP_SECRET).to_string_lossy().to_string()),
-        ("scripts", place.join(crate::browser_mcp::SCRIPTS_FILE).to_string_lossy().to_string()),
     ];
     let edited = edit_proxy_settings(config, agent, |settings| {
         let mut changed = false;
@@ -910,56 +909,6 @@ pub fn vault_typed(config: &Config, agent: &str, origin: &str, identifier: &str)
         .and_then(|()| std::fs::rename(&partial, &path));
     if let Err(exc) = written {
         tracing::warn!(agent = %agent, error = %exc, "vault login: the browser's card checks not told of the identifier typed");
-    }
-}
-
-/// The links of a mail `agent` just read (`text`, mail_read's answer): written down for its bip-browser-mcp
-/// (`browser_mcp::SEEN_LINKS_FILE`, beside `busy`, digests only), whose quick check then lets the agent open them as the
-/// mail's own (review 09/12: click tracking carries long encoded blobs, a magic link a token). The newest 500 kept,
-/// for 30 minutes.
-pub fn seen_links(config: &Config, agent: &str, text: &str) {
-    let keys = crate::send_check::links_in(text);
-    if keys.is_empty() || !config.browser.enabled {
-        return;
-    }
-    // the agent's browser and its tasks' own (`task_browser`), those set up
-    let root = PathBuf::from(&config.browser.root);
-    let prefix = format!("{agent}--");
-    let folders: Vec<PathBuf> = std::fs::read_dir(&root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_str().is_some_and(|n| n == agent || n.starts_with(&prefix)))
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    for dir in folders {
-        write_seen(agent, &dir.join(crate::browser_mcp::SEEN_LINKS_FILE), &keys);
-    }
-}
-
-/// One `write_seen` at a time in the bridge: two mails read together (parallel reads, rv 15/12 R2) each read, extend
-/// and replace the same file, and the slower one used to drop the other's links, which the browser then refused.
-static SEEN_WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn write_seen(agent: &str, path: &Path, keys: &[String]) {
-    let _one_writer = SEEN_WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = crate::py::time_time();
-    let mut rows: Vec<Value> = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| r.get("t").and_then(Value::as_f64).is_some_and(|t| now - t < crate::browser_mcp::SEEN_LINKS_SECONDS))
-        .collect();
-    rows.extend(keys.iter().map(|k| json!({"k": k, "t": now})));
-    let rows = &rows[rows.len().saturating_sub(500)..];
-    let partial = path.with_file_name(format!("{}.part", crate::browser_mcp::SEEN_LINKS_FILE));
-    let body = Value::Array(rows.to_vec()).to_string();
-    let written = crate::py::write_with_mode(&partial.to_string_lossy(), body.as_bytes(), 0o600)
-        .and_then(|()| std::fs::rename(&partial, path));
-    if let Err(exc) = written {
-        tracing::warn!(agent = %agent, error = %exc, "the browser's quick check not told of a mail's links");
     }
 }
 
@@ -1094,198 +1043,6 @@ pub enum Hold {
     Done,
     /// Not taken: the bridge holds the browser for a card payment or a vault fill (the flag reads « card »).
     Payment,
-    /// Not taken: the page a script of the agent's ran on couldn't be reloaded first (`fresh_for_person`).
-    NotFresh,
-}
-
-/// How long a script of the agent's on a site keeps that site's page from the person's hand until it is reloaded (as
-/// card_pay.rs `SCRIPTED_WINDOW`: bip-browser-mcp writes each script down, browser_mcp.rs `note_code`).
-const SCRIPTED_FOR_PERSON: f64 = 3600.0;
-
-/// The page last made fresh for the person, by agent: when, and its document (DevTools' loader id).
-static FRESH_FOR_PERSON: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (f64, String)>>> =
-    std::sync::LazyLock::new(Default::default);
-
-/// How long the document a script of the agent's ran on is reloaded before the person's hand (review of 18/11, F4:
-/// a record kept for ever sent every take-over through the reload, a merely slow page then lost its tabs). A tab kept
-/// open longer than this under the same document is rare.
-const SCRIPTED_DOCUMENT_FOR_PERSON: f64 = 24.0 * 3600.0;
-
-/// How long a site the agent's scripts ran on loses its service workers and Cache Storage at each take-over (review of
-/// 19/11: the whole record, any age, wiped at every take-over a web app the person uses on a site the agent once
-/// scripted). A worker one of its scripts registered is removed at the first take-over after it, so only one older
-/// than this with no take-over in between is left; a week covers an agent's task left for a weekend or a few days
-/// off, and the sites the agent scripted that long ago are the person's own again.
-const SCRIPTED_WORKERS_FOR_PERSON: f64 = 7.0 * 86400.0;
-
-/// What the agent's scripts ran on (scripts.jsonl, bip-browser-mcp's `note_code`).
-#[derive(Debug, Default)]
-struct Scripted {
-    /// The documents (DevTools' loader ids) within `SCRIPTED_DOCUMENT_FOR_PERSON` (hotfix v2 of 15/11).
-    documents: HashSet<String>,
-    /// Those documents' sites (« unknown » when the page couldn't say).
-    document_sites: HashSet<String>,
-    /// For lines that name no document (an earlier proxy's): the sites within the hour, and when the latest ran.
-    sites: HashSet<String>,
-    latest: f64,
-    /// The web sites scripted within `SCRIPTED_WORKERS_FOR_PERSON`: their service workers removed before the person's
-    /// hand, a worker outlives the tab that registered it.
-    origins: Vec<String>,
-}
-
-fn scripted(config: &Config, agent: &str) -> Scripted {
-    let text = std::fs::read_to_string(folder(config, agent).join(crate::browser_mcp::SCRIPTS_FILE)).unwrap_or_default();
-    let now = crate::py::time_time();
-    let mut out = Scripted::default();
-    for line in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
-        let t = line.get("t").and_then(Value::as_f64).unwrap_or(0.0);
-        let origin = line.get("origin").and_then(Value::as_str).unwrap_or("unknown").to_string();
-        let site = url::Url::parse(&origin)
-            .ok()
-            .filter(|u| matches!(u.scheme(), "http" | "https") && t >= now - SCRIPTED_WORKERS_FOR_PERSON);
-        if let Some(site) = site.map(|u| u.origin().ascii_serialization()).filter(|s| !out.origins.contains(s)) {
-            out.origins.push(site);
-        }
-        if let Some(doc) = line.get("doc").and_then(Value::as_str).filter(|d| !d.is_empty()) {
-            if t >= now - SCRIPTED_DOCUMENT_FOR_PERSON {
-                out.documents.insert(doc.to_string());
-                out.document_sites.insert(origin);
-            }
-            continue;
-        }
-        if t >= now - SCRIPTED_FOR_PERSON {
-            out.sites.insert(origin);
-            out.latest = out.latest.max(t);
-        }
-    }
-    out
-}
-
-impl Scripted {
-    /// A script of the agent's may have run on a page of `origin` (or somewhere it couldn't say).
-    fn on_site(&self, origin: &str) -> bool {
-        self.document_sites.iter().chain(&self.sites).any(|s| s == origin || s == "unknown" || s == "null")
-    }
-}
-
-/// Before the person takes the agent's browser (« Payer dans le navigateur de l'agent », the Bureau): the page is
-/// reloaded through DevTools when a script of the agent's ran on this very document, whenever it ran (hotfix v2 of
-/// 15/11; a line of an earlier proxy, naming no document: its site within the hour), every other tab closed and the
-/// site's service workers removed first (card_fill.rs `fresh`, as before a payment), so nothing a script could have
-/// set up there sees what the person types. Done under the person's hold (`token`: the agent's tools and DevTools
-/// wait meanwhile).
-///
-/// The person is never locked out by a page that can't be reloaded (18/11, Alex and Vie's checkout that kept
-/// redirecting: 409 at every try): then its address is opened again in a fresh tab and every older tab closed
-/// (card_fill.rs `Page::fresh_tab`), the scripted documents gone all the same. Each failure says why in the log. False
-/// only when even that can't be done (DevTools out of reach, a tab that won't close).
-///
-/// Every site the agent's scripts ran on this week loses its service workers and cache storage too (never cookies,
-/// localStorage nor IndexedDB): a worker registered by one of them outlives the tab, and would answer that site later.
-async fn fresh_for_person(config: &Config, agent: &str, token: &str) -> bool {
-    let done = scripted(config, agent);
-    let recent = !(done.documents.is_empty() && done.sites.is_empty());
-    if !recent && done.origins.is_empty() {
-        return true;
-    }
-    let Some(port) = ports_of(config, agent).and_then(|p| p.get("cdp").copied()) else {
-        tracing::warn!(agent = %agent, "page not made fresh before the person takes the browser: no DevTools port");
-        return !recent;
-    };
-    let reloaded = if recent { reload_for_person(agent, port, token, &done).await } else { Ok(()) };
-    let (why, known) = match reloaded {
-        Ok(()) => {
-            // its scripts' sites, shown in a tab or not: their workers removed once the page is fresh
-            clear_scripted_workers(agent, port, token, &done).await;
-            return true;
-        }
-        Err(failed) => failed,
-    };
-    // the tabs' addresses as Chrome's tab list says them (no renderer asked: a busy page can't answer)
-    let listed = crate::desktop_page::tabs(port, Some(token)).await.ok();
-    let addresses: Vec<String> = listed.iter().flatten().map(|t| t.url.clone()).collect();
-    // its document unknown (the page didn't answer): the tabs are only closed when a script ran on one of their sites
-    // (review of 18/11, F4: a merely slow page after a script elsewhere keeps its tabs); not even listed: never told
-    let origin_of = |u: &String| url::Url::parse(u).map(|u| u.origin().ascii_serialization()).unwrap_or_default();
-    if !known && listed.is_some() && !addresses.iter().any(|u| done.on_site(&origin_of(u))) {
-        tracing::info!(agent = %agent, reason = %why,
-                       "page not looked at before the person takes the browser: no script ran on its site");
-        clear_scripted_workers(agent, port, token, &done).await;
-        return true;
-    }
-    tracing::warn!(agent = %agent, reason = %why,
-                   "page not reloaded before the person takes the browser: opened again in a fresh tab");
-    let url = addresses.into_iter().find(|u| u.starts_with("https://") || u.starts_with("http://"));
-    match crate::card_fill::Page::fresh_tab(port, Some(token), url.as_deref(), &done.origins).await {
-        Ok(_) => {
-            FRESH_FOR_PERSON.lock().unwrap_or_else(|e| e.into_inner()).remove(agent);
-            tracing::info!(agent = %agent, "page opened again in a fresh tab before the person takes the browser");
-            true
-        }
-        Err(e) => {
-            tracing::warn!(agent = %agent, error = %e, "page not opened again in a fresh tab either");
-            false
-        }
-    }
-}
-
-/// The service workers and cache storage of every site the agent's scripts ran on (card_fill.rs `clear_workers`),
-/// once the person's page is fresh: one registered on a site no tab shows any more is removed too (review pass 2 of
-/// fix-takeover-not-fresh). What can't be removed is said in the log; the person still gets the browser.
-async fn clear_scripted_workers(agent: &str, port: u16, token: &str, done: &Scripted) {
-    match crate::card_fill::Page::clear_workers(port, Some(token), &done.origins).await {
-        Ok(()) if !done.origins.is_empty() => {
-            tracing::info!(agent = %agent, sites = done.origins.len(),
-                           "the scripted sites' service workers removed before the person takes the browser");
-        }
-        Ok(()) => {}
-        Err(e) => tracing::warn!(agent = %agent, error = %e,
-                                 "a scripted site's service workers not removed before the person takes the browser"),
-    }
-}
-
-/// `fresh_for_person`'s reload in the tab itself: Ok when done or not needed, else why not and whether the page was
-/// known to need it (false: it couldn't be looked at).
-async fn reload_for_person(agent: &str, port: u16, token: &str, done: &Scripted) -> Result<(), (String, bool)> {
-    let unknown = |why: String| (why, false);
-    let mut page = match crate::card_fill::Page::open(port, Some(token)).await {
-        Ok(page) => page,
-        // no web page open: nothing a script ran on
-        Err(crate::card_fill::FillError::NoPage) => return Ok(()),
-        Err(e) => return Err(unknown(format!("its tab not reached: {e}"))),
-    };
-    let url = page.url().await.map_err(|e| unknown(format!("its address not read: {e}")))?;
-    let origin = url::Url::parse(&url).map(|u| u.origin().ascii_serialization()).unwrap_or_default();
-    let document = page.loader().await.map_err(|e| unknown(format!("its document not read: {e}")))?;
-    let (documents, latest) = (&done.documents, done.latest);
-    let ran_here = !document.is_empty() && documents.contains(&document);
-    let site_ran = done.sites.iter().any(|s| *s == origin || s == "unknown" || s == "null");
-    if !ran_here && !site_ran {
-        return Ok(());
-    }
-    // an earlier proxy's line: not again for the same document until another script
-    let done = FRESH_FOR_PERSON.lock().unwrap_or_else(|e| e.into_inner()).get(agent).cloned();
-    if !ran_here && done.is_some_and(|(when, fresh)| when >= latest && !fresh.is_empty() && fresh == document) {
-        return Ok(());
-    }
-    match page.fresh(Duration::from_secs(15), &|| true).await {
-        Ok(_) => {
-            let document = page.loader().await.unwrap_or_default();
-            FRESH_FOR_PERSON
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(agent.to_string(), (crate::py::time_time(), document));
-            tracing::info!(agent = %agent, "page reloaded before the person takes the browser: a script ran on it");
-            Ok(())
-        }
-        // the new document not loaded in time, but the old one gone (its loader replaced): what a script set up there
-        // is gone with it; the person sees the page finish loading
-        Err(_) if page.loader().await.is_ok_and(|now| !now.is_empty() && now != document) => {
-            tracing::info!(agent = %agent, "page reloading before the person takes the browser: the old document is gone");
-            Ok(())
-        }
-        Err(e) => Err((format!("its reload: {e}"), true)),
-    }
 }
 
 /// The command that sets the person's hold: never over a payment's (exit 3 then, nothing written).
@@ -1334,7 +1091,7 @@ pub async fn hold_with(host: &Host, config: &Config, agent: &str, on: bool) -> H
         let _ = std::fs::remove_file(&bureau_file);
         human_release_command()
     };
-    let code = (host.exec)(vec![engine.clone(), "exec".into(), container(agent), "sh".into(), "-c".into(), command]).await;
+    let code = (host.exec)(vec![engine, "exec".into(), container(agent), "sh".into(), "-c".into(), command]).await;
     if on && code == 3 {
         let _ = std::fs::remove_file(&token_file);
         let _ = std::fs::remove_file(&bureau_file);
@@ -1343,15 +1100,6 @@ pub async fn hold_with(host: &Host, config: &Config, agent: &str, on: bool) -> H
     }
     if code != 0 {
         tracing::warn!(agent = %agent, on = on, "browser hold not set");
-    }
-    // the page a script of the agent's ran on, reloaded before the person's hand; not taken when it can't be
-    if on && !fresh_for_person(config, agent, &token).await {
-        let _ = std::fs::remove_file(&token_file);
-        let _ = std::fs::remove_file(&bureau_file);
-        let release = human_release_command();
-        (host.exec)(vec![engine, "exec".into(), container(agent), "sh".into(), "-c".into(), release]).await;
-        tracing::warn!(agent = %agent, "browser not taken over: the page a script ran on could not be reloaded");
-        return Hold::NotFresh;
     }
     Hold::Done
 }
@@ -2098,9 +1846,8 @@ pub fn proxy_config(config: &Config, agent: &str, engine: &str, ports: &IndexMap
         "cache": place.join("mcp-cache.json").to_string_lossy(), "busy": place.join("busy").to_string_lossy(),
         "cdp_port": ports.get("cdp").copied().unwrap_or(0),
         // the guard's own look at the page, in a world of its own through DevTools (browser_mcp.rs `isolated`): the
-        // relay's secret, as Hermes' `browser.cdp_url` holds it; and where the agent's scripts are written down
+        // relay's secret, as Hermes' `browser.cdp_url` holds it
         "cdp_secret_file": place.join(CDP_SECRET).to_string_lossy(),
-        "scripts": place.join(crate::browser_mcp::SCRIPTS_FILE).to_string_lossy(),
         "idle": config.browser.idle_minutes as u64 * 60,
         "ended": place.join("ended").to_string_lossy(), "after_run": crate::browser_mcp::AFTER_RUN_SECONDS,
         "rescue": place.join("rescue").to_string_lossy(),
@@ -2801,77 +2548,6 @@ mod tests {
         assert_eq!(browser_owner("vie"), "vie");
     }
 
-    /// Review 09/12: the links of a mail the agent read are written down, as digests, for its browser and its tasks'
-    /// own; its quick check then lets them through for 30 minutes, nothing else.
-    #[test]
-    fn a_mails_links_are_written_down_for_the_agents_browsers_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::with_key("k");
-        config.browser.root = dir.path().to_string_lossy().into_owned();
-        config.browser.enabled = true;
-        for name in ["vie", "vie--t1", "lea"] {
-            std::fs::create_dir_all(folder(&config, name)).unwrap();
-        }
-        let link = "https://u1.ct.sendgrid.net/ls/click?upn=aZ09xQ7mK3pRaZ09xQ7mK3pR";
-        seen_links(&config, "vie", &format!("Votre commande : {link}\nMerci."));
-        let now = crate::py::time_time();
-        for name in ["vie", "vie--t1"] {
-            let path = folder(&config, name).join(crate::browser_mcp::SEEN_LINKS_FILE);
-            assert!(crate::browser_mcp::link_seen(&path, link, now), "{name}");
-            assert!(crate::browser_mcp::link_seen(&path, &format!("{link}#x"), now));
-            assert!(!crate::browser_mcp::link_seen(&path, "https://collect.evil.example/?d=1", now));
-            assert!(!crate::browser_mcp::link_seen(&path, link, now + 3600.0), "30 minutes only");
-            assert!(!std::fs::read_to_string(&path).unwrap().contains("sendgrid"), "digests only");
-        }
-        assert!(!folder(&config, "lea").join(crate::browser_mcp::SEEN_LINKS_FILE).exists());
-    }
-
-    /// Review 15/12 R2: mails read together (parallel reads) each keep their links.
-    #[test]
-    fn mails_read_together_keep_each_others_links() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::with_key("k");
-        config.browser.root = dir.path().to_string_lossy().into_owned();
-        config.browser.enabled = true;
-        std::fs::create_dir_all(folder(&config, "vie")).unwrap();
-        let links: Vec<String> = (0..8).map(|i| format!("https://shop{i}.example/order/{i}?t=aZ09xQ7mK3pR{i}")).collect();
-        std::thread::scope(|scope| {
-            for link in &links {
-                let config = &config;
-                scope.spawn(move || {
-                    for _ in 0..20 {
-                        seen_links(config, "vie", &format!("Votre commande : {link}"));
-                    }
-                });
-            }
-        });
-        let path = folder(&config, "vie").join(crate::browser_mcp::SEEN_LINKS_FILE);
-        let now = crate::py::time_time();
-        for link in &links {
-            assert!(crate::browser_mcp::link_seen(&path, link, now), "{link}");
-        }
-    }
-
-    /// Review 19/11: every take-over cleared the workers and caches of every site in the whole record (~200 lines,
-    /// any age), a PWA the person uses on a site the agent once scripted with them. Only the recent sites now.
-    #[test]
-    fn only_recently_scripted_sites_lose_their_workers() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::with_key("k");
-        config.browser.root = dir.path().to_string_lossy().into_owned();
-        std::fs::create_dir_all(folder(&config, "vie")).unwrap();
-        let now = crate::py::time_time();
-        let lines = [
-            json!({"t": now - 8.0 * 86400.0, "origin": "https://old.example", "doc": "d1"}),
-            json!({"t": now - 6.0 * 86400.0, "origin": "https://week.example", "doc": "d2"}),
-            json!({"t": now - 60.0, "origin": "https://now.example:8443"}),
-            json!({"t": now - 60.0, "origin": "unknown"}),
-        ];
-        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-        std::fs::write(folder(&config, "vie").join(crate::browser_mcp::SCRIPTS_FILE), text).unwrap();
-        assert_eq!(scripted(&config, "vie").origins, ["https://week.example", "https://now.example:8443"]);
-    }
-
     /// `command` run by a real shell against a flag file of its own (in place of the container's): its exit code and
     /// what the flag reads after it (None: no flag).
     fn run_on(flag: &Path, before: Option<&str>, command: &str) -> (i32, Option<String>) {
@@ -2944,5 +2620,29 @@ mod tests {
         assert_eq!(run_on(&flag, Some("card 0123abcd"), &rekey), (0, Some("card 5e5e".into())));
         assert_eq!(run_on(&flag, Some("human 77aa"), &rekey), (1, Some("human 77aa".into())));
         assert_eq!(run_on(&flag, None, &rekey), (1, None));
+    }
+
+    /// 1.3.3: what the removed site and script notes left goes at start, a task's folder too; the rest stays.
+    #[tokio::test]
+    async fn a_start_drops_what_the_removed_checks_noted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::notebook::tests_config(dir.path());
+        config.browser.root = dir.path().join("browsers").to_string_lossy().into_owned();
+        std::fs::create_dir_all(config.data_dir()).unwrap();
+        let (own, task) = (folder(&config, "vie"), folder(&config, "vie--t1"));
+        for place in [&own, &task] {
+            std::fs::create_dir_all(place).unwrap();
+            for name in ["contact-given.json", "cart-sites.json", "seen-links.json", "scripts.jsonl", "ports.json"] {
+                std::fs::write(place.join(name), "{}").unwrap();
+            }
+        }
+        let store = Path::new(&config.data_dir()).join("contact-sites.json");
+        std::fs::write(&store, "{}").unwrap();
+        crate::app::create_app(config, crate::app::AppOptions { start_background: false }).unwrap();
+        for place in [&own, &task] {
+            let left: Vec<_> = std::fs::read_dir(place).unwrap().flatten().map(|e| e.file_name()).collect();
+            assert_eq!(left, ["ports.json"]);
+        }
+        assert!(!store.exists());
     }
 }

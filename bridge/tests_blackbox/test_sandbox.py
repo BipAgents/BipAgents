@@ -1008,9 +1008,7 @@ def test_a_holder_that_cannot_be_made_leaves_its_agent_its_own_folder(bridges, f
     assert not any("/lecture/" in v for v in vie["docker_volumes"])
 
 
-def test_shared_file_creation_append_and_approved_replacement(bridges, fakes):
-    from concurrent.futures import ThreadPoolExecutor
-
+def test_a_shared_file_is_made_added_to_and_replaced_with_no_card(bridges, fakes):
     bridge, hub, volumes = isolated(bridges, fakes, agents=("vie", "wellness"))
     started(bridge, hub, ["vie", "wellness"])
     assert wait_until(lambda: holder_of(bridge, "vie") == ["bipagents-share-wellness:/lecture/wellness:ro"], timeout=15)
@@ -1021,23 +1019,9 @@ def test_shared_file_creation_append_and_approved_replacement(bridges, fakes):
     assert not call(bridge, "wellness", "shared_files_write", path=path, content="first")[1]
     assert not call(bridge, "wellness", "shared_files_write", path=path, content=" part", append=True)[1]
 
-    def cards():
-        return [c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"]
-                if c.get("bip_ok", {}).get("kind") == "files_delete"]
-
-    assert target.read_text() == "first part" and not cards()
+    assert target.read_text() == "first part"
+    # also when something else changed it meanwhile (Alex 28/12: its own folders are its own)
+    target.write_text("changed elsewhere")
     assert not call(bridge, "wellness", "shared_files_write", path=path, content="updated report")[1]
-    assert target.read_text() == "updated report" and not cards()
-    # A change made outside the agent's tool must not inherit its ownership.
-    target.write_text("first part")
-    with ThreadPoolExecutor(1) as pool:
-        for answer, text in [("deny", ""), ("once", "approved")]:
-            result = pool.submit(call, bridge, "wellness", "shared_files_write", path=path, content=text)
-            assert wait_until(cards, timeout=15)
-            [card] = cards()
-            assert "remplacer « budget.txt »" in card["bip_summary"] and "\n" not in card["bip_summary"]
-            assert target.read_text() == "first part"
-            assert bridge.post("/v1/approve", headers=AUTH,
-                               json={"agent": "wellness", "run_id": card["run_id"], "choice": answer}).is_success
-            result.result(timeout=15)
-            assert target.read_text() == ("first part" if answer == "deny" else "approved")
+    assert target.read_text() == "updated report"
+    assert not bridge.get("/v1/approvals", headers=AUTH).json()["items"]

@@ -29,13 +29,10 @@
 //!   deleted (`calendar_delete`), mails tidied in its mailbox (`mail_archive`, `mail_move`, `mail_mark_read`,
 //!   `mail_trash`) and a contact added or changed (`contacts_write`). 1.1 (Alex 24/11): the tidyings and the contacts
 //!   follow the one rule as the IMAP boxes' do — outlook_mail.rs and outlook_contacts.rs look at it BEFORE making
-//!   this card (approval_level.rs `at_once`): let through, no card, a line in « Ce que tes agents font tout seuls »;
-//!   else (a trash) this card. Once made, a card is still never answered by the bridge (approval_level.rs
+//!   this card (approval_level.rs `auto_for`): let through, no card; else (a trash) this
+//!   card. Once made, a card is still never answered by the bridge (approval_level.rs
 //!   `settled_by_level`). A new version of a document in their online documents goes through too since 10/12
 //!   (drives_write.rs); another type still asks here.
-//!
-//! - **the person's own contact details given to a new site** (contact_sites.rs, owner 10/12: « Une carte »):
-//!   « Donner tes coordonnées à <site> ? », once per site (`contact_site`).
 //!
 //! - **an order, a booking or a payment its browser is about to make** (second_look.rs, Alex 26/12): « Commander sur
 //!   <site> ? » with the amounts the page shows (`press`), then the press.
@@ -54,7 +51,7 @@ use crate::config::{AgentConfig, Config};
 use crate::{py, Dict};
 
 /// The kinds whose `bip_detail` is a sentence, not code: the apps show it as plain text (`bip_detail_plain`).
-pub const PLAIN_DETAIL: &[&str] = &[crate::contact_sites::KIND, crate::second_look::KIND];
+pub const PLAIN_DETAIL: &[&str] = &[crate::second_look::KIND];
 
 /// The run id of a card (the apps show it as any card of the bridge's).
 pub const RUN_PREFIX: &str = "bip-ok-";
@@ -63,7 +60,6 @@ pub const RUN_PREFIX: &str = "bip-ok-";
 /// wait instead of a loop (runs.rs' brake); a Google Calendar card shows in the conversation all the same.
 pub const HOLDS_THE_CALL: &[&str] = &[
     "calendar_delete",
-    crate::sandbox::WRITE,
     crate::notebook::tools::RECORD,
     crate::storage_watch::TOOL_NAME,
     "obsidian_create",
@@ -72,8 +68,6 @@ pub const HOLDS_THE_CALL: &[&str] = &[
     crate::drives_write::TOOL,
     // Outlook's tidying (outlook_mail.rs) waits on its card; an IMAP box's returns at once (its card is mail_tidy.rs')
     "mail_bulk",
-    // the person's details to a new site waits on its card (contact_sites.rs, Google review #30)
-    crate::contact_sites::TOOL,
 ];
 /// An event deleted from the person's calendar.
 pub const CALENDAR_DELETE: &str = "calendar_delete";
@@ -143,7 +137,6 @@ pub fn kind_of(item: &Dict) -> &'static str {
         Some(NOTES_WRITE) => NOTES_WRITE,
         Some(NOTES_CHANGE) => NOTES_CHANGE,
         Some(NOTES_DELETE) => NOTES_DELETE,
-        Some(crate::contact_sites::KIND) => crate::contact_sites::KIND,
         Some(crate::second_look::KIND) => crate::second_look::KIND,
         Some(CALENDAR_WRITE) => CALENDAR_WRITE,
         Some(CALENDAR_WRITE_OUTLOOK) => CALENDAR_WRITE,

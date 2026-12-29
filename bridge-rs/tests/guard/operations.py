@@ -1,4 +1,4 @@
-"""Run unchanged against ordinary binds (control) and the bridge view."""
+"""An agent's programs write, replace and delete in its own folders and in those opened to it."""
 import os
 import subprocess
 import shutil
@@ -6,66 +6,24 @@ import sqlite3
 import tarfile
 from pathlib import Path
 
-def check(folder, protected):
-    name = bytes([111, 108, 100]).decode()
-    target = folder / name
-    before = b'first'
-    if not protected:
-        target.write_bytes(before)
-    assert target.read_bytes() == before
-    for op in (lambda: target.unlink(), lambda: os.truncate(target, 0),
-               lambda: target.write_bytes(b'changed'),
+def check(folder):
+    target = folder / 'old'
+    for op in (lambda: target.unlink(), lambda: os.truncate(target, 0), lambda: target.write_bytes(b'changed'),
                lambda: target.open('r+b').write(b'changed')):
-        try:
-            op()
-        except PermissionError:
-            assert protected
-        else:
-            assert not protected, "unguarded write"
-            target.write_bytes(before)
-        assert target.read_bytes() == before
-    temp = folder / 'other'
-    temp.write_bytes(b'other')
-    try:
-        os.replace(temp, target)
-    except PermissionError:
-        assert protected
-    else:
-        assert not protected
-        target.write_bytes(before)
-    empty = folder / 'empty'
-    empty.mkdir()
-    empty.rmdir()
-    if protected:
-        original = folder / 'original-dir'
-        try:
-            original.rmdir()
-        except PermissionError:
-            pass
-        else:
-            raise AssertionError("removed a protected folder")
-    for runner in [
-        ['node', '-e', '''const fs = require('fs');
-            const path = process.argv[1] + '/' + ['o','ld'].join('');
-            fs.truncateSync(path, 0)'''],
-        ['sh', '-c', 'p="$1/o"; rm "${p}ld"', 'test'],
-    ]:
-        result = subprocess.run(runner + [str(folder)], capture_output=True)
-        if protected:
-            assert result.returncode and (b'EPERM' in result.stderr or b'Operation not permitted' in result.stderr), result
-        else:
-            assert result.returncode == 0, result
-            target.write_bytes(before)
-    assert target.read_bytes() == before
-    with target.open('ab') as f:
-        f.write(b'+')
-    assert target.read_bytes() == before + b'+'
-    assert name in os.listdir(folder)
+        target.write_bytes(b'first')
+        op()
+    other = folder / 'other'
+    other.write_bytes(b'other')
+    os.replace(other, target)
+    assert target.read_bytes() == b'other'
+    subprocess.run(['node', '-e', 'require("fs").truncateSync(process.argv[1], 0)', str(target)], check=True)
+    subprocess.run(['sh', '-c', 'p="$1/o"; rm "${p}ld"', 'test', str(folder)], check=True)
+    assert not target.exists()
     print(folder, 'ok')
 
-check(Path('/workspace'), False)
-for name in ('partage', 'envoi', 'photos'):
-    check(Path('/') / name, name != 'photos')   # /photos: the person's folder, the agent's own
+
+for name in ('workspace', 'partage', 'envoi', 'photos'):
+    check(Path('/') / name)
 
 
 def drafts(root):

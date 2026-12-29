@@ -1460,14 +1460,8 @@ pub(crate) async fn reconcile_routine(
         crate::task_frame::withdraw(&cfg, &old);
     }
     if paused {
-        // The failed delivery must stay sealed. Use the activity log only.
-        crate::approval_level::record(&cfg, crate::approval_level::Line {
-            agent: r.agent.clone(),
-            kind: "routine_change".into(),
-            summary: routines::paused_line(&cfg, agent, &r),
-            session_id: (!r.origin.is_empty()).then(|| r.origin.clone()),
-            ..Default::default()
-        });
+        // The failed delivery must stay sealed: the log only.
+        tracing::warn!(agent = %r.agent, routine = %r.id, "routine paused: its report could not be stored");
     }
     Ok(())
 }

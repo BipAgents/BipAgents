@@ -2,9 +2,8 @@
 `/v1/agent-tools/pay`): the card kept encrypted by the bridge only, never shown back, no security code kept; payments
 off until the person turns them on, never on a place of the offer; each payment approved through an MCP elicitation
 and the app's approval with the code; the card typed by the bridge into a fake Chrome (its DevTools protocol, a page
-with a payment provider's out-of-process frame) on the page's real site only, the browser held meanwhile, into the
-page reloaded under the hold (other tabs closed, the site's service workers removed), never into a frame of an
-unknown site, the tab left on an empty page unless the page moved on by itself. test_card_payments_chrome.py does the
+with a payment provider's out-of-process frame) on the page's real site only, the browser held meanwhile, the
+other tabs closed, never into a frame of an unknown site, the tab left on an empty page unless the page moved on by itself. test_card_payments_chrome.py does the
 same in a real Chromium, with a page an agent prepared.
 
 Only the payment networks' published test numbers are used."""
@@ -62,23 +61,19 @@ class FakeChrome:
         self.clicks = []
         self.after_click = "https://shop.example/done"
         self.bank_asks = False
-        self.loader = 1         # the main frame's document: a new one on each reload or navigation
+        self.loader = 1         # the main frame's document: a new one on each navigation
         self.reloads = 0
-        self.reload_to = None   # the address a reload ends on (a redirect), else the same
-        self.lose_form = False  # a reload brings the page back without its card form
-        self.reload_delay = 0   # seconds Page.reload takes to answer
-        self.reloading = False  # a Page.reload was asked (before its answer)
         self.focus_trap = False  # something of the page keeps the keyboard's focus: DOM.focus moves nothing
-        self.slow = None        # a step held up once (8 s): "reload", "detect" (the card form, after it), "type",
+        self.slow = None        # a step held up once (`slow_for`): "detect" (the card form, under the hold), "type",
         #                         "navigate" (leaving the page)
+        self.slow_for = 8       # seconds, under the bridge's 10 for one call
         self.slowed = False     # that step was reached
         self.button = "payer 12,50 €"   # the pay button found (None: none)
         self.page_text = ""      # the main frame's text (« »: the approved amount as the total; None: none read)
         self.split = False      # the provider's expiry and code appear one look after its number
-        self.looks = 0          # the provider frame's card fields looked for since the last reload
+        self.looks = 0          # the provider frame's card fields looked for
         self.others = []        # other tabs (their target ids)
         self.closed = []
-        self.cleared = []       # Storage.clearDataForOrigin's parameters
         self.navigated = []
         self.resets = []        # the address shown when the tab's history was forgotten
         self.anchored = []      # frames whose owner element was marked as the card form's (confirm_payment)
@@ -120,12 +115,9 @@ class FakeChrome:
             method, params, session = message["method"], message.get("params", {}), message.get("sessionId")
             for event in self._events(method, session):
                 await ws.send(json.dumps(event))
-            if method == "Page.reload":
-                self.reloading = True
-                await asyncio.sleep(self.reload_delay)
             if self._held_up(method, params):
                 self.slowed = True
-                await asyncio.sleep(8)   # under the bridge's 10 s for one call
+                await asyncio.sleep(self.slow_for)
             try:
                 result = self._answer(method, params, session)
                 await ws.send(json.dumps({"id": message["id"], "result": result, **({"sessionId": session} if session else {})}))
@@ -135,13 +127,11 @@ class FakeChrome:
     def _held_up(self, method, params):
         if self.slowed or not self.slow:
             return False
-        if self.slow == "reload":
-            return method == "Page.reload"
         if self.slow == "navigate":
             return method == "Page.navigate"
         if self.slow == "detect":
             return (method == "Runtime.evaluate" and "__bipPay.detect" in params.get("expression", "")
-                    and self.reloads > 0)
+                    and self.headers[-1] is not None)
         return method == "Input.insertText" and len(self.typed) == 2   # the name and the number typed
 
     def _events(self, method, session):
@@ -168,17 +158,8 @@ class FakeChrome:
             self.others.remove(params["targetId"])
             self.closed.append(params["targetId"])
             return {"success": True}
-        if method == "Storage.clearDataForOrigin":
-            self.cleared.append(params)
-            return {}
         if method == "Page.reload":
             self.reloads += 1
-            self.loader += 1
-            self.url = self.reload_to or self.url
-            self.values = {}
-            self.looks = 0
-            if self.lose_form:
-                self.fields = {**self.fields, "F-psp": []}
             return {}
         if method == "Page.navigate":
             self.navigated.append(params["url"])
@@ -262,9 +243,9 @@ class FakeChrome:
             first = int(args.split(",")[0]) if args and args.split(",")[0].strip().isdigit() else None
             if name == "detect":
                 value = self.fields[frame]
-                if frame == "F-psp" and (self.reloads or self.split):
+                if frame == "F-psp" and self.split:
                     self.looks += 1
-                    if self.split and self.looks == 1:
+                    if self.looks == 1:
                         value = [f for f in value if f["kind"] == "number"]
             elif name == "focused":
                 value = self.focused.get(session) == (frame, first)
@@ -341,22 +322,15 @@ def snapshot_of(frame, url, text):
 LAST_ASKED = {}
 
 
-def code_typed(bridge):
-    """What bip-browser-mcp writes when the agent types what a page could run as code: the page is loaded again."""
-    path = bridge.data / "browsers" / "vie" / "scripts.jsonl"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"t": time.time(), "origin": "unknown", "code": True}) + "\n")
-
-
 def tool(bridge, name, arguments=None):
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments or {}}}
     resp = bridge.post(PAY, json=body, headers={"Authorization": f"Bearer {TOKEN}"}, timeout=60)
     return resp.json()["result"]
 
 
-def pay(bridge, arguments, hermes="accept", app=CODE):
+def pay(bridge, arguments, hermes="accept", app=CODE, meanwhile=None):
     """pay_with_card as Hermes calls it (a stream): the elicitation answered by Hermes (`hermes`), the app sending the
-    code first (`app`: the code, "deny", or None). Returns (result, the question's message or None)."""
+    code first (`app`: the code, "deny", or None), `meanwhile` run while the person is asked. Returns (result, the question's message or None)."""
     body = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "pay_with_card", "arguments": arguments}}
     headers = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/json, text/event-stream"}
     LAST_ASKED.update(amount=arguments.get("amount", ""), currency=arguments.get("currency", ""))
@@ -369,6 +343,8 @@ def pay(bridge, arguments, hermes="accept", app=CODE):
             if message.get("method") == "elicitation/create":
                 asked = message["params"]["message"]
                 payment = re.search(r"Card payment (pay_[0-9a-f]{12}):", asked).group(1)
+                if meanwhile:
+                    meanwhile()
                 if app == "deny":
                     assert bridge.post(f"/v1/vault/payments/{payment}/deny", headers=AUTH).status_code == 204
                 elif app:
@@ -453,7 +429,7 @@ def test_a_payment_approved_is_typed_on_the_real_site_then_the_bridge_clicks(bri
         result, asked = pay(bridge, ARGS)
         assert result["isError"] is False, result
         # Typed into the page as the person approved it, the other tab closed (never loaded again: Logis, 26/12).
-        assert chrome.closed == ["T2"] and chrome.reloads == 0 and chrome.cleared == []
+        assert chrome.closed == ["T2"] and chrome.reloads == 0
         commands = bridge.commands.of("podman")
         podman = [c[4] if len(c) > 4 else c[-1] for c in commands]   # the script (its token, if any, comes after)
         assert [c for c in podman if c == CALLS_CHECK] == [CALLS_CHECK] * 4
@@ -551,39 +527,6 @@ def test_the_delivery_is_one_of_the_agents_coordonnees_and_shown_with_the_paymen
         assert "Testville" not in asked and chrome.typed == []
         outcomes = [e["outcome"] for e in bridge.get("/v1/vault/payments", headers=AUTH).json()["journal"]]
         assert outcomes[:2] == ["denied", "asked"]     # a delivery refused never asked the person
-    finally:
-        chrome.stop()
-
-
-def test_details_given_inside_the_purchase_are_one_line_of_its_payment_card(bridges, fakes):
-    """Owner 10/12: the person's own details its browser typed into the shop inside this purchase, with no card of
-    their own (contact_sites.rs, the browser's note), are one short line at the very end of the payment card; only this
-    purchase's site, never another site's note (Google review #15); the line stays until a card is answered yes (a
-    refused one, then the next card: said again), and only that yes gives the site."""
-    chrome = FakeChrome()
-    try:
-        bridge = pay_bridge(bridges, fakes, chrome)
-        turn_on(bridge)
-        bridge.post("/v1/vault", headers=AUTH, json=CARD)
-        note = bridge.data / "browsers" / "vie" / "contact-given.json"
-        given = bridge.data / "contact-sites.json"
-        now = time.time()
-        note.write_text(json.dumps([{"s": "other.example", "k": ["phone"], "t": now - 5},
-                                    {"s": "shop.example", "k": ["email", "address"], "t": now}]))
-        line = "Approve in the BipAgents app with the card's security code. Details given to shop.example: email, address."
-        _, asked = pay(bridge, ARGS, hermes="decline", app=None)
-        assert asked.endswith(line) and "other.example" not in asked, asked
-        assert not given.exists() or "shop.example" not in json.loads(given.read_text()).get("vie", []), \
-            "a refused payment card gives nothing"
-        _, again = pay(bridge, ARGS, hermes="decline", app=None)
-        assert again and again.endswith(line), again   # kept after the refusal
-        bridge.commands.rule("podman", ["exec", "bipagents-browser-vie", "sh", "-c", CALLS_CHECK], exit=4, times=4)
-        _, yes = pay(bridge, ARGS)
-        assert yes.endswith(line), yes
-        assert wait_until(lambda: given.exists() and json.loads(given.read_text()).get("vie") == ["shop.example"],
-                          timeout=10)
-        left = json.loads(note.read_text())
-        assert [n["s"] for n in left] == ["other.example"], left   # said and given: gone; another site's kept
     finally:
         chrome.stop()
 
@@ -745,24 +688,23 @@ def test_a_browser_image_that_counts_no_calls_is_never_typed_into(bridges, fakes
 
 
 @pytest.mark.parametrize("how", ["cancel_payment", "suspend"])
-def test_a_payment_stopped_while_the_page_reloads_types_nothing(bridges, fakes, how):
+def test_a_payment_stopped_while_the_page_is_checked_types_nothing(bridges, fakes, how):
     # Fix review 11/11, B1: cancel_payment (another run of the agent) or « Suspendre tous les paiements » arriving while
-    # the bridge reloads the payment page used to lift the hold while the bridge went on and typed the card into a page
+    # the bridge checks the payment page used to lift the hold while the bridge went on and typed the card into a page
     # nobody held any more. Now the payment is asked to stop first, types nothing, and the hold is lifted once.
     chrome = FakeChrome()
     try:
         bridge = pay_bridge(bridges, fakes, chrome)
         turn_on(bridge)
         bridge.post("/v1/vault", headers=AUTH, json=CARD)
-        code_typed(bridge)
-        chrome.reload_delay = 2
+        chrome.slow, chrome.slow_for = "detect", 2
         paid = {}
         paying = threading.Thread(target=lambda: paid.update(result=pay(bridge, ARGS)[0]))
         paying.start()
         deadline = time.monotonic() + 60
-        while not chrome.reloading and time.monotonic() < deadline:
+        while not chrome.slowed and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert chrome.reloading, "the payment page was never reloaded"
+        assert chrome.slowed, "the payment page was never looked at under the hold"
         if how == "cancel_payment":
             answer = tool(bridge, "cancel_payment")["content"][0]["text"]
             assert answer.startswith("The payment is given up")
@@ -772,7 +714,6 @@ def test_a_payment_stopped_while_the_page_reloads_types_nothing(bridges, fakes, 
         result = paid["result"]
         assert not_done(result) and "stopped" in result["content"][0]["text"], result
         assert chrome.typed == [] and chrome.values == {}
-        assert chrome.cleared == [{"origin": "https://shop.example", "storageTypes": "service_workers"}]
         assert chrome.navigated == [] and chrome.resets == []   # nothing typed: the page stays
         podman = [c[-1] for c in bridge.commands.of("podman")]
         assert sum(map(lifted, podman)) == 1 and lifted(podman[-1])   # once, after the empty page
@@ -784,29 +725,26 @@ def test_a_payment_stopped_while_the_page_reloads_types_nothing(bridges, fakes, 
         chrome.stop()
 
 
-def test_a_page_that_comes_back_without_its_form_or_elsewhere_is_handed_over(bridges, fakes):
+def test_a_page_that_loses_its_form_or_goes_elsewhere_while_asked_gets_no_card(bridges, fakes):
     chrome = FakeChrome()
     try:
         bridge = pay_bridge(bridges, fakes, chrome)
         turn_on(bridge)
         bridge.post("/v1/vault", headers=AUTH, json=CARD)
         form = dict(chrome.fields)
-        code_typed(bridge)
-        # A one-page checkout that loses its state when reloaded: nothing typed, the person pays.
-        chrome.lose_form = True
-        lost, asked = pay(bridge, ARGS)
+        # A checkout whose card form went meanwhile: nothing typed, the person pays.
+        lost, asked = pay(bridge, ARGS, meanwhile=lambda: chrome.fields.update({"F-psp": []}))
         assert asked and not_done(lost)
         text = lost["content"][0]["text"]
-        assert "without its card form" in text and "hand_over_payment" in text and "nothing was typed" in text
-        assert chrome.typed == [] and chrome.reloads == 1
-        assert chrome.navigated == [] and chrome.resets == []   # nothing typed: the page stays as it came back
+        assert "no card form any more" in text and "hand_over_payment" in text and "nothing was typed" in text
+        assert chrome.typed == [] and chrome.reloads == 0
+        assert chrome.navigated == [] and chrome.resets == []   # nothing typed: the page stays
         assert bridge.commands.of("podman")[-1][-1].endswith("rm -f /tmp/bipagents-hold; exit 0")
-        # A reload that ends on another site (a redirect): not the payment the person approved.
-        chrome.lose_form, chrome.fields = False, form
-        chrome.reload_to = "https://evil.example/checkout"
-        moved, _ = pay(bridge, ARGS)
-        assert not_done(moved) and "another address" in moved["content"][0]["text"]
-        assert "hand_over_payment" in moved["content"][0]["text"] and chrome.typed == []
+        # Another site meanwhile (a redirect): not the payment the person approved.
+        chrome.fields = form
+        moved, _ = pay(bridge, ARGS, meanwhile=lambda: setattr(chrome, "url", "https://evil.example/checkout"))
+        assert not_done(moved) and "The page changed while the person was asked" in moved["content"][0]["text"]
+        assert chrome.typed == []
         assert bridge.get("/v1/vault", headers=AUTH).json()["items"][0]["card"]["spent"] == {}
         outcomes = [e["outcome"] for e in bridge.get("/v1/vault/payments", headers=AUTH).json()["journal"]]
         assert outcomes[:6] == ["failed", "approved", "asked", "failed", "approved", "asked"]
@@ -1112,7 +1050,7 @@ def pay_and_leave(bridge, chrome):
                 raise AssertionError(f"answered before the slow step: {message}")
 
 
-@pytest.mark.parametrize("step", ["reload", "detect", "type"])
+@pytest.mark.parametrize("step", ["detect", "type"])
 def test_a_payment_left_at_any_step_after_its_hold_is_given_back_once(bridges, fakes, step):
     # `watch`, the only way back for a typed card, started after the typing and after recording the payment: a call
     # aborted (Hermes closed its stream) or failing in between left a held entry nobody watched, the card typed.
@@ -1122,7 +1060,6 @@ def test_a_payment_left_at_any_step_after_its_hold_is_given_back_once(bridges, f
         turn_on(bridge)
         bridge.post("/v1/vault", headers=AUTH, json=CARD)
         chrome.slow = step
-        code_typed(bridge)
         pay_and_leave(bridge, chrome)
         assert wait_until(lambda: any(lifted(c[-1]) for c in bridge.commands.of("podman")), timeout=40)
         time.sleep(10)   # the step held up has answered meanwhile: nothing more happens
@@ -1216,8 +1153,8 @@ def test_the_sweep_keeps_a_hold_it_could_neither_leave_nor_restart(bridges, fake
 
 
 def test_a_browser_image_found_old_only_under_the_hold_types_nothing(bridges, fakes):
-    # R3 under the hold (card_pay.rs `fresh_page`): the look before asking passed, the one under the hold does not
-    # (the image changed meanwhile): nothing reloaded nor typed, the payment handed over, the hold lifted once.
+    # R3 under the hold (card_pay.rs `page_to_pay`): the look before asking passed, the one under the hold does not
+    # (the image changed meanwhile): nothing typed, the payment handed over, the hold lifted once.
     chrome = FakeChrome()
     try:
         bridge = pay_bridge(bridges, fakes, chrome)

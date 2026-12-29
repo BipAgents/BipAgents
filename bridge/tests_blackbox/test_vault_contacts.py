@@ -6,7 +6,6 @@ only after the person's confirmation for it). All values are made up."""
 import json
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 import yaml
 
@@ -420,58 +419,3 @@ def test_an_agent_that_may_pay_has_its_payment_tools_in_view(bridges, fakes, tmp
     # payments suspended by the person: back behind the search (its rules hand the payment over then)
     assert bridge.post("/v1/vault/payments", headers=AUTH, json={"enabled": False}).status_code == 200
     assert wait_until(lambda: paying() == [], timeout=15), defer()
-
-
-def test_the_persons_details_to_a_new_site_ask_one_card_and_only_once(bridges, fakes):
-    """Owner 10/12 (« Une carte »): a read of its contact details tells the agent's browser which details are the
-    person's own, as salted digests only (contact_sites.rs); their first time to a site, the agent asks
-    vault_give_contact_details: one card « Donner tes coordonnées à <site> ? », « Oui » remembers the site for the
-    browser; asked again for that site: no second card."""
-    bridge = contacts_bridge(bridges, fakes)
-    assert bridge.post("/v1/vault", headers=AUTH, json={**PRO, "agents": ["vie"]}).status_code == 201
-    text, failed = tool(bridge, VIE, "vault_contact_details", {"label": "Kerfy Studio (pro)"})
-    assert not failed, text
-    told = bridge.data / "browsers" / "vie" / "contact-sites.json"
-    kept = told.read_text()
-    assert "camille" not in kept and "Essai" not in kept and "00 00 00" not in kept, kept
-    assert sorted({r["k"] for r in json.loads(kept)["own"]}) == ["address", "email", "phone"], kept
-    assert json.loads(kept)["given"] == []
-
-    def cards():
-        items = bridge.get("/v1/approvals", headers=AUTH, params={"agent": "vie"}).json()["items"]
-        return [c for c in items if c["run_id"].startswith("bip-ok-")]
-    with ThreadPoolExecutor(1) as pool:
-        asked = pool.submit(tool, bridge, VIE, "vault_give_contact_details", {"site": "https://www.boutique.example/compte"})
-        assert wait_until(cards, timeout=20), bridge.log_tail()
-        [card] = cards()
-        assert card["bip_ok"]["kind"] == "contact_site" and card["bip_detail_plain"] is True, card   # text, not code
-        assert card["bip_summary"] in ("Donner tes coordonnées à boutique.example ?",
-                                       "Give your contact details to boutique.example?"), card
-        yes = bridge.post("/v1/approve", headers=AUTH, json={"agent": "vie", "run_id": card["run_id"], "choice": "once"})
-        assert yes.status_code == 200, yes.text
-        text, failed = asked.result(timeout=30)
-    assert not failed and "said yes" in text, text
-    assert json.loads(told.read_text())["given"] == ["boutique.example"]
-    again, failed = tool(bridge, VIE, "vault_give_contact_details", {"site": "boutique.example"})
-    assert not failed and "already" in again, again
-    time.sleep(0.5)
-    assert not cards(), "never a second card for that site"
-
-
-def test_the_persons_details_reach_the_browser_at_each_change_and_at_start_without_any_read(bridges, fakes):
-    """Second review of fix-cards-rule-1012: the browser knows the person's own details (as digests) as soon as the
-    vault holds them for the agent, with no read of them by the agent (it may know an e-mail from memory or a
-    signature), and again at the bridge's start; taken from the agent: gone."""
-    bridge = contacts_bridge(bridges, fakes)
-    told = bridge.data / "browsers" / "vie" / "contact-sites.json"
-    made = bridge.post("/v1/vault", headers=AUTH, json={**PRO, "agents": ["vie"]})
-    assert made.status_code == 201, made.text
-    assert wait_until(told.exists, timeout=10)
-    assert sorted({r["k"] for r in json.loads(told.read_text())["own"]}) == ["address", "email", "phone"]
-    assert not (bridge.data / "browsers" / "coach" / "contact-sites.json").exists(), "nothing of the person's for Coach"
-    told.unlink()
-    bridge.restart()
-    assert wait_until(told.exists, timeout=20), "written again at the bridge's start"
-    item = made.json()["id"]
-    assert bridge.patch(f"/v1/vault/{item}", headers=AUTH, json={"agents": []}).status_code == 200
-    assert json.loads(told.read_text())["own"] == [], "taken from the agent: nothing of the person's any more"

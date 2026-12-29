@@ -8,7 +8,7 @@ import pytest
 import test_signup_guard_chrome as browser
 from test_browser_review_131_chrome import page
 from test_committing_buttons_chrome import SHOP, orders, settled, tries  # noqa: F401
-from test_form_check_chrome import DEVTOOLS, own_details
+from test_form_check_chrome import DEVTOOLS
 from test_verified_click_chrome import open_widget, pytestmark, shop, wait_for_widget  # noqa: F401
 
 ORDER = ("<h1>Récapitulatif</h1><p>Chaise en bois, 42,00 €</p><form onsubmit=\"window.sent=(window.sent||0)+1;return false\">"
@@ -329,12 +329,3 @@ def test_the_page_cannot_change_what_is_read_of_it(shop):
     page(shop, "<p>Total 45 €</p>" + ORDER.format("Payer"), "RegExp.prototype.test=()=>false;Array.prototype.join=()=>'';String.prototype.matchAll=()=>[]")
     shop.tool("click_element", selector="#go")
     assert sent(shop) == 0 and "45 €" in engine.cards[0]["prices"]
-
-
-def test_the_details_a_bookings_own_form_asks_are_typed_with_no_card(shop):
-    own_details(shop)
-    (shop.dir / "cart-sites.json").unlink(missing_ok=True)
-    for label, typed in [("S'inscrire", ""), ("Réserver une table", "camille@example.org")]:
-        page(shop, ORDER.format(label))
-        said = shop.tool("type_text", selector="#n", text="camille@example.org")
-        assert shop.page("document.querySelector('#n').value") == typed, said

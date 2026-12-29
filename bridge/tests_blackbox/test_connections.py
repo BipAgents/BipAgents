@@ -335,8 +335,6 @@ def test_a_write_in_notion_goes_through_only_on_the_bridges_own_connection(bridg
         asked = {"q_r_move", "q_r_blind", "q_r_replace", "q_r_bin", "q_r_issue", "q_r_coach"}
         assert wait_until(lambda: asked <= {a.get("request_id") for a in
                                             bridge.get("/v1/approvals", headers=AUTH).json()["items"]}, timeout=20)
-        lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "maison"}).json()["items"]
-        assert sorted(l["kind"] for l in lines) == ["service_write", "service_write"], lines
         assert answered() == ["r_create", "r_props"], "nothing else answered by the bridge"
         for hold in gates:
             hold.set()

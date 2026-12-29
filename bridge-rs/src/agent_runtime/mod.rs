@@ -28,9 +28,7 @@ mod sse;
 pub mod state_db;
 pub mod tools;
 pub(crate) mod work_files;
-#[cfg(target_os = "linux")]
-mod guarded_mount;
-mod file_change;
+mod volume;
 mod work_folder;
 
 #[cfg(test)]
@@ -3255,11 +3253,14 @@ impl RustAgentRuntime {
             && !(guest_turn && effective_name == "skill_manage")
         {
             let cfg = self.config.get();
-            let request = || work_files::replacement(&cfg, profile, &effective_name, &args_map);
-            if let Some(action) = request() {
+            // In its sandbox an agent changes the files of its own folders, and of those opened to it, with no card
+            // (Alex 28/12); a skill it did not write still asks.
+            let request = |confined| work_files::replacement(&cfg, profile, &effective_name, &args_map, confined);
+            let confined = request(false).is_some() && sandbox_exec::confined(&cfg, profile).await;
+            if let Some(action) = request(confined) {
                 let approved = handle.ask_approval(action.clone(), effective_name.clone(),
                     "file_removal".into(), Duration::from_secs(300)).await;
-                if !approved || request().as_ref() != Some(&action) {
+                if !approved || request(confined).as_ref() != Some(&action) {
                     return refused("Permission denied or the file changed. Nothing was written.");
                 }
             }
@@ -3315,16 +3316,6 @@ impl RustAgentRuntime {
                     match builtin_tools::exec_read_file_with_config(&cfg, profile, &args_map).await {
                         Ok(s) => (s, false, None),
                         Err(e) => builtin_error(e),
-                    }
-                }
-                "file_change" => {
-                    let h = handle.clone();
-                    let approve: sandbox_exec::ApprovalCallback = Box::new(move |cmd, desc| {
-                        Box::pin(async move { h.ask_approval(cmd, desc, "file_removal".into(), Duration::from_secs(300)).await })
-                    });
-                    match file_change::execute(profile, &args_map, Some(approve)).await {
-                        Ok(s) => (s, false, None),
-                        Err(e) => (e, true, None),
                     }
                 }
                 "write_file" => match builtin_tools::exec_write_file(profile, &args_map).await {
@@ -3465,21 +3456,13 @@ impl RustAgentRuntime {
                 other => refused(format!("Built-in tool `{other}` is not implemented yet.")),
             },
             ToolSource::InternalMcp { server, path, tool_name } => {
-                if server == crate::sandbox::SERVER_NAME && tool_name == crate::sandbox::DELETE {
-                    let cfg = self.config.get();
-                    if let Some(result) = crate::sandbox::discard_shared_output(&cfg, &profile.agent_name, &args_map) {
-                        return match result {
-                            Ok(()) => ("Deleted your shared file.".into(), false, None),
-                            Err(e) => builtin_error(e),
-                        };
-                    }
-                }
+                // Its own shared folder is one of the agent's folders: nothing deleted there asks (Alex 28/12).
+                let own_share = server == crate::sandbox::SERVER_NAME && tool_name == crate::sandbox::DELETE;
                 // Claude Finding #3 + Alex 10/12 rule: enforce MCP trust gate on ALL `trust: untrusted` servers,
-                // INCLUDING the bridge's own `bipagents_files` (shared/family folder writes & deletes)!
+                // INCLUDING the bridge's own `bipagents_files` (its other tools)!
                 // Read-only tools (`readOnlyHint == true`) pass without a card; writes/deletes ask with Hermes's EXACT strings.
-                if (def.untrusted && (!def.read_only_hint
-                    || crate::approval_level::removes_content(tool_name, &Value::Object(args_map.clone()))))
-                    || (server == crate::sandbox::SERVER_NAME && tool_name == crate::sandbox::DELETE) {
+                if !own_share && def.untrusted && (!def.read_only_hint
+                    || crate::approval_level::removes_content(tool_name, &Value::Object(args_map.clone()))) {
                     let approved = handle
                         .ask_approval(
                             removal_gate(server, tool_name, &args_map),

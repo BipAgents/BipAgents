@@ -9,7 +9,7 @@
 //! and the agent may change contacts (its address book's right, phone_rights.rs): `contacts_add` (to Outlook when
 //! the agent has no phone address book, or names it: `book`) and `contacts_update` (an `outlook:<n>` id: only the
 //! fields given; phones, e-mails, an address and a group ADDED, never removed; never its notes, never read). Never a
-//! deletion. Each one by the person's approval level as a write in their own service (approval_level.rs `at_once`,
+//! deletion. Each one by the person's approval level as a write in their own service (approval_level.rs `auto_for`,
 //! kind `contacts_write`): let through, its line in « Validé pour toi »; else a card (person_ok.rs) with « Oui »,
 //! « Toujours autoriser », « Non ». A change carries the contact's etag (`If-Match`): one changed since is left.
 //!
@@ -585,8 +585,8 @@ pub async fn write_call(state: &AppState, agent: &AgentConfig, name: &str, argum
     let summary = sentence(&config, &lang, &shown, adding, &planned.name, account);
     let address = outlook::address(&config, account);
     let kind = crate::person_ok::CONTACTS_WRITE;
-    let at_once = crate::approval_level::at_once(&config, &agent.name, kind);
-    if at_once.is_none() {
+    let at_once = crate::approval_level::auto_for(&config, &agent.name, kind);
+    if !at_once {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(format!("{:?} {}", planned.graph_id, planned.body).as_bytes());
         let card = crate::person_ok::Card {
@@ -632,7 +632,7 @@ pub async fn write_call(state: &AppState, agent: &AgentConfig, name: &str, argum
         }
         Err(fault) => return Some(outlook::fault_result(&fault, "I can't write in your Outlook contacts just now.")),
     };
-    tracing::info!(agent = %agent.name, adding, at_once = at_once.is_some(), "outlook: contact written");
+    tracing::info!(agent = %agent.name, adding, at_once, "outlook: contact written");
     let label = outlook::label(&config, account);
     let mut said = match &planned.graph_id {
         None => {
@@ -641,8 +641,7 @@ pub async fn write_call(state: &AppState, agent: &AgentConfig, name: &str, argum
         }
         Some(_) => format!("Changed in {label}'s contacts: « {} ».", crate::archives::defused(&planned.name)),
     };
-    if let Some(always) = at_once {
-        crate::approval_level::record_at_once(&config, &agent.name, kind, &summary, always, None, None);
+    if at_once {
         said.push('\n');
         said.push_str(&crate::approval_level::told(&[summary]));
     }

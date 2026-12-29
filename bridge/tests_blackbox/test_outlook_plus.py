@@ -316,11 +316,8 @@ def test_undo_after_a_tidying_done_alone(bridges, fakes):
         assert cards(bridge) == []
         box = microsoft.boxes["a"].messages
         assert box["m2"]["parentFolderId"] == box["m3"]["parentFolderId"] == "archive"
-        lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "wellness"}).json()["items"]
-        [line] = [l for l in lines if l["kind"] == "mail_archive"]
-        assert line["undo"] is True
-        undone = bridge.post(f"/v1/approvals/auto/{line['id']}/undo", headers=AUTH)
-        assert undone.status_code == 200, undone.text
+        text, failed = tool(bridge, "mail_bulk", action="undo", job=text.split("Job ")[1].split(":")[0])
+        assert not failed, text
         assert box["m2"]["parentFolderId"] == box["m3"]["parentFolderId"] == "inbox"
         # the trash: still a card
         card, text, failed = answered(bridge, "deny", "mail_bulk", action="trash", domain="shop.example")

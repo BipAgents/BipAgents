@@ -48,8 +48,7 @@ Die Engine prüft den Zugriff auf Werkzeuge (`tools.rs`) und isoliert Befehle, w
 
 - **Was hinausgeht.** `send_check.rs` und `send_guard.rs`: Das Web ist frei, ohne Karte zum Bestätigen, aber eine
   schnelle Prüfung (ohne Modellaufruf) lehnt Seiten auf den öffentlichen Phishing- und Betrugslisten ab, ebenso eine
-  Kartennummer, einen API-Schlüssel, einen privaten Schlüssel oder einen langen kodierten Block, der in einem Formular
-  oder einer Adresse hinausginge; der Agent sagt es in einem Satz. `heavy_work.rs` lässt Agenten vor großen
+  Kartennummer, einen API-Schlüssel oder einen privaten Schlüssel, der in einem Formular hinausginge; der Agent sagt es in einem Satz. `heavy_work.rs` lässt Agenten vor großen
   Installationen oder Builds auf geteilten Servern fragen; `body_limit.rs` begrenzt Anfragen; `beneath.rs` hält den
   Dateizugriff einer Sandbox in ihrem Ordner.
 - **Zahlungen.** `cards.rs`, `card_pay.rs`, `card_fill.rs`: gedeckelte virtuelle Karten, jede Zahlung freigegeben;
