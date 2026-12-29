@@ -269,6 +269,9 @@ async fn link(
             return Err(e);
         }
     };
+    if let Err(exc) = state.store.own_devices(created.as_deref().unwrap_or_default()) {
+        tracing::warn!(exc = %format!("{exc:#}"), "the phones' pushes say the old key until they register again");
+    }
     // Confirm with the new bearer immediately, without delaying the phone's local key.
     REGISTERED.notify_one();
     Ok(web::ok(json!({"bridgeKey":key})))

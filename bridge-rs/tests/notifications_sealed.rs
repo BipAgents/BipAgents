@@ -301,7 +301,11 @@ async fn the_box_says_which_install_sent_it() {
     .await;
     let mut data = common::config_dict(dir.path(), &common::Urls::default());
     data["push"] = json!({"service_url": url});
-    let app = common::TestApp::new(bipbridge::config::parse_config(&data, None).unwrap());
+    let mut config = bipbridge::config::parse_config(&data, None).unwrap();
+    let source = dir.path().join("bridge.toml");
+    std::fs::write(&source, format!("bridge_key = \"{}\"\n", config.bridge_key)).unwrap();
+    config.source_path = Some(source.to_string_lossy().into_owned());
+    let app = common::TestApp::new(config);
     let (k, phone) = common::auth();
     let tablet = app.send_json("POST", "/v1/device-keys", &[(k, phone.as_str())], &json!({"name": "iPad"})).await.json();
     let tablet = format!("Bearer {}", tablet["key"].as_str().unwrap());
@@ -313,16 +317,39 @@ async fn the_box_says_which_install_sent_it() {
         assert_eq!(answer.status, 200, "{}", answer.text());
         assert!(answer.json().get("device_id").is_none());
     }
-    let from = bipbridge::notifications::BoiteFrom::Other;
-    assert_eq!(app.app.state.push.notify_message("wellness", "out-1", "Le train part", None, from, true, false).await, 2);
-    let sent = sent.lock().unwrap();
-    for (bearer, token, key) in [(&phone, "r2.p", &test_key()), (&tablet, "r2.t", &other)] {
-        let push = &sent.iter().find(|p| p["token"].as_str().unwrap().starts_with(token)).unwrap()["payload"];
-        let plain = open(push["enc"].as_str().unwrap(), "wellness", key).unwrap();
-        let mark = hex::encode(Sha256::digest(bearer.trim_start_matches("Bearer ")))[..16].to_string();
-        assert_eq!(serde_json::from_slice::<Value>(&plain).unwrap()["from"], json!(mark));
-        assert!(!push.to_string().contains(&mark));
-    }
+    let check = |out: &'static str, count: usize| {
+        let (push, sent) = (app.app.state.push.clone(), sent.clone());
+        let phones = [(phone.clone(), "r2.p", test_key()), (tablet.clone(), "r2.t", other.clone())];
+        async move {
+            let from = bipbridge::notifications::BoiteFrom::Other;
+            assert_eq!(push.notify_message("wellness", out, "Le train part", None, from, true, false).await, count);
+            let sent = std::mem::take(&mut *sent.lock().unwrap());
+            for (bearer, token, key) in phones.iter().rev().take(count) {
+                let push = &sent.iter().find(|p| p["token"].as_str().unwrap().starts_with(token)).unwrap()["payload"];
+                let plain = open(push["enc"].as_str().unwrap(), "wellness", key).unwrap();
+                let mark = hex::encode(Sha256::digest(bearer.trim_start_matches("Bearer ")))[..16].to_string();
+                assert_eq!(serde_json::from_slice::<Value>(&plain).unwrap()["from"], json!(mark), "{out} {token}");
+                assert!(!push.to_string().contains(&mark));
+            }
+        }
+    };
+    check("out-1", 2).await;
+
+    // the computer linked to the account: it takes another key, the phone keeps the one it scanned
+    let guichet = common::spawn_fake(Router::new().fallback(|| async {
+        Json(json!({"name": "Pixel", "device": "phone-1", "account": "a", "active": ["phone-1"]}))
+    }))
+    .await;
+    std::env::set_var("BIP_TEST_HOME_GUICHET_PORT", guichet.rsplit(':').next().unwrap());
+    let linked = app.send_json("POST", "/v1/device-keys/account", &[(k, phone.as_str())], &json!({"once": "o".repeat(43)})).await;
+    assert_eq!(linked.status, 200, "{}", linked.text());
+    check("out-2", 2).await;
+
+    // that phone taken off before it registers again: told nothing more
+    let listed = app.get("/v1/device-keys", &[(k, tablet.as_str())]).await.json();
+    let id = listed["devices"].as_array().unwrap().iter().find(|d| d["name"] == "Pixel").unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(app.request("DELETE", &format!("/v1/device-keys/{id}"), &[(k, tablet.as_str())], None).await.status, 200);
+    check("out-3", 1).await;
 }
 
 fn write(payloads: Vec<Value>) {
