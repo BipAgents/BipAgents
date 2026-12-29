@@ -395,7 +395,7 @@ def test_a_broken_watcher_asks_repair_or_stop_without_a_model_call(bridges, fake
     assert (fix["kind"], fix["ref"], fix["variant"], fix["failures"], fix["reason"]) == \
         ("watcher", conn["id"], "repair", 3, "check"), fix
     assert fix["title"] == "Vie · the watcher “Créneau médecin” stopped working"
-    assert re.fullmatch(r"Since \w{3} \d{1,2}: its check doesn't work any more\.", fix["text"]), fix["text"]
+    assert re.fullmatch(r"Since \w{3} \d{1,2}(, \d{4})?: its check doesn't work any more\.", fix["text"]), fix["text"]
     assert wait_until(lambda: [p for p in fakes.apns.payloads() if card["run_id"] in json.dumps(p)], timeout=20)
     # the card says it: no line of the bridge besides
     time.sleep(1.0)

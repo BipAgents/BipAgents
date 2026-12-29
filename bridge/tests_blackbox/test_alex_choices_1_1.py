@@ -72,7 +72,7 @@ def test_1_a_watcher_unanswered_is_asked_again_saying_the_day_it_stops_then_stop
     edit_fix(bridge, conn["id"], at=time.time() - 4 * DAY - 60)
     assert wait_until(lambda: [c for c in cards(bridge, "bip-fix-", "vie") if c["run_id"] != first["run_id"]], timeout=60)
     [warned] = cards(bridge, "bip-fix-", "vie")
-    assert re.search(r"\(No: it stops\.\) With no answer, it stops on \w{3} \d{1,2}\.$", warned["bip_summary"]), warned
+    assert re.search(r"\(No: it stops\.\) With no answer, it stops on \w{3} \d{1,2}(, \d{4})?\.$", warned["bip_summary"]), warned
     assert warned["bip_fix"]["text"].endswith(".") and "With no answer, it stops on " in warned["bip_fix"]["text"]
     assert warned["bip_choices"] == ["repair", "stop"] and warned["bip_fix"]["stops_at"] > time.time() + 2 * DAY
     assert wait_until(lambda: pushed_with(fakes, warned["run_id"]), timeout=20)
