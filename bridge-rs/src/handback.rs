@@ -655,9 +655,9 @@ pub fn files_rule(links: &[String], left: &[String]) -> String {
     }
     if !left.is_empty() {
         out.push_str(&format!(
-            "This work also left these files, each with its line ready to copy (give_file is done):{}\nEnd your message \
-with the line of a finished file they asked for or will keep (a document, a picture, a spreadsheet); never a working \
-file's (notes, a check, an export, a script, data). Most often, none.\n",
+            "This work also left these files, which your person does not get:{}\nThey are most often working files \
+(notes, checks, exports, scripts, data): leave them out without a word. Only when one is the document, the picture or \
+the spreadsheet your person asked for, end your message with its line, copied from above.\n",
             tk::in_note(&lines(left))
         ));
     }
@@ -1261,9 +1261,9 @@ calendrier Garmin).\nAncien workout 1742300001 supprimé, `delete_workout` → H
         let left = ["/workspace/validation.txt".to_string(), "/workspace/budget.xlsx".to_string()];
         let told = note("task", "Budget", "Fait.", &["/envoi/bilan.pdf".into()], &left);
         assert!(told.contains("End your message with these lines:\nMEDIA:/envoi/bilan.pdf\nThis work also left"), "{told}");
-        assert!(told.contains(":\nMEDIA:/workspace/validation.txt\nMEDIA:/workspace/budget.xlsx\nEnd your message with the line of a"));
+        assert!(told.contains(":\nMEDIA:/workspace/validation.txt\nMEDIA:/workspace/budget.xlsx\nThey are most often"));
         for told in [note("task", "Budget", "Fait.", &[], &left), subagent_note("Budget", "Fait.", &[], &left), stopped_note("Budget", "time", "", &[], &left)] {
-            assert!(!told.contains("End your message with these lines") && told.contains("Most often, none.\n-->"), "{told}");
+            assert!(!told.contains("End your message with these lines") && told.contains("copied from above.\n-->"), "{told}");
         }
     }
 
