@@ -394,9 +394,7 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
     }
 
     // Browser vault tool (patch 0007 + Claude Re-measurement #10): exact Hermes v0.23.6 schema gated behind `browser` toolset!
-    // In a conversation, whose browser works in tasks, it only lists.
     if allowed("browser") && profile.browser_vault_only {
-        let actions: &[&str] = if profile.vault_list_only { &["list"] } else { &["list", "enter_code"] };
         tools.push(ToolDef {
             name: "browser_vault".into(),
             description: "What your person's vault holds for you, and the 2FA code of a saved login. Secrets never enter the conversation. Actions: list (their logins as handles, with when to use each); enter_code (after the password, on that login's own site: types the code made from its saved authenticator key; no_code_field: approve on their device). To log in, use `vault_login`. A code the site sent by SMS or e-mail: your person takes over your browser and types it on the page themselves. For payment cards, use `pay_with_card`.".into(),
@@ -405,7 +403,7 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": actions
+                        "enum": ["list", "enter_code"]
                     },
                     "handle": {
                         "type": "string",
@@ -423,6 +421,11 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
             untrusted: false,
             read_only_hint: false,
         });
+        // a conversation, whose browser works in tasks, only lists: a short text, paid on every call
+        if let Some(tool) = tools.last_mut().filter(|_| profile.vault_list_only) {
+            tool.description = "The accesses your person already keeps for you: their sites and names, never a secret. Look here before asking for one; a browser task logs in with it.".into();
+            tool.input_schema = json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["list"]}}, "required": ["action"]});
+        }
     }
 
     if allowed("vision") && (profile.model.supports_vision || profile.vision_model.is_some()) {

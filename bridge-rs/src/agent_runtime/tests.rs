@@ -2394,7 +2394,8 @@ terminal:
     let code = vault(json!({"action": "enter_code", "handle": "h3"}));
     assert!(super::browser_vault::exec_browser_vault(&http, &cfg, &chat, &code).await.unwrap_err().contains("unsupported"));
     let tool = super::builtin_tools::builtin_tool_defs(&chat).into_iter().find(|t| t.name == "browser_vault").unwrap();
-    assert_eq!(tool.input_schema["properties"]["action"]["enum"], json!(["list"]));
+    assert_eq!(tool.input_schema["properties"], json!({"action": {"type": "string", "enum": ["list"]}}));
+    assert!(tool.description.len() < 200, "paid on every call: {}", tool.description);
     // Revoke by removing `bip` from master vault items -> IMMEDIATELY gone from browser_vault!
     let items_before = master.items_for_agent("bip").unwrap();
     assert_eq!(items_before.len(), 2);
