@@ -83,11 +83,25 @@ def test_foreign_tasks_links_probes_and_runtime_files_stay_out_of_both_walks(pla
                  "docker/profile_vie/status", "docker/profile_vie/home/.hermes/auth.json",
                  "docker/profile_vie/home/.cache/cache", "docker/profile_vie/home/.ssh/id", "other/log"):
         write(base / name)
-    assert set(backup._walk(place, place.hermes_home)) == {doc}
+    lost = {}
+    assert set(backup._walk(place, place.hermes_home, lost)) == {doc}
+    assert lost == {str(root / "alias"): False}   # said, never copied
     assert {Path(p) for p, _, _ in backup.stat_walk(place, place.hermes_home)} == {doc}
     assert place.skipped(root / "link")
     assert place.skipped(root / "alias")
     assert place.skipped(root / "linkdir")
+
+
+def test_a_hard_linked_file_goes_when_all_its_names_are_in_the_sandbox(place):
+    """`ln`, a local `git clone`; uv links an environment's files to its cache, which stays out."""
+    root = place.hermes_home / "profiles/vie/sandboxes/docker/profile_vie/home"
+    doc, module = write(root / "photo.jpg"), write(root / "projet/.venv/lib/module.py")
+    (root / "double.jpg").hardlink_to(doc)
+    (root / ".cache/uv").mkdir(parents=True)
+    (root / ".cache/uv/module.py").hardlink_to(module)
+    lost = {}
+    assert set(backup._walk(place, place.hermes_home, lost)) == {doc, root / "double.jpg", module} and not lost
+    assert {Path(p) for p, _, _ in backup.stat_walk(place, place.hermes_home)} == {doc, root / "double.jpg", module}
 
 
 def test_no_profile_link_and_no_spare(place, tmp_path):

@@ -456,10 +456,13 @@ def _walk(inv, root: Path, lost: Optional[Dict[str, bool]] = None) -> Iterator[P
 
     for folder, dirs, names in os.walk(root, followlinks=False, onerror=missed):
         here = Path(folder)
+        names += [d for d in dirs if os.path.islink(here / d)]   # os.walk's `dirs` hold the links to folders
         dirs[:] = sorted(d for d in dirs if not inv.skipped(here / d))
         for name in sorted(names):
             path = here / name
             if inv.skipped(path):
+                if path in inv.foreign:
+                    lost[str(path)] = False
                 continue
             try:
                 mode = path.lstat().st_mode
@@ -522,11 +525,12 @@ def _graphroot(base: Path) -> Path:
 
 
 def _entry(path: str, st: os.stat_result) -> int:
-    """One file's mark: its path, size, time and inode (an empty file: only that it is there, a lock rewritten)."""
+    """One file's mark: its path, size, time, inode and mode (one that can be read again calls for
+    a backup); an empty file: only that it is there, a lock rewritten."""
     if st.st_size == 0 and not os.path.islink(path):
         text = f"{path}\0empty"
     else:
-        text = f"{path}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ino}"
+        text = f"{path}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ino}\0{st.st_mode}"
     return int.from_bytes(hashlib.blake2b(text.encode("utf-8", "surrogateescape"), digest_size=8).digest(), "big")
 
 
@@ -728,7 +732,7 @@ def check(base: Optional[Path] = None, config: Optional[Path] = None, now: Optio
     was = backed.get("areas") or {}
     seen = {"sum": found["sum"], "at": now, "change": change, "files": found["files"], "why": why,
             "changed": sorted(k for k in set(found["areas"]) | set(was) if found["areas"].get(k) != was.get(k))[:20]}
-    if not changed and last_ok and not (failed_at and failed_at > last_ok):
+    if not changed and last_ok and not (failed_at and failed_at > last_ok) and not state.get("unread"):
         seen["current_at"] = now   # all of it is in the last backup that worked (the seat agent tells the guichet)
     write_private(base / CHECK, {**read_json(base / CHECK), **seen})   # read again: a backup may have just ended
     if not go:
@@ -1019,7 +1023,7 @@ def _backup(base: Path, config: Optional[Path], lock_fd: int, now: Optional[floa
         unread = sum(not gone for gone in lost.values())   # gone meanwhile: normal while the place is used
         if unread or (complete and lost):
             _tell(lost)
-        # restic 0.18 only warns about a listed file it no longer finds, and ends with 0: its count tells too
+        # restic 0.18 ends with 0 for a listed file it no longer finds: its count tells
         if complete and (done.returncode or lost or locks.warning or not summary.get("snapshot_id")
                          or summary.get("total_files_processed") != expected):
             raise BackupError(INCOMPLETE)
@@ -1053,6 +1057,10 @@ def _backup(base: Path, config: Optional[Path], lock_fd: int, now: Optional[floa
         state["last_error"] = str(exc)
         state["failed_at"] = now
         write_private(state_path, state)
+        if complete:   # the place goes on here: an ordinary backup of what it holds, changed or not
+            looked = read_json(base / CHECK)
+            looked["backed"] = {**(looked.get("backed") or {}), "sum": None}
+            write_private(base / CHECK, looked)
         raise
     write_private(state_path, state)
     return state
@@ -1249,13 +1257,9 @@ INCOMPLETE = "Final backup incomplete."
 
 
 def _not_taken(stderr: str) -> Dict[str, bool]:
-    """What restic says it didn't take, as `_walk`'s `lost`: JSON errors, but plain text for a file gone before it."""
+    """What restic says it couldn't read, as `_walk`'s `lost`."""
     lost: Dict[str, bool] = {}
     for line in stderr.splitlines():
-        path = line.removesuffix(" does not exist, skipping")
-        if path != line:
-            lost[path] = True
-            continue
         with contextlib.suppress(ValueError, KeyError, TypeError, AttributeError):
             item = json.loads(line)
             if item["during"] == "archival":

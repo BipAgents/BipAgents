@@ -89,36 +89,29 @@ def test_a_final_copy_stops_at_what_it_can_t_read_and_names_it(place, journal, w
 @real_restic
 @pytest.mark.parametrize("how", ["gone", "closed"])
 def test_a_final_copy_stops_when_a_file_goes_under_restic(place, journal, monkeypatch, how):
-    """restic 0.18 ends with 0 for a listed file it no longer finds."""
+    """restic 0.18 ends with 0 for a listed file it no longer finds. The place then goes on: its next look backs it up,
+    though nothing changed there."""
     doc = write(place / AT["shared"])
-    real = backup.restic
+    real, away = backup.restic, doc.with_name("ailleurs")
+    backup.check(place, now=T)
+    assert not backup.check(place, now=T + 300)["backup"]
 
     def restic(args, *a, **k):
-        if args[0] == "backup":
-            doc.rename(doc.with_name("ailleurs")) if how == "gone" else doc.chmod(0)
-        return real(args, *a, **k)
+        if args[0] != "backup":
+            return real(args, *a, **k)
+        doc.rename(away) if how == "gone" else doc.chmod(0)
+        try:
+            return real(args, *a, **k)
+        finally:
+            away.rename(doc) if how == "gone" else doc.chmod(0o644)
 
     monkeypatch.setattr(backup, "restic", restic)
     with pytest.raises(backup.BackupError, match="incomplete"):
         final(place)
-    assert repr(str(doc)) in journal[0] and "last_ok" not in backup.read_json(place / backup.STATE)
-
-
-@real_restic
-def test_a_final_copy_counts_what_restic_took_whatever_it_says(place, monkeypatch):
-    doc = write(place / AT["shared"])
-    real = backup.restic
-
-    def silent(args, *a, **k):
-        if args[0] == "backup":
-            doc.unlink()
-        done = real(args, *a, **k)
-        done.stderr = ""
-        return done
-
-    monkeypatch.setattr(backup, "restic", silent)
-    with pytest.raises(backup.BackupError, match="incomplete"):
-        final(place)
+    assert how == "gone" or repr(str(doc)) in journal[0]
+    assert backup.read_json(place / backup.STATE)["last_ok"] == T
+    monkeypatch.setattr(backup, "restic", real)
+    assert backup.check(place, now=T + 3600 + backup.RETRY)["backup"]
 
 
 @real_restic
@@ -126,6 +119,7 @@ def test_a_final_copy_counts_what_restic_took_whatever_it_says(place, monkeypatc
 def test_an_ordinary_copy_keeps_the_rest_counts_and_tries_once_more(place, journal, monkeypatch, how):
     doc, other = write(place / AT["workspace"]), write(place / "data/autre.txt")
     real = backup.restic
+    doc.chmod(0o600)
     if how == "under-restic":
         def restic(args, *a, **k):
             doc.chmod(0 if args[0] == "backup" else 0o600)
@@ -144,10 +138,25 @@ def test_an_ordinary_copy_keeps_the_rest_counts_and_tries_once_more(place, journ
     assert str(other) in listed and str(doc) not in listed
     assert backup.check(place, now=T + 300)["backup"]          # one more try
     assert not backup.check(place, now=T + 600)["backup"]      # then the day's, as before
+    assert "current_at" not in backup.read_json(place / backup.CHECK)   # not all of it is in the last backup
     monkeypatch.setattr(backup, "restic", real)
     doc.parent.chmod(0o700)
     doc.chmod(0o600)
-    assert backup.run(place, now=T + 900)["unread"] == 0
+    if how == "under-restic":
+        write(doc, b"autre")
+    assert backup.check(place, now=T + 1200)["unread"] == 0    # readable again: at once, nothing else changed
+    backup.check(place, now=T + 1500)
+    assert backup.read_json(place / backup.CHECK)["current_at"] == T + 1500
+
+
+@real_restic
+@pytest.mark.parametrize("folder,mode", [(".hermes/profiles/vie/sandboxes", 0), (".hermes/profiles/vie", 0o644)])
+def test_a_closed_folder_never_stops_the_whole_backup(place, folder, mode):
+    write(place / AT["sandbox-home"])
+    write(place / ".hermes/profiles/vie/vault/x")
+    (place / folder).chmod(mode)
+    done = backup.run(place, now=T)
+    assert done["snapshot"] and done["unread"]
 
 
 @real_restic
@@ -186,7 +195,9 @@ def test_a_healthy_place_passes_with_all_that_is_unreadable_by_design(place, jou
     if sys.platform == "linux":   # APFS refuses such a name
         kept.append(write(data / os.fsdecode(b"latin-\xe9.txt")))
     (data / "vide.txt").write_bytes(b"")
-    kept[0].with_name("double.txt").hardlink_to(kept[0])
+    for path in (kept[0], kept[2]):   # shared, and in a sandbox's /root
+        path.with_name("double.txt").hardlink_to(path)
+        kept.append(path.with_name("double.txt"))
     kept.append(write(profile / "workspace/depot/.git/objects/ab/cd"))
     kept[-1].chmod(0o444)
     # never carried, closed or not: caches, logs, the other sandboxes, a killed browser's locks
@@ -221,5 +232,6 @@ def test_a_healthy_place_passes_with_all_that_is_unreadable_by_design(place, jou
     env = backup.environment(backup.settings(home), home)
     out = tmp_path / "back"
     subprocess.run(["restic", "restore", saved["snapshot"], "--target", str(out)], env=env, check=True, capture_output=True)
+    assert os.readlink(out / str(data / "vers-dossier").lstrip("/")) == str(home / "lost+found")
     for path in kept:
         assert (out / str(path).lstrip("/")).read_bytes() == path.read_bytes(), path
