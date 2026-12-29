@@ -99,7 +99,9 @@ pub fn cited(config: &Config, agent: &AgentConfig, text: &str) -> Vec<String> {
 /// Whether `path` is another agent's file this one only reads (`/lecture/<agent>/…`, or its copy fetched into
 /// `/fichiers/partages/<agent>/…`): never handed to the person from a work's hand-back (its holder decides).
 pub(crate) fn others(path: &str) -> bool {
-    path.starts_with("/lecture/") || path.starts_with("/fichiers/partages/")
+    // by components: « /fichiers//partages/… » is the same folder
+    let path = std::path::Path::new(path);
+    path.starts_with("/lecture") || path.starts_with("/fichiers/partages")
 }
 
 /// The files of a finished background work besides the `MEDIA:` lines of its report (Alex 07/12: Wellness's task wrote
@@ -385,5 +387,6 @@ mod tests {
         assert_eq!(given, ["/envoi/vieux.md", "/envoi/cite.pdf", "/envoi/mon plan.pdf", "/envoi/mon cite.pdf"]);
         assert_eq!(left.len(), MAX_CARDS - 1);
         assert!(others("/lecture/wellness/x.md") && others("/fichiers/partages/wellness/x.md") && !others("/partage/x.md"));
+        assert!(others("/fichiers//partages/./wellness/x.md") && !others("/lectures/x.md"));
     }
 }
