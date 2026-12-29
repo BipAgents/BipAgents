@@ -680,8 +680,7 @@ household's agents get no files): write what it needs in the message itself."),
         }
     }
     let kept = format!("its answer will be in your conversation with {shown}, which your person can open");
-    let session = crate::jobs::caller_session(hub.as_ref(), config, &agent.name, run.as_deref());
-    match crate::household_asks::ask(http, config, agent, remote, message, session.as_deref()).await {
+    match crate::household_asks::ask(http, config, agent, remote, message).await {
         crate::household_asks::Outcome::Answered(crate::agent_pairs::Answer::Text(reply)) => {
             tool_text(&format!("{} (bip/{remote}) answered:\n{}", speaker_name(&shown), agent_words(reply.trim())), false)
         }
