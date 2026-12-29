@@ -9151,3 +9151,55 @@ echo '{"id":3,"result":{"content":[{"type":"text","text":"ready"}]}}'"#).unwrap(
         assert!(text.contains("Details here.") && !text.contains(p.profile_dir.to_str().unwrap()));
     }
 }
+
+/// The answer beside an offer card is the turn's last; a card refused lets the turn go on, those words kept (29/12).
+#[tokio::test]
+async fn an_answer_beside_an_offer_card_is_said_once() {
+    for (told, calls) in [("Offer card made: « La liste ? ». It waits.", 1), ("Not offered: they just refused it.", 2)] {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        let server = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+            let count = count.clone();
+            async move {
+                if body["tools"].is_null() {
+                    return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
+                }
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                let delta = if first {
+                    json!({"content":"Un bibimbap végétarien.","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"mcp__bipagents__offer_act","arguments":"{\"label\":\"La liste ?\"}"}}]})
+                } else {
+                    json!({"content":"Voilà."})
+                };
+                let data = json!({"choices":[{"delta":delta,"finish_reason":if first {"tool_calls"} else {"stop"}}]});
+                Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(format!("data: {data}\n\ndata: [DONE]\n\n"))).unwrap()
+            }
+        }));
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", socket.local_addr().unwrap());
+        let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, agent) = make_test_place(&tmp, &url, "glm-5.3-flash");
+        let dir = profile::resolve_profile_dir(&cfg, &agent).0;
+        let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+        rt.attach_mcp_router(Router::new().route("/v1/agent-tools/mcp", post(move |axum::Json(msg): axum::Json<Value>| async move {
+            let result = match msg["method"].as_str() {
+                Some("tools/list") => json!({"tools":[{"name":"offer_act"}]}),
+                Some("tools/call") => json!({"content":[{"type":"text","text":told}]}),
+                _ => json!({"capabilities":{}}),
+            };
+            axum::Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result}))
+        })));
+        let id = rt.start_run(&agent, json!("Karim vient dîner"), "offer_once", None, None, None).unwrap();
+        let mut events = rt.run_events(&id).unwrap();
+        while let Some(Ok(ev)) = events.next().await {
+            if ev.r#type == "run.completed" { break; }
+            assert_ne!(ev.r#type, "run.failed", "{:?}", ev.data);
+        }
+        srv.abort();
+        assert_eq!(seen.load(Ordering::SeqCst), calls, "{told}");
+        let words: Vec<String> = StateDb::open(&dir).unwrap().load_active_messages("offer_once").unwrap().iter()
+            .filter(|m| m.role == "assistant").filter_map(|m| m.content.clone()).filter(|c| !c.is_empty()).collect();
+        assert_eq!(words, if calls == 1 { vec!["Un bibimbap végétarien."] } else { vec!["Un bibimbap végétarien.", "Voilà."] });
+    }
+}

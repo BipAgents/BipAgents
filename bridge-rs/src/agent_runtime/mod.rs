@@ -2860,8 +2860,10 @@ impl RustAgentRuntime {
                 if crate::vault_line::wrapped_call(&tc.name, &tc.arguments).0.strip_prefix("mcp__bipagents__")
                     == Some(crate::plans::offers::daily::TOOL));
             let mut step_failed = false;
-            // The work goes on in a task: the sentence that came with the call ends this turn, without a model call.
-            let said = apart.then(|| navigation::said(&resp.tool_calls, &resp.content)).flatten();
+            // The work goes on in a task, or waits for a card: the words that came with the call end this turn, without a
+            // model call.
+            let said = apart.then(|| navigation::said(&resp.tool_calls, &resp.content)).flatten()
+                .or_else(|| theirs.then(|| navigation::offered(&resp.tool_calls, &resp.content)).flatten());
             // Persist assistant tool-calling turn.
             let tc_json: Vec<Value> = resp
                 .tool_calls
@@ -2887,6 +2889,7 @@ impl RustAgentRuntime {
                 (flash || !resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
                 None,
             );
+            let row = stored.as_ref().ok().copied();
             if !handle.tool_stored(stored, "tool_call_storage_failed") {
                 return;
             }
@@ -3085,14 +3088,19 @@ impl RustAgentRuntime {
                 .any(|(words, _)| crate::threads::timeline::person_text(words).is_some());
             let taken = || matches!(resp.tool_calls.as_slice(), [call] if messages.last()
                 .is_some_and(|m| navigation::taken(&call.name, m["content"].as_str().unwrap_or_default())));
-            if let Some(line) = said.filter(|_| !step_failed && !more && taken()) {
-                if resp.content.trim().is_empty() {
-                    handle.say(line.clone());
+            if let Some(line) = said {
+                if !step_failed && !more && taken() {
+                    if resp.content.trim().is_empty() {
+                        handle.say(line.clone());
+                    }
+                    let stored = db.append_reply(&session_id, reply_uid(), &line, Some("stop"), None, None);
+                    self.record_real_turn_ok(&agent.name);
+                    handle.finish_reply(stored.map(Some), line, None);
+                    return;
                 }
-                let stored = db.append_reply(&session_id, reply_uid(), &line, Some("stop"), None, None);
-                self.record_real_turn_ok(&agent.name);
-                handle.finish_reply(stored.map(Some), line, None);
-                return;
+                if let Some(row) = row.filter(|_| !resp.content.is_empty()) {
+                    let _ = db.keep_words(row, &resp.content);
+                }
             }
 
             if let Some(url) = frame {

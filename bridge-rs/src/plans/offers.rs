@@ -1594,7 +1594,8 @@ done before their yes; then the app does it itself, or you get your prompt to do
 book, pay or send (each of those keeps its own card later). What only informs (the weather, a travel time, a simple \
 search) is never an offer: do it now and say it in a line (« <the day>, for <their plan>: <the weather>, <n> °C. »). \
 Never for the past, a « maybe », someone else's life, or what they just refused; at most one offer per reply; \
-don't ask them again in words. What you can offer here, now:\n{}",
+don't ask them again in words. Write your whole answer beside this call, not what it will be: the card ends your \
+reply. What you can offer here, now:\n{}",
         lines.join("\n")
     );
     if let Some(line) = learning {
@@ -2282,10 +2283,13 @@ pub fn keep_made(config: &Config, offer: &mut Offer, run: Option<&str>, now: f64
     Ok(())
 }
 
+/// How the answer of a card made starts (agent_runtime/navigation.rs `taken`).
+pub(crate) const MADE: &str = "Offer card made";
+
 /// What the agent reads once its card is made, and the card to place and push.
 fn made_called(config: &Config, agent: &AgentConfig, offer: &Offer) -> Called {
     let text = format!(
-        "Offer card made: « {} ». It waits for your person's « Oui » or « Non merci »: nothing is done before. Don't \
+        "{MADE}: « {} ». It waits for your person's « Oui » or « Non merci »: nothing is done before. Don't \
          ask them again in words.",
         offer.label
     );
