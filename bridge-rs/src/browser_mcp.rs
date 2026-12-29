@@ -1736,8 +1736,7 @@ pub const VAULT_TYPED_SECONDS: f64 = 1800.0;
 // tracker and its ordering platform asked three cards and more (Terra Moka, 09/12). Now a form sent by a click on its
 // send button, Enter or Space in it is checked in microseconds (send_check.rs `check_form`): its host against the
 // public phishing and scam lists (`danger`: the bridge's digests file, browsers.rs), and what the agent typed into its
-// visible fields (never hidden fields nor passwords) for a card's number, a secret or an encoded blob to another
-// site. A hit: that one sending is not made and the agent tells its person in one sentence (`send_check::refusal`).
+// visible fields (never hidden fields nor passwords) for a card's number or a secret. A hit: that one sending is not made and the agent tells its person in one sentence (`send_check::refusal`).
 // A script still sends nothing (it only runs once V8 proves it only reads, `read_only`).
 
 /// A send target as the page's script gives it (`SEND_JS` `sendHost`): the host the form goes to, the page's host and
@@ -1852,36 +1851,6 @@ const typedIn = (f, free) => [...f.querySelectorAll('input, textarea')].filter((
 .map((i) => String(i.value || '')).filter((v) => v).join('\\n').slice(0, 16000); \
 const sendHost = (f, b) => { const h = sendTo(f, b); return h ? h + '\\u001f' + (f.ownerDocument.location.hostname || '') + '\\u001f' + typedIn(f, false) \
 + '\\u001f' + typedIn(f, true) : ''; }; ";
-
-/// Where the bridge writes down the links of a mail the agent read (browsers.rs `seen_links`), beside `busy`: rows of
-/// `{k: send_check::link_key, t: when}`. Only digests: never the links themselves.
-pub const SEEN_LINKS_FILE: &str = "seen-links.json";
-/// How long such a link is the mail's own for the quick check.
-pub const SEEN_LINKS_SECONDS: f64 = 1800.0;
-
-/// Whether `url` is a link of a mail the agent read lately (`SEEN_LINKS_FILE` at `path`).
-pub fn link_seen(path: &Path, url: &str, now: f64) -> bool {
-    let key = crate::send_check::link_key(url);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
-        .unwrap_or_default()
-        .iter()
-        .filter(|r| r.get("t").and_then(Value::as_f64).is_some_and(|t| t <= now && now - t < SEEN_LINKS_SECONDS))
-        .any(|r| r.get("k").and_then(Value::as_str) == Some(key.as_str()))
-}
-
-/// The script that tells whether `url` (its fragment aside) is a link of the page, or written in its text. Read only.
-pub fn on_page_script(url: &str) -> String {
-    let url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
-    format!(
-        "(() => {{ const u = {url}; const bare = (x) => String(x || '').split('#')[0].replace(/&amp;/g, '&'); \
-let n = bare(u); try {{ n = bare(new URL(u, location.href).href); }} catch (x) {{}} const b = bare(u); \
-const docs = [document]; for (const f of document.querySelectorAll('iframe, frame')) {{ try {{ if (f.contentDocument) docs.push(f.contentDocument); }} catch (x) {{}} }} \
-return docs.some((d) => [...d.querySelectorAll('a[href], area[href]')].some((a) => bare(a.href) === n) \
-|| (d.body && (d.body.innerText.includes(b) || d.body.innerText.includes(n)))); }})()"
-    )
-}
 
 /// The guard's hash of a value (`GUARD_JS` `h`: FNV-1a over its UTF-16 code units), as the page computes it.
 pub fn guard_hash(value: &str) -> String {
@@ -3944,32 +3913,13 @@ impl Proxy {
         Some(proxy)
     }
 
-    /// The quick check of an address the agent opens, from the page it is on (`current_tab.url`): the refusal, or None. A
-    /// link of the page it is on, or of a mail it just read (`SEEN_LINKS_FILE`), is the page's or the mail's own, not
-    /// one it made up: only a known-bad site stops it (review 09/12: click tracking, magic links).
-    async fn url_refused(&self, url: &str, instance: &str) -> Option<String> {
-        let danger = (!self.danger_path.as_os_str().is_empty()).then_some(self.danger_path.as_path());
-        let from = self.current_tab.url.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let from = url::Url::parse(&from).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
-        let (host, why) = crate::send_check::check_url(url, &from, danger)?;
-        if why != crate::send_check::Why::Danger {
-            let seen = self.config.get("busy").and_then(Value::as_str).filter(|p| !p.is_empty()).is_some_and(|busy| {
-                link_seen(&Path::new(busy).with_file_name(SEEN_LINKS_FILE), url, crate::py::time_time())
-            });
-            let on_page = !seen
-                && !instance.is_empty()
-                && match self.look(instance, &on_page_script(url)).await {
-                    Some(Value::Bool(on)) => on,
-                    Some(Value::String(text)) => text == "true",
-                    _ => false,
-                };
-            if seen || on_page {
-                log(&format!("navigate: a link of what the agent just read, let through ({host})"));
-                return None;
-            }
-        }
-        log(&format!("navigate: stopped by the quick check ({host})"));
-        Some(crate::send_check::refusal(&why, &host))
+    /// The refusal of an address the agent opens on a known-bad site (send_check.rs), or None.
+    fn url_refused(&self, url: &str) -> Option<String> {
+        let host = url::Url::parse(url).ok()?.host_str()?.to_lowercase();
+        crate::send_check::danger_listed(&self.danger_path, &host).then(|| {
+            log(&format!("navigate: stopped by the quick check ({host})"));
+            crate::send_check::refusal(&crate::send_check::Why::Danger, &host)
+        })
     }
 
     /// The quick check of the send targets `values` (`send_refusal`): the refusal the agent reads, or None.
@@ -8894,11 +8844,11 @@ impl Proxy {
             log(&format!("{tool}: refused (a password field, or a card's details)"));
             return Ok(refusal);
         }
-        // an address the agent opens, in this tab or a new one (review 09/12: new_tab skipped it): the quick check
-        // (send_check.rs: a known-bad site, a secret or an encoded blob in it to another site than the page's), no card
+        // an address the agent opens, in this tab or a new one (review 09/12: new_tab skipped it): never a known-bad
+        // site (send_check.rs)
         if matches!(tool, "navigate" | "new_tab") {
             let url = args.get("url").and_then(Value::as_str).unwrap_or("");
-            if let Some(text) = self.url_refused(url, &instance).await {
+            if let Some(text) = self.url_refused(url) {
                 return Ok(refused(&text));
             }
             // the person's own details in the address (its path or query): their card first, as typed (review #2)
@@ -10723,7 +10673,7 @@ mod tests {
     /// counted, and a refused address never becomes the page the agent is on).
     #[test]
     fn the_quick_checks_refusals_are_its_own() {
-        for text in [crate::send_check::refusal(&crate::send_check::Why::Blob, "collect.evil.example"),
+        for text in [crate::send_check::refusal(&crate::send_check::Why::Danger, "collect.evil.example"),
                      crate::send_check::typing_refusal("API key")] {
             assert!(own_refusal(&refused(&text)), "{text}");
         }
@@ -10739,7 +10689,6 @@ mod tests {
                 || script.contains("const sendVT = [{\"o\":\"https://extranet.example.fr\",\"h\":\"abc\"}]"));
             assert!(script.contains("typedIn(f, true)") && script.contains("sendOther"));
         }
-        assert!(on_page_script("https://a.example/?x=\"'").contains("const u = \"https://a.example/?x=\\\"'\""));
     }
 
     #[test]

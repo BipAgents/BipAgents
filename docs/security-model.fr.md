@@ -33,8 +33,8 @@ effectuées dans BipAgents. Les clés, demandes et correctifs de la passerelle H
   L'agent ne les voit jamais.
 - 📦 **Chaque agent isolé exécute ses commandes dans son propre bac à sable.** Les mots de passe du coffre et
   tes cartes enregistrées n'arrivent jamais au modèle ; une vérification automatique rapide arrête en plus un site
-  connu comme dangereux, et les fuites naïves de ce que le modèle connaît (une clé, un numéro de carte ou un bloc de
-  données codées qu'il tape ou met dans une adresse). Ce n'est pas un mur : ce qu'envoient les programmes d'un agent
+  connu comme dangereux, et les fuites naïves de ce que le modèle connaît (une clé ou un numéro de carte qu'il
+  tape). Ce n'est pas un mur : ce qu'envoient les programmes d'un agent
   lui échappe, à part les listes d'hameçonnage et les noms qui transportent des données.
 - 🤝 **Un agent n'écrit qu'aux agents que tu as reliés**, et on te demande au bout de 4 messages entre eux.
 - 👨‍👩‍👧 **Les personnes avec qui tu partages un agent ne peuvent pas utiliser ses outils sur tes données.**
@@ -277,7 +277,7 @@ comptent sont donc celles du code.
 |---|---|---|
 | Payer, mots de passe, envoyer en ton nom, supprimer via les outils protégés | ✅ toujours une carte | |
 | Mots de passe du coffre et cartes enregistrées qui arrivent au modèle | ✅ jamais : le coffre les tape lui-même | |
-| Un site connu comme dangereux ; une clé, un numéro de carte ou un bloc codé que le navigateur tape ou ouvre (fuites naïves) | ✅ refusé, l'agent le dit | |
+| Un site connu comme dangereux ; une clé ou un numéro de carte que le navigateur tape (fuites naïves) | ✅ refusé, l'agent le dit | |
 | Ce qu'envoient les programmes du bac à sable (dans TLS) | ❌ invisible, à part les listes d'hameçonnage et les noms qui transportent des données | |
 | Le reste de ce qui part vers un site, en clair | | ⚠️ règle de personnalité |
 | Messages entre agents | ✅ seulement le long des liens, 4 au plus | |
@@ -303,16 +303,11 @@ comptent sont donc celles du code.
     dernier reste ; sans aucun, rien n'est refusé. Les prestataires de paiement (ceux des cartes) et les grandes
     plateformes de boutiques (Stripe, PayPal, Adyen, Mollie, Shopify, Lightspeed…) ne sont jamais refusés par ces
     listes ; une boutique sous une plateforme partagée (`*.myshopify.com`) peut l'être ;
-  - ce que l'agent a **tapé dans les champs visibles d'un formulaire** ou mis **dans la requête d'une adresse** qu'il
-    ouvre (dans son onglet ou un nouveau ; une clé ou un jeton dans son chemin ou sa partie utilisateur aussi), quand cela contient un **numéro de carte** (Luhn), une **clé d'API** de forme connue (`sk-`
+  - ce que l'agent a **tapé dans les champs visibles d'un formulaire**, quand cela contient un **numéro de carte** (Luhn), une **clé d'API** de forme connue (`sk-`
     d'OpenAI/Anthropic, GitHub, GitLab, AWS, Google, Slack, clés live de Stripe), une **clé privée**, ou, vers un autre
-    site que celui de la page, un **jeton d'accès** (JWT) ou un **long bloc codé** (200 caractères et plus de base64 ou
-    d'hexadécimal aléatoire). Jamais le fragment d'une adresse (il ne quitte pas le navigateur), ni un lien de la page
-    où est l'agent ou d'un mail qu'il a lu dans les 30 dernières minutes (suivi des clics, lien magique d'un site : le
-    bridge garde les empreintes des liens d'un mail lu à côté du navigateur) ; un identifiant tapé par le coffre et un
-    champ qui dit être un autre numéro (un SIRET, un code client) ne sont pas lus comme un numéro de carte, ni les
-    paramètres propres des liens signés connus (liens présignés S3 et Cloud Storage : une facture, un billet ; une clé
-    de navigateur Google Maps) comme une fuite ;
+    site que celui de la page, un **jeton d'accès** (JWT). Un identifiant tapé par le coffre et un champ qui dit
+    être un autre numéro (un SIRET, un code client) ne sont pas lus comme un numéro de carte. Dans une adresse que
+    l'agent ouvre, seul un numéro de carte est refusé ;
   - une **clé d'API, un jeton ou une clé privée tapés** n'importe où dans une page (`type_text`, `paste_text` : un
     champ de formulaire, une zone modifiable, un champ dans un shadow root, un champ qu'un script envoie), comme un
     numéro de carte ;
@@ -426,8 +421,9 @@ comptent sont donc celles du code.
 >   n'atteint personne d'elle-même (une page partagée dans Notion montre le changement à qui la voit). Tu le vois après, sur la page de la routine.
 > - **Ce qu'on a accepté de perdre le 09/12/2026**, avec les cartes de sites : un agent manipulé peut envoyer tes
 >   mails, tes notes ou le texte de ton Carnet **en clair** à n'importe quel site absent des listes (un formulaire,
->   une adresse, un fichier envoyé, la requête d'un programme) : la vérification rapide attrape les secrets, les
->   numéros de carte, les blocs codés et les sites connus comme dangereux, pas un texte lisible. Il n'y a plus de
+>   une adresse, un fichier envoyé, la requête d'un programme) : la vérification rapide attrape les secrets tapés, les
+>   numéros de carte et les sites connus comme dangereux, pas un texte lisible, ni un texte codé ou une clé dans une
+>   adresse (depuis la 1.3.3 : un piège n'avait qu'à demander du texte clair). Il n'y a plus de
 >   limite de volume (les plafonds de 64 Ko / 256 Ko ont disparu), un site malveillant tout neuf n'est pas encore sur
 >   les listes, et ce qu'envoient les scripts d'une page eux-mêmes (balises, mesures d'audience) n'est jamais regardé.
 >   Ce qui reste contre cela : la règle de personnalité ci-dessus et les cartes pour les paiements, les mots de passe

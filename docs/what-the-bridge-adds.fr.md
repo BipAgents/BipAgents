@@ -47,7 +47,7 @@ Le moteur contrôle les outils (`tools.rs`) et isole les commandes quand c’est
 
 - **Ce qui sort.** `send_check.rs` et `send_guard.rs` : le web est libre, sans carte à valider, mais une vérification
   rapide (sans appel au modèle) refuse un site des listes publiques d'hameçonnage et d'arnaques, ainsi qu'un numéro de
-  carte, une clé d'API, une clé privée ou un long bloc codé qui partirait dans un formulaire ou une adresse ; l'agent
+  carte, une clé d'API ou une clé privée qui partirait dans un formulaire ; l'agent
   le dit en une phrase. `heavy_work.rs` fait
   demander les agents avant une grosse installation ou compilation sur un serveur partagé ; `body_limit.rs` limite la
   taille des requêtes ; `beneath.rs` garde l'accès aux fichiers d'un bac à sable sous son dossier.

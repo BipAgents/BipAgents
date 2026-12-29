@@ -31,7 +31,7 @@ through BipAgents only. References to gateway keys, prompts and patches describe
 - 🔑 **The vault types your passwords and cards itself**, only on the site you saved them for. The agent never sees them.
 - 📦 **Each sandboxed agent runs commands in its own box.** Your vault passwords and saved cards never reach
   the model at all; a quick automatic check also stops a known-bad site, and the naive leaks of what the model does
-  know (a key, a card number or a block of encoded data it types or puts in an address). It is not a wall: what an
+  know (a key or a card number it types). It is not a wall: what an
   agent's programs send is opaque to it, apart from the phishing lists and names carrying data.
 - 🤝 **An agent only writes to the agents you linked**, and you are asked after 4 messages between them.
 - 👨‍👩‍👧 **People you share an agent with can't use its tools on your data.**
@@ -283,7 +283,7 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 |---|---|---|
 | Paying, passwords, sending in your name, deleting through protected tools | ✅ always a card | |
 | Vault passwords and saved cards reaching the model | ✅ never: the vault types them itself | |
-| A known-bad site; a key, card number or encoded blob the browser types or opens (naive leaks) | ✅ refused, the agent says it | |
+| A known-bad site; a key or a card number the browser types (naive leaks) | ✅ refused, the agent says it | |
 | What the sandbox's programs send (inside TLS) | ❌ opaque, apart from the phishing lists and data-carrying names | |
 | What else is sent to a site, in plain words | | ⚠️ personality rule |
 | Messages between agents | ✅ only along links, capped at 4 | |
@@ -306,16 +306,11 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
     one stays; with none, nothing is refused. Payment providers (the card providers' hosts) and big shop platforms
     (Stripe, PayPal, Adyen, Mollie, Shopify, Lightspeed…) are never refused by these lists; a shop below a shared
     platform (`*.myshopify.com`) still can be;
-  - what the agent **typed into a form's visible fields** or put **in an address's query** it opens (in its tab or a
-    new one; a key or a token in its path or user part too), when it holds a
+  - what the agent **typed into a form's visible fields**, when it holds a
     **card number** (Luhn), an **API key** of a known shape (OpenAI/Anthropic `sk-`, GitHub, GitLab, AWS, Google,
-    Slack, Stripe live keys), a **private key**, or, going to another site than the page's, an **access token** (JWT)
-    or a **long encoded blob** (200+ characters of random base64 or hex). Never an address's fragment (it never leaves
-    the browser), and never a link of the page the agent is on or of a mail it read in the last 30 minutes (click
-    tracking, a site's magic link: the bridge keeps digests of a read mail's links beside the browser); an identifier
-    the vault typed and a field labelled as another number (a SIRET, a client code) are not read as a card's number,
-    nor the own parameters of well-known signed links (S3 and Cloud Storage presigned links: an invoice, a ticket; a
-    Google Maps browser key) as a leak;
+    Slack, Stripe live keys), a **private key**, or, going to another site than the page's, an **access token** (JWT).
+    An identifier the vault typed and a field labelled as another number (a SIRET, a client code) are not read as a
+    card's number. In an address the agent opens, only a card number is refused;
   - an **API key, token or private key typed** anywhere in a page (`type_text`, `paste_text`: a form's field, an
     editable area, a shadow root's, a field a script sends), as a card's number is;
   - a **host name carrying data** (a random 40+ character label: DNS exfiltration's shape), in the proxy.
@@ -415,7 +410,8 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 >   Notion shows the change to whoever it is shared with). The person sees it afterwards on the routine's page.
 > - **What we gave up on 09/12/2026**, with the site cards: a steered agent can send the person's mail, notes or
 >   Carnet text **in plain words** to any site not on the lists (a form, an address, an upload, a program's request):
->   the quick check catches secrets, card numbers, encoded blobs and known-bad sites, not readable text. There is no
+>   the quick check catches typed secrets, card numbers and known-bad sites, not readable text, nor encoded text or a
+>   key in an address (since 1.3.3: a trap only had to ask for plain words). There is no
 >   volume limit any more (the 64 KB / 256 KB budgets are gone), a fresh malicious site is not on the lists yet, and
 >   what a page's own scripts send (beacons, telemetry) is never looked at. What stays against it is the personality
 >   rule above and the cards for payments, passwords and sending in the person's name.

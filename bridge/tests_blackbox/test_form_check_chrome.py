@@ -54,11 +54,6 @@ def guard_hash(text):
     return format(x, "x")
 
 
-def link_key(url):
-    """send_check.rs `link_key`: the first 8 bytes of the link's SHA-256 (its fragment aside), in hex."""
-    return hashlib.sha256(url.replace("&amp;", "&").split("#")[0].encode()).digest()[:8].hex()
-
-
 # the agent's browser in production: its container's prefix holds « exec », so the proxy acts through Chrome's DevTools
 # itself (`cdp_capable`: cdp_type_text, cdp_click_element, cdp_navigate). Here a stand-in that runs nothing (exit 1:
 # « not held »), never a command on this machine.
@@ -218,22 +213,10 @@ def test_links_people_get_every_day_open(browser):
     browser.tool("navigate", url=f"{browser.base}/links.html")
     said = browser.tool("navigate", url=f"{other}/sent.html?e={UPN}&id=7")
     assert "Not sent" not in said, said
-    # a link of a mail the agent read (browsers.rs `seen_links`)
-    mailed = f"{other}/sent.html?upn={UPN}&src=mail"
-    (browser.dir / "seen-links.json").write_text(json.dumps([{"k": link_key(mailed), "t": time.time()}]))
+    # one the agent read elsewhere (a mail's): opened too
     browser.tool("navigate", url=f"{browser.base}/order.html")
-    said = browser.tool("navigate", url=mailed)
+    said = browser.tool("navigate", url=f"{other}/sent.html?upn={UPN}&t={JWT}")
     assert "Not sent" not in said, said
-
-
-def test_a_secret_to_another_site_is_still_refused(browser):
-    other = f"http://localhost:{browser.site.server_address[1]}"
-    browser.tool("navigate", url=f"{browser.base}/order.html")
-    said = browser.tool("navigate", url=f"{other}/sent.html?t={JWT}")
-    assert said.startswith("Not sent to localhost: it carries a secret (access token)."), said
-    said = browser.tool("navigate", url=f"{other}/sent.html?d={UPN}x")
-    assert said.startswith("Not sent to localhost: it carries a long encoded block"), said
-    assert browser.page("location.pathname") == "/order.html"
 
 
 def own_details(browser, given=()):
@@ -357,23 +340,24 @@ def test_the_persons_details_in_an_address_ask_their_card(both_browsers):
     assert browser.page("location.pathname") == "/signup.html"
 
 
-def test_enter_after_typing_checks_what_was_typed(devtools_browser):
-    """Google review #7: type_text with press_enter checks the form with what was just typed in it: an encoded blob to
+def test_enter_after_typing_checks_the_form(devtools_browser):
+    """Google review #7: type_text with press_enter checks the form like a click on its button: a key in it to
     another site is not sent."""
     browser = devtools_browser
     fresh_purchase(browser)
     browser.tool("navigate", url=f"{browser.base}/order.html")
-    said = browser.tool("type_text", selector="#amount", text=UPN, press_enter=True)
+    browser.page("document.getElementById('message').value = 'sk-proj-abcdefghijklmnopqrstuvwxyz0123'")
+    said = browser.tool("type_text", selector="#amount", text="30", press_enter=True)
     assert "Not sent to localhost" in said, said
     time.sleep(1.0)
     assert browser.page("location.pathname") == "/order.html"
 
 
 def test_a_search_form_sending_elsewhere_is_checked_too(browser):
-    """Google review #8: a search form (`role=search`) is checked like any form: a blob to another site is not sent."""
+    """Google review #8: a search form (`role=search`) is checked like any form: a key to another site is not sent."""
     fresh_purchase(browser)
     browser.tool("navigate", url=f"{browser.base}/search.html")
-    browser.tool("type_text", selector="#q", text=UPN)
+    browser.page("document.getElementById('q').value = 'sk-proj-abcdefghijklmnopqrstuvwxyz0123'")
     said = browser.tool("click_element", selector="#s")
     assert said.startswith("Not sent to localhost"), said
     time.sleep(1.0)
