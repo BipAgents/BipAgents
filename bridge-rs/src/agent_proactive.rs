@@ -331,7 +331,7 @@ mod tests {
         set_level(&config, "vie", Level::Smart).unwrap();
         let smart = with_block(&config, "vie", soul);
         assert!(smart.contains(BASIC_RULE) && smart.contains(SMART_RULE));
-        assert!(SMART_RULE.contains("offer_act"));
+        assert!(SMART_RULE.contains("offer_act") && SMART_RULE.contains("at most one"));
         set_level(&config, "vie", Level::Off).unwrap();
         let off = with_block(&config, "vie", soul);
         assert!(!off.contains("plan_propose") && !off.contains(SMART_RULE));

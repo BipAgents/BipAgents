@@ -6540,11 +6540,14 @@ fn navigation_guidance_keeps_short_actions_inline_and_uses_page_state() {
         "site's own links",
         "same tab",
         "never substitute",
-        "sign in themselves",
+        "ask_secret",
+        "take over your browser",
         "one action for todo_list",
     ] {
         assert!(system.contains(rule), "{rule}");
     }
+    // (29/12) an access is asked for, never the reason to stop
+    assert!(!system.contains("the person must sign in themselves"));
     assert!(!crate::tool_diet::BROWSER_DIRECT.contains(&"spawn_browser"));
     assert!(crate::tool_diet::BROWSER_DIRECT.contains(&"navigate"));
 }
@@ -6555,17 +6558,43 @@ fn navigation_blocker_is_explained_once_even_on_rescue_and_handback() {
     let tmp = tempfile::tempdir().unwrap();
     let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
     let profile = load_profile(&cfg, &agent);
+    // (29/12) in a conversation what is missing is asked for all together (`finishing…`): no reply cut to one sentence
+    assert!(!build_prompt(&profile, None, false, &HashSet::new()).system_prompt.contains(handback::BLOCKED_RULE));
     for text in [
-        build_prompt(&profile, None, false, &HashSet::new()).system_prompt,
         handback::stopped_note("Order", "loop", "", &[], &[]),
         handback::note("task", "Order", "A login is required.", &[], &[]),
         handback::note("task", "Order", "", &["/bipagents/pages/test/p.html".into()], &[]),
         loop_brake::rescue_input_said(&loop_brake::Over::PageReads, "fr", &[], None),
     ] {
-        for rule in ["one short sentence", "what is missing", "never guess", "do not repeat", "20 words", "No recap"] {
+        for rule in ["everything you need", "never guess", "never repeat", "No recap"] {
             assert!(text.contains(rule), "{rule} missing from {text}");
         }
+        assert!(!text.contains("20 words"));
         assert!(!text.contains("propose one or two concrete ways"));
+    }
+}
+
+/// 29/12: an agent works back from what its person wants, asks once for all that only they can give, and never hands
+/// over something empty. Its person's matters stay out of what a guest, the family's or a project's agent reads.
+#[test]
+fn finishing_goes_to_the_result_and_is_the_persons_own_agents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
+    for model in ["glm-5.3-flash", "deepseek-flash", "mistral-5-flash"] {
+        let mut profile = load_profile(&cfg, &agent);
+        profile.model.model = model.into();
+        let own = build_prompt(&profile, None, false, &HashSet::new()).system_prompt;
+        assert_eq!(own.matches("# Finishing the job").count(), 1, "{model}");
+        for rule in ["still be left for them to do", "all together", "Never hand over something empty", "only with evidence"] {
+            assert!(own.contains(rule), "{model}: {rule}");
+        }
+        let guest = build_prompt(&profile, None, true, &HashSet::new()).system_prompt;
+        profile.is_family_or_project = true;
+        let shared = build_prompt(&profile, None, false, &HashSet::new()).system_prompt;
+        for text in [guest, shared] {
+            assert!(text.contains("# Finishing the job") && text.contains("only with evidence"), "{model}");
+            assert!(!text.contains("saved logins") && !text.contains("ask for it once"), "{model}");
+        }
     }
 }
 

@@ -46,6 +46,10 @@ pub struct Graph {
     pub second: Option<Shared>,
     /// A slow Microsoft: each PATCH done at once, its answer only after this wait (a run still going on).
     pub slow_patch: Option<std::time::Duration>,
+    /// No file is taken on a draft.
+    pub no_attachments: bool,
+    /// The `Content-Range` of each piece put at an upload session's address.
+    pub pieces: Vec<String>,
 }
 
 pub type Shared = Arc<Mutex<Graph>>;
@@ -170,6 +174,11 @@ async fn graph_answer(graph: Shared, method: Method, uri: Uri, headers: HeaderMa
             _ => reply(400, json!({"error": "invalid_grant"})),
         };
     }
+    if path.starts_with("/upload/") {
+        assert!(header("authorization").is_empty(), "the bearer never goes to the upload address");
+        graph.lock().unwrap().pieces.push(header("content-range"));
+        return reply(200, json!({}));
+    }
     let graph = match header("authorization").as_str() {
         "Bearer at-1" | "Bearer at-2" => graph,
         // the second account's own mailbox, calendars and contacts
@@ -257,6 +266,30 @@ async fn graph_answer(graph: Shared, method: Method, uri: Uri, headers: HeaderMa
             draft["parentFolderId"] = json!("drafts-id");
             g.messages.insert(id, draft.clone());
             reply(201, draft)
+        }
+        // a draft's file in one call (Graph takes under 3 MB so), or an upload session's address
+        ("POST", ["messages", id, "attachments"]) => {
+            if g.no_attachments {
+                return reply(413, json!({"error": {"code": "ErrorMessageSizeExceeded"}}));
+            }
+            let mut file: Value = serde_json::from_str(&body).unwrap();
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(text(&file, "contentBytes")).unwrap();
+            assert!(bytes.len() < 3 * 1024 * 1024, "Graph refuses it in one call");
+            file["size"] = json!(bytes.len() + 150);
+            let Some(m) = g.messages.get_mut(*id) else { return not_found() };
+            let mut files = m["attachments"].as_array().cloned().unwrap_or_default();
+            files.push(file);
+            m["attachments"] = json!(files);
+            reply(201, json!({"id": "file"}))
+        }
+        ("POST", ["messages", id, "attachments", "createUploadSession"]) => {
+            let item = serde_json::from_str::<Value>(&body).unwrap()["AttachmentItem"].clone();
+            let Some(m) = g.messages.get_mut(*id) else { return not_found() };
+            let mut files = m["attachments"].as_array().cloned().unwrap_or_default();
+            files.push(json!({"@odata.type": "#microsoft.graph.fileAttachment", "name": item["name"], "size": item["size"]}));
+            m["attachments"] = json!(files);
+            reply(201, json!({"uploadUrl": format!("http://{}/upload/{id}", header("host"))}))
         }
         ("POST", ["messages", id, "createReply"]) => {
             let Some(original) = g.messages.get(*id).cloned() else { return not_found() };
@@ -445,7 +478,7 @@ pub async fn fake_graph() -> (String, Shared) {
                    "companyName": "Kerfy"}),
         ];
     }
-    let router = Router::new().fallback(serve).with_state(graph.clone());
+    let router = Router::new().fallback(serve).layer(axum::extract::DefaultBodyLimit::disable()).with_state(graph.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });

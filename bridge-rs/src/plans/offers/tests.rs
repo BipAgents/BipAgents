@@ -1034,6 +1034,14 @@ fn bench_an_offer_s_subject_as_the_models_write_it_is_taken() {
     assert!(draft(&none, "vie", &all(), PARIS, n).unwrap_err().contains("about"), "nothing given: still asked");
 }
 
+/// 29/12: the tool told a routine to end on an offer, which the bridge refuses there (agent_tools.rs, 17/12).
+#[test]
+fn a_turn_nobody_is_in_is_not_invited_to_offer() {
+    let said = tool(&all(), None)["description"].as_str().unwrap().to_string();
+    assert!(said.contains("in your person's own conversation"), "{said}");
+    assert!(!said.contains("routine's") && !said.contains("watcher"), "{said}");
+}
+
 /// Proactive-tune's bench (24/11): the Spark's smart agent offered « Je réserve la table de 8 chez L'Auberge des
 /// Canuts, samedi 28 au soir ? » and the bridge showed it. An offer that is itself booking, paying, buying or sending
 /// is refused (design §3b.3: they are only later steps with their own card); looking or comparing is not.

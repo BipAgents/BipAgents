@@ -193,6 +193,59 @@ async fn connected_once_mail_read_searched_drafted_and_tidied_after_a_card() {
     assert_eq!(graph.lock().unwrap().messages["m3"]["parentFolderId"], "deleted-id");
 }
 
+/// 29/12: a draft with the files it announces, and the agent's own made again; the person's never.
+#[tokio::test]
+async fn an_outlook_draft_encloses_files_and_the_agent_replaces_only_its_own() {
+    let (url, graph) = fake_graph().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config_for(dir.path(), &url, true);
+    let uploads = dir.path().join("files");
+    std::fs::create_dir_all(&uploads).unwrap();
+    std::fs::write(uploads.join("plan.png"), b"\x89PNG").unwrap();
+    std::fs::write(uploads.join("scan.pdf"), vec![b'x'; 5 * 1024 * 1024]).unwrap();
+    let coach = config.agents.get_mut("coach").unwrap();
+    coach.upload_dir_host = Some(uploads.to_string_lossy().into_owned());
+    coach.upload_dir_container = Some("/fichiers".into());
+    let app = TestApp::new(config);
+    let (k, v) = auth();
+    assert_eq!(connect(&app, &[(k, v.as_str())], "good").await.0, 200);
+    let (_, tickets) = tool(&app, "mail_search", json!({"query": "Ticket"}), "h1").await;
+    let ticket = tickets.split("id ").nth(1).unwrap().split(' ').next().unwrap().to_string();
+    let reply = |body: &str, files: Value, replace: bool| {
+        json!({"reply_to_id": ticket, "subject": "Re: Ticket 42", "body": body, "files": files, "replace": replace})
+    };
+    let drafts = |folder: &str| -> Vec<Value> {
+        let g = graph.lock().unwrap();
+        g.messages.values().filter(|m| m["isDraft"] == true && m["parentFolderId"] == folder).cloned().collect()
+    };
+
+    let (failed, said) = tool(&app, "mail_draft", reply("Sans rien", json!([]), false), "h1").await;
+    assert!(!failed && said.contains("No file attached."), "{said}");
+    let (failed, said) = tool(&app, "mail_draft", reply("Encore", json!([]), false), "h1").await;
+    assert!(failed && said.contains("replace: true"), "{said}");
+    // replaced, with a small file and a large one (sent by pieces, under 4 MB each)
+    let both = json!(["/fichiers/plan.png", "/fichiers/scan.pdf"]);
+    let (failed, said) = tool(&app, "mail_draft", reply("Voici", both, true), "h1").await;
+    assert!(!failed && said.contains("Attached: plan.png (1 KB), scan.pdf (5120 KB)."), "{said}");
+    assert!(said.contains("in place of your earlier one"), "{said}");
+    assert_eq!((drafts("drafts-id").len(), drafts("deleted-id").len()), (1, 1));
+    assert_eq!(drafts("drafts-id")[0]["attachments"].as_array().unwrap().len(), 2);
+    assert_eq!(graph.lock().unwrap().pieces, ["bytes 0-3932159/5242880", "bytes 3932160-5242879/5242880"]);
+    // a file Outlook refuses: no half-made draft stays, the one before does
+    graph.lock().unwrap().no_attachments = true;
+    let (failed, said) = tool(&app, "mail_draft", reply("Raté", json!(["/fichiers/plan.png"]), true), "h1").await;
+    assert!(failed, "{said}");
+    assert_eq!(drafts("drafts-id").len(), 1);
+    assert_eq!(drafts("drafts-id")[0]["body"]["content"], "Voici");
+    // the person changed it: theirs
+    for m in graph.lock().unwrap().messages.values_mut().filter(|m| m["parentFolderId"] == "drafts-id") {
+        m["body"]["content"] = json!("Voici, merci");
+    }
+    let (failed, said) = tool(&app, "mail_draft", reply("Autre", json!([]), true), "h1").await;
+    assert!(failed && said.contains("they edit that draft"), "{said}");
+    assert_eq!(drafts("drafts-id")[0]["body"]["content"], "Voici, merci");
+}
+
 #[tokio::test]
 async fn the_calendars_listed_beside_the_others_and_every_write_asked_first() {
     let (url, graph) = fake_graph().await;
