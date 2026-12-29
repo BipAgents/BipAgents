@@ -180,11 +180,11 @@ pub async fn ask(model: &Model, user: &str) -> Result<(String, i64, i64), String
     let (mut spent_in, mut spent_out) = (0, 0);
     let mut format_dropped = false;
     for _ in 0..3 {
-        let mut request = HTTP.post(format!("{}/chat/completions", model.base)).json(&body);
+        let mut request = HTTP.post(format!("{}/chat/completions", model.base));
         if !model.key.is_empty() {
             request = request.header("Authorization", format!("Bearer {}", model.key));
         }
-        let resp = request.send().await.map_err(|e| format!("the model can't be reached ({e})"))?;
+        let resp = crate::model_route::post_short(request, &body).await.map_err(|e| format!("the model can't be reached ({e})"))?;
         let status = resp.status().as_u16();
         let raw = resp.bytes().await.map_err(|e| e.to_string())?;
         if status == 400 && !format_dropped && String::from_utf8_lossy(&raw).contains("response_format") {

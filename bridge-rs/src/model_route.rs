@@ -171,12 +171,27 @@ fn mistral_short(base: &str, body: &mut Value) -> bool {
     true
 }
 
-/// Keep bounded calls from spending the whole allowance on default reasoning.
+/// Keep bounded calls from spending the whole allowance on default reasoning. At home, none at all: a server told nothing
+/// thinks at its own level (« high » on Alex's Sparks, 29/12), to be sent with [`post_short`].
 /// Don't add a router-specific parameter to an arbitrary OpenAI-compatible server.
 pub(crate) fn short_effort(base: &str, body: &mut Value) {
-    if !mistral_short(base, body) && routes_effort(base) {
+    if mistral_short(base, body) {
+    } else if routes_effort(base) {
         body["reasoning_effort"] = json!("low");
+    } else if crate::outside_model::own_address(base) {
+        no_thinking(base, body);
     }
+}
+
+/// A short call sent; once more without the template's switches to a server that refuses them.
+pub(crate) async fn post_short(request: reqwest::RequestBuilder, body: &Value) -> reqwest::Result<reqwest::Response> {
+    let again = request.try_clone();
+    let response = request.json(body).send().await?;
+    let refused = matches!(response.status().as_u16(), 400 | 422) && body.get("chat_template_kwargs").is_some();
+    let Some(again) = again.filter(|_| refused) else { return Ok(response) };
+    let mut body = body.clone();
+    body.as_object_mut().map(|map| map.remove("chat_template_kwargs"));
+    again.json(&body).send().await
 }
 
 /// Drop only the template's thinking switches, including ones from an older profile.
@@ -348,8 +363,30 @@ mod tests {
         }
         let mut local = json!({"model":"local"});
         short_effort("http://localhost/v1", &mut local);
-        assert!(local.get("reasoning_effort").is_none());
+        assert!(local.get("reasoning_effort").is_none() && local["chat_template_kwargs"]["enable_thinking"] == false);
+        let mut cloud = json!({"model":"gpt"});
+        short_effort("https://api.openai.com/v1", &mut cloud);
+        assert_eq!(cloud, json!({"model":"gpt"}));
         assert!(!mandatory_reasoning(400, r#"{"error":{"message":"invalid tools","input":"reasoning is mandatory"}}"#));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_refuses_the_template_switches_still_answers() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        let app = Router::new()
+            .route("/strict", post(|Json(body): Json<Value>| async move {
+                if body.get("chat_template_kwargs").is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK }
+            }))
+            .route("/broken", post(|| async { StatusCode::BAD_REQUEST }));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let mut body = json!({"model":"local"});
+        short_effort(&url, &mut body);
+        let http = reqwest::Client::new();
+        for (path, status) in [("strict", 200), ("broken", 400)] {
+            assert_eq!(post_short(http.post(format!("{url}/{path}")), &body).await.unwrap().status(), status, "{path}");
+        }
     }
 
     #[test]
