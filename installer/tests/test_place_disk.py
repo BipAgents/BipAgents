@@ -131,7 +131,7 @@ def test_no_place_is_said_encrypted_while_the_server_s_free_space_may_hold_what_
     monkeypatch.setattr(disk.subprocess, "run", lambda *a, **k: None)   # systemctl
     disk.drop("bip2")
     assert disk.swept(), "an encrypted place that goes leaves nothing to read"
-    disk.unknown()   # (older tools were here: they say nothing of the clear places they wiped)
+    os.unlink(disk.FREE)   # (older tools were here: seat-agent.py refresh_tools)
     Path(disk.image("bip")).write_bytes(b"")
     assert disk.clean() is True, "a server from before: its free space is not known, its first encrypted place asks"
 
@@ -424,6 +424,7 @@ def agent(tmp_path, monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "DISK_KEYS", str(tmp_path / "keys"))
+    monkeypatch.setattr(module, "DISK_FREE", str(tmp_path / "free-space"))
     return module
 
 
@@ -485,10 +486,10 @@ def test_the_server_s_tools_never_go_back_to_those_that_cannot_open_its_disks(ag
     monkeypatch.setattr(agent, "shared_revision_allowed", lambda: True)
     (cloud / "seat-agent.py").write_text("older")
     (lib / "seat-agent.py").write_text("this one")
-    said = []
-    monkeypatch.setattr(agent, "_place_disk", lambda: type("Disk", (), {"unknown": staticmethod(lambda: said.append(1))}))
+    Path(agent.DISK_FREE).write_text("swept")
     agent.refresh_tools(str(tmp_path / "repo"), str(lib))
-    assert (lib / "seat-agent.py").read_text() == "older" and said == [1], "nothing here needs these, but they say less"
+    assert (lib / "seat-agent.py").read_text() == "older", "nothing here needs these"
+    assert not Path(agent.DISK_FREE).exists(), "but they say nothing of the clear places they wipe"
     (lib / "seat-agent.py").write_text("this one")
     Path(agent.DISK_KEYS).mkdir()
     (Path(agent.DISK_KEYS) / "bip2.json").write_text("{}")
@@ -497,6 +498,41 @@ def test_the_server_s_tools_never_go_back_to_those_that_cannot_open_its_disks(ag
     (cloud / "place-disk.py").write_text("opens them")
     agent.refresh_tools(str(tmp_path / "repo"), str(lib))
     assert (lib / "seat-agent.py").read_text() == "older"
+
+
+@pytest.mark.parametrize("pulled", (True, False))
+def test_a_server_still_beats_when_its_first_update_is_followed_by_an_older_place(tmp_path, pulled):
+    """Review of 29/12: the update brings the agent, then a place installed again at the version before puts root's
+    checkout back, in the same round: the agent looked for place-disk.py there, without end, and no round beat again."""
+    from bipinstall import server_tools
+    lib, var = tmp_path / "lib", tmp_path / "var"
+    repo, cloud = lib / "repo", lib / "repo" / "installer" / "cloud"
+    cloud.mkdir(parents=True)
+    git = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *a],
+                                    check=True, capture_output=True)
+    git("init", "-q")
+    (cloud / "seat-agent.py").write_text("def health():\n    return {}\n")   # 1.3.2's knows no place-disk.py
+    git("add", "-A"), git("commit", "-qm", "before"), git("tag", "before")
+    server_tools.refresh(repo, lib, root_only=False)
+    for name in ("seat-agent.py", "place-disk.py"):
+        (cloud / name).write_text((CLOUD / name).read_text().replace("/usr/local/lib/bipagents", str(lib))
+                                  .replace("/var/lib/bipagents", str(var)))
+    git("add", "-A"), git("commit", "-qm", "this version")
+    if pulled:
+        server_tools.refresh(repo, lib, root_only=False)
+    else:   # the shared Hermes failed before its pull: the agent before took what it knew of
+        (lib / "seat-agent.py").write_bytes((cloud / "seat-agent.py").read_bytes())
+    git("checkout", "-q", "before")
+
+    def beats():
+        spec = importlib.util.spec_from_file_location("seat_agent_round", lib / "seat-agent.py")
+        agent = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(agent)
+        return agent.health()
+    if not pulled:
+        with pytest.raises(FileNotFoundError):   # one round lost: the agent before is back for the next
+            beats()
+    assert beats() == {}
 
 
 def test_an_order_that_needs_the_place_s_files_waits_while_its_disk_is_closed(tmp_path, monkeypatch):

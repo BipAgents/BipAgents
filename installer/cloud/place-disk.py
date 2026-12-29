@@ -368,12 +368,6 @@ def dirty():
     write(FREE, "dirty")
 
 
-def unknown():
-    """Older tools take over: they wipe clear places and say nothing."""
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(FREE)
-
-
 def clean():
     """The server's free space written over, unless it was since the last clear place went (`dirty`): only where a place
     is encrypted (nobody is told anything of the others). One that failed is tried again an hour later. True: done now."""

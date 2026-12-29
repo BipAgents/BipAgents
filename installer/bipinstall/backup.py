@@ -909,7 +909,7 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
     return done
 
 
-def _backup(base: Path, config: Optional[Path], lock_fd: int, now: Optional[float], *, complete=False) -> Dict:
+def _backup(base: Path, config: Optional[Path], lock_fd: int, now: Optional[float]) -> Dict:
     from . import moving
     data = settings(base)
     state_path = base / STATE
@@ -956,10 +956,6 @@ def _backup(base: Path, config: Optional[Path], lock_fd: int, now: Optional[floa
         finally:
             if locks.since is not None:
                 state["sqlite_locked_since"] = locks.since
-        if complete and lost:   # before restic: the snapshot of before stays the latest
-            _tell(lost)
-            raise BackupError(INCOMPLETE)
-        expected = len({path for path in listed if not path.is_symlink()})
         write_private(stage / "manifest.json", manifest)
         write_private(stage / "seen.json", seen)
         listing = stage / "files"
@@ -973,12 +969,8 @@ def _backup(base: Path, config: Optional[Path], lock_fd: int, now: Optional[floa
         summary = _summary(done.stdout)
         lost.update(_not_taken(done.stderr))
         unread = sum(not gone for gone in lost.values())   # gone meanwhile: normal while the place is used
-        if unread or (complete and lost):
+        if unread:
             _tell(lost)
-        # restic 0.18 ends with 0 for a listed file it no longer finds: its count tells
-        if complete and (done.returncode or lost or locks.warning or not summary.get("snapshot_id")
-                         or summary.get("total_files_processed") != expected):
-            raise BackupError(INCOMPLETE)
         # Keep rollback copies through failed, partial or still-locked backups.
         # The old installer can regenerate its cache from the live databases.
         if done.returncode == 0 and summary.get("snapshot_id") and not locks.warning:
@@ -1009,10 +1001,6 @@ def _backup(base: Path, config: Optional[Path], lock_fd: int, now: Optional[floa
         state["last_error"] = str(exc)
         state["failed_at"] = now
         write_private(state_path, state)
-        if complete:   # the place goes on here: an ordinary backup of what it holds, changed or not
-            looked = read_json(base / CHECK)
-            looked["backed"] = {**(looked.get("backed") or {}), "sum": None}
-            write_private(base / CHECK, looked)
         raise
     write_private(state_path, state)
     return state
@@ -1205,9 +1193,6 @@ def thin(state: Dict, env: Dict[str, str], now: float, path: Path, deadline: flo
         state.pop(key, None)
 
 
-INCOMPLETE = "Final backup incomplete."
-
-
 def _not_taken(stderr: str) -> Dict[str, bool]:
     """What restic says it couldn't read, as `_walk`'s `lost`."""
     lost: Dict[str, bool] = {}
@@ -1220,7 +1205,7 @@ def _not_taken(stderr: str) -> Dict[str, bool]:
 
 
 def _tell(lost: Dict[str, bool]) -> None:
-    """In the place's journal, whoever runs the backup (a move's root side drops our stderr): paths only, a few."""
+    """In the place's journal: paths only, a few."""
     named = ", ".join(f"{path!r}{' (gone)' if gone else ''}" for path, gone in list(lost.items())[:10])
     syslog.syslog(syslog.LOG_WARNING, f"bipagents-backup: {len(lost)} not backed up: {named}")
 

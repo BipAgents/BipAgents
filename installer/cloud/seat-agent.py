@@ -479,7 +479,8 @@ def refresh_tools(repo=SHARED_REPO, lib=LIB):
         if glob.glob(os.path.join(DISK_KEYS, "*.json")):
             log("BipAgents' checkout can't open this server's encrypted disks: its tools stay as they are")
             return
-        _place_disk().unknown()   # (they say nothing of the clear places they wipe)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(DISK_FREE)   # they say nothing of the clear places they wipe
     for name in TOOLS:
         if name == "seat-agent.py" and not shared_revision_allowed():
             continue  # another seat's ordinary rollback must not replace this guard
@@ -3252,6 +3253,7 @@ def places_memory(root=CGROUP_USERS, path=SAMPLES, proc="/proc"):
 
 PLACES_DISKS = "/var/lib/bipagents/places"
 DISK_KEYS = "/var/lib/bipagents/disk-keys"             # an encrypted place's (place-disk.py)
+DISK_FREE = "/var/lib/bipagents/free-space"            # whether the server's free space is clean (its FREE)
 PLACE_DISK_GIB = 5
 GIB = 1024 * 1024 * 1024
 DISK_STATE = "/var/lib/bipagents/disk.json"            # each place's last measure and level (root's)

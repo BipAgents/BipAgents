@@ -45,6 +45,8 @@ packages:
   # Each place's disk encrypted at rest when its setup asks for it (place-disk.py; then also run space-hardening.sh as
   # root: swap encrypted, no core dumps, logs in memory).
   - cryptsetup-bin
+  # A place installed at 1.3.2 opens its agents' files through it (bridge-rs guarded_mount.rs): goes once none can be.
+  - fuse3
   # The server's ready-made Hermes comes packed with zstd; root's BipAgents reads its settings with PyYAML.
   - zstd
   - python3-yaml
