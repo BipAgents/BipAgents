@@ -71,7 +71,7 @@ pub fn py_isalnum(text: &str) -> bool {
 }
 
 /// Kept by `[^\w.\-+@()\[\],]+` (Python's Unicode `\w`).
-fn is_safe(c: char) -> bool {
+pub(crate) fn is_safe(c: char) -> bool {
     c == '_' || is_alnum(c) || ".-+@()[],".contains(c)
 }
 
@@ -522,7 +522,8 @@ pub fn open_to_sandbox(root: &str) -> anyhow::Result<()> {
 }
 
 /// Delete stored uploads older than `retention_days` (only files the bridge wrote), never those in `kept`
-/// (`<month>/<id12>-<name>`: the long texts' files, kept with their conversation, threads/long_texts.rs).
+/// (`<month>/<id12>-<name>`: the long texts' files, kept with their conversation, threads/long_texts.rs; the ones a
+/// routine of the agent cites, files_kept.rs `cited`).
 pub fn purge_uploads(
     root: &str,
     retention_days: i64,

@@ -473,6 +473,41 @@ pub fn all(config: &Config, agent: Option<&str>) -> Vec<Routine> {
     load(config).routines.into_iter().filter(|r| agent.is_none_or(|a| r.agent == a)).collect()
 }
 
+/// What `agent`'s routines say, paused ones too: their words (a proposal's, a staged transfer's), their skills' names,
+/// and for a job still in its Hermes (a personal one keeps them there) its scripts. An error when that can't be known
+/// now: the files they read are kept on it (files_kept.rs `cited`).
+pub(crate) async fn said_by(state: &AppState, agent: &AgentConfig) -> anyhow::Result<Vec<String>> {
+    let config = state.config();
+    let moved = try_load(&config)?.unwrap_or_default().migrated.contains(&agent.name);
+    let jobs = if moved || state.hermes.is_rust_agent(agent) {
+        Vec::new()
+    } else {
+        inventory::jobs(state, agent, inventory::Phase::Discovery).await.ok_or_else(|| anyhow::anyhow!("its Hermes gives no list of its jobs"))?
+    };
+    // the book read after them: a job moved meanwhile is in one or the other
+    Ok(words_of(&config, try_load(&config)?.unwrap_or_default(), agent, &jobs))
+}
+
+fn words_of(config: &Config, book: Book, agent: &AgentConfig, jobs: &[Dict]) -> Vec<String> {
+    let staged = book.transfers.into_iter().map(|t| t.routine);
+    let ours = book.routines.into_iter().chain(staged).filter(|r| r.agent == agent.name);
+    let mut said: Vec<String> = ours
+        .flat_map(|r| [Some(r.prompt), r.say, r.change.map(|c| c.prompt)].into_iter().flatten().chain(r.skills))
+        .collect();
+    let scripts = crate::agents_admin::profile_folder(config, agent).join("scripts");
+    let (now, zone) = (py::time_time(), zone(config));
+    for job in jobs.iter().filter(|j| !matches!(hermes_clock(j, now, zone), Ok(HermesClock::Archived))) {
+        let text = |key: &str| job.get(key).and_then(Value::as_str).map(str::to_string);
+        said.extend(text("prompt"));
+        said.extend(job.get("skills").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+        for script in ["script", "monitor_script"].into_iter().filter_map(text) {
+            said.extend(std::fs::read_to_string(scripts.join(&script)).ok());
+            said.push(script);
+        }
+    }
+    said
+}
+
 pub fn get(config: &Config, id: &str) -> Option<Routine> {
     load(config).routines.into_iter().find(|r| r.id == id)
 }
@@ -4150,6 +4185,30 @@ mod tests {
         assert!(migrates_jobs(&config));
         std::fs::write(dir.path().join("existing-hermes.json"), r#"{"preexisting": true}"#).unwrap();
         assert!(!migrates_jobs(&config));
+    }
+
+    /// What keeps the files its routines read (files_kept.rs): a paused one, a proposal, a job of a personal Hermes.
+    #[test]
+    fn all_an_agents_routines_say() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::notebook::tests_config(dir.path());
+        let agent = AgentConfig { name: "support".into(), ..Default::default() };
+        let clock = json!({"kind": "cron", "expr": "0 13 * * *"});
+        let book: Book = serde_json::from_value(json!({"routines": [
+            {"id": "a", "agent": "support", "name": "Midi", "prompt": "lis a.md", "schedule": clock, "enabled": false, "skills": ["kit"],
+             "change": {"card": {"id": "c", "at": 1.0}, "prompt": "lis b.md", "schedule": clock}},
+            {"id": "b", "agent": "vie", "name": "Soir", "prompt": "lis c.md", "schedule": clock},
+        ]})).unwrap();
+        let scripts = crate::agents_admin::profile_folder(&config, &agent).join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(scripts.join("tri.py"), "open('e.md')").unwrap();
+        let jobs: Vec<Dict> = serde_json::from_value(json!([
+            {"id": "j", "prompt": "lis d.md", "script": "tri.py", "enabled": false, "state": "paused",
+             "schedule": {"kind": "cron", "expr": "0 18 * * *"}},
+            {"id": "k", "prompt": "lis f.md", "enabled": false, "state": "completed",
+             "schedule": {"kind": "once", "run_at": "2026-11-01T08:00:00+01:00"}},
+        ])).unwrap();
+        assert_eq!(words_of(&config, book, &agent, &jobs), ["lis a.md", "lis b.md", "kit", "lis d.md", "open('e.md')", "tri.py"]);
     }
 
     #[test]

@@ -1429,7 +1429,7 @@ fn make_dir(path: &Path) -> std::io::Result<()> {
 }
 
 /// The bridge's stored uploads (`<month>/<id12>-<name>`), as relative paths.
-fn stored_files(root: &Path) -> BTreeMap<PathBuf, u64> {
+pub(crate) fn stored_files(root: &Path) -> BTreeMap<PathBuf, u64> {
     use crate::files::{MONTH_DIR, STORED_NAME};
     let mut found = BTreeMap::new();
     let Ok(months) = std::fs::read_dir(root) else { return found };
