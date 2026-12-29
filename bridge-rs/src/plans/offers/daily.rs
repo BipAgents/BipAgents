@@ -3,7 +3,6 @@
 use super::*;
 use chrono::NaiveDate;
 
-pub(crate) mod discoveries;
 mod subjects;
 pub use subjects::Subject;
 
@@ -41,7 +40,6 @@ struct Receipt {
 pub struct Pace {
     stopped: bool,
     recent: Vec<Request>,
-    interests: Vec<Request>,
     limit: usize,
     ignored: usize,
     misses: usize,
@@ -61,7 +59,6 @@ impl Default for Pace {
     fn default() -> Self {
         Self {
             recent: vec![],
-            interests: vec![],
             stopped: false,
             limit: START,
             ignored: 0,
@@ -356,7 +353,6 @@ pub fn set_enabled(config: &Config, enabled: bool) -> bool {
         s.daily.stopped = !enabled;
         if !enabled {
             s.daily.recent.clear();
-            s.daily.interests.clear();
             s.daily.last = None;
             s.offers.retain(|o| !o.idea);
         }
@@ -412,7 +408,6 @@ pub fn on_message(config: &Config, text: &str) -> Option<String> {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Fact {
     Idea,
-    Reading,
     Deadline { tomorrow: bool },
     Change,
 }
@@ -467,7 +462,7 @@ pub(crate) async fn fact(
             && match kind {
                 Fact::Change => s.daily.change_day.as_deref() != Some(&date),
                 Fact::Deadline { .. } => s.daily.deadline_day.as_deref() != Some(&date),
-                Fact::Idea | Fact::Reading => true,
+                Fact::Idea => true,
             }
     };
     let before = load(&c);
@@ -482,12 +477,7 @@ pub(crate) async fn fact(
             return None;
         }
         let id = format!("daily:{}", print(&s.key, &[identity]));
-        // Only web readings can repeat a subject under different wording.
-        // Local ideas use the sentence and reminders use the event ID.
-        let daily_subject = (kind == Fact::Reading).then(|| Subject::new(&s.key, topic));
-        if s.same.iter().any(|p| p.print == id && now - p.at < SAME_DAYS * DAY)
-            || daily_subject.as_ref().is_some_and(|subject| subject.recent(s, now))
-        {
+        if s.same.iter().any(|p| p.print == id && now - p.at < SAME_DAYS * DAY) {
             return None;
         }
         if !alert {
@@ -499,10 +489,10 @@ pub(crate) async fn fact(
         match kind {
             Fact::Change => s.daily.change_day = Some(date.clone()),
             Fact::Deadline { .. } => s.daily.deadline_day = Some(date.clone()),
-            Fact::Idea | Fact::Reading => {}
+            Fact::Idea => {}
         }
         let notify = s.daily.take_notice(now);
-        s.same.push(Print { agent: agent.name.clone(), at: now, print: id.clone(), daily_subject, ..Print::default() });
+        s.same.push(Print { agent: agent.name.clone(), at: now, print: id.clone(), ..Print::default() });
         s.daily.opportunities += 1;
         if alert {
             s.daily.alerts += 1;
@@ -693,21 +683,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn web_readings_still_reject_a_reworded_subject_from_another_source() {
-        let (_dir, c) = fixture();
-        let state = AppState(std::sync::Arc::new(crate::app::Services::new(c.clone()).unwrap()));
-        let agent = &c.agents["vie"];
-        let day = ZONE.with_ymd_and_hms(2026, 12, 14, 17, 5, 0).unwrap().timestamp() as f64;
-        let read = async |at, id: &str, topic: &str| {
-            py::TEST_TIME.scope(at, fact(&state, agent, id, topic, topic, Fact::Reading, |_| true)).await
-        };
-        assert!(read(day, "reading:a", "Le LOU reçoit Toulon à Gerland").await);
-        assert!(!read(day + 3. * DAY, "reading:b", "Toulon affronte le LOU").await);
-        assert!(read(day + 3. * DAY, "reading:c", "Concert au Transbordeur").await);
-        state.outbox.close().await;
-    }
-
     #[test]
     fn distinct_appointment_titles_are_admitted_but_repeated_titles_and_ids_are_not() {
         let now = py::time_time();
@@ -763,6 +738,31 @@ mod tests {
         assert!(!again.recent(&load(&other), now + DAY));
         let file = std::fs::read_to_string(path(&c)).unwrap();
         assert!(!file.contains("Carnot") && !file.contains("marché"));
+    }
+
+    /// What 1.3.2 kept for the ideas removed since (an interest, a reading's subject, a forecast's day) reads as before,
+    /// and goes at the next save: 1.3.2 finds its own defaults.
+    #[test]
+    fn a_1_3_2_file_with_the_removed_ideas_keeps_the_rest() {
+        let now = py::time_time();
+        let (_dir, c) = fixture();
+        std::fs::create_dir_all(path(&c).parent().unwrap()).unwrap();
+        let request = json!({"agent": "vie", "at": now, "words": ["a", "b", "c"]});
+        let subject = json!({"exact": "e", "words": ["a"], "venues": ["v"]});
+        let old = json!({"daily": {"stopped": true, "interests": [request], "recent": [request], "limit": 2, "deliveries": 4},
+            "same": [{"agent": "vie", "at": now, "print": "daily:x", "daily_subject": subject}]});
+        std::fs::write(path(&c), old.to_string()).unwrap();
+        let read = load(&c);
+        assert!(read.doubt == Doubt::None && read.lost == 0. && read.same.len() == 1);
+        assert_eq!((read.daily.limit, read.daily.deliveries, enabled(&c)), (2, 4, Some(false)));
+        assert!(set_enabled(&c, true) && !std::fs::read_to_string(path(&c)).unwrap().contains("interests"));
+        let ideas = std::path::Path::new(&c.data_dir()).join("offer_ideas.json");
+        let runs = json!([{"at": now, "agent": "vie", "reason": "silent", "reading": true, "told": false}]);
+        let old = json!({"agents": {"vie": {"last_pass": now}}, "runs": runs,
+            "spend": {"forecast_day": "2026-12-28", "month": "2026-12", "eur": 0.01}});
+        std::fs::write(ideas, old.to_string()).unwrap();
+        let read = crate::offer_ideas::load(&c);
+        assert_eq!((read.spend.eur, read.runs.len(), read.agents["vie"].last_pass), (0.01, 1, now));
     }
 
     #[test]
@@ -928,41 +928,6 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let pace = load(&c).daily;
         assert_eq!((pace.deliveries, pace.alerts), (0, 1));
-        state.outbox.close().await;
-    }
-
-    #[tokio::test]
-    async fn a_new_calendar_date_needs_an_explicit_interest_and_the_exact_link() {
-        let (_dir, c) = fixture();
-        let state = AppState(std::sync::Arc::new(crate::app::Services::new(c.clone()).unwrap()));
-        let now = py::time_time().floor();
-        let mut copy = json!({"agents":["vie"],"at":now-100.,"events":[]}).as_object().unwrap().clone();
-        crate::calendar::write(&c, &copy).unwrap();
-        let line = "Je veux visiter le musée Lumière https://museum.example/visite";
-        discoveries::interest(&c, "bip", line, now - 60.);
-        discoveries::interest(&c, "vie", "Musée Lumière https://museum.example/visite", now - 60.);
-        assert!(load(&c).daily.interests.is_empty());
-        discoveries::interest(&c, "vie", line, now - 60.);
-        assert_eq!(load(&c).daily.interests.len(), 1);
-        assert!(!std::fs::read_to_string(path(&c)).unwrap().contains("museum.example"));
-        let start = ZONE.timestamp_opt(now as i64 + 86400, 0).unwrap().to_rfc3339();
-        copy.insert("at".into(), json!(now));
-        copy.insert(
-            "events".into(),
-            json!([{"id":"e","title":"Musée Lumière","start":start,
-            "notes":"https://elsewhere.example/visite"}]),
-        );
-        crate::calendar::write(&c, &copy).unwrap();
-        discoveries::review(&state, now).await;
-        assert_eq!(load(&c).daily.deliveries, 0);
-        copy.get_mut("events").unwrap()[0]["notes"] = json!("https://museum.example/visite");
-        crate::calendar::write(&c, &copy).unwrap();
-        discoveries::review(&state, now).await;
-        discoveries::review(&state, now).await;
-        let rows = state.store.run("SELECT text FROM outbox", vec![]).await.unwrap();
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0]["text"].as_str().unwrap().contains("https://museum.example/visite"));
-        assert!(load(&c).daily.interests.is_empty());
         state.outbox.close().await;
     }
 

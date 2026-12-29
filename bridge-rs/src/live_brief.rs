@@ -1201,9 +1201,6 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
             && !crate::family_thread::is_common(&config, &agent.name)
             && !shown.as_ref().is_some_and(|t| t.hidden || t.kind == "routine")
             && !crate::plans::sources::seen_by_others(&config, &agent.name, &session);
-        if private && kinds.is_empty() {
-            crate::plans::offers::daily::discoveries::interest(&config, &agent.name, &text, now);
-        }
         crate::notebook::ask::on_message(&agent.name, &session, &text, now);
         if crate::notebook::enabled(&config, &agent.name) {
             if let Err(err) = crate::notebook::followups::on_message(&config, &agent.name, &session, moment.busy, now) {

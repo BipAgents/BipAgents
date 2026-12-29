@@ -1372,11 +1372,10 @@ async fn security_invariants_ssrf_symlink_sandbox_master_vault_and_guest_gates()
     let scrubbed = scrub_vault_secrets("https://shop.test/?p=My%21Pass%3F99", &["My!Pass?99".into()]);
     assert!(!scrubbed.contains("Pass"), "URL-encoded secret must be scrubbed: {scrubbed}");
 
-    // 7. `guest_turns_closed` and `closes_tools` return true on Rust agents even with empty `hermes.root`!
+    // 7. `guest_turns_closed` returns true on Rust agents even with empty `hermes.root`!
     cfg.hermes.root.clear();
     cfg.hermes.rust_agent = true;
     assert!(crate::agent_shares::guest_turns_closed(&cfg, Some(&agent)));
-    assert!(crate::plans::offers::closes_tools(&cfg, &agent));
 }
 
 #[test]
