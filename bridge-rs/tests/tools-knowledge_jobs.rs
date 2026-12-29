@@ -470,7 +470,7 @@ async fn a_task_over_at_its_limit_says_in_one_line_what_it_found() {
     let note = common::without_now(runs[1]["input"].as_str().unwrap());
     assert!(note.starts_with("<!--bip:task-limit\nYour background work « Mutuelles » stopped before its end: it reached \
 the most it may spend."), "{note}");
-    assert!(note.contains("Write ONE line to your person now") && note.contains("no amount"), "{note}");
+    assert!(note.contains("Write to your person now") && note.contains("as briefly as you can") && note.contains("no amount"), "{note}");
     assert!(!note.contains('€') || note.contains("no amount"), "never an amount but the rule's word: {note}");
     let done = jobs::load(&config, &id).unwrap();
     assert_eq!((done["state"].as_str(), done["reason"].as_str()), (Some("done"), Some("limit")));
