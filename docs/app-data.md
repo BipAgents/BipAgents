@@ -118,7 +118,7 @@ their server on the all-included offer. Everything personal goes here, with that
   the household that hosts the agent, with the key of their family link: directly, or, for a home install out of
   reach, through the home bridge's own long poll to it. Never through Kerfy Studio's servers. **The family agent**: the
   person's messages, photos and files go there, into one conversation common to the members its creator chose (their
-  first names on their messages), its files kept there (30 days by default); for a scanned PDF, the words the phone
+  first names on their messages), its files kept there (30 days by default, or as long as one of its routines uses them); for a scanned PDF, the words the phone
   read from its pages go with it (iOS Vision on the phone; Android ML Kit text recognition, §4). **A personal agent a
   relative shares**: read-only, the phone only fetches the owner's conversations with it (from the share on, or
   earlier ones if the owner chose), never its memory. The members' notifications come from their own bridge, sealed

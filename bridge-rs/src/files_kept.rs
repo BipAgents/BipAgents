@@ -17,8 +17,12 @@
 //!
 //! A photo sent in a conversation and never filed is erased after 30 days whatever the choice (Carnet v2, Alex 9/11):
 //! « filed » is a photo the Carnet names (a page holds its file's name) or one under `notebook/` (the Papiers, B3).
+//!
+//! A file one of the agent's routines reads (paused ones too) stays as long as one cites it ([`cited`]), then follows the
+//! rules above (29/12: Support's reply kit, read twice a day, went after 30 days).
 //! No Python counterpart.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -27,9 +31,10 @@ use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
 use serde_json::{json, Value};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::app::AppState;
-use crate::config::Config;
+use crate::config::{AgentConfig, Config};
 use crate::py;
 use crate::web::{self, ApiResult};
 
@@ -115,9 +120,84 @@ fn filed(config: &Config, file: &Path) -> bool {
     })
 }
 
-/// The sent photos older than `PHOTO_DAYS` that the Carnet does not hold, erased. Returns how many; the agents whose
-/// uploads changed come with them (their sandbox's copy to sync).
-pub fn purge_photos(config: &Config, now: f64) -> (usize, Vec<String>) {
+/// The agent's stored uploads (`<month>/<id12>-<name>`) its routines cite, its triggers included: in their words, or in
+/// its own skills they name. An error when its routines can't be read now: nothing of its may be purged on it.
+pub async fn cited(state: &AppState, agent: &AgentConfig) -> anyhow::Result<HashSet<String>> {
+    let config = state.config();
+    let mut said = crate::routines::said_by(state, agent).await?;
+    let triggers = crate::triggers::snapshot(&config)?.triggers;
+    said.extend(triggers.into_iter().filter(|t| t.agent == agent.name).map(|t| t.prompt));
+    let agent = agent.clone();
+    Ok(tokio::task::spawn_blocking(move || cited_in(&config, &agent, said)).await?)
+}
+
+/// Cited: by its stored name, whatever the folders before it (this machine's, the sandbox's); by the path of its month's
+/// folder; or by the name it was sent under, extension included: then only the last one sent under it, so that a
+/// common name (« image.jpg ») never keeps them all. The uploads' root alone keeps nothing.
+fn cited_in(config: &Config, agent: &AgentConfig, mut said: Vec<String>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Some(root) = agent.upload_dir_host.as_deref().filter(|r| !r.is_empty() && !said.is_empty()) else { return out };
+    let asked = flat(&said.join("\n"));
+    for (skill, folder) in crate::own_skills::folders(&crate::agents_admin::profile_folder(config, agent)) {
+        if skill.get("name").and_then(Value::as_str).is_some_and(|name| names(&asked, &flat(name))) {
+            said.extend(std::fs::read_to_string(folder.join("SKILL.md")).ok());
+        }
+    }
+    let said = said.join("\n");
+    let words = flat(&said);
+    let roots: Vec<&str> = [Some(root), agent.upload_dir_container.as_deref()].into_iter().flatten().filter(|r| !r.is_empty()).collect();
+    let mut last: HashMap<String, (std::time::SystemTime, String)> = HashMap::new();
+    for relative in crate::sandbox::stored_files(Path::new(root)).into_keys() {
+        let stored = relative.to_string_lossy().into_owned();
+        let Some((month, file)) = stored.split_once('/') else { continue };
+        let (id, name) = file.split_at(13); // `<id12>-` (files::STORED_NAME)
+        if said.contains(id) || roots.iter().any(|r| names_folder(&said, &py::join(r, month))) {
+            out.insert(stored);
+        } else if Path::new(name).extension().is_some() && names(&words, &flat(name)) {
+            let Ok(at) = Path::new(root).join(&relative).metadata().and_then(|m| m.modified()) else { continue };
+            let newest = last.entry(flat(name)).or_insert_with(|| (at, stored.clone()));
+            if at > newest.0 {
+                *newest = (at, stored);
+            }
+        }
+    }
+    out.extend(last.into_values().map(|(_, stored)| stored));
+    out
+}
+
+/// Words as a stored name is written (`files::sanitize_filename`: « Kit de réponses.md » is `Kit_de_réponses.md`), in
+/// lower case.
+fn flat(words: &str) -> String {
+    let mut out = String::new();
+    for c in words.nfc().flat_map(char::to_lowercase) {
+        let c = if crate::files::is_safe(c) { c } else { '_' };
+        if c != '_' || !out.ends_with('_') {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn goes_on(c: char) -> bool {
+    c.is_alphanumeric() || c == '-'
+}
+
+/// Whether `words` name `name` as a whole (both `flat`), never as the end or the start of a longer one.
+fn names(words: &str, name: &str) -> bool {
+    words.match_indices(name).any(|(at, _)| {
+        !words[..at].ends_with(|c| goes_on(c) || c == '.') && !words[at + name.len()..].starts_with(goes_on)
+    })
+}
+
+/// Whether `words` name `folder` itself (`/fichiers/2026-11/`, `/fichiers/2026-11/*.md`), not one of its files.
+fn names_folder(words: &str, folder: &str) -> bool {
+    words.match_indices(folder).any(|(at, _)| !words[at + folder.len()..].trim_start_matches('/').starts_with(goes_on))
+}
+
+/// The sent photos older than `PHOTO_DAYS` that neither the Carnet nor a routine holds (`cited`, by agent; an agent
+/// missing there: its routines could not be read), erased. Returns how many; the agents whose uploads changed come with
+/// them (their sandbox's copy to sync).
+pub fn purge_photos(config: &Config, cited: &HashMap<String, HashSet<String>>, now: f64) -> (usize, Vec<String>) {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let list = photos(config);
     let mut kept: Vec<Value> = Vec::new();
@@ -128,7 +208,8 @@ pub fn purge_photos(config: &Config, now: f64) -> (usize, Vec<String>) {
         let path = item.get("path").and_then(Value::as_str).unwrap_or("").to_string();
         let at = item.get("at").and_then(Value::as_f64).unwrap_or(now);
         let Some(file) = photo_file(config, &agent, &path).filter(|f| f.is_file()) else { continue };
-        if now - at < PHOTO_DAYS * 86400.0 {
+        let read = cited.get(&agent).is_none_or(|c| c.iter().any(|stored| file.ends_with(stored)));
+        if now - at < PHOTO_DAYS * 86400.0 || read {
             kept.push(item);
             continue;
         }
@@ -264,7 +345,8 @@ mod tests {
         }
         let who = crate::notebook::Who::you(&config);
         crate::notebook::note(&config, crate::notebook::Part::Main, "subject", "Maison", "", &["Photo du compteur : b2-filed.jpg".into()], &[], "", "", &who).unwrap();
-        let (removed, agents) = purge_photos(&config, now);
+        let none = HashMap::from([(agent.clone(), HashSet::new())]);
+        let (removed, agents) = purge_photos(&config, &none, now);
         assert_eq!((removed, agents), (1, vec![agent.clone()]));
         assert!(!uploads.join("2026-10/a1-old.jpg").exists());
         assert!(uploads.join("2026-10/b2-filed.jpg").exists(), "filed in the Carnet: kept");
@@ -272,6 +354,77 @@ mod tests {
         assert_eq!(photos(&config).len(), 1, "only the new one is still followed");
         // a path that leads out of the uploads is never followed
         note_photo(&config, &agent, "/uploads/../etc/passwd", now - 40.0 * 86400.0).unwrap();
-        assert_eq!(purge_photos(&config, now).0, 0);
+        assert_eq!(purge_photos(&config, &none, now).0, 0);
+        // read by a routine, or its routines unreadable: kept, still followed
+        std::fs::write(uploads.join("2026-10/0123456789ab-logo.png"), b"png").unwrap();
+        note_photo(&config, &agent, "/uploads/2026-10/0123456789ab-logo.png", now - 40.0 * 86400.0).unwrap();
+        let read = HashMap::from([(agent.clone(), HashSet::from(["2026-10/0123456789ab-logo.png".to_string()]))]);
+        assert_eq!(purge_photos(&config, &read, now).0, 0);
+        assert_eq!(purge_photos(&config, &HashMap::new(), now).0, 0);
+        assert_eq!(purge_photos(&config, &none, now).0, 1);
+    }
+
+    #[test]
+    fn the_files_a_routine_cites_and_only_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::notebook::tests_config(dir.path());
+        let uploads = dir.path().join("uploads");
+        let agent = AgentConfig {
+            name: "support".into(),
+            upload_dir_host: Some(uploads.to_string_lossy().into_owned()),
+            upload_dir_container: Some("/fichiers".into()),
+            ..Default::default()
+        };
+        let now = std::time::SystemTime::now();
+        for (n, (file, days)) in [
+            ("2026-10/0123456789a0-image.jpg", 60),
+            ("2026-10/0123456789a1-image.jpg", 50),
+            ("2026-10/0123456789a2-Kit_de_réponses.md", 45),
+            ("2026-11/0123456789a3-kit.md", 40),
+            ("2026-11/0123456789a4-notes", 40),
+            ("2026-11/0123456789a5-a.md", 40),
+        ].into_iter().enumerate() {
+            let path = uploads.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{n}")).unwrap();
+            let at = now - std::time::Duration::from_secs(days * 86400);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+        }
+        let ids = |said: &str| {
+            let mut ids: Vec<String> = cited_in(&config, &agent, vec![said.into()])
+                .into_iter().map(|f| f.split_once('/').unwrap().1[11..12].to_string()).collect();
+            ids.sort();
+            ids.concat()
+        };
+        // its path as this machine or the sandbox sees it, a copy's, or its stored name alone
+        assert_eq!(ids(&format!("Lis {}/2026-11/0123456789a3-kit.md.", uploads.display())), "3");
+        assert_eq!(ids("Lis `/fichiers/2026-11/0123456789a4-notes`"), "4");
+        assert_eq!(ids("cp /workspace/0123456789a5-a.md"), "5");
+        // the name it was sent under, as the person writes it; decomposed accents too
+        assert_eq!(ids("Réponds avec le kit de réponses.md, puis résume"), "2");
+        assert_eq!(ids("Kit de re\u{301}ponses.md"), "2");
+        assert_eq!(ids("Lis /workspace/kit/kit.md."), "3");
+        // a common name: the last one sent only; a longer name, a word, a name with no extension: nothing
+        assert_eq!(ids("Regarde image.jpg"), "1");
+        assert_eq!(ids("Écris mon-kit.md, kit.mdx, data.md et mes notes : image, kit, a"), "");
+        // a folder: what it holds; the uploads' root, a month in the words, one of its files: not
+        assert_eq!(ids("Lis tout /fichiers/2026-11/"), "345");
+        assert_eq!(ids("Lis /fichiers/2026-10/*.md"), "012");
+        assert_eq!(ids("Range /fichiers le 2026-11-30, puis /fichiers/2026-11/autre.md"), "");
+        assert_eq!(ids(""), "");
+        // in a skill of its own the routine names; not in another
+        let skill = crate::agents_admin::profile_folder(&config, &agent).join("skills/reponses-support");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: reponses-support\n---\nLis /fichiers/2026-11/0123456789a3-kit.md").unwrap();
+        assert_eq!(ids("Utilise ta compétence « reponses-support »."), "3");
+        assert_eq!(ids("Réponds au support."), "");
+
+        // the purge leaves it, and the sandbox's copy keeps it
+        let volume = dir.path().join("volume");
+        crate::sandbox::sync_uploads(&uploads, &volume).unwrap();
+        let kept = cited_in(&config, &agent, vec!["0123456789a3-kit.md".into()]);
+        assert_eq!(crate::files::purge_uploads(&uploads.to_string_lossy(), 30, None, &kept), 5);
+        assert_eq!(crate::sandbox::sync_uploads(&uploads, &volume).unwrap(), (0, 5));
+        assert!(uploads.join("2026-11/0123456789a3-kit.md").exists() && volume.join("2026-11/0123456789a3-kit.md").exists());
     }
 }

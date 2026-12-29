@@ -498,14 +498,24 @@ async fn purge_loop(state: AppState) {
     loop {
         let config = state.config();
         let result: anyhow::Result<()> = async {
+            let mut cited = std::collections::HashMap::new();
             for agent in config.agents.values() {
                 if let Some(root) = agent.upload_dir_host.clone().filter(|r| !r.is_empty()) {
+                    // the files its routines read stay as long as they do (files_kept.rs)
+                    let mut kept = match crate::files_kept::cited(&state, agent).await {
+                        Ok(files) => files,
+                        Err(exc) => {
+                            tracing::warn!(agent = %agent.name, exc = %format!("{exc:#}"), "its routines not read: its uploads not purged this time");
+                            continue;
+                        }
+                    };
+                    cited.insert(agent.name.clone(), kept.clone());
                     let days = crate::files_kept::kept_days(&config);
                     if days <= 0 {
                         continue; // kept always: the person's choice
                     }
                     // the long texts' files live with their conversation (threads/long_texts.rs)
-                    let kept = crate::threads::long_texts::kept(&state.store, &agent.name).await?;
+                    kept.extend(crate::threads::long_texts::kept(&state.store, &agent.name).await?);
                     let removed =
                         tokio::task::spawn_blocking(move || crate::files::purge_uploads(&root, days, None, &kept)).await?;
                     if removed > 0 {
@@ -516,10 +526,10 @@ async fn purge_loop(state: AppState) {
                     }
                 }
             }
-            // the photos sent in a conversation and never filed: 30 days, whatever the choice (Carnet v2)
+            // the photos sent in a conversation, never filed nor read by a routine: 30 days, whatever the choice (Carnet v2)
             let c = config.clone();
             let (removed, agents) =
-                tokio::task::spawn_blocking(move || crate::files_kept::purge_photos(&c, crate::py::time_time())).await?;
+                tokio::task::spawn_blocking(move || crate::files_kept::purge_photos(&c, &cited, crate::py::time_time())).await?;
             if removed > 0 {
                 tracing::info!(removed = removed, "sent photos never filed purged");
                 for name in agents {
