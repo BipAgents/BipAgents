@@ -357,7 +357,7 @@ def test_a_routine_starts_on_a_trapped_outlook_mail(bridges, fakes):
         text = turn["input"]
         assert UNTRUSTED in text and "Soldes d'hiver" in text and "Hors filtre" not in text, text
         assert text.count("-->") == 1 and text.endswith("-->"), text   # the mail can't close the note
-        assert "mail_read, id: outlook|inbox|" in text, text
+        assert 'mail_read, id: "outlook|inbox|' in text, text
         assert not [w for w in microsoft.writes if w[0] == "PATCH"], microsoft.writes   # left unread
     finally:
         microsoft.close()
