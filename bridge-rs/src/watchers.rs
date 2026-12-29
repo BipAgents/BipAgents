@@ -833,9 +833,6 @@ pub(crate) async fn wake(state: &AppState, agent: &AgentConfig, conn: &Connector
     let session = conversation(state, &pipeline, agent, conn).await;
     // the brake's line when it stopped the turn
     let mut stopped = None;
-    if let Some(purchase) = conn.watch.as_ref().and_then(|w| w.purchase.as_ref()) {
-        crate::contact_sites::purchase_starts(&config, &agent.name, &purchase.site);
-    }
     let turn = match &session {
         Some(session) => {
             let mut turn = Turn::new(agent, Kind::Watcher, session, note);

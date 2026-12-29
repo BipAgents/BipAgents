@@ -20,7 +20,7 @@ from test_watchers import persons_turn
 from bbkit.common import AUTH, boite_items, sse
 from bbkit.mcp import call, give_token, text_of
 from bbkit.servers import wait_flag, wait_until
-from test_approval_level import auto_lines, level, with_device
+from test_approval_level import level, with_device
 from test_connectors import TOKEN as VIE
 
 DAY = 86400.0
@@ -183,12 +183,9 @@ def test_a_once_yes_never_becomes_a_repeat_and_a_repeat_asks_its_own_yes(bridges
     assert change["bip_summary"] == \
         f"Wellness suggests repeating the routine “Dentiste”: every day around 8 AM, until {day_en(last)}. OK?", change
     assert "→ every day around 8 AM, until " in change["bip_detail"], change["bip_detail"]
-    # not applied, not approved for it: « Toujours » on its start covered nothing after it (its making and its
-    # proposal each a line in « Ce que tes agents font tout seuls », review point 7, none a « Toujours »)
+    # not applied, not approved for it: « Toujours » on its start covered nothing after it
     job = jobs(bridge)["Dentiste"]
     assert job["schedule"]["kind"] == "once"
-    lines = auto_lines(bridge)
-    assert sorted(l["kind"] for l in lines) == ["routine_change", "routine_way"] and not any(l["always"] for l in lines), lines
     kinds = {k["kind"]: k for k in bridge.get("/v1/approval-level", headers=AUTH).json()["kinds"]}
     assert kinds["routine_change"]["critical"] is True and kinds["task_fix"]["critical"] is True
     assert approve(bridge, change, "once").status_code == 200
@@ -395,7 +392,7 @@ def test_a_broken_watcher_asks_repair_or_stop_without_a_model_call(bridges, fake
     assert (fix["kind"], fix["ref"], fix["variant"], fix["failures"], fix["reason"]) == \
         ("watcher", conn["id"], "repair", 3, "check"), fix
     assert fix["title"] == "Vie · the watcher “Créneau médecin” stopped working"
-    assert re.fullmatch(r"Since \w{3} \d{1,2}: its check doesn't work any more\.", fix["text"]), fix["text"]
+    assert re.fullmatch(r"Since \w{3} \d{1,2}(, \d{4})?: its check doesn't work any more\.", fix["text"]), fix["text"]
     assert wait_until(lambda: [p for p in fakes.apns.payloads() if card["run_id"] in json.dumps(p)], timeout=20)
     # the card says it: no line of the bridge besides
     time.sleep(1.0)

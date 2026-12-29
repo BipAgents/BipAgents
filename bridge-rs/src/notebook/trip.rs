@@ -130,6 +130,12 @@ fn has_any(folded: &str, words: &[&str]) -> bool {
     words.iter().any(|w| spaced.contains(&format!(" {w} ")))
 }
 
+/// Whether a search speaks of a trip (« vacances », « voyage », « valise »…).
+pub fn said(words: &str) -> bool {
+    let folded = fold(words);
+    has_any(&folded, TRIP_WORDS) || has_any(&folded, &["valise", "valises", "suitcase", "koffer", "maleta", "koffers"])
+}
+
 /// The words of a page that gathers trips rather than being one (« Voyages », « Mes voyages », « Trips », « Reisen »…).
 const COLLECTION: &[&str] = &[
     "voyage",

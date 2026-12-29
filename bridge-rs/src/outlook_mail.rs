@@ -10,9 +10,8 @@
 //!                      bridge asks no `Mail.Send`
 //!     mail_overview    the newest headers counted by sender domain (mail_tidy.rs' overview)
 //!     mail_bulk        archive, mark_read, move:<folder>, trash (Deleted Items) by mail_tidy.rs' selectors, by the
-//!                      one rule as an IMAP box's (approval_level.rs `at_once`): archive, mark read and move go
-//!                      through at once, a line in « Ce que tes agents font tout seuls » (its undo kept,
-//!                      `Undo::OutlookJob`, no app shows it); the trash asks ONE card (person_ok.rs, `bip-ok-`, kind
+//!                      one rule as an IMAP box's (approval_level.rs `auto_for`): archive, mark read and move go
+//!                      through at once; the trash asks ONE card (person_ok.rs, `bip-ok-`, kind
 //!                      `mail_trash`) before anything moves. Then done here,
 //!                      `MAX_PER_CARD` at most, kept `UNDO_DAYS` for its undo (`mail_bulk(action: "undo", job)`).
 //!                      `rule: true`, `rules`, `stop_rule`, `undo_rule`: the IMAP boxes' standing rules (outlook_rules.rs)
@@ -950,10 +949,10 @@ async fn bulk(state: &AppState, agent: &AgentConfig, account: AccountId, api: &A
         crate::mail_tidy::sentence(&lang, &shown, &trash)
     } else { crate::mail_tidy::sentence(&lang, &shown, &planned.job) };
     let address = outlook::address(&config, account);
-    // 1.1 (Alex 24/11): the person's level as for an IMAP box's card (approval_level.rs `at_once`): « Seulement le
+    // 1.1 (Alex 24/11): the person's level as for an IMAP box's card (approval_level.rs `auto_for`): « Seulement le
     // critique », or their « Toujours » for this kind, lets it through with no card; the trash never
-    let at_once = crate::approval_level::at_once(&config, &agent.name, kind);
-    if at_once.is_none() {
+    let at_once = crate::approval_level::auto_for(&config, &agent.name, kind);
+    if !at_once {
         let card = crate::person_ok::Card {
             kind,
             tool: "mail_bulk",
@@ -1001,7 +1000,7 @@ they say yes; say so in your report and go on with the rest.", false)
         account,
     };
     keep_job(&config, &job);
-    tracing::info!(agent = %agent.name, action = %job.action, done = done.len(), at_once = at_once.is_some(), "outlook: mails tidied");
+    tracing::info!(agent = %agent.name, action = %job.action, done = done.len(), at_once, "outlook: mails tidied");
     let skipped = planned.job.message_ids.len() - done.len();
     let skipped = if skipped > 0 { format!(" ({skipped} could not be done: gone or changed)") } else { String::new() };
     let more = if planned.job.uids.len() >= MAX_PER_CARD { format!(" At most {MAX_PER_CARD} per card: call again for the rest.") } else { String::new() };
@@ -1011,10 +1010,7 @@ they say yes; say so in your report and go on with the rest.", false)
         job.id,
         job.id
     );
-    if let Some(always) = at_once {
-        // its line in « Validé pour toi », with « Annuler » (approval_level.rs `Undo::OutlookJob`)
-        let undo = Some(crate::approval_level::Undo::OutlookJob { job: job.id.clone() });
-        crate::approval_level::record_at_once(&config, &agent.name, kind, &summary, always, undo, Some(done.len() as u64));
+    if at_once {
         said.push('\n');
         said.push_str(&crate::approval_level::told(&[summary]));
     }
@@ -1159,21 +1155,6 @@ async fn undo_job(config: &Config, agent: &str, api: &Api, id: &str) -> Result<S
     let moved = if moved > 0 { format!(" {moved} moved elsewhere since stay where they are.") } else { String::new() };
     tracing::info!(agent, job = %job.id, back = done.len(), "outlook: tidying undone");
     Ok(format!("Undone: {} of {} e-mails put back in {}.{moved}", done.len(), job.mails.len(), outlook::label(config, job.account)))
-}
-
-/// « Annuler » on the line of a tidying done at once (approval_level.rs `Undo::OutlookJob`): its account signed in
-/// again, the job undone. Err: why not (its account disconnected, the job undone already…).
-pub async fn undo_line(config: &Config, agent: &str, id: &str) -> Result<(), String> {
-    let account = jobs(config)
-        .into_iter()
-        .find(|j| j.id == id && j.agent == agent)
-        .map(|j| j.account)
-        .ok_or_else(|| "this tidying is too old to be undone".to_string())?;
-    if outlook::one(config, account).is_none() {
-        return Err("this Outlook account is no longer connected".into());
-    }
-    let api = outlook::signed_in(config, account).await.map_err(|f| outlook::words(&f))?;
-    undo_job(config, agent, &api, id).await.map(|_| ())
 }
 
 // -- the tools ---------------------------------------------------------------------------------------------------------

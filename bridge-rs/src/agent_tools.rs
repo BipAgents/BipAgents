@@ -162,6 +162,7 @@ B -> C: label</pre> (boxes and arrows, steps one under the other when too wide),
 - charts in SVG: <div id="c"></div><script>Bip.bars("#c",{labels:["L","M"],values:[5,8],unit:"km",goal:6})</script>; Bip.line(el,{labels,values|series:[{name,values}],unit,goal}); Bip.donut(el,{labels,values,unit,center:"€1,748"}); Bip.spark(el,[3,5,4]); colours var(--c1)…var(--c6)
 - what-ifs: <label class="field">Budget <output for="b" data-unit="€"></output></label><input type="range" id="b" min="0" max="500" value="200">, <label class="toggle">Bio <input type="checkbox" id="bio"></label>, then Bip.whatIf(v => Bip.set("#total", Bip.fmt(v.b*12,0,"€"))); .tabs: <div class="tabs"><button>Week</button><button>Month</button></div><section class="tab">…</section><section class="tab">…</section>
 - maps: never draw one yourself (no coordinates, no SVG map, no map library): call map_image with the places' names or addresses (and area: the town), then paste the short <figure class="map-card"> it gives as it is; the bridge fills in the places (a live map in the app, « Open in Maps » on each place, its picture elsewhere)
+- gym exercises: <div data-exo="front plank"></div> (its English name) shows the real movement (data-sex="f": a woman). Never draw with characters
 - Bip.fmt(n, digits, unit) formats in the person's language. Chart.js 4 too if you need more: <script src="chart.js"></script> (already in the app's colours).
 - PAGES YOU KEEP UP TO DATE (a dashboard, prices, scores): their data in localStorage keys (JSON); any later turn, a routine or a task writes it with page_data {page, ops:[{op:"set", key, value}]}, never by making the page again.
 - PAGES THAT REMEMBER: what the page keeps (localStorage, its fields) is saved and shared by itself, everyone who sees the page sees it (addEventListener("storage", draw) shows the others' changes live). innerHTML, insertAdjacentHTML and Bip.set(el, html) are fine, what people typed included: HTML a script inserts is cleaned as it goes in (scripts in it never run; class, id, data-*, safe inline styles, SVG, fields and buttons stay; an inline handler stays only as a call to one of your own functions, onclick="del(3)", else use addEventListener). el.textContent shows tags as raw text. Never passwords or card numbers in a page.
@@ -1489,13 +1490,21 @@ pub fn page_tool_marked(
         tracing::info!(agent = %agent.name, "create_page with no page in it: nothing made (another tool meant)");
         return Ok(tool_text(&refused, true));
     }
-    let made = match pages::save_marked(
+    // its exercises' pictures fetched first (exercises.rs); this runs on a blocking thread
+    let html = tk::str_or_empty(arguments.get("html"));
+    let asked = crate::exercises::asked(&html);
+    let mut exercises = match tokio::runtime::Handle::try_current() {
+        Ok(runtime) if html.contains("data-exo") => runtime.block_on(crate::exercises::prepare(config, &asked)),
+        _ => String::new(),
+    };
+    let made = match pages::save_asked(
         config,
         &agent.name,
-        &tk::str_or_empty(arguments.get("html")),
+        &html,
         &tk::str_or_empty(arguments.get("title")),
         if page.is_empty() { None } else { Some(&page) },
         mark,
+        &asked,
     ) {
         Ok(made) => made,
         Err(err) => return caught(err),
@@ -1568,11 +1577,15 @@ inline, or do without, and update the page.",
     // its layout at a phone's and a tablet's width, in this turn (page_check.rs): never in the way of the page
     let layout = std::fs::read_to_string(pages::root(config).join(&agent.name).join(format!("{id}.html")))
         .ok()
-        .map(|locked| crate::page_check::check(config, &locked));
-    let layout = crate::page_check::note(&agent.name, &id, layout.flatten().as_deref(), py::time_time());
+        .and_then(|locked| crate::page_check::check(config, &locked));
+    // exercises a script of the page names (those of its HTML are said already)
+    let drawn = layout.iter().flatten().flat_map(|f| &f.exo).filter(|n| !exercises.contains(n.to_lowercase().as_str()));
+    exercises += &crate::exercises::unknown(drawn.map(String::as_str));
+    exercises += &crate::exercises::by_hand(&html);
+    let layout = crate::page_check::note(&agent.name, &id, layout.as_deref(), py::time_time());
     Ok(tool_text(
         &format!(
-            "MEDIA:{path}\nPage {}: id {id}, version {version}.{warning}{linked}{layout}\nTo show it to the person, put the MEDIA \
+            "MEDIA:{path}\nPage {}: id {id}, version {version}.{warning}{linked}{exercises}{layout}\nTo show it to the person, put the MEDIA \
 line above alone on its own line in your reply, exactly as it is, where the page belongs in your text (the app shows it \
 there, live): keep a sentence or two before it and the rest after.",
             if version > 1 { "updated" } else { "ready" }
@@ -1677,20 +1690,6 @@ async fn delete_card(state: &AppState, agent: &AgentConfig, arguments: &Dict) ->
         crate::person_ok::Answer::NoAnswer => Deletion::Answered(tool_text(crate::calendar::DELETE_NO_ANSWER, true)),
         crate::person_ok::Answer::Held => Deletion::Answered(tool_text(crate::calendar::DELETE_HELD, false)),
     }
-}
-
-/// A mail the agent read (`mail_read`): its links written down for its browser's quick check (browsers.rs
-/// `seen_links`, review 09/12), so opening one is not refused as an address it made up.
-fn mail_links_seen(config: &Config, agent: &str, name: &str, result: &Dict) {
-    if name != "mail_read" {
-        return;
-    }
-    let text: String = result
-        .get("content")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(|i| i.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"))
-        .unwrap_or_default();
-    crate::browsers::seen_links(config, agent, &text);
 }
 
 /// What a proposing tool answers in a background task's run.
@@ -1897,12 +1896,10 @@ BipAgents app (Applis et outils › « Santé »).",
         let also = (name == "mail_search" && crate::outlook::mail_for(&config, &agent.name))
             .then(|| crate::outlook_mail::also_line(&config, &agent.name, None))
             .filter(|line| !line.is_empty());
-        let config_c = config.clone();
         let mut result = blocking(move || {
             mailbox::call(&config, &agent_c.name, &name_c, &arguments_c, &mailbox::default_connect())
         })
         .await?;
-        mail_links_seen(&config_c, &agent.name, name, &result);
         if let Some(also) = also {
             // the person's Outlook mailboxes too (outlook_mail.rs): named, or the agent would not know they are there
             if let Some(Value::String(said)) = result.get_mut("content").and_then(|c| c.get_mut(0)).and_then(|c| c.get_mut("text")) {
@@ -2823,13 +2820,10 @@ async fn mcp_call(
             if crate::outlook_mail::takes(&state.config(), &agent.name, &name, &arguments, boxes) {
                 let cards_before = crate::card_place::waiting(&state, &agent.name);
                 let mut result = crate::outlook_mail::call(&state, &agent, &name, &arguments).await;
-                mail_links_seen(&state.config(), &agent.name, &name, &result);
                 // a standing rule's card it made (outlook_rules.rs: the IMAP boxes' `bip-mailrule-`), as theirs: in this
                 // turn's conversation, let through by the person's level (`settle_new`), else pushed
                 crate::card_place::place_new(&state, &agent, &cards_before, turn_run.as_deref()).await;
-                let session =
-                    turn_run.as_deref().and_then(|r| state.hub.subscription(&agent.name, r)).and_then(|s| s.session_id());
-                let auto = crate::approval_level::settle_new(&state, &agent, &cards_before, session.as_deref(), turn_run.as_deref()).await;
+                let auto = crate::approval_level::settle_new(&state, &agent, &cards_before, turn_run.as_deref()).await;
                 if !auto.is_empty() {
                     crate::loop_brake::add_note(&mut result, &crate::approval_level::told(&auto));
                 }
@@ -2955,9 +2949,8 @@ async fn mcp_call(
         };
         crate::card_place::place_new(&card_state, &agent, &cards_before, turn_run.as_deref()).await;
         // the cards the person's level approves at once (approval_level.rs): answered, told in the result
-        let session = turn_run.as_deref().and_then(|r| card_state.hub.subscription(&agent.name, r)).and_then(|s| s.session_id());
         let auto =
-            crate::approval_level::settle_new(&card_state, &agent, &cards_before, session.as_deref(), turn_run.as_deref()).await;
+            crate::approval_level::settle_new(&card_state, &agent, &cards_before, turn_run.as_deref()).await;
         if let (Ok(done), false) = (&mut result, auto.is_empty()) {
             crate::loop_brake::add_note(done, &crate::approval_level::told(&auto));
         }

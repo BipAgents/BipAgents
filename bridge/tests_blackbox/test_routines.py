@@ -101,8 +101,7 @@ def test_an_agents_routine_starts_with_the_persons_oui_to_its_card(bridges, fake
 
 def test_in_the_persons_own_chat_a_routine_is_on_at_once_and_after_a_page_its_card_asks(bridges, fakes):
     """Owner 10/12 (« Une routine qui vient d'une page doit être validée. Si c'est dans le chat avec la personne, pas
-    de validation. »), read strictly: made in the person's own chat turn, on at once, no card, one line in « Ce que tes
-    agents font tout seuls »; the same chat turn having read a web page first, its card « La démarrer ? » asks."""
+    de validation. »), read strictly: made in the person's own chat turn, on at once, no card; the same chat turn having read a web page first, its card « La démarrer ? » asks."""
     from test_watchers import persons_turn
     bridge = bridges.new()
     bridge.start()
@@ -112,8 +111,6 @@ def test_in_the_persons_own_chat_a_routine_is_on_at_once_and_after_a_page_its_ca
                                                  "prompt": "Fais le point."})
     assert "Routine made and on" in text_of(made), text_of(made)
     assert jobs(bridge)["Dans le chat"]["state"] == "scheduled" and not routine_cards(bridge)
-    lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "wellness"}).json()["items"]
-    assert [l["kind"] for l in lines] == ["routine_way"], lines
     with persons_turn(bridge, fakes, page=True):
         paged = call(bridge, "routine_schedule", {"action": "create", "name": "Après une page",
                                                   "schedule": "every day at 9:00", "prompt": "Regarde la page."})

@@ -501,6 +501,8 @@ pub struct MapsConfig {
     /// The vector provider's address (its style at `<url>/styles/<vector_style>`); tests point it at a fake.
     pub vector_url: String,
     pub vector_style: String,
+    /// Where the 3D exercises' release is (exercises.rs, `<url>/<release>/exercises.bin`); tests point it at a fake.
+    pub exercises_url: String,
     /// An itinerary map's way along the streets (map_route.rs, 2026-11-01): « osrm » (FOSSGIS's OSRM servers, free,
     /// no key) or « off » (the dashed straight line).
     pub streets: String,
@@ -521,6 +523,7 @@ impl Default for MapsConfig {
             vector: "openfreemap".into(),
             vector_url: OPENFREEMAP_URL.into(),
             vector_style: "positron".into(),
+            exercises_url: crate::exercises::RELEASES.into(),
             streets: "osrm".into(),
             streets_url: crate::map_route::FOSSGIS_URL.into(),
             streets_timeout: std::time::Duration::from_secs(6),
@@ -1906,6 +1909,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
                 "positron".into()
             }
         },
+        exercises_url: py::rstrip_slash(&s(maps_t, "exercises_url", crate::exercises::RELEASES)),
         streets: s(maps_t, "streets", "osrm").trim().to_lowercase(),
         streets_url: py::rstrip_slash(&s(maps_t, "streets_url", crate::map_route::FOSSGIS_URL)),
         streets_timeout: std::time::Duration::from_secs_f64(f(maps_t, "streets_timeout", 6.0)?.clamp(0.1, 30.0)),

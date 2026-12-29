@@ -186,7 +186,7 @@ fn paid(config: &Config, agent: &str, site: &str, total: &str) -> bool {
     let made = crate::cards::journal_entries(config, 50).into_iter().find(|line| {
         is(line, "outcome", "clicked") && is(line, "agent", agent) && is(line, "amount", &cents)
             && line["at"].as_str().is_some_and(|at| at >= since.as_str())
-            && line["site"].as_str().is_some_and(|s| crate::contact_sites::site_of(s) == site)
+            && line["site"].as_str().is_some_and(|s| crate::vault_match::site_name(s) == site)
     });
     made.and_then(|line| line["payment"].as_str().map(str::to_owned))
         .is_some_and(|id| USED.lock().unwrap_or_else(|e| e.into_inner()).insert(id))

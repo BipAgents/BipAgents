@@ -114,10 +114,10 @@ de l’offre tout compris. Tout ce qui est personnel va ici, avec la clé de ce 
   jamais les deux) : sa description porte aussi la marque de la tâche (`BipAgents · Carnet ^t…`,
   « Rappel de BipAgents » pour une tâche de la personne elle-même) ; cochée ou retirée dans le Carnet, son événement
   est retiré de la même façon. L’app Android dit qu’une tâche ou le « Oui » à une proposition vient d’elle (`phone`).
-- **Partagé vers l’app** (`ShareExtension/`, `App/Model/SharedInbox.swift`, Android `ui/SharedMessage.kt`) : un message
-  ou des captures partagés vers BipAgents vont à l’agent que la personne choisit, en brouillon et pièces jointes dans sa
+- **Partagé vers l’app** (`ShareExtension/`, `App/Model/SharedInbox.swift`, Android `ui/SharedMessage.kt`) : un message,
+  des photos ou des fichiers partagés vers BipAgents vont à l’agent que la personne choisit, en brouillon et pièces jointes dans sa
   conversation, envoyés seulement quand elle touche Envoyer. L’extension de partage iOS les écrit dans l’App Group
-  (`share/<id>/`, effacé à l’ouverture, ou au bout d’une heure). Une réponse que l’agent rédige (un bloc ```draft) a
+  une fois l’agent choisi (`share/<id>/`, effacé à l’ouverture, ou au bout d’une heure). Une réponse que l’agent rédige (un bloc ```draft) a
   « Envoyer avec… », la feuille de partage du système : l’app ne l’envoie jamais. La feuille de partage liste aussi les
   agents que des proches partagent avec la personne (lus dans la liste de l’app, dans l’App Group,
   `share-targets.json`).
@@ -127,7 +127,7 @@ de l’offre tout compris. Tout ce qui est personnel va ici, avec la clé de ce 
   par la longue attente que le bridge de la maison garde ouverte vers lui. Jamais par les serveurs de Kerfy Studio.
   **L’agent de la famille** : les messages, photos et fichiers de la personne y vont, dans une conversation commune
   aux membres choisis par celui qui l’a créé (leur prénom sur leurs messages), ses fichiers gardés là-bas (30 jours
-  par défaut) ; pour un PDF scanné, les mots que le téléphone a lus sur ses pages vont avec (iOS : Vision, sur le
+  par défaut, ou tant qu’une routine de l’agent s’en sert) ; pour un PDF scanné, les mots que le téléphone a lus sur ses pages vont avec (iOS : Vision, sur le
   téléphone ; Android : reconnaissance de texte ML Kit, §4). **Un agent personnel qu’un proche partage** : en lecture
   seule, le téléphone ne fait que lire les conversations du propriétaire avec lui (depuis le partage, ou aussi
   celles d’avant si le propriétaire l’a choisi), jamais sa mémoire. Les notifications des membres viennent de leur
@@ -276,8 +276,7 @@ personne, les prénoms qu’elle a tapés pour ses invités et le prénom qui le
 tailles et des heures, la date de fin, et de quelle place de l’offre elle vient (l’empreinte du jeton de sauvegarde de
 la place ; rien depuis un ordinateur). Tout est supprimé à la date de fin, quand la personne arrête le partage,
 supprime la conversation ou son agent, quand la place est remise à zéro ou s’arrête, ou quand la personne demande la
-suppression de son compte ; les téléphones des invités effacent alors leur copie. Une capture d’écran sur le téléphone d’un invité ne peut pas être empêchée, et l’écran de
-partage le dit.
+suppression de son compte ; les téléphones des invités effacent alors leur copie. Une capture d’écran sur le téléphone d’un invité ne peut pas être empêchée.
 
 **Code de comparaison d’un nouvel appareil** (`AccountCrypto.deviceCode`) : l’appareil en attente affiche un code de
 12 chiffres tiré de sa propre clé publique ; l’appareil qui l’approuve affiche le code de la clé que le guichet lui a

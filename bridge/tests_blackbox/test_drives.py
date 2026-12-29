@@ -4,8 +4,6 @@ item against the folders the person chose for each agent; the agents get read-on
 drive_search, drive_read, drive_save). The three services are one fake here (Drive v3 under /g, Graph under /ms,
 Dropbox under /dbx, one sign-in and token server), started by each test on a port of its own."""
 import json
-import os
-import shlex
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -744,11 +742,9 @@ def test_dropbox_writes_after_the_persons_yes_only_where_its_switch_is_on(bridge
         assert "(revision r1:" in read, read
         said, failed = write_tool(bridge, replace="dropbox:id:f", text="x", seen="r0")
         assert failed and "changed in Dropbox since you read it" in said and not cards(bridge), said
-        # a new version of a document: on the revision read, at once (owner 10/12), a line, no card
+        # a new version of a document: on the revision read, at once (owner 10/12), no card
         write_now(bridge, replace="dropbox:id:f", text="plan v2", seen="r1")
         assert service.dropbox_content["id:f"] == b"plan v2" and service.dropbox["id:f"]["rev"] != "r1"
-        lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "wellness"}).json()["items"]
-        assert "drive_replace" in [l["kind"] for l in lines], lines
         # never outside: the look-alike, a path for a name
         said, failed = write_tool(bridge, folder="dropbox:id:ws", name="x.md", text="x")
         assert failed and not cards(bridge), said
@@ -763,9 +759,8 @@ def test_dropbox_writes_after_the_persons_yes_only_where_its_switch_is_on(bridge
         service.close()
 
 
-def test_a_new_document_is_saved_at_once_and_the_undo_route_puts_it_in_the_bin(bridges, fakes):
-    """Owner 10/12 (one rule): a document in the person's own space, new or a new version, is no card; the line's
-    undo route (no app shows an « Annuler » any more) still puts a new one in the service's bin."""
+def test_a_new_document_is_saved_at_once(bridges, fakes):
+    """Owner 10/12 (one rule): a document in the person's own space, new or a new version, is no card."""
     service = FakeDrives()
     try:
         bridge = install(bridges, fakes, service)
@@ -774,14 +769,6 @@ def test_a_new_document_is_saved_at_once_and_the_undo_route_puts_it_in_the_bin(b
         connect(bridge, service, "dropbox")   # the write right
         result = call(bridge, "drive_write", {"folder": "dropbox:id:w", "name": "Notes", "text": "à garder"})
         assert not result["isError"] and "Done at once" in text_of(result) and not cards(bridge), result
-        new_id = service.written[-1][1]
-        lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "wellness"}).json()["items"]
-        [line] = [l for l in lines if l["kind"] == "drive_write"]
-        assert line["undo"] is True and line["summary"] in ("« Notes.md » saved in Dropbox › Work",
-                                                            "« Notes.md » enregistré dans Dropbox › Work"), line
-        undone = bridge.post(f"/v1/approvals/auto/{line['id']}/undo", headers=AUTH)
-        assert undone.status_code == 200, undone.text
-        assert new_id in service.deleted and new_id not in service.dropbox
         # never a type that runs (review B1), card or not
         said, failed = write_tool(bridge, folder="dropbox:id:w", name="Facture.pdf.bat", text="@echo off")
         assert failed and "never written" in said and not cards(bridge), said
@@ -883,33 +870,5 @@ def test_toujours_on_a_file_card_opens_nothing(bridges, fakes):
         result, card = write_answered(bridge, "deny", folder="dropbox:id:w", name="Deux.html", text="<p>2</p>")
         assert card["bip_ok"]["kind"] == "drive_write", "asked again"
         assert bridge.get("/v1/approval-level", headers=AUTH).json()["always"] == {}
-    finally:
-        service.close()
-
-
-def test_a_bridge_put_back_still_reads_the_levels_after_a_file_made_at_once(bridges, fakes):
-    """Review C3: the bridge before drive-write (`BASE_BRIDGE_CMD`, int-1.1c's release, `… serve`), started on the
-    same data after a new file was made at once, still reads the person's level: what undoes the file is kept in
-    drive-undo.json, never in approval-level.json."""
-    base = os.environ.get("BASE_BRIDGE_CMD", "").strip()
-    if not base:
-        pytest.skip("BASE_BRIDGE_CMD: the bridge before drive-write, for the rollback")
-    service = FakeDrives()
-    try:
-        bridge = install(bridges, fakes, service)
-        connect(bridge, service, "dropbox")
-        folders_put(bridge, "dropbox", [{"id": "id:w", "agents": ["wellness"], "writers": ["wellness"]}])
-        connect(bridge, service, "dropbox")
-        result = call(bridge, "drive_write", {"folder": "dropbox:id:w", "name": "Notes", "text": "à garder"})
-        assert not result["isError"] and "Done at once" in text_of(result), result
-        kept = (bridge.data / "approval-level.json").read_text()
-        assert "drive_file" not in kept and (bridge.data / "drive-undo.json").exists()
-        bridge.stop()
-        bridge.command = shlex.split(base)
-        bridge.start()
-        level = bridge.get("/v1/approval-level", headers=AUTH)
-        assert level.status_code == 200, level.text
-        lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "wellness"}).json()["items"]
-        assert [l["kind"] for l in lines] == ["drive_write"] and lines[0]["undo"] is False, lines
     finally:
         service.close()

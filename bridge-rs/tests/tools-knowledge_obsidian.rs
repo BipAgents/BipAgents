@@ -83,7 +83,7 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 /// A vault already on the machine (a self-install): no sign-in; the agents chosen read and write at once (owner 10/12,
-/// the one rule): a line in « Ce que tes agents font tout seuls », no card, a copy kept before a change.
+/// the one rule): no card, a copy kept before a change.
 #[tokio::test]
 async fn a_local_vault_is_read_and_written_at_once_with_no_card() {
     let dir = tempfile::tempdir().unwrap();
@@ -138,13 +138,9 @@ async fn a_local_vault_is_read_and_written_at_once_with_no_card() {
     let backups = walk(&dir.path().join("data").join("obsidian").join("backups"));
     assert_eq!(backups.len(), 2, "{backups:?}");
     assert!(backups.iter().all(|b| !std::fs::read_to_string(b).unwrap().contains("devis")), "the copies are the old versions");
-    // no card ever, three lines in « Ce que tes agents font tout seuls »; an older app's level changes nothing
+    // no card ever; an older app's level changes nothing
     let pending = app.get("/v1/approvals?agent=coach", &h).await.json();
     assert!(!pending.to_string().contains("bip-ok-"), "{pending}");
-    let auto = app.get("/v1/approvals/auto?agent=coach", &h).await.json();
-    let kinds: Vec<&str> = auto["items"].as_array().unwrap().iter().filter_map(|l| l["kind"].as_str()).collect();
-    assert_eq!(kinds, ["notes_change", "service_write", "service_write"], "{auto}");
-    assert!(auto.to_string().contains("Coach wants to add to the note « Maison » in Obsidian"), "{auto}");
     let level = app.send_json("PUT", "/v1/approval-level", &h, &json!({"level": "all"})).await;
     assert_eq!(level.status, 200, "{}", level.text());
     let (failed, said) = tool(&app, "obsidian_edit", json!({"note": "Projets/Maison", "find": "- isolation", "replace": ""})).await;

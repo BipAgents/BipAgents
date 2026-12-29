@@ -565,7 +565,7 @@ async fn a_pair_message_tells_both_agents_main_conversations() {
     agent_pairs::record(&config, "traqueur", "gardien", "answer", "Sept.", 1010.0).unwrap();
     settle().await;
     assert_eq!(told(&mut events), ["t_main_g", "t_main_t"]);
-    agent_pairs::record_notice(&config, "traqueur", "gardien", "couldn't answer", Some("busy"), 1020.0).unwrap();
+    agent_pairs::record_with(&config, "traqueur", "gardien", "notice", "couldn't answer", 1020.0, Some("busy"), None).unwrap();
     settle().await;
     assert_eq!(told(&mut events), ["t_main_g", "t_main_t"]);
     agent_pairs::record(&config, "traqueur", "gardien", "ask", "Et demain ?", 9000.0).unwrap();

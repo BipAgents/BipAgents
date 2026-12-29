@@ -8,7 +8,7 @@ decoders take and what they put on screen, and returns the problems found (empty
   a photo bytes that decode;
 - the owner's view of the share (`ReadShareView`, strict Codable: `ends` a number, `viewers`/`invites` lists);
 - family screens (`/v1/family`, `/v1/shared-agents`, `/v1/family/news`, `/v1/agent-pairs`): what each row names;
-- this release's cards and lines: « Validé pour toi » lines (`/v1/approvals/auto`), the routine's one question
+- this release's cards: the routine's one question
   (`bip_routine`), « Étapes » (`kind: steps`), « Continuer l'échange ? » (`bip_hops`), a quick talk's send state.
 
 `check_page(bridge, page, agent)` is `displayable.check` that also knows the `steps` items (drawn by both apps since
@@ -226,21 +226,6 @@ def pair_problems(pairs: List[Dict[str, Any]], thread: Dict[str, Any]) -> List[s
 
 
 # -- this release's lines and cards ---------------------------------------------------------------------------------
-
-def auto_line_problems(line: Dict[str, Any]) -> List[str]:
-    """A « Validé pour toi » line of « Ce que tes agents font tout seuls » (AutonomousApproved.swift, AutoApprovals.kt): what was done, when, and
-    « Annuler » when it can be."""
-    out = [f"auto line: `{k}` missing" for k in ("id", "agent", "kind") if not _text(line.get(k))]
-    if not _text(line.get("summary")):
-        out.append("auto line: no words (an empty « Validé pour toi » line)")
-    at = line.get("at")
-    if at is not None and not _num(at) and not _iso(at):
-        out.append(f"auto line: `at` is {at!r}, neither a time nor a date (the apps read either)")
-    for k in ("undo", "undone"):
-        if not isinstance(line.get(k), bool):
-            out.append(f"auto line: `{k}` is {line.get(k)!r}, not true/false (« Annuler » / « Annulé »)")
-    return out
-
 
 def routine_card_problems(card: Dict[str, Any]) -> List[str]:
     """The creation card of a routine its agent made (routines.rs, 11/11, O-1 a): a generic card every app draws

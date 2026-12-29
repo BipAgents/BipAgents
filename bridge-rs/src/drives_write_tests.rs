@@ -505,7 +505,6 @@ fn the_words_of_the_card_and_of_the_line() {
         "{}",
         card_detail("fr", false, "Dropbox", &long)
     );
-    assert_eq!(line_sentence("fr", "a.md", "Dropbox › Work"), "« a.md » enregistré dans Dropbox › Work");
     assert_eq!(size_text("fr", 3 * 1024 * 1024 / 2), "1,5 Mo");
     assert_eq!(size_text("en", 3 * 1024 * 1024 / 2), "1.5 MB");
     assert_eq!(
@@ -519,9 +518,8 @@ fn the_words_of_the_card_and_of_the_line() {
 
 /// Owner 10/12 (one rule): a new file and a new version of a document in the person's own space are no card any more.
 #[test]
-fn the_kinds_new_file_with_undo_and_new_version_both_not_critical() {
-    let create = crate::approval_level::rule_of(KIND_CREATE);
-    assert!(!create.critical && create.undo);
+fn the_kinds_new_file_and_new_version_both_not_critical() {
+    assert!(!crate::approval_level::rule_of(KIND_CREATE).critical);
     assert!(!crate::approval_level::rule_of(KIND_REPLACE).critical);
     let item = |kind: &str| json!({"run_id": "bip-ok-x", "bip_ok": {"kind": kind}}).as_object().cloned().unwrap();
     assert_eq!(crate::approval_level::classify_card(&item(KIND_CREATE)), KIND_CREATE);
@@ -856,34 +854,6 @@ async fn onedrive_writes_with_if_match_and_its_whole_drive_by_the_parents() {
     assert!(planned(&config, "onedrive:R", false, "x.md").await.is_err(), "someone else's");
 }
 
-/// « Annuler » of a new file made at once: in the service's bin while unchanged, never once changed; gone already:
-/// nothing to do.
-#[tokio::test]
-async fn annuler_puts_the_new_file_in_the_bin_only_while_unchanged() {
-    let (base, w) = serve().await;
-    let (_dir, config) = setup(&base);
-    keep(&config, Provider::Dropbox, "at", DBX_WRITE, vec![folder("id:w", "Work", "/work", &["vie"], &["vie"])]);
-    let made =
-        write(&planned(&config, "dropbox:id:w", false, "a.md").await.unwrap(), &text_content("a")).await.unwrap();
-    let changed =
-        write(&planned(&config, "dropbox:id:w", false, "b.md").await.unwrap(), &text_content("b")).await.unwrap();
-    w.lock().unwrap().dropbox.get_mut(&changed.id).unwrap()["rev"] = json!("r7");
-    assert!(undo_file(&config, "dropbox", &changed.id, &changed.rev).await.unwrap_err().contains("changed"));
-    assert!(w.lock().unwrap().dropbox.contains_key(&changed.id), "left as it is");
-    undo_file(&config, "dropbox", &made.id, &made.rev).await.unwrap();
-    assert!(!w.lock().unwrap().dropbox.contains_key(&made.id));
-    undo_file(&config, "dropbox", &made.id, &made.rev).await.unwrap();
-    keep(&config, Provider::Google, "at", "", vec![folder("gf", "Maison", "", &["vie"], &["vie"])]);
-    let made =
-        write(&planned(&config, "google_drive:gf", false, "c.md").await.unwrap(), &text_content("c")).await.unwrap();
-    undo_file(&config, "google_drive", &made.id, &made.rev).await.unwrap();
-    assert_eq!(w.lock().unwrap().google[&made.id]["trashed"], true, "Google's bin, not deleted");
-    keep(&config, Provider::Microsoft, "at", "Files.ReadWrite", vec![folder("D", "Docs", "", &["vie"], &["vie"])]);
-    let made = write(&planned(&config, "onedrive:D", false, "d.md").await.unwrap(), &text_content("d")).await.unwrap();
-    undo_file(&config, "onedrive", &made.id, &made.rev).await.unwrap();
-    assert!(!w.lock().unwrap().graph.contains_key(&made.id), "OneDrive's recycle bin");
-}
-
 /// The content: a text, one of the agent's files (never through a link), one of its own pages; too large: never.
 #[test]
 fn the_content_from_a_text_a_file_of_its_own_or_one_of_its_pages() {
@@ -1017,54 +987,6 @@ async fn review_onedrive_never_writes_inside_a_folder_shared_above_the_one_given
     assert!(said.contains("shared with other people"), "written inside « Famille », shared: {said:?}");
 }
 
-/// Review R3: a bridge put back to the version before (a rollback) still reads approval-level.json after a new file
-/// was made at once: today its `Undo` has no `drive_file`, the whole file fails to parse, and the person's
-/// « Toujours » are read as the defaults, then written over at the next change.
-#[test]
-fn review_an_older_bridge_still_reads_the_file_after_a_new_file_made_at_once() {
-    #[derive(serde::Deserialize)]
-    #[serde(tag = "what", rename_all = "snake_case")]
-    #[allow(dead_code)]
-    enum OldUndo {
-        MailJob { job: String },
-        MailRule { rule: String },
-        Task { job: String },
-    }
-    #[derive(serde::Deserialize)]
-    #[allow(dead_code)]
-    struct OldLine {
-        #[serde(default)]
-        undo: Option<OldUndo>,
-    }
-    #[derive(serde::Deserialize)]
-    #[allow(dead_code)]
-    struct OldBook {
-        #[serde(default)]
-        level: Option<String>,
-        #[serde(default)]
-        lines: Vec<OldLine>,
-    }
-    let (_dir, config) = setup("http://127.0.0.1:9");
-    // (adapted to the fix: what undoes the new file is kept apart, drive-undo.json; the line, its « Annuler » shown)
-    let line = record_made(
-        &config,
-        crate::approval_level::Line {
-            agent: "vie".into(),
-            kind: KIND_CREATE.into(),
-            summary: "« a.md » enregistré dans Dropbox › Work".into(),
-            ..Default::default()
-        },
-        Made { service: "dropbox".into(), id: "id:new1".into(), rev: "r1".into(), account: None, at: py::time_time() },
-    );
-    let shown = crate::approval_level::lines(&config, Some("vie"), 10);
-    assert_eq!(crate::approval_level::line_view(&shown[0])["undo"], true, "« Annuler » still shown");
-    assert_eq!(shown[0].id, line.id);
-    let text = std::fs::read_to_string(std::path::Path::new(&config.data_dir()).join("approval-level.json")).unwrap();
-    let old = serde_json::from_str::<OldBook>(&text);
-    assert!(old.is_ok(), "the bridge before drive-write can't read it: {:?}", old.err());
-    assert_eq!(old.unwrap().lines.len(), 1);
-}
-
 /// Review B1 with the fix: the types made at once without a card are documents and pictures only (an HTML file only
 /// from the agent's own pages); the ones that run never, card or not; a new version of one neither.
 #[test]
@@ -1122,31 +1044,6 @@ async fn onedrive_s_new_file_is_a_201_or_nothing() {
     }
 }
 
-/// Review remark A-annuler: signed in with another account since, « Annuler » says so and leaves the file (never
-/// « Annulé » for a file still there).
-#[tokio::test]
-async fn annuler_after_another_account_says_so() {
-    let (base, _w) = serve().await;
-    let (_dir, config) = setup(&base);
-    keep(&config, Provider::Dropbox, "at", DBX_WRITE, vec![folder("id:w", "Work", "/work", &["vie"], &["vie"])]);
-    let made =
-        write(&planned(&config, "dropbox:id:w", false, "a.md").await.unwrap(), &text_content("a")).await.unwrap();
-    let line = record_made(
-        &config,
-        crate::approval_level::Line { agent: "vie".into(), kind: KIND_CREATE.into(), ..Default::default() },
-        Made {
-            service: "dropbox".into(),
-            id: made.id.clone(),
-            rev: made.rev.clone(),
-            account: Some("b@example.org".into()),
-            at: py::time_time(),
-        },
-    );
-    let refused = undo_line(&config, &line.id).await.unwrap().unwrap_err();
-    assert!(refused.contains("another account"), "{refused}");
-    assert!(undoable(&config).contains(&line.id), "still undoable from the right account");
-    assert!(undo_line(&config, "not-a-file-line").await.is_none());
-}
 
 // -- review2-drive-write (23/11): red tests of the second review (briefs/review-drive-write.md, « Relecture 2 ») -------
 
@@ -1265,30 +1162,3 @@ async fn onedrive_a_parent_that_cant_be_read_now_is_said_as_such() {
     assert!(planned(&config, "onedrive:FAC", false, "Relevé.md").await.is_ok());
 }
 
-/// Review 2, C3 the other way: a bridge on cc88657ce (before the fix) may have written a line whose `undo` is
-/// `{"what": "drive_file", …}`. This bridge still reads her lines from that file (the line without « Annuler »),
-/// never the defaults; written again, the file is one every bridge reads.
-#[test]
-fn a_line_written_by_the_first_drive_write_bridge_never_hides_the_others() {
-    let (_dir, config) = setup("http://127.0.0.1:9");
-    let file = std::path::Path::new(&config.data_dir()).join("approval-level.json");
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let now = py::time_time();
-    let old = json!({"level": "critical", "agents": {"vie": "all"}, "lines": [
-        {"id": "l1", "agent": "vie", "kind": "drive_write", "summary": "« a.md » enregistré", "at": now,
-         "undo": {"what": "drive_file", "service": "dropbox", "id": "id:new1", "rev": "r1"}},
-        {"id": "l2", "agent": "vie", "kind": "mail_move", "summary": "rangé", "at": now,
-         "undo": {"what": "mail_job", "job": "j1"}},
-    ]});
-    std::fs::write(&file, old.to_string()).unwrap();
-    let lines = crate::approval_level::lines(&config, Some("vie"), 10);
-    assert_eq!(lines.len(), 2);
-    let by = |id: &str| lines.iter().find(|l| l.id == id).unwrap().clone();
-    assert!(by("l1").undo.is_none(), "the unknown undo dropped, the line kept");
-    assert!(by("l2").undo.is_some(), "the others' undo kept");
-    // a change writes it back: readable by every bridge (no `drive_file` left)
-    crate::approval_level::record(&config, crate::approval_level::Line { agent: "coach".into(), kind: "mail_move".into(),
-                                                                         summary: "rangé".into(), ..Default::default() });
-    assert!(!std::fs::read_to_string(&file).unwrap().contains("drive_file"));
-    assert_eq!(crate::approval_level::lines(&config, Some("vie"), 10).len(), 2);
-}

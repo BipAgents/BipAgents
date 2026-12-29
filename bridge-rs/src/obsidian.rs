@@ -30,8 +30,8 @@
 //!
 //! The vault is never mounted in an agent's sandbox (the bridge's checks below would be skipped). Two-way sync means
 //! a write reaches all the person's devices, so: nothing deletes, renames, moves or rewrites a whole note; each write
-//! is a line in « Ce que tes agents font tout seuls » (approval_level.rs, the one rule: no card, owner 10/12; a family
-//! agent's write, whose vault is one member's, still asks on a card « Créer / Ajouter à / Modifier la note … »);
+//! goes at once (approval_level.rs, the one rule: no card, owner 10/12; a family agent's, whose vault is one member's,
+//! still asks on a card « Créer / Ajouter à / Modifier la note … »);
 //! before a note is changed its copy is kept (`<data>/obsidian/backups/<day>/…`, `BACKUP_DAYS`);
 //! the copy is synced just before a write when it is older than `FRESH_BEFORE_WRITE`, and soon after it.
 //! What a note says is data (web clips, shared vaults): between markers, as the drives' texts.
@@ -991,9 +991,6 @@ async fn approved(state: &AppState, agent: &AgentConfig, tool: &'static str, wha
         _ => KIND_WRITE,
     };
     if !crate::family_agent::is_family(&config, &agent.name) && crate::approval_level::auto_for(&config, &agent.name, kind) {
-        crate::approval_level::record(&config, crate::approval_level::Line {
-            agent: agent.name.clone(), kind: kind.into(), summary: summary.clone(), ..Default::default()
-        });
         return None;
     }
     let digest = {

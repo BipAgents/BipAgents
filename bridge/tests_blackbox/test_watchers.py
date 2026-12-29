@@ -114,14 +114,11 @@ def setup(bridges, fakes, watchers=None, notify="on_change", watch=None, asked=T
 
 def test_in_the_persons_own_chat_a_watcher_is_on_at_once_with_no_card(bridges, fakes):
     """Owner 10/12, read strictly: a watcher with none of the person's secrets its agent sets up in the person's own chat
-    turn, a turn that read no page, is on at once: no card, nothing pushed, one line in « Ce que tes agents font tout
-    seuls ». (Read a page first: its card, `setup`'s default; made in a background task's run: its card in the main
+    turn, a turn that read no page, is on at once: no card, nothing pushed. (Read a page first: its card, `setup`'s default; made in a background task's run: its card in the main
     conversation, test_journeys_features.py J41c.)"""
     bridge, value, conn, card = setup(bridges, fakes, page=False)
     assert card is None and conn["status"] == "approved", conn
     assert not [c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"] if c["run_id"].startswith("bip-conn-")]
-    lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "vie"}).json()["items"]
-    assert [l["summary"] for l in lines] == ["Vie a créé le veilleur Créneau médecin"], lines
 
 
 def check(bridge, conn):

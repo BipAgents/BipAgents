@@ -111,7 +111,7 @@ fn load(path: &str) -> Vec<Posted> {
 }
 
 /// `text` cut to `max` characters, at a word when one is near, with « … ».
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     let text = tk::strip(text);
     if text.chars().count() <= max {
         return text.to_string();
@@ -196,6 +196,11 @@ pub fn take(data_dir: &str, agent: &str, conversation: &str, zone: Tz) -> Option
     note(&kept, zone)
 }
 
+/// « 8/12 08:00 ».
+pub(crate) fn when(at: f64, zone: Tz) -> String {
+    zone.timestamp_opt(at as i64, 0).single().map(|d| d.format("%-d/%-m %H:%M").to_string()).unwrap_or_default()
+}
+
 /// The note (None: nothing posted).
 pub fn note(kept: &[Posted], zone: Tz) -> Option<String> {
     if kept.is_empty() {
@@ -207,7 +212,7 @@ pub fn note(kept: &[Posted], zone: Tz) -> Option<String> {
         lines.push(format!("- ({dropped} earlier ones not shown)"));
     }
     for p in kept {
-        let when = zone.timestamp_opt(p.at as i64, 0).single().map(|d| d.format("%-d/%-m %H:%M").to_string()).unwrap_or_default();
+        let when = when(p.at, zone);
         let title = tk::in_note_line(&p.title);
         let who = if title.trim().is_empty() { p.from.clone() } else { format!("{} « {title} »", p.from) };
         lines.push(format!("- {when}, posted by {who}:\n{}", tk::in_note(&p.text)));

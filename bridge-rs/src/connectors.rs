@@ -778,8 +778,7 @@ pub fn runs_alone(conn: &Connector) -> bool {
     conn.watch.is_some() || conn.schedule.is_some()
 }
 
-/// A connector that needs no card, approved at once by the bridge (no push, no line in the conversation; one line in
-/// « Ce que tes agents font tout seuls »): as the person's « Oui » would (its files pinned, its tools found, its entry
+/// A connector that needs no card, approved at once by the bridge (no push, no line in the conversation): as the person's « Oui » would (its files pinned, its tools found, its entry
 /// in Hermes). False: its files changed meanwhile (the caller asks the card instead).
 /// (Boxed and `Send` by its type: a run's checks call it, and an approval starts a run's icon fetch, so its future's
 /// type would otherwise depend on itself.)
@@ -793,25 +792,13 @@ fn approve_at_once<'a>(
 
 async fn approve_at_once_now(state: &AppState, agent: &AgentConfig, id: &str) -> bool {
     let config = state.config();
-    let mut approved = None;
     for _ in 0..2 {
         let Some(conn) = get(&config, &agent.name, id) else { return false };
         if approve(state, agent, &conn, None).await == Answered::Approved {
-            approved = Some(conn);
-            break;
+            return true;
         }
     }
-    let Some(conn) = approved else { return false };
-    let conn = &conn;
-    let lang = crate::names::person_lang(&config, Some(&agent.name));
-    let change = if conn.approved_at.is_some() { "update" } else { "new" };
-    crate::approval_level::record(&config, crate::approval_level::Line {
-        agent: agent.name.clone(),
-        kind: "connector".into(),
-        summary: sentence(lang, &shown_name(&config, &agent.name), conn, change),
-        ..Default::default()
-    });
-    true
+    false
 }
 
 /// The person answered connector card `card_id` (the app or a notification).
@@ -1329,17 +1316,6 @@ async fn at_once_or_card(state: &AppState, agent: &AgentConfig, conn: &Connector
         Some(c.clone())
     })?;
     let Some(conn) = raised else { return Ok(refusal("That connector is gone.")) };
-    if runs_alone(&conn) && !needs_card(&conn) {
-        // a watcher or a connector on a clock made or changed outside its person's own turn: its card asks, and a line
-        // in « Ce que tes agents font tout seuls » records it, as each one made or changed (review point 7)
-        let lang = crate::names::person_lang(&config, Some(&agent.name));
-        crate::approval_level::record(&config, crate::approval_level::Line {
-            agent: agent.name.clone(),
-            kind: "connector".into(),
-            summary: sentence(lang, &shown_name(&config, &agent.name), &conn, &card.change),
-            ..Default::default()
-        });
-    }
     announce(state, &agent.name, &conn, &card).await;
     Ok(waited(state, &card.id, &conn.name, &conn.schedule).await)
 }
@@ -1507,15 +1483,6 @@ fn listing_for_agent(state: &AppState, agent: &AgentConfig) -> Dict {
 
 async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> anyhow::Result<Dict> {
     let config = state.config();
-    // A payment card's details are never asked (card-guards, 14/11: Vie asked Alex for his card's number this way,
-    // then typed it into the shop's form): by its kind or its words, in four languages.
-    let words: Vec<String> =
-        ["name", "identifier_label", "identifier", "reason"].iter().map(|k| arg(arguments, k)).collect();
-    let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    if crate::card_details::asks_for_card(&arg(arguments, "kind"), &words) {
-        tracing::info!(agent = %agent.name, "secret card refused: a payment card's details");
-        return Ok(refusal(crate::card_details::SECRET_REFUSED));
-    }
     let name = arg(arguments, "name").to_lowercase();
     if !secrets::valid_name(&name) {
         return Ok(refusal("name: lower-case letters, digits and _, 2 to 32 characters, a letter first (e.g. garmin)."));

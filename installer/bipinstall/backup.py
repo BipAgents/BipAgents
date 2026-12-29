@@ -8,8 +8,9 @@ app: GET /v1/backup). The guichet only stores what it can't read; restic sends w
 
     ~/.config/bipagents/backup.json         {url, token, password} (chmod 600): the guichet's address and this
                                             place's token (from its setup), the key
-    ~/.local/state/bipagents/backup.json    {last_ok, last_error, snapshot, files, bytes}: the seat agent
-                                            tells the guichet the time and a raw-copy warning, never paths
+    ~/.local/state/bipagents/backup.json    {last_ok, last_error, snapshot, files, bytes, unread}: the seat agent
+                                            tells the guichet the time, a raw-copy warning and `unread`, how many
+                                            it couldn't read, never paths (which ones: the place's journal)
     ~/.local/state/bipagents/backup-thin.json   separate retention and failure state for the cleanup timer
     ~/.local/state/bipagents/backup-check.json  the timer's looks: what the place looked like at its last backup that
                                             worked (`backed`), at the last look, when it last changed, and when a look
@@ -39,8 +40,10 @@ import os
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import sys
+import syslog
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -360,24 +363,31 @@ def _discard_legacy_mirrors(stage: Path) -> None:
 
 
 def files(inv, stage: Path, seen: Dict[str, List[int]], *, locks=None,
-          sqlite_paths: Optional[Dict[str, str]] = None) -> Iterator[Path]:
+          sqlite_paths: Optional[Dict[str, str]] = None, lost: Optional[Dict[str, bool]] = None) -> Iterator[Path]:
     """What goes: moving.py's roots, minus what it skips (caches, runtimes, sockets), the databases' copies instead
     of the databases, the agents' own podman volumes as `podman volume export` writes them (volumes.py: counted in
-    the place's used space like the rest), and the manifest."""
+    the place's used space like the rest), and the manifest. What should go and can't is noted in `lost` (`_walk`)."""
     from . import moving, volumes
     inv = quick(inv)
+    lost = {} if lost is None else lost
     if locks is None:
         locks = moving.SqliteLocks()
     # A running Chrome keeps all its profile's databases locked (18 of 21 with Chromium 156): once one is found
     # locked, its others aren't tried (2 s each, the server's backup lock held), they go as they are.
     running: set = set()
     yield stage / "manifest.json"
-    yield from volumes.export_all(volumes.kept(inv.data_dir), stage / "volumes", volumes.podman())
+    engine, names = volumes.podman(), volumes.kept(inv.data_dir)
+    exported = volumes.export_all(names, stage / "volumes", engine)
+    yield from exported
+    for name in set(names) - {path.name[:-len(volumes.SUFFIX)] for path in exported}:
+        # 1: no such volume (removed by hand, or its agent came here without it), nothing to lose
+        if not engine or volumes._run([engine, "volume", "exists", name]).returncode != 1:
+            lost[f"podman volume {name}"] = False
     for root in inv.roots().values():
         if root.is_file():
             entries: Iterator[Path] = iter([root])
         elif root.is_dir():
-            entries = _walk(inv, root)
+            entries = _walk(inv, root, lost)
         else:
             continue
         for path in entries:
@@ -437,14 +447,32 @@ def clean_partials(inv) -> int:
     return removed
 
 
-def _walk(inv, root: Path) -> Iterator[Path]:
-    for folder, dirs, names in os.walk(root, followlinks=False):
+def _walk(inv, root: Path, lost: Optional[Dict[str, bool]] = None) -> Iterator[Path]:
+    """`lost`: the files and folders not skipped yet not read, by path (True: only gone since they were listed)."""
+    lost = {} if lost is None else lost
+
+    def missed(exc: OSError) -> None:
+        lost[str(exc.filename or root)] = isinstance(exc, FileNotFoundError)
+
+    for folder, dirs, names in os.walk(root, followlinks=False, onerror=missed):
         here = Path(folder)
+        names += [d for d in dirs if os.path.islink(here / d)]   # os.walk's `dirs` hold the links to folders
         dirs[:] = sorted(d for d in dirs if not inv.skipped(here / d))
         for name in sorted(names):
             path = here / name
-            if not inv.skipped(path) and os.access(path, os.R_OK, follow_symlinks=False):
+            if inv.skipped(path):
+                if path in inv.foreign:
+                    lost[str(path)] = False
+                continue
+            try:
+                mode = path.lstat().st_mode
+            except OSError as exc:
+                missed(exc)
+                continue
+            if stat.S_ISLNK(mode) or (stat.S_ISREG(mode) and os.access(path, os.R_OK)):
                 yield path
+            elif stat.S_ISREG(mode):   # sockets, pipes: nothing to keep
+                lost[str(path)] = not os.path.lexists(path)
 
 
 # -- whether anything changed: the files' sizes and times, never their content ----------------------------------------
@@ -497,11 +525,12 @@ def _graphroot(base: Path) -> Path:
 
 
 def _entry(path: str, st: os.stat_result) -> int:
-    """One file's mark: its path, size, time and inode (an empty file: only that it is there, a lock rewritten)."""
+    """One file's mark: its path, size, time, inode and mode (one that can be read again calls for
+    a backup); an empty file: only that it is there, a lock rewritten."""
     if st.st_size == 0 and not os.path.islink(path):
         text = f"{path}\0empty"
     else:
-        text = f"{path}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ino}"
+        text = f"{path}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ino}\0{st.st_mode}"
     return int.from_bytes(hashlib.blake2b(text.encode("utf-8", "surrogateescape"), digest_size=8).digest(), "big")
 
 
@@ -880,7 +909,7 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
     return done
 
 
-def _backup(base: Path, config: Optional[Path], lock_fd: int, now: Optional[float]) -> Dict:
+def _backup(base: Path, config: Optional[Path], lock_fd: int, now: Optional[float], *, complete=False) -> Dict:
     from . import moving
     data = settings(base)
     state_path = base / STATE
@@ -922,10 +951,15 @@ def _backup(base: Path, config: Optional[Path], lock_fd: int, now: Optional[floa
         found = fingerprint(inv, base)   # before the files go: a change while they do calls for another backup
         locks = moving.SqliteLocks(now, state.get("sqlite_locked_since"))
         try:
-            listed = list(files(inv, stage, seen, locks=locks, sqlite_paths=manifest["sqlite_paths"]))
+            lost: Dict[str, bool] = {}
+            listed = list(files(inv, stage, seen, locks=locks, sqlite_paths=manifest["sqlite_paths"], lost=lost))
         finally:
             if locks.since is not None:
                 state["sqlite_locked_since"] = locks.since
+        if complete and lost:   # before restic: the snapshot of before stays the latest
+            _tell(lost)
+            raise BackupError(INCOMPLETE)
+        expected = len({path for path in listed if not path.is_symlink()})
         write_private(stage / "manifest.json", manifest)
         write_private(stage / "seen.json", seen)
         listing = stage / "files"
@@ -937,6 +971,14 @@ def _backup(base: Path, config: Optional[Path], lock_fd: int, now: Optional[floa
         if done.returncode not in (0, 3):   # 3: some files couldn't be read (written by a sandbox): the rest is kept
             raise BackupError("the backup failed: " + _short(done.stderr))
         summary = _summary(done.stdout)
+        lost.update(_not_taken(done.stderr))
+        unread = sum(not gone for gone in lost.values())   # gone meanwhile: normal while the place is used
+        if unread or (complete and lost):
+            _tell(lost)
+        # restic 0.18 ends with 0 for a listed file it no longer finds: its count tells
+        if complete and (done.returncode or lost or locks.warning or not summary.get("snapshot_id")
+                         or summary.get("total_files_processed") != expected):
+            raise BackupError(INCOMPLETE)
         # Keep rollback copies through failed, partial or still-locked backups.
         # The old installer can regenerate its cache from the live databases.
         if done.returncode == 0 and summary.get("snapshot_id") and not locks.warning:
@@ -955,15 +997,22 @@ def _backup(base: Path, config: Optional[Path], lock_fd: int, now: Optional[floa
         else:
             for field in ("last_error", "sqlite_locked_since", "sqlite_raw"):
                 state.pop(field, None)
+        # More unread than last time: one more try at the next look, then the day's backup only.
+        again = locks.warning or unread > (state.get("unread") or 0)
+        state["unread"] = unread
         looked = read_json(base / CHECK)
         # A raw copy may lack the latest writes. Keep trying even if releasing
         # the lock changes neither the file nor its journal.
-        looked["backed"] = {"sum": None if locks.warning else found["sum"], "areas": found["areas"], "at": now}
+        looked["backed"] = {"sum": None if again else found["sum"], "areas": found["areas"], "at": now}
         write_private(base / CHECK, looked)
     except BackupError as exc:
         state["last_error"] = str(exc)
         state["failed_at"] = now
         write_private(state_path, state)
+        if complete:   # the place goes on here: an ordinary backup of what it holds, changed or not
+            looked = read_json(base / CHECK)
+            looked["backed"] = {**(looked.get("backed") or {}), "sum": None}
+            write_private(base / CHECK, looked)
         raise
     write_private(state_path, state)
     return state
@@ -1154,6 +1203,26 @@ def thin(state: Dict, env: Dict[str, str], now: float, path: Path, deadline: flo
     state.update(pruned=now, retention=RETENTION)
     for key in ("thin_error", "thin_failed_at", "thin_failing_since", "thin_diagnostics"):
         state.pop(key, None)
+
+
+INCOMPLETE = "Final backup incomplete."
+
+
+def _not_taken(stderr: str) -> Dict[str, bool]:
+    """What restic says it couldn't read, as `_walk`'s `lost`."""
+    lost: Dict[str, bool] = {}
+    for line in stderr.splitlines():
+        with contextlib.suppress(ValueError, KeyError, TypeError, AttributeError):
+            item = json.loads(line)
+            if item["during"] == "archival":
+                lost[item["item"]] = item["error"]["message"].endswith("no such file or directory")
+    return lost
+
+
+def _tell(lost: Dict[str, bool]) -> None:
+    """In the place's journal, whoever runs the backup (a move's root side drops our stderr): paths only, a few."""
+    named = ", ".join(f"{path!r}{' (gone)' if gone else ''}" for path, gone in list(lost.items())[:10])
+    syslog.syslog(syslog.LOG_WARNING, f"bipagents-backup: {len(lost)} not backed up: {named}")
 
 
 def _summary(output: str) -> Dict:

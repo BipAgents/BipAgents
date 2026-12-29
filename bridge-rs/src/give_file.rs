@@ -217,6 +217,13 @@ them this file.",
     ))
 }
 
+/// The path a call names, as the model wrote it: maybe with its `MEDIA:` or `file://`.
+pub(crate) fn path_of(arguments: &Dict) -> String {
+    let raw = arguments.get("path").map(crate::py::py_str).unwrap_or_default();
+    let path = raw.trim().trim_start_matches("MEDIA:").trim();
+    path.strip_prefix("file://").unwrap_or(path).to_string()
+}
+
 /// One call, for `agent`.
 pub async fn call(config: &Config, agent: &AgentConfig, arguments: &Dict) -> Dict {
     call_with(config, agent, arguments, crate::connections::catalog()).await
@@ -224,9 +231,7 @@ pub async fn call(config: &Config, agent: &AgentConfig, arguments: &Dict) -> Dic
 
 /// `call` with the services' catalog given (tests: a drive service).
 pub async fn call_with(config: &Config, agent: &AgentConfig, arguments: &Dict, catalog: &[Service]) -> Dict {
-    let raw = arguments.get("path").map(crate::py::py_str).unwrap_or_default();
-    let path = raw.trim().trim_start_matches("MEDIA:").trim();
-    let path = path.strip_prefix("file://").unwrap_or(path).to_string();
+    let path = path_of(arguments);
     if path.is_empty() {
         return tool_text(&no_path(&crate::agent_tools::tools_for(config, agent), arguments), true);
     }

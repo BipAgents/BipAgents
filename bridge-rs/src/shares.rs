@@ -511,7 +511,6 @@ pub async fn forget(config: &Config, agent: &str, run: &Run) -> anyhow::Result<(
     }
     let root = shares_root(config);
     let _ = std::fs::remove_dir_all(root.join(agent));
-    let _ = std::fs::remove_dir_all(PathBuf::from(config.data_dir()).join("authored-shares").join(hex::encode(agent)));
     if let Ok(entries) = std::fs::read_dir(&root) {
         let backup = format!("{agent}{BACKUP_SUFFIX}");
         for entry in entries.flatten() {
@@ -983,7 +982,6 @@ pub fn settle(config: &Config, source: &str, folder: &Path, podman: Option<&str>
     } else if known.is_some() && !is_empty(&host) {
         // The folder is the one this bridge kept in step: the volume was made again.
         let (copied, _) = mirror(&host, folder, podman)?;
-        crate::authored_files::after_share_refill(config, source, folder);
         tracing::info!(target: "bipbridge::sandbox", agent = %source, volume = %volume, files = copied, "shared folder's volume made again: filled from the folder kept in step with it");
         format!("{source}'s shared folder: {volume} made again, {copied} file(s) copied back into it")
     } else if !is_empty(&host) {

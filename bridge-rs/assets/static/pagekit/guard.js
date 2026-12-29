@@ -80,13 +80,15 @@
   // text, spacing, borders, sizes, flex and grid; review 2: no position, shadow, outline, filter, transform…), with no
   // url(), no viewport-sized padding or border (they paint over what is around an inline box), no negative margin.
   var STYLE = /^(?:color|background-color|background-image|background-size|background-repeat|background-position(?:-[xy])?|background-origin|background-clip|opacity|font|font-(?:family|size|weight|style|variant.*|stretch)|line-height|letter-spacing|word-spacing|white-space|word-break|overflow-wrap|hyphens|text-(?:align|align-last|decoration.*|transform|overflow|wrap.*|indent|underline-offset)|vertical-align|direction|unicode-bidi|padding(?:-(?:top|right|bottom|left|inline.*|block.*))?|border(?:-(?:top|right|bottom|left|inline.*|block.*))?(?:-(?:width|style|color))?|border-(?:top-left|top-right|bottom-left|bottom-right|start-start|start-end|end-start|end-end)-radius|border-radius|border-collapse|border-spacing|margin(?:-(?:top|right|bottom|left|inline.*|block.*))?|(?:min-|max-)?(?:width|height|inline-size|block-size)|box-sizing|aspect-ratio|display|flex(?:-.*)?|order|gap|row-gap|column-gap|grid-(?:template.*|auto.*|column.*|row.*|area)|align-(?:items|self|content)|justify-(?:items|self|content)|place-(?:items|self|content)|float|clear|overflow(?:-[xy])?|list-style(?:-type|-position)?|table-layout|caption-side|empty-cells|visibility|cursor|object-fit|object-position|tab-size|font-feature-settings|font-kerning|accent-color|caret-color|text-emphasis.*)$/;
+  // an svg's own colours and lines, as in its attributes (SVG_ATTR): without them every chart was black (03/12 to 28/12)
+  var SVG_PAINT = /^(?:fill|stroke)(?:-(?:opacity|rule|width|linecap|linejoin|dasharray|dashoffset|miterlimit))?$/;
   function cleanStyle(scratch, value, svg) {
     scratch.removeAttribute("style");
     scratch.setAttribute("style", String(value));
     var st = scratch.style, out = [];
     for (var i = 0; i < st.length; i++) {
       var name = st[i], v = st.getPropertyValue(name), low = v.toLowerCase();
-      if (low === "initial" || low === "" || !STYLE.test(name)) continue;
+      if (low === "initial" || low === "" || !(STYLE.test(name) || (svg && SVG_PAINT.test(name)))) continue;
       if (/url\s*\(|image-set|expression|\\|javascript:|attr\s*\(|element\s*\(|paint\s*\(/.test(low)) continue;
       if (/^(?:margin|text-indent)/.test(name) && /-|calc|min\(|max\(|clamp|var\(|env\(/.test(low)) continue;
       if (/^(?:padding|border)/.test(name) && !/radius|style|color|collapse/.test(name) &&

@@ -252,8 +252,8 @@ def secure_devtools(home: Path, agent: str) -> bool:
         settings = None
     if settings is not None:
         # the browser proxy's own look at the page goes through DevTools with the same secret (card-guards, 14/11:
-        # the bridge writes these keys at its start too; whichever comes first)
-        wanted = {"cdp_secret_file": str(place / CDP_SECRET), "scripts": str(place / "scripts.jsonl")}
+        # the bridge writes this key at its start too; whichever comes first)
+        wanted = {"cdp_secret_file": str(place / CDP_SECRET)}
         missing = {key: value for key, value in wanted.items() if settings.get(key) != value}
         if with_cdp_mount(text, place) != text or missing:
             settings["unit"]["text"] = with_cdp_mount(text, place)

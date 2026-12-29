@@ -230,7 +230,6 @@ fn fill_agent(data: &Data, a: &str) {
     data.store("agent-pairs.json", json!({"pairs": {format!("p-{a}"): {"agents": [a, "loin__ailleurs"],
         "sessions": {a: format!("pair-{a}")}, "messages": [{"text": w("agent-pairs")}]}}}));
     data.store("agent-hops.json", json!({"cards": [entry("agent-hops")]}));
-    data.store("contact-sites.json", by_name("contact-sites"));
     data.store("tips.json", json!({"cards": [entry("tips")], "notes": by_name("tip-notes"), "talks": by_name("talks")}));
     if a == "rose" {
         data.store("heavy_work.json", json!({"lease": entry("heavy")}));
@@ -249,7 +248,6 @@ fn fill_agent(data: &Data, a: &str) {
     }
     data.store(&format!("whatsapp-import/pending/u-{a}.json"), entry("whatsapp-pending"));
     data.text(&format!("workspaces/{}/note.txt", hex::encode(a)), &w("workspaces"));
-    data.text(&format!("mounted-outputs/{}/1-2", hex::encode(a)), &w("mounted-outputs"));
     data.store("templates/routines.json", by_name("templates"));
     data.store("agent_proactive.json", json!({"levels": by_name("proactive")}));
     data.store("agent_groups.json", json!({"agents": {a: w("groups")}}));
@@ -263,8 +261,7 @@ fn fill_agent(data: &Data, a: &str) {
     data.store("connectors/connectors.json", json!({"agents": {a: [{"id": "c1", "name": w("connector-list")}]}}));
     data.store("agent-tools.json", json!({"tokens": {a: "0".repeat(64)}}));
     data.store("shared-pages.json", json!({"made": [entry("shared-pages")]}));
-    data.store("approval-level.json", json!({"lines": [{"id": "l", "agent": a, "kind": "x", "summary": w("level"),
-        "at": crate::py::time_time()}], "always": {a: {w("always"): 1.0}}}));
+    data.store("approval-level.json", json!({"always": {a: {w("always"): 1.0}}}));
     data.store("agent_shared_memory.json", json!({"taken": {a: [w("shared-memory")]}}));
     data.store("archives.json", json!({"archives": [{"id": format!("a-{a}"), "agent": a, "name": w("archives"),
         "kind": "folder", "source": "/nowhere", "folder": "/nowhere"}]}));

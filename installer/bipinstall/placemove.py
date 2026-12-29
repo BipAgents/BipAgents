@@ -53,6 +53,21 @@ def _write(path: Path, data: Dict) -> None:
     os.replace(tmp, path)
 
 
+def sandbox_rules(hermes_home: Path, at: str) -> List[str]:
+    """Of each agent's `sandboxes`, its own /root and /workspace go (moving._sandbox_content). Exclusions only, as
+    the seat agent wants: what is not theirs is named as it is now, so what comes after is copied, never left behind.
+    Links go too, as links, and a hard-linked file with its content."""
+    found = [f"- {at}{where}sandboxes/docker/*/home/{name}" for where in ("", "profiles/*/")
+             for name in moving.SANDBOX_HOME_SKIP]
+    for profile, home in [("default", hermes_home)] + [(p.name, p) for p in sorted(hermes_home.glob("profiles/*"))]:
+        box = home / "sandboxes"
+        others = [p for p in box.glob("*") if p.name != "docker"]
+        others += [p for p in box.glob("docker/*") if not moving.own_task(p.name, profile)]
+        others += [p for p in box.glob("docker/*/*") if p.name not in moving.SANDBOX_KEPT]
+        found += [f"- {at}" + re.sub(r"([*?[])", r"\\\1", p.relative_to(hermes_home).as_posix()) for p in sorted(others)]
+    return found
+
+
 def rules(inv: moving.Inventory, root: Path) -> List[str]:
     """rsync filter rules for one root, the same choices as `Inventory.skipped` (backups, exports) but for the
     SQLite sidecars: `-wal` and `-journal` go (the last copy is made with the place stopped), `-shm` doesn't."""
@@ -71,8 +86,9 @@ def rules(inv: moving.Inventory, root: Path) -> List[str]:
         at = prefix(hermes_home)
         if at is None:
             continue
-        found += [f"- {at}{name}" for name in sorted(moving.HERMES_SKIP_ROOT)]
-        found += [f"- {at}profiles/*/{name}" for name in sorted(moving.HERMES_SKIP_PROFILE)]
+        found += [f"- {at}{name}" for name in sorted(moving.HERMES_SKIP_ROOT - {"sandboxes"})]
+        found += [f"- {at}profiles/*/{name}" for name in sorted(moving.HERMES_SKIP_PROFILE - {"sandboxes"})]
+        found += sandbox_rules(hermes_home, at)
         # what a cut-off swap of the bridge left beside an agent's vault (its Hermes key in it): never, on any place
         found += [f"- {at}{where}{prefix_}*" for where in ("", "profiles/*/") for prefix_ in moving.HERMES_SET_ASIDE]
         if inv.vault_in_memory():

@@ -46,10 +46,6 @@ def level(bridge, value):
     return put.json()
 
 
-def auto_lines(bridge):
-    return bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": AGENT}).json()["items"]
-
-
 def reply_done(journey, words, timeout=60):
     return reply_in(journey.bridge, journey.thread, AGENT, words, timeout=timeout)
 
@@ -75,7 +71,6 @@ def test_j39_the_agent_starts_its_task_itself_and_nothing_of_it_is_shown(journey
     page = reply_done(journey, "je te dis quand c’est prêt")
     shown.check_page(journey.bridge, page, AGENT)
     assert not page["pending"].get("approvals"), page["pending"]   # nothing asked
-    assert not [x for x in auto_lines(journey.bridge) if x["kind"] == "task_start"], auto_lines(journey.bridge)
     autonomous = journey.bridge.get("/v1/autonomous", headers=AUTH).json()
     assert "approved" not in autonomous and not [i for i in autonomous["items"] if i["kind"] == "task"], autonomous
     rows = journey.bridge.get("/v1/notifications", headers=AUTH, params={"limit": 50}).json()["notifications"]
@@ -108,18 +103,17 @@ def test_j46_a_running_task_stops_with_its_conversations_stop(journey):
 
 
 def test_j40_only_the_critical_a_critical_card_is_still_asked(journey):
-    """« Seulement le critique »: a command that deletes is still asked (its card says what), nothing is validated for
+    """« Seulement le critique »: a delete in a service is still asked (its card names it), nothing is validated for
     the person, « Oui, vas-y » and the agent goes on."""
     level(journey.bridge, "critical")
-    run = journey.send(cid(40), "Fais le ménage #approbation").json()["run_id"]
+    run = journey.send(cid(40), "Range mon Notion #notion").json()["run_id"]
     [card] = waiting_card(journey, "")
-    assert "brouillons" in (card.get("command") or "") + (card.get("description") or ""), card
+    assert "notion" in card["bip_summary"].lower() and "delete_page" in card["bip_detail"], card
     shown.check_page(journey.bridge, journey.page(), AGENT)
-    assert auto_lines(journey.bridge) == [], "a critical choice was validated for the person"
     answered = journey.bridge.post("/v1/approve", headers=AUTH, json={
         "agent": AGENT, "run_id": run, "request_id": card["request_id"], "choice": "once"})
     assert answered.status_code == 200, answered.text
-    page = reply_done(journey, "le dossier est supprimé")
+    page = reply_done(journey, "La page Notion est supprimée")
     assert not page["pending"].get("approvals")
     shown.check_page(journey.bridge, page, AGENT)
 
@@ -139,16 +133,13 @@ def test_j41_a_routine_is_made_and_on_at_once_with_no_card(journey):
     point = routines["Le point du soir"]
     assert (point["state"], point["muted"], point["waits_for_answer"]) == ("scheduled", False, False), routines
     assert not [c for c in page["pending"].get("approvals") or [] if c["run_id"].startswith("bip-rout-")], page["pending"]
-    # one line in « Ce que tes agents font tout seuls », never one in the conversation (review point 7)
-    assert [l["kind"] for l in auto_lines(journey.bridge)] == ["routine_way"], auto_lines(journey.bridge)
     shown.check_page(journey.bridge, page, AGENT)
 
 
 def test_j41b_a_routine_made_in_a_routines_run_waits_for_its_card(journey):
     """Owner 10/12 (« Une routine qui vient d'une page doit être validée. Si c'est dans le chat avec la personne, pas
     de validation. »): the agent makes a routine during one of its routines' runs, not in a turn the person started:
-    off, one card « … a créé la routine « Veille du matin » : … La démarrer ? », pushed; « Oui » starts it. Each
-    routine made: one line in « Ce que tes agents font tout seuls »."""
+    off, one card « … a créé la routine « Veille du matin » : … La démarrer ? », pushed; « Oui » starts it."""
     journey.model.calls["routine"] = lambda run: mcp_as(journey.bridge, journey.token, "/v1/agent-tools/mcp",
                                                         "routine_schedule", {
         "action": "create", "name": "Veille du matin", "schedule": "every day at 8:00", "prompt": "Regarde la météo."})
@@ -170,7 +161,6 @@ def test_j41b_a_routine_made_in_a_routines_run_waits_for_its_card(journey):
     [card] = cards()
     assert "« Veille du matin »" in card["bip_summary"] and card["bip_summary"].endswith("La démarrer ?"), card
     assert card["bip_detail"] == "Ce qu'elle fera : Regarde la météo.", card
-    assert [l["kind"] for l in auto_lines(journey.bridge)] == ["routine_way"], auto_lines(journey.bridge)
     yes = journey.bridge.post("/v1/approve", headers=AUTH, json={"agent": AGENT, "run_id": card["run_id"], "choice": "once"})
     assert yes.status_code == 200, yes.text
     assert routines()["Veille du matin"]["state"] == "scheduled"

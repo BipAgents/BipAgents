@@ -158,13 +158,14 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
             # request is a task: what its turn left them, the task does)
             assert [c["run_id"][:9] for c in cards()] == ["bip-cart-"] * (scenario == "wrong-total") and not urgent_pushes(fakes)
             assert journal().count("asked") == int(scenario == "no-place")
-            assert not any(claim in (t or "") or "navigateur principal" in (t or "") for t in texts()), texts()
+            assert not any("navigateur principal" in (t or "") for t in texts()), texts()
+            assert scenario == "no-call" or not any(claim in (t or "") for t in texts()), texts()
             assert not any("bip:handover" in call[1] for call in calls), str(calls)
             report = mine()[0]["report"]
             if scenario in findings or scenario == "no-call":
                 expected = "Je n’ai rien payé, aucune demande de paiement n’est partie."
-                if scenario in findings:
-                    expected += "\n\n" + findings[scenario]
+                # what the task said follows the one certain line, a false claim included
+                expected += "\n\n" + findings.get(scenario, claim)
                 assert report == expected
                 assert texts().count(expected) == 1, texts()
                 assert "task_payment" not in mine()[0]

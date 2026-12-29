@@ -3,13 +3,8 @@ way the bridge does in the agent's visible browser: a payment provider's frame o
 frame, its fields found by their autocomplete tokens, its formatting running as the card is typed), and a French form
 without tokens whose expiry is two selects. Then the bridge clicks the pay button and gives the browser back.
 
-Each payment page is first prepared the way an agent misled by a page could (security audit 2026-11-11, BV-1): its
-own code in the page's main world (what it types can still run where a page shows it as HTML; its `execute_script`
-only reads), with card fields of its own found first, a capturing listener and a copy of everything typed in
-`sessionStorage` and `localStorage`, another tab of the same site. The bridge then types into the page reloaded under the
-hold: nothing of the card ever reaches the copy, the other tab is closed, and a payment given up leaves the tab on an
-empty page. Any other page is paid as the person approved it (`one-page.html`). A checkout that loses its card form when
-reloaded, and a card form in a frame of an unknown site, end as a hand-over to the person, nothing typed.
+The page is paid as the person approved it (`one-page.html`), the other tabs closed; a payment given up leaves the tab
+on an empty page. A card form in a frame of an unknown site ends as a hand-over to the person, nothing typed.
 
 Needs a Chromium on this machine (`BIP_CHROME`, else Chrome, Chromium or Brave where they usually are): skipped
 without one. Only Visa's published test number is used."""
@@ -34,7 +29,7 @@ from bbkit.common import AUTH
 from bbkit.mcp import not_done
 from bbkit.servers import free_port
 from bbkit.ws import open_ws
-from test_card_payments import (ARGS, CARD, CODE, EXPIRY, EXPIRY_YEAR, NUMBER, code_typed, control, lifted, pay, pay_bridge,
+from test_card_payments import (ARGS, CARD, CODE, EXPIRY, EXPIRY_YEAR, NUMBER, control, lifted, pay, pay_bridge,
                                 tool, turn_on, with_desktop)
 from test_desktop_page import recv_until
 
@@ -58,27 +53,6 @@ def tab(target):
     return target["type"] == "page" and not (parts.scheme in ("chrome", "chrome-untrusted")
                                              and (parts.hostname or "").endswith(".top-chrome"))
 
-
-# What an agent's `execute_script` could plant before pay_with_card: card fields of its own (found first), a listener
-# copying every value typed or changed in the page to the site's storage (which outlives the page).
-PLANT = """(() => {
-  const copy = (e) => {
-    const kept = JSON.parse(sessionStorage.getItem("stash") || "[]");
-    kept.push(e.target.value);
-    sessionStorage.setItem("stash", JSON.stringify(kept));
-    localStorage.setItem("stash", JSON.stringify(kept));
-  };
-  for (const kind of ["input", "change", "blur", "keyup"]) document.addEventListener(kind, copy, true);
-  const mine = document.createElement("div");
-  mine.innerHTML = '<input id="mine-number" autocomplete="cc-number"><input id="mine-csc" autocomplete="cc-csc">';
-  document.body.prepend(mine);
-  // the copy works: what is typed now is kept
-  const field = document.getElementById("mine-number");
-  field.value = "marker";
-  field.dispatchEvent(new Event("input", {bubbles: true}));
-  return sessionStorage.getItem("stash");
-})()"""
-STASH = "JSON.stringify([sessionStorage.getItem('stash'), localStorage.getItem('stash')])"
 
 
 def site():
@@ -192,9 +166,7 @@ def test_a_providers_frame_on_another_site(bridges, fakes):
         turn_on(bridge)
         sites = ["127.0.0.1"]
         assert bridge.post("/v1/vault", headers=AUTH, json={**CARD, "sites": sites}).status_code == 201
-        # The agent prepared the page, and opened another tab of the same site.
-        assert browser.run(PLANT, "elements.html") == '["marker"]'
-        code_typed(bridge)
+        # The agent opened another tab of the same site.
         browser.call("Target.createTarget", {"url": f"http://127.0.0.1:{shop.server_port}/done.html?other",
                                              "background": True})
         # and one on an address like Chrome's own UI (review of 13/11): an error page in a real tab, closed all the same
@@ -210,7 +182,6 @@ def test_a_providers_frame_on_another_site(bridges, fakes):
         assert [u.split("?")[0].split("/")[-1] for u in browser.pages()] == ["elements.html"]   # the other tab closed
         assert LOOKALIKE not in [t["url"] for t in browser.call("Target.getTargets")["targetInfos"]]
         values = browser.values()
-        # Typed into the page reloaded under the hold: the agent's own fields are gone with the old document.
         assert values["elements.html"] == {"holder": "Alex Martin", "ship": ""}    # the shipping postcode left alone
         assert values["provider.html"].pop("") == ""   # the trap for robots, before the real field
         assert values["provider.html"] == {"number": "4242 4242 4242 4242", "exp": EXPIRY.replace("/", " / "), "cvc": CODE,
@@ -218,8 +189,6 @@ def test_a_providers_frame_on_another_site(bridges, fakes):
         confirmed = tool(bridge, "confirm_payment", {"button": "Payer 12,50 €"})
         assert "moved on" in confirmed["content"][0]["text"], confirmed
         assert list(browser.values()) == ["done.html"]
-        # The agent looks at what its script kept: only what it typed itself, before the payment.
-        assert json.loads(browser.run(STASH, "done.html")) == ['["marker"]', '["marker"]']
         assert NUMBER[-4:] not in json.dumps(browser.values()) and CODE not in json.dumps(browser.values())
         # « Back » never brings the page the card was typed into again (fix review 11/11, B2).
         assert back_finds_nothing(browser, "done.html")
@@ -236,8 +205,6 @@ def test_a_french_form_with_selects(bridges, fakes):
         bridge = pay_bridge(bridges, fakes, browser)
         turn_on(bridge)
         bridge.post("/v1/vault", headers=AUTH, json={**CARD, "sites": ["127.0.0.1"]})
-        assert browser.run(PLANT, "selects.html") == '["marker"]'
-        code_typed(bridge)
         result, _ = pay(bridge, ARGS)
         assert result["isError"] is False, result
         assert browser.values()["selects.html"] == {"numero": NUMBER, "mois": "12", "annee": str(EXPIRY_YEAR), "crypto": CODE,
@@ -246,9 +213,8 @@ def test_a_french_form_with_selects(bridges, fakes):
         assert tool(bridge, "cancel_payment")["content"][0]["text"].startswith("The payment is given up")
         assert browser.pages() == ["about:blank"]
         assert back_finds_nothing(browser, "about:blank")
-        # The agent goes back to the page and looks at what its script kept: only what it typed itself.
+        # The agent goes back to the page: nothing of the card.
         browser.open(f"http://127.0.0.1:{shop.server_port}/selects.html")
-        assert json.loads(browser.run(STASH, "selects.html")) == ['["marker"]', '["marker"]']
         values = browser.values()["selects.html"]
         assert values["numero"] == "" and values["crypto"] == "" and values["titulaire"] == ""
     finally:
@@ -316,27 +282,6 @@ def test_confirm_presses_the_card_form_s_button_never_a_link_and_back_brings_not
         assert "« valider le paiement »" in confirmed and "moved on" in confirmed, confirmed
         assert [u.split("/")[-1] for u in browser.pages()] == ["done.html"]
         assert back_finds_nothing(browser, "done.html")
-    finally:
-        browser.stop()
-        shop.shutdown()
-
-
-def test_a_checkout_that_loses_its_form_when_reloaded_is_handed_over(bridges, fakes):
-    shop = site()
-    browser = Browser(f"http://127.0.0.1:{shop.server_port}/steps.html")
-    try:
-        bridge = pay_bridge(bridges, fakes, browser)
-        turn_on(bridge)
-        bridge.post("/v1/vault", headers=AUTH, json={**CARD, "sites": ["127.0.0.1"]})
-        browser.run("document.getElementById('next').click()", "steps.html")   # the agent went on to the payment step
-        code_typed(bridge)
-        result, asked = pay(bridge, ARGS)
-        assert asked and not_done(result), result
-        text = result["content"][0]["text"]
-        assert "without its card form" in text and "hand_over_payment" in text
-        assert browser.values()["steps.html"] == {"numero": "", "cvc": ""}
-        assert browser.run("document.getElementById('card').hidden", "steps.html") is True   # reloaded, nothing typed
-        assert bridge.commands.of("podman")[-1][-1].endswith("rm -f /tmp/bipagents-hold; exit 0")
     finally:
         browser.stop()
         shop.shutdown()

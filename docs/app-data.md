@@ -107,10 +107,10 @@ their server on the all-included offer. Everything personal goes here, with that
   first, never both phones): its description also carries the task's mark
   (`BipAgents · Carnet ^t…`, « Rappel de BipAgents » for the person's own task); ticked or removed in the Carnet, its
   event is taken off the same way. The Android app says a task or a proposal's « Oui » comes from it (`phone`).
-- **Shared to the app** (`ShareExtension/`, `App/Model/SharedInbox.swift`, Android `ui/SharedMessage.kt`): a message or
-  screenshots shared to BipAgents are handed to the agent the person picks, as a draft and attachments in its
+- **Shared to the app** (`ShareExtension/`, `App/Model/SharedInbox.swift`, Android `ui/SharedMessage.kt`): a message,
+  photos or files shared to BipAgents are handed to the agent the person picks, as a draft and attachments in its
   conversation, sent only when the person taps Send. The iOS share extension writes them to the App Group
-  (`share/<id>/`, deleted when opened, or after an hour). A reply the agent drafts (a ```draft block) gets « Envoyer
+  once the agent is picked (`share/<id>/`, deleted when opened, or after an hour). A reply the agent drafts (a ```draft block) gets « Envoyer
   avec… », the system share sheet: the app never sends it. The share sheet also lists the agents relatives share with
   the person (read from the app's own list in the App Group, `share-targets.json`).
 - **An agent a relative hosts** (`bridge-rs/src/family_thread.rs`, `agent_shares.rs`, `shared_files.rs`,
@@ -118,7 +118,7 @@ their server on the all-included offer. Everything personal goes here, with that
   the household that hosts the agent, with the key of their family link: directly, or, for a home install out of
   reach, through the home bridge's own long poll to it. Never through Kerfy Studio's servers. **The family agent**: the
   person's messages, photos and files go there, into one conversation common to the members its creator chose (their
-  first names on their messages), its files kept there (30 days by default); for a scanned PDF, the words the phone
+  first names on their messages), its files kept there (30 days by default, or as long as one of its routines uses them); for a scanned PDF, the words the phone
   read from its pages go with it (iOS Vision on the phone; Android ML Kit text recognition, §4). **A personal agent a
   relative shares**: read-only, the phone only fetches the owner's conversations with it (from the share on, or
   earlier ones if the owner chose), never its memory. The members' notifications come from their own bridge, sealed
@@ -258,7 +258,7 @@ the owner's account, the names the owner typed for the people invited and the fi
 and when, sizes and times, the end date, and which place of the offer it comes from (the hash of the place's backup
 token; nothing from a computer). Everything is deleted at the end date, when the owner stops sharing, deletes the
 conversation or its agent, when the place is reset or ends, or when the owner asks for their account to be deleted; the
-viewers' phones then delete their copy. A screenshot on a viewer's phone can't be prevented, and the share screen says so.
+viewers' phones then delete their copy. A screenshot on a viewer's phone can't be prevented.
 
 **Comparison code for a new device** (`AccountCrypto.deviceCode`): the waiting device shows a 12-digit code from its own
 public key; the device that approves it shows the code of the key the guichet handed it, in the alert and next to

@@ -53,7 +53,6 @@ pub struct Stat {
     /// The last status change (seconds): set by the system when the name arrives or changes, never by a program
     /// (space_tidy.rs: a file unpacked with its old date counts from its arrival).
     pub ctime: i64,
-    pub ctime_nsec: i64,
     pub dev: u64,
     pub ino: u64,
     pub nlink: u64,
@@ -82,19 +81,11 @@ impl Stat {
             mtime: st.st_mtime as i64,
             mtime_nsec: st.st_mtime_nsec as i64,
             ctime: st.st_ctime as i64,
-            ctime_nsec: st.st_ctime_nsec as i64,
             dev: st.st_dev as u64,
             ino: st.st_ino as u64,
             nlink: st.st_nlink as u64,
             allocated: (st.st_blocks as u64).saturating_mul(512),
         }
-    }
-
-    pub(crate) fn file(file: &File) -> io::Result<Self> {
-        // SAFETY: the file owns a live fd and fstat initializes st on success.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        cvt(unsafe { libc::fstat(file.as_raw_fd(), &mut st) })?;
-        Ok(Self::of(&st))
     }
 
     /// Its modification time.
@@ -306,16 +297,6 @@ impl Dir {
         self.open_regular(relative, libc::O_RDWR)
     }
 
-    /// Even a caller choosing its own offsets cannot change earlier bytes.
-    pub(crate) fn open_append(&self, relative: &Path) -> io::Result<File> {
-        let f = self.open_regular(relative, libc::O_RDWR | libc::O_APPEND)?;
-        use std::os::unix::fs::MetadataExt;
-        if f.metadata()?.nlink() != 1 {
-            return Err(io::Error::from_raw_os_error(libc::EPERM));
-        }
-        Ok(f)
-    }
-
     fn open_regular(&self, relative: &Path, access: libc::c_int) -> io::Result<File> {
         let file = File::from(self.open_beneath(relative, access | libc::O_NONBLOCK)?);
         if !file.metadata()?.is_file() {
@@ -362,11 +343,6 @@ impl Dir {
         let Some(last) = names.pop() else { return Err(io::Error::new(io::ErrorKind::InvalidInput, "an empty path")) };
         let parent: PathBuf = names.iter().collect();
         Ok((self.sub(&parent)?, last))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn into_file(self) -> File {
-        File::from(self.fd)
     }
 
     /// This folder's own state.
@@ -540,15 +516,6 @@ impl Dir {
         modified: Option<SystemTime>,
         fill: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.publish_file(name, mode, modified, true, fill)
-    }
-
-    /// A creation without overwrite consent must remain a creation even
-    /// if another writer publishes the same name while we prepare it.
-    pub(crate) fn publish_file(
-        &self, name: &OsStr, mode: u32, modified: Option<SystemTime>, replace: bool,
-        fill: impl FnOnce(&mut File) -> io::Result<()>,
-    ) -> io::Result<()> {
         name_of(name)?;
         if self.stat(name).is_ok_and(|st| st.kind == Kind::Dir) {
             return Err(io::Error::other("a folder has this name"));
@@ -563,7 +530,7 @@ impl Dir {
                 out.set_modified(time)?;
             }
             drop(out);
-            if replace { self.rename(&tmp, self, name) } else { self.rename_new(&tmp, name) }
+            self.rename(&tmp, self, name)
         })();
         if result.is_err() {
             let _ = self.unlink(&tmp);
@@ -580,16 +547,12 @@ impl Dir {
 
     /// Publish within this folder only if another writer hasn't created the name first.
     pub(crate) fn rename_new(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
-        self.rename_exclusive(from, self, to)
-    }
-
-    pub(crate) fn rename_exclusive(&self, from: &OsStr, target: &Dir, to: &OsStr) -> io::Result<()> {
         let (a, b) = (name_of(from)?, name_of(to)?);
         // SAFETY: valid folder descriptor and NUL-terminated plain names.
         #[cfg(target_os = "linux")]
-        let rc = unsafe { libc::renameat2(self.raw(), a.as_ptr(), target.raw(), b.as_ptr(), libc::RENAME_NOREPLACE) };
+        let rc = unsafe { libc::renameat2(self.raw(), a.as_ptr(), self.raw(), b.as_ptr(), libc::RENAME_NOREPLACE) };
         #[cfg(target_os = "macos")]
-        let rc = unsafe { libc::renameatx_np(self.raw(), a.as_ptr(), target.raw(), b.as_ptr(), libc::RENAME_EXCL) };
+        let rc = unsafe { libc::renameatx_np(self.raw(), a.as_ptr(), self.raw(), b.as_ptr(), libc::RENAME_EXCL) };
         cvt(rc).map(|_| ())
     }
 

@@ -570,22 +570,18 @@ impl CronWatcher {
         use crate::handback as hb;
         let config = self.config.get();
         let lang = hb::language_of(&config, agent);
-        let mut links: Vec<String> = Vec::new();
-        for found in REPORT_MEDIA.find_iter(report) {
-            let path = found.as_str().to_string();
-            if !links.contains(&path) && links.len() < hb::LINKS_MAX {
-                links.push(path);
-            }
-        }
+        let (words, mut links) = crate::media::extract_media(report);
+        links.extend(REPORT_MEDIA.find_iter(&words).map(|found| found.as_str().to_string()));
         // a file of its agent's own folders the report only cites (« c'est dans /partage/rapport.md »): attached too
-        // (07/12, cited_files.rs `of_work`; never another agent's it reads)
-        for path in crate::cited_files::of_work(&config, agent, report, &[], 0.0) {
-            if !links.contains(&path) && links.len() < hb::LINKS_MAX {
-                links.push(path);
-            }
-        }
-        let lines: String = links.iter().map(|l| format!("MEDIA:{l}\n")).collect();
-        let end = if lines.is_empty() { String::new() } else { format!("End your message with these lines:\n{lines}") };
+        // (07/12, cited_files.rs `of_work`; never another agent's it reads): all this side knows of it is that report
+        let (given, cited) = crate::cited_files::of_work(&config, agent, report, &Default::default(), 0.0);
+        links.extend(given.into_iter().chain(cited));
+        let mut seen = std::collections::HashSet::new();
+        links.retain(|path| {
+            crate::jobs::file_link(path) && !crate::cited_files::others(path) && seen.insert(path.clone())
+        });
+        links.truncate(hb::LINKS_MAX);
+        let end = hb::files_rule(&links, &[]);
         let finished = if count > 1 {
             format!(
                 "The {count} background sub-tasks you delegated are finished: their reports are the {count} \

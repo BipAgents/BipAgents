@@ -575,12 +575,12 @@ async fn mandatory_reasoning_stream_retries_once_and_keeps_low_during_recovery()
 }
 
 #[tokio::test]
-async fn mandatory_reasoning_never_retries_low_or_a_second_refusal() {
-    for (effort, count) in [("none", 2), ("low", 1), ("high", 1)] {
+async fn a_second_refusal_is_final_whatever_the_level() {
+    for effort in ["none", "low", "high"] {
         let mut peer = Peer::new(vec![REQUIRED, REQUIRED]).await;
         peer.endpoint.default_reasoning_effort = Some(effort.into());
         assert!(peer.run(None, &mut String::new(), &mut vec![]).await.is_err());
-        assert_eq!(peer.count(), count);
+        assert_eq!(peer.count(), 2);
     }
 }
 
@@ -610,13 +610,15 @@ async fn a_home_server_gets_the_level_in_the_field_it_reads_and_answers_without_
     const XAI: &str = "HTTP/1.1 400 Invalid\r\nConnection: close\r\n\r\n{\"error\":\"This model does not support parameter reasoningEffort.\"}";
     const OLLAMA: &str = "HTTP/1.1 400 Invalid\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"gemma3 does not support thinking\"}}";
     const TEMPLATE: &str = "HTTP/1.1 500 Error\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"Unexpected reasoning_effort in the template\"}}";
-    for (first, second) in [(REFUSED, OK), (REFUSED, REFUSED), (XAI, OK), (OLLAMA, OK), (TEMPLATE, OK)] {
+    const MUTE: &str = "HTTP/1.1 400 Invalid\r\nConnection: close\r\n\r\n";
+    const UNSAID: &str = "HTTP/1.1 422 Invalid\r\nConnection: close\r\n\r\n{\"error\":\"invalid request\"}";
+    for (first, second, level) in [(MUTE, OK, "low"), (UNSAID, OK, "none"), (REFUSED, OK, "none"), (REFUSED, REFUSED, "none"), (XAI, OK, "low"), (OLLAMA, OK, "low"), (TEMPLATE, OK, "low"), (TEMPLATE, OK, "none")] {
         let mut peer = Peer::new(vec![first, second]).await;
-        peer.endpoint.default_reasoning_effort = Some("none".into());
+        peer.endpoint.default_reasoning_effort = Some(level.into());
         let reply = peer.run(None, &mut String::new(), &mut vec![]).await;
         assert_eq!((reply.is_ok(), peer.count()), (second == OK, 2), "{first}");
         let bodies = peer.bodies.lock().unwrap();
-        assert_eq!(bodies[0]["reasoning_effort"], "none");
+        assert_eq!(bodies[0]["reasoning_effort"], level);
         assert!(bodies[1].get("reasoning_effort").is_none());
     }
 }

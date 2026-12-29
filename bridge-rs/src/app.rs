@@ -290,7 +290,6 @@ impl AppState {
     /// Python's `start_background()`.
     pub fn start_background(&self) {
         let config = self.config();
-        crate::authored_files::at_start(&config);
         crate::start_over::empty(&config);
         crate::beta_measures::start(&config);
         if config.cron_watch {
@@ -458,12 +457,6 @@ impl AppState {
             self.spawn(crate::welcome::restore_moved_aside_all(self.clone()));
             let shared = self.config.clone();
             self.spawn(async move { crate::browsers::vault_only_all(&shared.get()).await });
-            // the person's own contact details, for the agents' browsers (contact_sites.rs): known from the start
-            let (shared, vault) = (self.config.clone(), self.vault.clone());
-            self.spawn(async move {
-                let config = shared.get();
-                let _ = tokio::task::spawn_blocking(move || crate::contact_sites::refresh_all(&config, &vault)).await;
-            });
             // a card payment's hold left by this bridge's previous run (or cut off since): tabs left, lifted (card_pay.rs)
             self.spawn(crate::card_pay::end_stale_holds_forever(self.config.clone()));
             // Kerfy Studio's remote switch for the agents' card payments (cards.rs): payments under way stopped
@@ -498,14 +491,24 @@ async fn purge_loop(state: AppState) {
     loop {
         let config = state.config();
         let result: anyhow::Result<()> = async {
+            let mut cited = std::collections::HashMap::new();
             for agent in config.agents.values() {
                 if let Some(root) = agent.upload_dir_host.clone().filter(|r| !r.is_empty()) {
+                    // the files its routines read stay as long as they do (files_kept.rs)
+                    let mut kept = match crate::files_kept::cited(&state, agent).await {
+                        Ok(files) => files,
+                        Err(exc) => {
+                            tracing::warn!(agent = %agent.name, exc = %format!("{exc:#}"), "its routines not read: its uploads not purged this time");
+                            continue;
+                        }
+                    };
+                    cited.insert(agent.name.clone(), kept.clone());
                     let days = crate::files_kept::kept_days(&config);
                     if days <= 0 {
                         continue; // kept always: the person's choice
                     }
                     // the long texts' files live with their conversation (threads/long_texts.rs)
-                    let kept = crate::threads::long_texts::kept(&state.store, &agent.name).await?;
+                    kept.extend(crate::threads::long_texts::kept(&state.store, &agent.name).await?);
                     let removed =
                         tokio::task::spawn_blocking(move || crate::files::purge_uploads(&root, days, None, &kept)).await?;
                     if removed > 0 {
@@ -516,10 +519,10 @@ async fn purge_loop(state: AppState) {
                     }
                 }
             }
-            // the photos sent in a conversation and never filed: 30 days, whatever the choice (Carnet v2)
+            // the photos sent in a conversation, never filed nor read by a routine: 30 days, whatever the choice (Carnet v2)
             let c = config.clone();
             let (removed, agents) =
-                tokio::task::spawn_blocking(move || crate::files_kept::purge_photos(&c, crate::py::time_time())).await?;
+                tokio::task::spawn_blocking(move || crate::files_kept::purge_photos(&c, &cited, crate::py::time_time())).await?;
             if removed > 0 {
                 tracing::info!(removed = removed, "sent photos never filed purged");
                 for name in agents {
@@ -726,7 +729,7 @@ async fn list_agents(State(state): State<AppState>, headers: HeaderMap) -> ApiRe
     // made on the person's request (a card accepted): their apps add these at once, in this order
     let guide = crate::guide::load(&config);
     let receipts = agents_admin::initial_settings::listed_receipts(&config, &guide, &headers);
-    let agents: Vec<Value> = config
+    let mut agents: Vec<Value> = config
         .agents
         .values()
         .map(|a| {
@@ -764,15 +767,7 @@ async fn list_agents(State(state): State<AppState>, headers: HeaderMap) -> ApiRe
         })
         .collect();
     let unclaimed = agents_admin::unclaimed_profiles(&config);
-    let groups = crate::agent_groups::all(&config);
-    let agents: Vec<Value> = agents
-        .into_iter()
-        .map(|mut a| {
-            let group = a["id"].as_str().and_then(|id| groups.get(id)).cloned().unwrap_or_else(|| json!(""));
-            a["group"] = group;
-            a
-        })
-        .collect();
+    crate::agent_groups::arrange(&config, &mut agents);
     let mut response = web::ok(
         json!({"bridge": {"url": config.public_url, "lan": lan_info(&config)}, "agents": agents, "unclaimed": unclaimed}),
     );
@@ -2230,7 +2225,15 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     crate::jobs::repair_titles(&config); // tasks titled with Hermes' wrapper of a steer (21/11), before any task runs
     crate::jobs::repair_reports(&config); // reports kept with their hidden spoken version (25/11)
     crate::jobs::forget_shown_tasks(&config); // 1.2: no proposal, no budget pause left (sub-tasks hidden)
-    crate::approval_level::forget_task_lines(&config); // 1.2: nor the auto lines of tasks started at once
+    // 1.3.3: nothing reads them any more
+    let browsers = std::fs::read_dir(&config.browser.root).into_iter().flatten().flatten().map(|e| e.path());
+    for dir in browsers.chain([config.data_dir().into()]) {
+        for gone in ["drive-undo.json", "contact-sites.json", "mounted-outputs", "authored-shares", "contact-given.json",
+                     "contact-asked.json", "cart-sites.json", "seen-links.json", "scripts.jsonl"] {
+            let at = dir.join(gone);
+            let _ = std::fs::remove_file(&at).or_else(|_| std::fs::remove_dir_all(at));
+        }
+    }
     if options.start_background {
         if let Err(error) = state.outbox.resume() {
             tracing::warn!(%error, "outbox replay skipped");

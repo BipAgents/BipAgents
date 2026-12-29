@@ -27,8 +27,7 @@
 //!    has one. Once the agent's browser tool calls still running have ended, every other tab is closed and the page
 //!    checked again, as the person saw it (the same address, site, total, a card number field in a frame the card may
 //!    go to, card_fill.rs `Frames`), and the card typed in. The agent's scripts only read (browser_mcp.rs `read_only`):
-//!    none of its own can wait there for the card (security audit 2026-11-11, BV-1); where it typed code
-//!    (`code_typed`), the page is loaded again first (card_fill.rs `fresh`). What can't be typed is told with its
+//!    none of its own can wait there for the card (security audit 2026-11-11, BV-1). What can't be typed is told with its
 //!    reason and handed over to the person (`not_typed`), the page left as it was filled;
 //! 5. the agent asks the bridge to press the pay button (`confirm_payment`, with the button's text as it read it
 //!    before): the bridge clicks it and watches. When the page moves on, the card's fields left are emptied and the
@@ -109,13 +108,12 @@ const PERSON_HOLD_LIMIT: Duration = Duration::from_secs(900);
 /// After the click, how long the bridge watches the page before answering the agent.
 const AFTER_CLICK: Duration = Duration::from_secs(15);
 const KEEPALIVE: Duration = Duration::from_secs(10);
-/// Under the hold, how long the agent's browser tool calls still running may take to end before the page is reloaded.
+/// Under the hold, how long the agent's browser tool calls still running may take to end before the card is typed.
 const CALLS_WAIT: Duration = Duration::from_secs(15);
 /// The relay closes the DevTools connections open when the hold started within half a second (devtools_relay.py):
-/// what they registered in the page goes with them before the reload.
+/// what they registered in the page goes with them.
 const RELAY_CLOSES: Duration = Duration::from_millis(1200);
-/// How long the reloaded payment page may take to load, then to show its card form.
-const RELOAD_WAIT: Duration = Duration::from_secs(20);
+/// How long the payment page may take to show its card form.
 const FORM_WAIT: Duration = Duration::from_secs(8);
 /// Where the browser's MCP gates count the tool calls they let through that are still running (browser/hold_gate.py:
 /// one file per gate, named by its process id, holding the count).
@@ -436,7 +434,7 @@ struct Held {
     typed: bool,
     loader: String,
     /// Asked to stop (`cancelled` by cancel_payment, `suspended` by « Suspendre tous les paiements »): a payment still
-    /// reloading the page or typing sees it before its next step, types nothing more and ends with that outcome.
+    /// checking the page or typing sees it before its next step, types nothing more and ends with that outcome.
     stop: Option<&'static str>,
     /// The fields the card was typed into (their frame and node): what `release` empties.
     fields: Vec<card_fill::Typed>,
@@ -556,7 +554,7 @@ fn stopped(agent: &str, token: &str) -> Option<&'static str> {
 }
 
 /// The payment holding `agent`'s browser asked to stop (`why`: its outcome): whether there is one. Asked before the
-/// agent's lock is waited for, so a payment that holds it (reloading the page, typing) stops at its next step instead
+/// agent's lock is waited for, so a payment that holds it (checking the page, typing) stops at its next step instead
 /// of typing the card into a page whose hold is about to be lifted (fix review 11/11, B1).
 fn ask_stop(agent: &str, why: &'static str) -> bool {
     match held().get_mut(agent) {
@@ -663,15 +661,6 @@ async fn hosted_page(page: &mut Page, host: &str, sites: &[String], test: &[Stri
     card_fill::reached_from(&entries, current, sites, test).map(|shop| Some((shop, name))).ok_or(())
 }
 
-/// The agent typed what a page could run as code within the hour (browser_mcp.rs `types_code`: a page that shows what is
-/// typed in it would run it): the payment page is loaded again before the card. Its scripts can't write in a page.
-fn code_typed(config: &Config, agent: &str) -> bool {
-    let path = crate::browsers::folder(config, agent).join(crate::browser_mcp::SCRIPTS_FILE);
-    let since = Some(py::time_time() - 3600.0);
-    std::fs::read_to_string(path).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .any(|line| line["code"] == true && line["t"].as_f64() >= since)
-}
-
 /// The page without its fragment: moving on means another page.
 fn page_of(url: &str) -> &str {
     url.split('#').next().unwrap_or(url)
@@ -680,7 +669,7 @@ fn page_of(url: &str) -> &str {
 /// The browser given back: the card's fields left in the page emptied, the tab left on an empty page, the hold and
 /// the desktop lease lifted. Only when the page moved on to a new document by itself (`page_moved_on` and another
 /// loader than the one typed into: the shop's confirmation) does the tab keep its page: the card is not in that
-/// document, and no script of the agent's ran in the one it was typed into (`fresh_page`), so nothing of the agent's
+/// document, and no script of the agent's ran in the one it was typed into (`page_to_pay`), so nothing of the agent's
 /// copied it into the site's storage either (what the shop's own scripts keep is the shop's, as with any card typed
 /// in). A one-page checkout that only changed its address is still the document typed into: left on an empty page
 /// too. Either way the tab's history is forgotten once typing began, so « back » never brings the typed-into document
@@ -864,7 +853,7 @@ impl Drop for Ending {
 }
 
 /// Every payment stopped: those asked are refused, the held browsers given back (« Suspendre tous les paiements »).
-/// A payment still reloading its page or typing is asked to stop first, then given back once it has (its lock).
+/// A payment still checking its page or typing is asked to stop first, then given back once it has (its lock).
 pub async fn stop_all(config: &Config) {
     // first: a payment setting its hold right now (in neither table) stops at its next step
     SUSPENDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1514,9 +1503,7 @@ async fn prepare_payment(
     }
     // A payment provider's own page (the shop sent the tab to CAWL, PayZen, Monetico…): only when this tab came there
     // from the card's site, by the pages' own links or forms (card_fill.rs `reached_from`).
-    // (nor after code typed in a page: a link it drew there may lead to another merchant's)
-    let reached = hosted_page(&mut page, &host, &sites, &card_fill::test_providers(&config)).await;
-    match reached.and_then(|h| if h.is_some() && code_typed(&config, &agent.name) { Err(()) } else { Ok(h) }) {
+    match hosted_page(&mut page, &host, &sites, &card_fill::test_providers(&config)).await {
         Ok(hosted) => entry.hosted = hosted,
         Err(()) => {
             journal(&config, &entry, &agent.name, "refused_site");
@@ -1549,17 +1536,6 @@ async fn prepare_payment(
     if let Some(handed) = read_before_asking(state, agent, &entry, &mut page, attempt.in_task()).await {
         return Ok(handed);
     }
-    // the sites of this purchase (the paid one, a hosted payment's shop, the pages the tab came through): the person's
-    // details its browser gave them are said on this card, never another site's (contact_sites.rs, Google review #15)
-    let mut linked = match page.history().await {
-        Ok((entries, current)) => crate::contact_sites::purchase_sites(&entries, current),
-        Err(_) => Vec::new(),
-    };
-    for site in [crate::contact_sites::site_of(&host), crate::contact_sites::site_of(&shown)] {
-        if !linked.contains(&site) {
-            linked.push(site);
-        }
-    }
     drop(page);
     attempt.block = Some(Block::Checkout);
     if let Some(refused) = browser_cannot_pay(&config, &agent.name).await {
@@ -1587,10 +1563,6 @@ async fn prepare_payment(
         Some((_, provider)) => hosted_note(&message, provider, &host),
         None => message,
     };
-    // the person's own details its browser typed inside this purchase, with no card of their own (owner 10/12,
-    // contact_sites.rs): one short line on this card, at its very end (` Details given to <site>: email, address.`)
-    let (given, given_sites) = crate::contact_sites::payment_note(&config, &agent.name, &linked, py::time_time());
-    let message = format!("{message}{given}");
     let about = About {
         message: message.clone(),
         merchant: merchant.clone(),
@@ -1604,11 +1576,7 @@ async fn prepare_payment(
         attempt.block = Some(Block::Declined);
     }
     let code = match answer {
-        Ok(code) => {
-            // the details its card named: given with the person's yes (contact_sites.rs)
-            crate::contact_sites::give_all(&config, &agent.name, &given_sites);
-            code
-        }
+        Ok(code) => code,
         Err("unavailable") => {
             journal(&config, &entry, &agent.name, "failed");
             return Ok(refusal("Could not place the payment card in the app. No payment made. Stop here."));
@@ -1676,7 +1644,7 @@ async fn prepare_payment(
         ask_stop(agent_name, "suspended");
     }
     let still = || still_ours(agent_name, token);
-    let (mut page, fields) = match fresh_page(&config, &agent.name, &entry, &still, &mut attempt.block).await {
+    let (mut page, fields) = match page_to_pay(&config, &agent.name, &entry, &still, &mut attempt.block).await {
         Ok(found) => found,
         Err(say) => {
             drop(code);
@@ -2117,7 +2085,7 @@ enum Calls {
     Done,
     Running,
     /// Nobody counts them: a browser image from before the count (no `bipagents-calls` in its gate), or no container
-    /// engine to ask. Nothing is typed then (fix review 11/11, R3): a call in flight could span the reload.
+    /// engine to ask. Nothing is typed then (fix review 11/11, R3): a call in flight could span the typing.
     Unknown,
     /// Under the hold: the flag is no longer this payment's (`card <its token>`): nothing may be typed (fix review
     /// 11/11, 5th check: a hand-back that removed it in the same millisecond as the hold was set).
@@ -2176,11 +2144,10 @@ pub(crate) async fn browser_cannot_pay(config: &Config, agent: &str) -> Option<D
 const OLD_BROWSER: &str = "Your browser must be updated before the bridge can pay with a card in it (BipAgents updates \
 it, usually overnight): nothing was typed.";
 
-/// Under the hold, before anything is typed: the payment page as a document the agent never touched (card_fill.rs
-/// `fresh`), checked again (the page and site the person approved, https, a card number field in a frame the card
+/// Under the hold, before anything is typed: the payment page, alone in the browser, checked again (the page and site the person approved, https, a card number field in a frame the card
 /// may go to), with its card fields. Else what to tell the agent, nothing typed; `STOPPED` as soon as `still` says the
 /// payment was stopped.
-async fn fresh_page(
+async fn page_to_pay(
     config: &Config,
     agent: &str,
     entry: &Held,
@@ -2223,11 +2190,6 @@ async fn fresh_page(
     if let Some(kept) = held().get_mut(agent) {
         kept.target = page.target.clone();
     }
-    if page.url().await.map(|now| page_of(&now) != page_of(&entry.url)).unwrap_or(true) {
-        return Err(
-            "The page changed while the person was asked: nothing was typed. Ask again from the payment page.".into()
-        );
-    }
     // A provider's own page: still reached from the shop in this tab (not opened again meanwhile by its address).
     if let Some((shop, _)) = &entry.hosted {
         let test = card_fill::test_providers(config);
@@ -2239,41 +2201,23 @@ async fn fresh_page(
             ));
         }
     }
-    let lost = format!(
-        "The payment page was refreshed for the payment and came back without its card form (some sites lose the \
-         order when the page is refreshed): nothing was typed. {HAND_IT_OVER}"
-    );
     if !still() {
         return Err(STOPPED.into());
     }
     // The page stays as the person saw it: a checkout of one page came back empty from a reload, its boxes open again
     // (Logis, 26/12: approved for nothing).
-    let ready = if code_typed(config, agent) { page.fresh(RELOAD_WAIT, still).await } else {
-        match page.alone().await {
-            Ok(()) => page.url().await,
-            Err(exc) => Err(exc),
-        }
-    };
-    let url = match ready {
-        Ok(url) => url,
-        Err(FillError::Stopped) => return Err(STOPPED.into()),
-        Err(FillError::Protocol(why)) => {
-            tracing::info!(agent = %agent, why = %why, "card payment: payment page not reloaded");
-            return Err(lost);
-        }
-        Err(exc) => return Err(unreachable_text(&exc)),
-    };
-    // A redirect on reload (another page, another site) is not the payment the person approved.
+    page.alone().await.map_err(|e| unreachable_text(&e))?;
+    let url = page.url().await.map_err(|e| unreachable_text(&e))?;
+    // Another page or another site by now is not the payment the person approved.
     let same_site = card_fill::origin_of(&url).is_some_and(|(scheme, host)| {
         card_fill::secure(&scheme, &host)
             && host == entry.site
             && (entry.hosted.is_some() || cards::site_allowed(&entry.sites, &host))
     });
     if !same_site || page_of(&url) != page_of(&entry.url) {
-        return Err(format!(
-            "The payment page went to another address when it was refreshed for the payment: nothing was typed. \
-             {HAND_IT_OVER}"
-        ));
+        return Err(
+            "The page changed while the person was asked: nothing was typed. Ask again from the payment page.".into()
+        );
     }
     let rule = card_fill::Frames::new(&url).with_tests(config);
     let deadline = Instant::now() + FORM_WAIT;
@@ -2297,7 +2241,7 @@ async fn fresh_page(
             if seen.is_some() {
                 tracing::info!(agent = %agent, "card payment: the card form kept changing");
             }
-            return Err(lost);
+            return Err(format!("The payment page has no card form any more: nothing was typed. {HAND_IT_OVER}"));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -2422,7 +2366,7 @@ async fn confirm(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> any
         }
         Err(exc) => return Ok(refusal(&unreachable_text(&exc))),
     };
-    // The amount the button shows, read by the bridge in the page reloaded under the hold (audit 17/11, 2.2): one clear
+    // The amount the button shows, read by the bridge in the page under the hold (audit 17/11, 2.2): one clear
     // amount in the payment's currency other than the one approved, and the button is never pressed.
     // The form's other controls too (review 18/11, R4): « Valider » beside « Payer 1 250,00 € » sends the same form.
     let other = std::iter::once(&button.text).chain(&button.others);
@@ -2521,7 +2465,7 @@ in their banking app, and wait. Don't type any code yourself: \
     )))
 }
 
-/// The payment given up: asked to stop first (a payment still reloading or typing types nothing more), then given back
+/// The payment given up: asked to stop first (a payment still checking its page or typing types nothing more), then given back
 /// under the agent's lock, once (by the payment itself when it saw the stop).
 ///
 /// The person is told by the bridge, in the conversation (pay_line.rs): « Paiement annulé à la demande de Vie. Rien n'a
@@ -2600,7 +2544,7 @@ pub(crate) async fn pay_with_values(
         lease: None,
         sites: vec![host.clone()],
         hosted: None,
-        target: String::new(), // the agent's page, found under the hold (`fresh_page`)
+        target: String::new(), // the agent's page, found under the hold (`page_to_pay`)
         typed: false,
         loader: String::new(),
         stop: None,
@@ -2636,7 +2580,7 @@ pub(crate) async fn pay_with_values(
     journal(&config, &entry, &agent.name, "approved");
     let (agent_name, token) = (agent.name.as_str(), entry.token.as_str());
     let still = || still_ours(agent_name, token);
-    let (mut page, fields) = match fresh_page(&config, &agent.name, &entry, &still, &mut None).await {
+    let (mut page, fields) = match page_to_pay(&config, &agent.name, &entry, &still, &mut None).await {
         Ok(found) => found,
         Err(say) => {
             drop(values);
@@ -2844,11 +2788,8 @@ async fn serve_call(
             Ok(web::json_response(200, &rpc(&id, busy)))
         }
         // the vault's keys sealed and not reopened yet (sealed_keys.rs): cards, connectors, logins and contact details
-        // wait, in plain words; a site's terms (ticked by the bridge) don't need it
-        "tools/call"
-            if params.get("name").and_then(Value::as_str) != Some(crate::terms_consent::TOOL)
-                && crate::sealed_keys::closed(&config) =>
-        {
+        // wait, in plain words
+        "tools/call" if crate::sealed_keys::closed(&config) => {
             let closed = crate::sealed_keys::closed_result(&config, &crate::handback::language_of(&config, &agent));
             let closed = crate::tool_answers::settle_value_for(&state.hub, None, server.name, &agent.name, closed);
             Ok(web::json_response(200, &rpc(&id, closed)))

@@ -47,8 +47,7 @@ De motor controleert de toegang tot hulpmiddelen (`tools.rs`) en isoleert opdrac
 
 - **Wat naar buiten gaat.** `send_check.rs` en `send_guard.rs`: het web is vrij, zonder kaart om goed te keuren, maar
   een snelle controle (zonder modelaanroep) weigert een site op de openbare phishing- en oplichtingslijsten, en ook een
-  kaartnummer, een API-sleutel, een privésleutel of een lang gecodeerd blok dat in een formulier of een adres naar
-  buiten zou gaan; de agent zegt het in één zin. `heavy_work.rs` laat agents vragen voor grote installaties of builds op
+  kaartnummer, een API-sleutel of een privésleutel die in een formulier naar buiten zou gaan; de agent zegt het in één zin. `heavy_work.rs` laat agents vragen voor grote installaties of builds op
   gedeelde servers; `body_limit.rs` begrenst verzoeken; `beneath.rs` houdt de bestandstoegang van een sandbox binnen
   zijn map.
 - **Betalingen.** `cards.rs`, `card_pay.rs`, `card_fill.rs`: begrensde virtuele kaarten, elke betaling goedgekeurd;

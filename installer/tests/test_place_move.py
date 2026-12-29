@@ -312,6 +312,55 @@ def test_rsync_with_the_rules_copies_what_a_backup_takes_plus_the_sidecars(tmp_p
         assert str(home / left) not in copied, left
 
 
+@pytest.mark.linux
+@pytest.mark.skipif(b"version 3." not in subprocess.run(["rsync", "--version"], capture_output=True).stdout
+                    if shutil.which("rsync") else True, reason="no GNU rsync 3 here")
+def test_an_agent_s_own_workspace_and_home_follow_a_direct_move(tmp_path, monkeypatch):
+    """27/12, a trial place: its agents' /workspace stayed on the old server. The whole way: the plan as the seat agent
+    checks it, its rsync over the fresh place's folders set aside, twice (what went meanwhile goes), then put back."""
+    old = _home(tmp_path, "bip2", 8653, 445, "203.0.113.5", 9610)
+    new = _home(tmp_path, "bip3", 8663, 446, "198.51.100.7", 9620)
+    task = ".hermes/profiles/coach/sandboxes/docker/profile_coach"
+    mine = [task + "/home/photo.jpg", task + "/home/double.jpg", task + "/home/.config/x", task + "/workspace/plan.md",
+            task + "/workspace/.cache/y", ".hermes/sandboxes/docker/profile_default-77fceca74b04/workspace/a.md"]
+    left = [task + "/home/.cache/uv/m.py", task + "/home/.ssh/id", task + "/home/.hermes/auth.json", task + "/status",
+            ".hermes/profiles/coach/sandboxes/docker/profile_autre/home/z", ".hermes/sandboxes/docker/sonde[1]/home/z",
+            ".hermes/profiles/coach/sandboxes/log/z"]
+    late = ".hermes/profiles/neuf/sandboxes/docker/profile_neuf/workspace/n.md"   # an agent made during the move
+    gone = task + "/workspace/brouillon.md"
+
+    def write(rel, home=old):
+        (home / rel).parent.mkdir(parents=True, exist_ok=True)
+        (home / rel).write_text(rel)
+    for rel in mine + left + [gone]:
+        if rel != mine[1]:
+            write(rel)
+    (old / mine[1]).hardlink_to(old / mine[0])
+    write(task + "/workspace/du-neuf.md", new)   # the fresh place's own: never beside the person's
+    plan = pm.checked_plan(json.loads(json.dumps(placemove.plan(old))), str(old))
+    placemove.prepare(hermes.Runner(dry=True), new)
+    pm.set_aside(str(new), plan["roots"])
+
+    def copy():
+        for name, rel in plan["roots"].items():
+            rules = tmp_path / "rules"
+            rules.write_text("\n".join(plan["rules"][name]) + "\n")
+            subprocess.run(["rsync", "-aH", "--no-devices", "--numeric-ids", "--delete", f"--filter=merge {rules}",
+                            f"{old / rel}/", f"{new / pm.STAGING}/roots/{name}/"], check=True)
+    copy()
+    (old / gone).unlink()
+    write(late)
+    copy()
+    shutil.copytree(old / placemove.STAGE, new / pm.STAGING / "stage")
+    pm.put_back(str(new), plan["roots"], os.getuid(), os.getgid())
+    monkeypatch.setattr("bipinstall.migrations.run", lambda runner: [])
+    monkeypatch.setenv("HOME", str(new))
+    assert placemove.finish(hermes.Runner(dry=True), new, tmp_path / "checkout", "198.51.100.7")["finished"]
+    there = {str(p.relative_to(new)) for p in new.rglob("*") if "sandboxes" in p.parts and p.is_file()}
+    assert there == {*mine, late}
+    assert all((new / rel).read_bytes() == (old / rel).read_bytes() for rel in there)
+
+
 def test_remove_clears_only_the_place_a_completed_move_left(tmp_path, monkeypatch):
     agent = _load("seat_agent_remove", "seat-agent.py")
     body = {"order": 5, "server": "vps-1", "seat": 2, "action": "remove", "expires": 9_999_999_999,

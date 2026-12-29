@@ -8,6 +8,7 @@
 //! - `GET /v1/maps/tiles/{source}/{z}/{x}/{y}.pbf` -> a vector tile (z up to the source's maxzoom, at most 15)
 //! - `GET /v1/maps/fonts/{fontstack}/{start}-{end}.pbf` -> glyphs, only the style's own fonts and whole 256 ranges
 //! - `GET /v1/maps/sprite/{sprite|sprite@2x}.{json|png}` -> the style's icons
+//! - `GET /v1/maps/tiles/exo/0/{x}/{y}.pbf` -> a file of the 3D exercises (exercises.rs), by the same door
 //!
 //! Bounded on purpose: a page could be talked into asking tiles to spell something. Only these four kinds of address
 //! exist, every number is checked (a tile inside the world at a zoom the source has, a glyph range the font has), every
@@ -424,6 +425,11 @@ async fn tile(
     Path((source, z, x, file)): Path<(String, u32, u64, String)>,
 ) -> ApiResult<Response> {
     let config = state.config();
+    if source == "exo" {
+        let door = format!("{x}/{}", file.strip_suffix(".pbf").unwrap_or_default());
+        let data = crate::exercises::file(&config, &door).await.ok_or_else(HttpError::not_found)?;
+        return Ok(answer(data, "application/x-protobuf", 7 * 86400));
+    }
     let y: u64 = file.strip_suffix(".pbf").and_then(|y| y.parse().ok()).ok_or_else(HttpError::not_found)?;
     let rewritten = current(&config).await?;
     let url = tile_address(&rewritten, &source, z, x, y).ok_or_else(HttpError::not_found)?;

@@ -66,8 +66,8 @@
     var step = nice(max / 4), count = Math.round(max / step);
     for (var k = 0; k <= count; k++) {
       var y = bottom - (bottom - top) * k / count, v = step * k;
-      out += '<line class="bip-grid" x1="' + left + '" x2="' + c.w + '" y1="' + y + '" y2="' + y + '"/>' +
-        '<text class="bip-axis" x="' + (left - 6) + '" y="' + (y + 3.5) + '" text-anchor="end">' + esc(fmt(v, v % 1 ? 1 : 0)) + "</text>";
+      out += '<line class="svg-grid" x1="' + left + '" x2="' + c.w + '" y1="' + y + '" y2="' + y + '"/>' +
+        '<text class="svg-axis" x="' + (left - 6) + '" y="' + (y + 3.5) + '" text-anchor="end">' + esc(fmt(v, v % 1 ? 1 : 0)) + "</text>";
     }
     return out;
   }
@@ -90,11 +90,11 @@
         out += '<rect x="' + x + '" y="' + (bottom - h) + '" width="' + Math.max(2, width - 2) + '" height="' + h +
           '" rx="' + Math.min(6, width / 3) + '" style="fill:' + fill + '"><title>' + esc((labels[i] || "") + " " + fmt(v, null, spec.unit)) + "</title></rect>";
         if (series.length === 1 && n <= 12)
-          out += '<text class="bip-value" x="' + (x + width / 2 - 1) + '" y="' + (bottom - h - 4) + '" text-anchor="middle">' + esc(spec.format ? spec.format(v) : fmt(v)) + "</text>";
+          out += '<text class="svg-value" x="' + (x + width / 2 - 1) + '" y="' + (bottom - h - 4) + '" text-anchor="middle">' + esc(spec.format ? spec.format(v) : fmt(v)) + "</text>";
       });
     });
     labels.forEach(function (l, i) {
-      out += '<text class="bip-axis" x="' + (left + i * band + band / 2) + '" y="' + (c.h - 6) + '" text-anchor="middle">' + esc(l) + "</text>";
+      out += '<text class="svg-axis" x="' + (left + i * band + band / 2) + '" y="' + (c.h - 6) + '" text-anchor="middle">' + esc(l) + "</text>";
     });
     if (spec.goal != null) {
       var gy = bottom - (bottom - top) * spec.goal / max;
@@ -120,8 +120,8 @@
     var out = "", d = Math.min(9, Math.max(0, Math.ceil(-Math.log10(0.3 * ((hi - lo) / 3 || 1)))));
     for (var k = 0; k <= 3; k++) {
       var v = lo + (hi - lo) * k / 3, gy = y(v);
-      out += '<line class="bip-grid" x1="' + left + '" x2="' + c.w + '" y1="' + gy + '" y2="' + gy + '"/>' +
-        '<text class="bip-axis" x="' + (left - 6) + '" y="' + (gy + 3.5) + '" text-anchor="end">' + esc(spec.format ? spec.format(+v.toFixed(d)) : fmt(v, Math.abs(hi - lo) < 10 ? 1 : 0)) + "</text>";
+      out += '<line class="svg-grid" x1="' + left + '" x2="' + c.w + '" y1="' + gy + '" y2="' + gy + '"/>' +
+        '<text class="svg-axis" x="' + (left - 6) + '" y="' + (gy + 3.5) + '" text-anchor="end">' + esc(spec.format ? spec.format(+v.toFixed(d)) : fmt(v, Math.abs(hi - lo) < 10 ? 1 : 0)) + "</text>";
     }
     if (spec.goal != null) out += '<line x1="' + left + '" x2="' + c.w + '" y1="' + y(spec.goal) + '" y2="' + y(spec.goal) + '" style="stroke:var(--good);stroke-width:1.5;stroke-dasharray:5 4"/>';
     series.forEach(function (s, j) {
@@ -137,12 +137,12 @@
       });
       if (series.length === 1) {
         var lp = pts[pts.length - 1];
-        out += '<text class="bip-value" x="' + Math.min(lp[0], c.w - 4) + '" y="' + (lp[1] - 9) + '" text-anchor="end">' + esc(spec.format ? spec.format(s.values[s.values.length - 1]) : fmt(s.values[s.values.length - 1], null, spec.unit)) + "</text>";
+        out += '<text class="svg-value" x="' + Math.min(lp[0], c.w - 4) + '" y="' + (lp[1] - 9) + '" text-anchor="end">' + esc(spec.format ? spec.format(s.values[s.values.length - 1]) : fmt(s.values[s.values.length - 1], null, spec.unit)) + "</text>";
       }
     });
     var every = Math.ceil(n / 7);
     labels.forEach(function (l, i) {
-      if (i % every === 0 || i === n - 1) out += '<text class="bip-axis" x="' + x(i) + '" y="' + (c.h - 6) + '" text-anchor="middle">' + esc(l) + "</text>";
+      if (i % every === 0 || i === n - 1) out += '<text class="svg-axis" x="' + x(i) + '" y="' + (c.h - 6) + '" text-anchor="middle">' + esc(l) + "</text>";
     });
     draw(c.svg, out);
     legend(c, series.map(function (s) { return s.name; }), spec);
@@ -162,12 +162,12 @@
         "A" + ri + " " + ri + " 0 " + large + " 0 " + p(angle, ri) + 'Z" style="fill:' + color(spec, i) + ';stroke:var(--card);stroke-width:2"/>';
       angle = a2;
     });
-    if (spec.center) out += '<text x="' + cx + '" y="' + (cy + 6) + '" text-anchor="middle" style="fill:var(--ink);font:900 17px var(--font)">' + esc(spec.center) + "</text>";
+    if (spec.center) out += '<text x="' + cx + '" y="' + (cy + 6) + '" text-anchor="middle" class="svg-big">' + esc(spec.center) + "</text>";
     var lx = cx + r + 22, rows = Math.min(values.length, Math.floor((c.h - 10) / 22));
     for (var i = 0; i < rows; i++) {
       var ly = cy - rows * 11 + i * 22 + 14;
       out += '<rect x="' + lx + '" y="' + (ly - 9) + '" width="10" height="10" rx="3" style="fill:' + color(spec, i) + '"/>' +
-        '<text x="' + (lx + 16) + '" y="' + ly + '" style="fill:var(--ink2);font:700 12.5px var(--font)">' + esc(spec.labels[i] || "") +
+        '<text x="' + (lx + 16) + '" y="' + ly + '" class="svg-key">' + esc(spec.labels[i] || "") +
         ' <tspan style="fill:var(--ink);font-weight:900">' + esc(spec.format ? spec.format(values[i]) : fmt(values[i], null, spec.unit)) + "</tspan></text>";
     }
     draw(c.svg, out);
@@ -183,8 +183,8 @@
     draw(c.svg, '<path d="' + path + '" style="fill:none;stroke:' + paint(spec.color, "var(--accent)") + ';stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round"/>');
   }
 
-  // Diagram: lines « A -> B » (or « A -> B: label »), top-down layers of boxes, each label whole on up to 3 lines
-  // (20/11: « Bas… » on a phone); too many side by side: steps one under the other, each with where it leads.
+  // Diagram: lines « A -> B » (« A -> B: label »), layers of boxes; too wide: steps one under the other. A drawing in
+  // characters stays as it is (28/12).
   function diagram(target, text) {
     var host = $(target);
     if (!host) return;
@@ -206,6 +206,10 @@
         edges.push({ from: node(parts[i]), to: node(to), label: label });
       }
     });
+    if (nodes.some(function (n) { return /^[^\p{L}\p{N}]*[\\/|_\u2500-\u257f][^\p{L}\p{N}]*$/u.test(n.name); })) {
+      host.textContent = source;
+      return void (host.className = "drawn");
+    }
     for (var pass = 0; pass < nodes.length; pass++)
       edges.forEach(function (e) { if (e.from !== e.to && nodes[e.to].layer <= nodes[e.from].layer && nodes[e.from].layer < nodes.length) nodes[e.to].layer = nodes[e.from].layer + 1; });
     var layers = [];
@@ -257,15 +261,15 @@
       var y1 = a.y + a.h, y2 = b.y - 3;
       if (b.y <= a.y) { y1 = a.y + a.h / 2; y2 = b.y + b.h / 2; }
       var mid = (y1 + y2) / 2;
-      out += '<path class="bip-edge" marker-end="url(#bip-arrow)" d="M' + a.x + " " + y1 + "C" + a.x + " " + mid + " " + b.x + " " + mid + " " + b.x + " " + y2 + '"/>';
-      if (e.label) out += '<text class="bip-axis" x="' + ((a.x + b.x) / 2 + 6) + '" y="' + (mid + 3) + '">' + esc(e.label) + "</text>";
+      out += '<path class="svg-edge" marker-end="url(#bip-arrow)" d="M' + a.x + " " + y1 + "C" + a.x + " " + mid + " " + b.x + " " + mid + " " + b.x + " " + y2 + '"/>';
+      if (e.label) out += '<text class="svg-axis" x="' + ((a.x + b.x) / 2 + 6) + '" y="' + (mid + 3) + '">' + esc(e.label) + "</text>";
     });
     nodes.forEach(function (n, i) {
       var p = pos[i];
-      out += '<g class="bip-node"><rect x="' + (p.x - p.w / 2) + '" y="' + p.y + '" width="' + p.w + '" height="' + p.h + '" rx="12"/><text text-anchor="middle">' +
+      out += '<g class="svg-node"><rect x="' + (p.x - p.w / 2) + '" y="' + p.y + '" width="' + p.w + '" height="' + p.h + '" rx="12"/><text text-anchor="middle">' +
         p.lines.map(function (l, k) { return '<tspan x="' + p.x + '" y="' + (p.y + 25 + k * 17) + '">' + esc(l) + "</tspan>"; }).join("") + "</text></g>";
     });
-    var svg = '<svg class="diagram" viewBox="0 0 ' + width + " " + (y - gapY + 4) + '" role="img"><defs><marker id="bip-arrow" viewBox="0 0 10 10" refX="8" refY="5" ' +
+    var svg = '<svg class="svg-flow" viewBox="0 0 ' + width + " " + (y - gapY + 4) + '" role="img"><defs><marker id="bip-arrow" viewBox="0 0 10 10" refX="8" refY="5" ' +
       'markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:var(--muted)"/></marker></defs>' + out + "</svg>";
     var box = doc.createElement("div");
     box.innerHTML = svg;
@@ -408,8 +412,8 @@
     });
   }
 
-  // A map card (map_image): its picture, a tap on a line rings its marker. In the app, a live map (MapLibre, shipped
-  // by the app, its files through the bridge) and « Open in Maps » links (bipmaps:); elsewhere the picture stays.
+  // A map card (map_image): its picture, a tap on a line rings its marker. In the app, a live map (MapLibre) and
+  // « Open in Maps » links (bipmaps:).
   var ANDROID = /Android/i.test(navigator.userAgent || "");
   var MAP_BASE = ANDROID ? "https://bipmap.invalid/" : "bipmap://map/";
   var MAP_WORDS = {

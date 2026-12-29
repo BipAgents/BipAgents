@@ -47,8 +47,7 @@ El motor controla el acceso a las herramientas (`tools.rs`) y aísla los comando
 
 - **Lo que sale.** `send_check.rs` y `send_guard.rs`: la web es libre, sin tarjeta que aprobar, pero una comprobación
   rápida (sin llamar al modelo) rechaza un sitio de las listas públicas de phishing y estafas, y también un número de
-  tarjeta, una clave de API, una clave privada o un bloque codificado largo que saldría en un formulario o una
-  dirección; el agente lo dice en una frase. `heavy_work.rs` hace que los
+  tarjeta, una clave de API o una clave privada que saldría en un formulario; el agente lo dice en una frase. `heavy_work.rs` hace que los
   agentes pregunten antes de grandes instalaciones o compilaciones en servidores compartidos; `body_limit.rs` limita
   las peticiones; `beneath.rs` mantiene el acceso a archivos de un sandbox dentro de su carpeta.
 - **Pagos.** `cards.rs`, `card_pay.rs`, `card_fill.rs`: tarjetas virtuales con límite, cada pago aprobado;

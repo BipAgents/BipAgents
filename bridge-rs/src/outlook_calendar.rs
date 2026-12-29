@@ -732,8 +732,6 @@ pub async fn write_call(state: &AppState, agent: &AgentConfig, name: &str, argum
     let may_always = !delete && planned.calendar_name.is_none();
     let key = outlook::always_key(account);
     if may_always && crate::approval_level::granted(&config, &agent.name, &key) {
-        let session = crate::runs::CALL_SESSION.try_with(|s| s.clone()).ok().flatten().filter(|s| !s.is_empty());
-        crate::approval_level::record_always(&config, &agent.name, crate::person_ok::CALENDAR_WRITE, &summary, session);
         tracing::info!(agent = %agent.name, tool = planned.tool, account, "outlook calendar: always allowed by the person");
         return Some(apply(&config, account, &api, &planned).await);
     }

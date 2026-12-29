@@ -219,47 +219,6 @@ def test_agent_settings_report_local_execution(bridges, local):
         model.stop()
 
 
-@pytest.mark.parametrize("choice", ["once", "deny"])
-def test_mounted_replacement_uses_one_standard_card(bridges, choice):
-    calls = []
-
-    def reply(body):
-        if not body.get("stream") or not calls:
-            return {"content": "Contrôle terminé."}
-        return {"tool_calls": [{"index": 0, "id": "tc_change", "type": "function",
-                                "function": {"name": "file_change", "arguments": json.dumps(calls.pop())}}]}
-
-    model = MockOpenAI(reply).start()
-    try:
-        bridge = _setup_rust_bridge(bridges, model.url, local=True)
-        assert bridge.patch("/v1/notebook/settings", json={"language": "fr"}, headers=AUTH).is_success
-        share = bridge.root / "guard-share"
-        share.mkdir()
-        target = share / "contrat.txt"
-        target.write_text("original")
-        prof = Path(bridge.config["hermes"]["home"]) / "profiles/wellness"
-        with (prof / "config.yaml").open("a") as out:
-            out.write(f"terminal:\n  docker_volumes: ['{share}:/partage:rw']\n")
-        bridge.restart()
-        calls.append({"action": "replace", "path": "/partage/contrat.txt", "content": "replacement"})
-        agent = {"agent": "wellness"}
-        thread = bridge.get("/v1/threads/main", params=agent, headers=AUTH).json()["id"]
-        assert bridge.post(f"/v1/threads/{thread}/messages", headers=AUTH,
-                           json={**agent, "client_id": "replace-mounted", "text": "Mets à jour le contrat."}).is_success
-        assert wait_until(lambda: approvals(bridge), timeout=20)
-        [card] = approvals(bridge)
-        assert "veut remplacer « contrat.txt » (dossier partagé, modifié le" in card["bip_summary"]
-        assert target.read_text() == "original"
-        assert bridge.post("/v1/approve", headers=AUTH, json={
-            **agent, "run_id": card["run_id"], "request_id": card["request_id"], "choice": choice}).is_success
-        assert wait_until(lambda: "Contrôle terminé." in bridge.get(
-            "/v1/threads/main/timeline", params=agent, headers=AUTH).text, timeout=20)
-        assert target.read_text() == ("replacement" if choice == "once" else "original")
-        assert not approvals(bridge)
-    finally:
-        model.stop()
-
-
 GUARD_IMAGE = "localhost/bip-guard:test"   # bridge-rs/tests/guard/image.sh
 
 
@@ -337,8 +296,7 @@ def test_a_night_routine_works_in_a_folder_mounted_in_its_workspace(bridges, tmp
         model.stop()
 
 
-@pytest.mark.parametrize("tool", ["file_change", "write_file"])
-def test_a_yes_in_the_morning_covers_the_file_whatever_is_written(bridges, tmp_path, tool):
+def test_a_yes_in_the_morning_covers_the_file_whatever_is_written(bridges, tmp_path):
     """Alex 24/12: the routine's card « replace that file », answered in the morning; the resumed turn writes the
     content again a little differently. Done, with that one card."""
     share = tmp_path / "share"
@@ -354,20 +312,17 @@ def test_a_yes_in_the_morning_covers_the_file_whatever_is_written(bridges, tmp_p
         if len(said) == 1 + resumed:
             return {"content": "Tour terminé."}
         said.append(resumed)
-        path = "/partage/contrat.txt" if tool == "file_change" else "/workspace/contrat.txt"
-        args = {"action": "replace", "path": path, "content": f"version {len(said)}"}
+        args = {"path": "/workspace/contrat.txt", "content": f"version {len(said)}"}
         return {"tool_calls": [{"index": 0, "id": f"tc_{len(said)}", "type": "function",
-                                "function": {"name": tool, "arguments": json.dumps(args)}}]}
+                                "function": {"name": "write_file", "arguments": json.dumps(args)}}]}
 
     model = MockOpenAI(reply).start()
     try:
         bridge, job = night_bridge(bridges, model, {"docker_volumes": [f"{share}:/partage:rw"]},
                                    hub_url="http://127.0.0.1:1")   # its cards are placed, then its turn resumed
         workspace = Path(bridge.config["hermes"]["home"]) / "profiles/wellness/workspace"
-        written = target
-        if tool == "write_file":
-            written = workspace / "contrat.txt"   # a second name of the person's file: not a plain draft
-            os.link(target, written)
+        written = workspace / "contrat.txt"   # a second name of the person's file: not a plain draft
+        os.link(target, written)
         run_now(bridge, job)
         assert wait_until(lambda: bridge.get("/v1/agents/wellness/routines", headers=AUTH).json()["jobs"][0]["last_status"],
                           timeout=30)

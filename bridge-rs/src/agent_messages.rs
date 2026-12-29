@@ -376,6 +376,7 @@ approvals; what you find goes to your person in your conversation with them.{goe
     } else {
         crate::jobs::caller_session(Some(&state.hub), &config, &agent.name, run.as_deref())
     };
+    let asked_from = from.clone();
     let launched = if let Some(orig) = &pair_origin {
         json!({"agent": orig.agent, "session": orig.session, "run": orig.run, "job": orig.job})
     } else if let Some(m) = &mine {
@@ -413,7 +414,8 @@ approvals; what you find goes to your person in your conversation with them.{goe
     }
     let id = job.get("id").and_then(Value::as_str).unwrap_or("").to_string();
     // one message of the pair's exchange: its line in both main conversations counts it
-    if let Err(err) = crate::agent_pairs::record(&config, &agent.name, &target.name, "ask", &message, crate::py::time_time()) {
+    let at = crate::py::time_time();
+    if let Err(err) = crate::agent_pairs::record_with(&config, &agent.name, &target.name, "ask", &message, at, None, asked_from.as_deref()) {
         tracing::warn!(agent = %agent.name, target = %target.name, error = %format!("{err:#}"), "the start not kept in the pair's thread");
     }
     tracing::info!(agent = %agent.name, target = %target.name, job = %id, back, "another agent started on a task");

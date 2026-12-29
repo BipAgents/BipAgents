@@ -96,6 +96,11 @@ pub(crate) async fn prepare_coexist_sandbox(profile: &LoadedProfile) {
     }).await;
 }
 
+/// Whether this profile's programs run in a sandbox now.
+pub(super) async fn confined(config: &Config, profile: &LoadedProfile) -> bool {
+    matches!(available_sandbox_mode(config, profile).await, Ok(Some(SandboxMode::Podman | SandboxMode::MacSeatbelt)))
+}
+
 /// Skill guides can be read without a shell. Commands require an available mode.
 pub async fn resolve_sandbox_mode(config: &Config, profile: &LoadedProfile) -> Result<SandboxMode, String> {
     available_sandbox_mode(config, profile).await?.ok_or_else(|| {
@@ -377,7 +382,7 @@ pub(super) fn sensitive_dirs(home: &Path) -> Vec<PathBuf> {
 /// Builds a strict Apple Seatbelt (SBPL v1) profile for macOS without Docker/VM:
 /// - Default deny;
 /// - Read-only access to minimal system toolchains (`/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/opt/homebrew`);
-/// - Full writes in workspace, `own` (the folders mounted in it) and agent_tmp, creation only on other writable shares;
+/// - Full writes in workspace, agent_tmp and the writable shares;
 /// - Read-only access to ro shared folders (`/lecture/...`);
 /// - Explicit deny on sensitive personal/BipAgents paths (`~/.hermes`, `~/.config/bipagents`, `~/.ssh`, Keychain, `vault`).
 ///
@@ -388,7 +393,6 @@ pub fn build_macos_seatbelt_profile(
     canon_ws: &Path,
     agent_tmp: &Path,
     shares: &[(PathBuf, bool)],
-    own: &[PathBuf],
     allow_network: bool,
 ) -> String {
     let home = PathBuf::from(crate::py::expanduser("~"));
@@ -433,14 +437,13 @@ pub fn build_macos_seatbelt_profile(
     // Shared folders authorized by the person (`shares.rs`).
     // Apply read-only rules last when a read-only child overlaps a share.
     let mut shares: Vec<_> = shares.iter().collect();
-    shares.sort_by_key(|(path, read_only)| (*read_only, own.contains(path)));
+    shares.sort_by_key(|(_, read_only)| *read_only);
     for (path, read_only) in shares {
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
         let paths = format!("(subpath \"{}\") (subpath \"{}\")", sbpl_escape(path), sbpl_escape(&canon));
         sb.push_str(&format!("(allow file-read* {paths})\n(deny file-write* {paths})\n"));
         if !read_only {
-            let write = if own.contains(path) { "file-write*" } else { "file-write-create" };
-            sb.push_str(&format!("(allow {write} {paths})\n"));
+            sb.push_str(&format!("(allow file-write* {paths})\n"));
             kept.push_str(&keep(&canon));
         }
     }
@@ -558,17 +561,6 @@ fn overlaps_mount(profile: &LoadedProfile, target: &Path) -> bool {
     })
 }
 
-/// The folders the person mounted writable in the workspace: the agent's own (`Volume::own`).
-fn own_folders(profile: &LoadedProfile) -> impl Iterator<Item = super::file_change::Volume<'_>> {
-    profile.terminal.docker_volumes.iter().filter_map(|s| super::file_change::Volume::parse(s).ok()).filter(|v| v.own())
-}
-
-/// `path` is in one of them or holds one, by its name in the sandbox or, for Seatbelt, on the computer.
-fn touches_own_folder(profile: &LoadedProfile, path: &str) -> bool {
-    let path = Path::new("/workspace").join(path);
-    own_folders(profile).any(|v| [v.target, Path::new(v.source)].iter().any(|d| path.starts_with(d) || d.starts_with(&path)))
-}
-
 /// A label changes an entire tree, but cleanup concerns only the files
 /// named. An unrelated mount or a pre-existing Hermes installation does
 /// not change the ownership of a sibling draft.
@@ -612,10 +604,11 @@ fn mount_field(path: &Path) -> String {
         .replace('\t', r"\011").replace('\n', r"\012")
 }
 
+/// For a command that runs with no sandbox. In one, the mounts decide: what the agent may write, it may delete.
 pub(super) fn needs_file_approval(config: &Config, profile: &LoadedProfile, root: &crate::beneath::Dir,
-                                 mode: SandboxMode, source: &str, removal: Option<&super::work_files::Removal>) -> bool {
+                                 source: &str, removal: Option<&super::work_files::Removal>) -> bool {
     let targets = removal.map(|op| op.targets.iter().cloned().map(super::work_files::Operand::remove).collect())
-        .unwrap_or_else(|| super::work_files::collect_operands(&profile.terminal.cwd, source, mode == SandboxMode::ExpertUnsandboxed));
+        .unwrap_or_else(|| super::work_files::collect_operands(&profile.terminal.cwd, source, true));
     let space = super::work_files::FileSpace { config, agent: &profile.agent_name, cwd: &profile.terminal.cwd,
         volumes: &profile.terminal.docker_volumes };
     space.resolve(targets).iter().any(|op| {
@@ -623,56 +616,28 @@ pub(super) fn needs_file_approval(config: &Config, profile: &LoadedProfile, root
             // Moving within a private tree keeps the original. The destination
             // still gets its own overwrite check, including links and mounts.
             let private = |p: &str| !p.contains(['$', '`', '*', '?', '['])
-                && (super::work_files::relative(space.cwd, p).is_some_and(|rel| {
+                && super::work_files::relative(space.cwd, p).is_some_and(|rel| {
                     super::work_files::private_output(profile, root, &rel)
-                }) || (mode != SandboxMode::ExpertUnsandboxed && !p.contains("..") && touches_own_folder(profile, p)));
+                });
             if (private(&op.path) && private(dest)) || (space.own_outbox(Path::new(&op.path))
                 && space.own_outbox(Path::new(dest)) && !dest.contains(['$', '`', '*', '?', '['])
                 && !Path::new(dest).components().any(|c| c == std::path::Component::ParentDir)) {
                 return false;
             }
         }
-        protected_operand(&space, profile, root, mode, op)
+        protected_operand(&space, profile, root, op)
     })
 }
 
 fn protected_operand(space: &super::work_files::FileSpace<'_>, profile: &LoadedProfile, root: &crate::beneath::Dir,
-                     mode: SandboxMode, op: &super::work_files::Operand) -> bool {
+                     op: &super::work_files::Operand) -> bool {
     use super::work_files;
-    let (config, cwd, raw, replace) = (space.config, space.cwd, op.path.as_str(), op.replace);
-    let expanded;
-    let target = if mode == SandboxMode::Podman && (raw.starts_with("$TMPDIR/") || raw.starts_with("${TMPDIR}/")) {
-        // Podman does not necessarily define TMPDIR. With no value the
-        // following slash is the root of the container, not workspace/.tmp.
-        let temp = profile.terminal.docker_env.get("TMPDIR").map(String::as_str).unwrap_or("");
-        expanded = format!("{temp}/{}", raw.split_once('/').unwrap().1);
-        &expanded
-    } else { raw };
-    let path = Path::new(target);
-    if path.components().any(|c| c == std::path::Component::ParentDir) { return true; }
-    if mode != SandboxMode::ExpertUnsandboxed {
-        if space.own_outbox(path) {
-            return !replace && space.outbox_delivery(path);
-        }
-        if replace && (touches_own_folder(profile, target)
-            || (!op.unresolved && (space.creation(path) || space.own_shared_output(path)))) {
-            return false;
-        }
-    }
-    if path.is_absolute() && (overlaps_mount(profile, path) || shared_folder_mounts(profile).iter()
-        .any(|(host, _)| path.starts_with(host))) { return true; }
-    if ["/partage", "/fichiers", "/lecture"].iter().any(|dir| path.starts_with(dir)) { return true; }
+    let target = op.path.as_str();
     let rel = super::builtin_tools::workspace_relative(profile, target)
-        .filter(|_| !target.starts_with("$TMPDIR/")).or_else(|| work_files::relative(cwd, target));
-    if let Some(rel) = rel {
-        if rel.as_os_str().is_empty() { return true; }
-        if target.contains(['*', '?', '[']) { return true; }
-        if replace { return !work_files::private_output(profile, root, &rel); }
-        return !work_files::private(config, profile, root, &[rel]).unwrap_or(false);
-    }
-    // Only sandbox-internal paths are private by construction. Host /tmp is shared.
-    mode == SandboxMode::ExpertUnsandboxed || path == Path::new("/") ||
-        (!replace && work_files::handed_over(config, &profile.agent_name, cwd, path).map_or(true, |m| m.is_some()))
+        .filter(|_| !target.starts_with("$TMPDIR/")).or_else(|| work_files::relative(space.cwd, target));
+    let Some(rel) = rel.filter(|r| !r.as_os_str().is_empty() && !target.contains(['*', '?', '['])) else { return true };
+    if op.replace { return !work_files::private_output(profile, root, &rel); }
+    !work_files::private(space.config, profile, root, &[rel]).unwrap_or(false)
 }
 
 /// Only the exact private directory chosen by the bridge can be labelled for a
@@ -785,18 +750,15 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     let _guard = lifecycle_lock(cname).await;
     let bin = &profile.terminal.docker_binary;
     let (skills, version) = refresh_skills(profile).await?;
-    // Reject old writable binds, changed profiles and FUSE sessions from
-    // an earlier bridge process. Never exec into those containers.
-    static GENERATION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::py::token_urlsafe(16));
+    // Reject changed profiles, and containers made with the FUSE views of 1.3.1 and 1.3.2.
     let holder = crate::shares::holder_arg(config, &profile.agent_name);
     let args = &profile.terminal.docker_extra_args;
     if args.iter().any(|a| a != &holder && (a.starts_with("--mount") || a.starts_with("--volume")
         || a.starts_with("-v") || a.starts_with("--privileged"))) {
-        return Err("terminal: use docker_volumes for guarded mounts".into());
+        return Err("terminal: use docker_volumes for mounts".into());
     }
     use sha2::{Digest, Sha256};
-    let epoch = if profile.terminal.docker_volumes.is_empty() { "" } else { GENERATION.as_str() };
-    let version = hex::encode(Sha256::digest(serde_json::to_vec(&("guard-v1", epoch, version,
+    let version = hex::encode(Sha256::digest(serde_json::to_vec(&("direct-v1", version,
         &profile.terminal.docker_volumes, args)).map_err(|e| e.to_string())?));
     // The SELinux control file exists in both enforcing and permissive modes.
     let selinux = cfg!(target_os = "linux") && Path::new("/sys/fs/selinux/enforce").is_file();
@@ -952,10 +914,8 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     let target = super::skill_files::MOUNT;
     let access = if cfg!(target_os = "linux") { "ro,Z" } else { "ro" };
     start.args(["--label", &format!("bipagents.skills={version}"), "-v", &format!("{}:{target}:{access}", skills.display())]);
-    #[cfg(target_os = "linux")]
-    let mut views = Vec::new();
     for spec in &profile.terminal.docker_volumes {
-        let volume = super::file_change::Volume::parse(spec)?;
+        let volume = super::volume::Volume::parse(spec)?;
         if volume.target.starts_with(target) { continue; }
         if volume.readonly {
             if !spec.split(':').nth(2).is_some_and(|o| o.split(',').any(|s| s == "ro")) {
@@ -964,31 +924,10 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
             start.args(["-v", spec]);
             continue;
         }
-        // Docker's daemon cannot bind a rootless Podman FUSE view. Keep its
-        // direct mounts and the pre-execution approval policy together. The agent's own folder needs no view.
-        if is_docker(bin) || volume.own() {
-            if volume.own() && volume.source.starts_with('/') && Path::new(volume.source).is_dir() {
-                super::work_folder::follow(profile, Path::new(volume.source)).map_err(|e| format!("terminal: {e}"))?;
-            }
-            start.args(["-v", spec]);
-            continue;
+        if volume.source.starts_with('/') && Path::new(volume.source).is_dir() {
+            super::work_folder::follow(profile, Path::new(volume.source)).map_err(|e| format!("terminal: {e}"))?;
         }
-        #[cfg(target_os = "linux")]
-        {
-            let spec = spec.clone();
-            let binary = bin.clone();
-            let agent = profile.agent_name.clone();
-            let outputs = crate::authored_files::Outputs::new(&profile.data_dir, &agent);
-            let view = tokio::task::spawn_blocking(move || {
-                let volume = super::file_change::Volume::parse(&spec)?;
-                let folder = volume.folder(&agent, &outputs)?;
-                super::guarded_mount::Mount::new(&folder, volume.target, &binary, outputs).map_err(|e| format!("terminal: guarded mount failed: {e}"))
-            }).await.map_err(|e| e.to_string())??;
-            start.args(["-v", &format!("{}:{}:rw", view.path.display(), volume.target.display())]);
-            views.push(view);
-        }
-        #[cfg(not(target_os = "linux"))]
-        return Err("terminal: use native Seatbelt for writable shares".into());
+        start.args(["-v", spec]);
     }
     for (k, v) in &profile.terminal.docker_env {
         start.args(["-e", &format!("{k}={v}")]);
@@ -1119,29 +1058,13 @@ pub(super) async fn exec_local_or_sandboxed(
     // Only the native local backend lacks the /workspace mount. Never
     // approve a shell string as a side effect of recognizing a draft.
     let cleanup = removal.as_ref().zip(paths.as_ref()).filter(|_| local);
-    let mut ask = needs_file_approval(config, profile, &root, mode, source, removal.as_ref())
-        || (local && if cleanup.is_some() { risks_other_actions(source, cwd) } else { is_risky_command(code.unwrap_or(shell), cwd) });
-    let guarded = !local && (mode != SandboxMode::Podman || !is_docker(&profile.terminal.docker_binary));
-    if ask && guarded && !profile.terminal.docker_volumes.is_empty()
-        && (mode != SandboxMode::Podman || !profile.terminal.docker_image.is_empty()) {
-        // Do not approve a shell string that still cannot write a protected file.
-        // Explicit file_change sends one revision-bound card instead.
-        let space = super::work_files::FileSpace { config, agent: &profile.agent_name, cwd,
-            volumes: &profile.terminal.docker_volumes };
-        let targets = space.resolve(super::work_files::file_operands(cwd, source));
-        let shares = shared_folder_mounts(profile);
-        // « .. » may lead to the agent's own folder, written without a guard.
-        let own = own_folders(profile).next().is_some();
-        let mounted = |op: &super::work_files::Operand| !(own && op.path.contains("..")) && !touches_own_folder(profile, &op.path)
-            && (overlaps_mount(profile, Path::new(&op.path)) || shares.iter().any(|(host,_)| Path::new(&op.path).starts_with(host)));
-        if targets.iter().any(mounted) {
-            ask = targets.iter().any(|op| !mounted(op) && protected_operand(&space, profile, &root, mode, op));
-        }
-    }
+    // In a sandbox an agent deletes in its own folders and those opened to it with no card (Alex 28/12).
+    let ask = local && (needs_file_approval(config, profile, &root, source, removal.as_ref())
+        || if cleanup.is_some() { risks_other_actions(source, cwd) } else { is_risky_command(code.unwrap_or(shell), cwd) });
     if ask {
         let approved = match approve_risky {
             Some(cb) => {
-                let desc = format!("Commande système{} :\n{}", if local { " hors bac à sable (mode expert)" } else { "" },
+                let desc = format!("Commande système hors bac à sable (mode expert) :\n{}",
                                    source.chars().take(400).collect::<String>());
                 cb(source.to_owned(), desc).await
             }
@@ -1190,8 +1113,7 @@ pub(super) async fn exec_local_or_sandboxed(
             let agent_tmp = private_temp(&root)?;
             let shares = shared_folder_mounts(profile);
             let (skills, _) = refresh_skills(profile).await?;
-            let mut sbpl = build_macos_seatbelt_profile(&profile.terminal.cwd, &at, &agent_tmp, &shares,
-                &own_folders(profile).map(|v| v.source.into()).collect::<Vec<_>>(), false);
+            let mut sbpl = build_macos_seatbelt_profile(&profile.terminal.cwd, &at, &agent_tmp, &shares, false);
             sbpl.push_str(&format!("(allow file-read* (subpath \"{}\"))\n", sbpl_escape(&skills)));
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.kill_on_drop(true);
@@ -1218,13 +1140,6 @@ pub(super) async fn exec_local_or_sandboxed(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    #[cfg(target_os = "macos")]
-    let creations = if mode == SandboxMode::MacSeatbelt {
-        let shares = shared_folder_mounts(profile);
-        tokio::task::spawn_blocking(move || crate::authored_files::Creations::snapshot(shares)).await.ok()
-    } else {
-        None
-    };
     let mut child = cmd.spawn().map_err(|e| format!("failed to run command: {e}"))?;
     // Followed on its own until its last process ends: a command left behind with « & » stops at the link too.
     let mut stopped = tokio::spawn(stop_when_linked(profile.data_dir.clone(), child.id().filter(|_| local)));
@@ -1275,12 +1190,6 @@ pub(super) async fn exec_local_or_sandboxed(
         }
     };
 
-    #[cfg(target_os = "macos")]
-    if let Some(creations) = creations {
-        let end = SystemTime::now();
-        let outputs = crate::authored_files::Outputs::new(&profile.data_dir, &profile.agent_name);
-        let _ = tokio::task::spawn_blocking(move || creations.finish(end, outputs)).await;
-    }
     let code = status.code().unwrap_or(-1);
     let mut combined = String::new();
     let stdout = String::from_utf8_lossy(&out_bytes);
@@ -1295,13 +1204,6 @@ pub(super) async fn exec_local_or_sandboxed(
         combined.push_str(&stderr);
     }
     let mut clipped: String = combined.chars().take(16_000).collect();
-
-    if guarded && profile.terminal.docker_volumes.iter().any(|s| super::file_change::Volume::parse(s).is_ok_and(|v| !v.readonly))
-        && ["Operation not permitted", "Permission denied", "EPERM", "EACCES", "Read-only file system"]
-            .iter().any(|s| combined.contains(s)) {
-        clipped.push_str("\nIf a protected write failed: ");
-        clipped.push_str(super::file_change::GUIDE);
-    }
 
     // Patch 0031: detect OOM kills via exit 137 or `/run/bipagents/stopped/<uid>.json`.
     if code == 137 || seat_stopped_since(started_at) {
@@ -1464,24 +1366,23 @@ async fn a_sandbox_carries_its_agent_for_the_egress_proxy() {
 }
 
 #[test]
-fn guarded_seatbelt_profile() {
+fn shares_in_the_seatbelt_profile() {
     let path = PathBuf::from("/test/share");
     let profile = build_macos_seatbelt_profile(
         Path::new("/test/work"),
         Path::new("/test/work"),
         Path::new("/test/tmp"),
         &[(path, false), ("/test/read".into(), true)],
-        &[],
         false,
     );
-    assert!(profile.contains("(deny file-write* (subpath \"/test/share\")"));
-    assert!(profile.contains("(allow file-write-create (subpath \"/test/share\")"));
-    assert!(!profile.contains("(allow file-write-create (subpath \"/test/read\")"));
+    assert!(profile.contains("(allow file-write* (subpath \"/test/share\")"));
+    assert!(profile.contains("(deny file-write* (subpath \"/test/read\")"));
+    assert!(!profile.contains("(allow file-write* (subpath \"/test/read\")"));
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn guarded_seatbelt_live() {
+fn a_writable_share_in_seatbelt_live() {
     let base = std::env::temp_dir().canonicalize().unwrap().join(format!("bip-seat-{}", std::process::id()));
     std::fs::create_dir(&base).unwrap();
     let work = base.join("work");
@@ -1490,7 +1391,7 @@ fn guarded_seatbelt_live() {
     std::fs::create_dir(&share).unwrap();
     std::fs::create_dir(share.join("empty")).unwrap();
     std::fs::write(share.join("old"), "original").unwrap();
-    let profile = build_macos_seatbelt_profile(&work, &work, &work, &[(share.clone(), false)], &[], false);
+    let profile = build_macos_seatbelt_profile(&work, &work, &work, &[(share.clone(), false)], false);
     let status = std::process::Command::new("/usr/bin/sandbox-exec")
         .current_dir(&work)
         .env_clear()
@@ -1510,18 +1411,17 @@ fn guarded_seatbelt_live() {
           mv draft draft2
           rm draft2
           echo other > other
-          if echo fail > "$p"; then exit 10; fi
-          if rm "$p"; then exit 11; fi
-          if mv -f other "$p"; then exit 12; fi
-          if rmdir "$SHARE/empty"; then exit 13; fi
+          echo over > "$p"
+          mv -f other "$p"
+          rmdir "$SHARE/empty"
+          rm "$SHARE/new"
+          if rm -r "$SHARE"; then exit 10; fi
+          mkdir "$SHARE/kept"
         "#,
         ])
         .status()
         .unwrap();
-    let old = std::fs::read(share.join("old"));
-    let new = std::fs::read(share.join("new"));
+    let kept = share.join("kept").is_dir();
     std::fs::remove_dir_all(base).unwrap();
-    assert!(status.success(), "{status}");
-    assert_eq!(old.unwrap(), b"original");
-    assert_eq!(new.unwrap(), b"ok\n");
+    assert!(status.success() && kept, "{status}");
 }

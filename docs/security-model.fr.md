@@ -33,8 +33,8 @@ effectuées dans BipAgents. Les clés, demandes et correctifs de la passerelle H
   L'agent ne les voit jamais.
 - 📦 **Chaque agent isolé exécute ses commandes dans son propre bac à sable.** Les mots de passe du coffre et
   tes cartes enregistrées n'arrivent jamais au modèle ; une vérification automatique rapide arrête en plus un site
-  connu comme dangereux, et les fuites naïves de ce que le modèle connaît (une clé, un numéro de carte ou un bloc de
-  données codées qu'il tape ou met dans une adresse). Ce n'est pas un mur : ce qu'envoient les programmes d'un agent
+  connu comme dangereux, et les fuites naïves de ce que le modèle connaît (une clé ou un numéro de carte qu'il
+  tape). Ce n'est pas un mur : ce qu'envoient les programmes d'un agent
   lui échappe, à part les listes d'hameçonnage et les noms qui transportent des données.
 - 🤝 **Un agent n'écrit qu'aux agents que tu as reliés**, et on te demande au bout de 4 messages entre eux.
 - 👨‍👩‍👧 **Les personnes avec qui tu partages un agent ne peuvent pas utiliser ses outils sur tes données.**
@@ -141,65 +141,32 @@ gardée en carte et le tour se termine). Une seule table, dans `bridge-rs/src/ap
 chaque sorte de validation, celles du bridge comme celles du moteur. Sont critiques : payer ou utiliser une carte ;
 écrire à quelqu'un en ton nom (un mail à une nouvelle adresse, un message à la famille, tes disponibilités à un autre
 foyer, l'outil d'un service qui envoie, publie ou n'est pas reconnu) ; supprimer (des mails à la corbeille, une règle
-qui supprime, un rendez-vous, un fichier d'un dossier partagé, une suppression dans un service) ; un mot de passe ou
+qui supprime, un rendez-vous, une suppression dans un service) ; un mot de passe ou
 un secret tapé pour l'agent ; un connecteur ou un veilleur qui utilise un de tes secrets (ou vient d'un modèle) ; la
 sortie par le téléphone (à chaque fois) ; les ajouts et changements dans tes agendas (comme avant) ; sur une machine
 sans bac à sable sur une ancienne installation, la carte de la passerelle avant une commande ou du code à risque ; une routine, un déclencheur ou un
-veilleur que l'agent crée ou change en dehors de ta propre conversation (plus bas) ; ton e-mail, ton téléphone ou ton
-adresse tapés sur un site qui ne les a jamais eus, une fois par site (plus bas) ; tes choix (un agent, un plan, une
+veilleur que l'agent crée ou change en dehors de ta propre conversation (plus bas) ; tes choix (un agent, un plan, une
 offre, une réparation) et les questions des agents. Aucun site ne demande ton accord sinon (depuis le 09/12/2026 : voir
 [injection de consignes](#%EF%B8%8F-injection-de-consignes)).
 
-- **Fichiers en 1.3.2.** L’agent peut effacer ses brouillons privés sans demander. Pour effacer un fichier
-  que tu lui as donné, qu’il t’a remis, que tu partages ou que tu gardes dans un service, il demande ton accord.
-  Pour remplacer ou vider un fichier reçu, il demande aussi. Il peut réécrire son propre rapport, même après te
-  l’avoir envoyé. La carte distingue « remplacer » et « supprimer ».
-
-  Le bridge considère l’espace de travail privé comme celui de l’agent. Il ne sait pas reconnaître un fichier que
-  tu y déposes à la main. Dans le dossier partagé, il reconnaît la version écrite par l’agent avec
-  `shared_files_write`, `file_change` ou la vue FUSE. S’il ne la reconnaît pas, le remplacement demande ton accord. Une compétence reçue de la
-  bibliothèque demande aussi ton accord pour être remplacée. Une ancienne compétence locale sans trace de création
-  peut être retouchée, mais sa suppression demande.
+- **Fichiers.** Dans son bac à sable, un agent écrit, remplace et supprime sans carte (décision du 28/12/2026) dans ses
+  propres dossiers (son espace de travail, `/envoi`, son dossier partagé `/partage`) et dans chaque dossier que tu as
+  monté en écriture. Ce sont les montages qui décident : les fichiers que tu lui envoies (`/fichiers`), les dossiers
+  partagés des autres agents (`/lecture`) et tout dossier monté en lecture seule le restent, même pour un programme qui
+  calcule sa cible. Ses outils de fichiers demandent avant de changer un fichier que tu as envoyé, si une configuration
+  écrite à la main les range dans l'espace de travail, et avant de remplacer ou supprimer une compétence qu'il n'a pas
+  écrite.
+  **Ce qu'on perd :** un agent peut écraser ou effacer ses anciens exports dans `/partage`, ou un fichier que tu gardes
+  dans un dossier ouvert en écriture, sans demander. (De la 1.3.1 à la 1.3.2, une vue gardée le refusait pour un fichier
+  changé par quelqu'un d'autre : une base que tes propres programmes écrivent aussi devenait en lecture seule.)
 
   Quand tu rouvres une pièce jointe conservée par le bridge, tu retrouves la copie gardée, même si le fichier de
   travail a changé ou a disparu. Une nouvelle remise au même chemin par le même agent met cette copie à jour.
   Après expiration, la trace de remise reste. Si tu rouvres le message, le bridge peut recréer la copie à partir
   du fichier de travail actuel, qui a pu changer.
 
-  Sous Linux avec Podman local, le moteur Rust présente chaque dossier monté en écriture à travers FUSE.
-  Si le montage échoue, le bac ne démarre pas. Un programme peut créer ses fichiers, les reprendre et les
-  effacer. Si tu modifies un fichier, sa version n’est plus celle de l’agent. Même si le programme calcule le nom,
-  il peut seulement lire ce fichier ou y ajouter des données à la fin. Les dossiers en lecture seule le restent.
-
-  Un dossier que tu montes en écriture sous `/workspace` fait partie de l’espace de travail de l’agent : ses outils et
-  ses programmes y écrivent, remplacent et renomment sans demander, quel que soit l’auteur du fichier. Une commande
-  de suppression que le bridge reconnaît demande toujours. Un programme qui calcule sa cible peut y supprimer sans carte.
-
-  À la première utilisation du contrôle, le bridge reconnaît les brouillons déjà présents dans les volumes
-  Podman de l’agent (`/envoi` et `/partage`). Il laisse de côté les fichiers reçus et les dossiers montés
-  à la main. Après remise, l’agent peut réécrire son rapport dans `/envoi`. Pour le supprimer, il doit
-  demander ton accord avec `file_change`.
-
-  Une exception concerne uniquement les installations Linux à la maison avec des bacs isolés.
-  Si un programme de la machine a déposé un fichier dans `/partage` avant la mise à jour, ou avant que
-  ce dossier soit refait (déménagement ou restauration), le bridge le traite comme un fichier de l’agent
-  jusqu’à ce que ce programme le réécrive.
-
-  Docker conserve les montages directs et les cartes de commande de la 1.3.1. Le bridge vérifie les
-  commandes qu’il reconnaît. Un programme qui calcule sa cible peut modifier les fichiers montés sans carte.
-
-  Sur Mac, Seatbelt permet de lire et de créer dans les dossiers hôtes autorisés en écriture. Le bridge
-  repère les nouveaux fichiers pendant la commande. L’agent peut les reprendre sans carte avec `file_change`,
-  par le chemin du Mac ou celui du montage. Pour tout ajout, il utilise aussi cet outil. Il reste libre dans
-  son espace privé. Un programme refusé reçoit une erreur. Pour supprimer ou remplacer un fichier protégé,
-  l’agent utilise `file_change`. Le bridge affiche le nom, l’origine et la date. Après accord, il revérifie
-  le fichier et effectue lui-même cette seule opération.
-
-  Sur Mac, une autre application peut créer un fichier dans un dossier monté pendant une commande
-  de l’agent. L’agent peut alors remplacer ce nouveau fichier sans carte. Cela ne concerne jamais
-  un fichier déjà présent.
-
-  Sans bac, le bridge vérifie les outils et les commandes qu’il reconnaît. Un programme qui calcule sa cible
+  Sans bac (ton propre ordinateur, sans compte lié), la carte avant une commande risquée reste : le bridge vérifie les
+  outils et les commandes qu’il reconnaît. Un programme qui calcule sa cible
   peut toujours modifier ou effacer un fichier accessible au compte sans carte.
   L’ancienne passerelle Hermes choisit les commandes qu’elle soumet au contrôle.
 
@@ -224,7 +191,7 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
 
 - **Tout le reste, l'agent le fait** (décision du 10/12/2026). Ce qui n'est pas critique, le bridge y répond tout de
   suite, par le même code que ton « Oui » : pas de carte, pas de notification, pas d'« Annuler », jamais de ligne dans
-  la conversation ; une ligne dans « Ce que tes agents font tout seuls ». Par exemple : ranger, étiqueter ou déplacer
+  la conversation. Par exemple : ranger, étiqueter ou déplacer
   des mails dans un dossier (jamais vers la corbeille : c'est une suppression), une règle de tri qui ne supprime rien ;
   une écriture simple dans Notion par la connexion du bridge pour cet agent (une LISTE fermée, `PLAIN_WRITES` : créer
   une page, ou en changer une quand la demande de validation montre tout le changement et que celui-ci ne l’archive, ne la met à
@@ -276,7 +243,7 @@ comptent sont donc celles du code.
 |---|---|---|
 | Payer, mots de passe, envoyer en ton nom, supprimer via les outils protégés | ✅ toujours une carte | |
 | Mots de passe du coffre et cartes enregistrées qui arrivent au modèle | ✅ jamais : le coffre les tape lui-même | |
-| Un site connu comme dangereux ; une clé, un numéro de carte ou un bloc codé que le navigateur tape ou ouvre (fuites naïves) | ✅ refusé, l'agent le dit | |
+| Un site connu comme dangereux ; une clé ou un numéro de carte que le navigateur tape (fuites naïves) | ✅ refusé, l'agent le dit | |
 | Ce qu'envoient les programmes du bac à sable (dans TLS) | ❌ invisible, à part les listes d'hameçonnage et les noms qui transportent des données | |
 | Le reste de ce qui part vers un site, en clair | | ⚠️ règle de personnalité |
 | Messages entre agents | ✅ seulement le long des liens, 4 au plus | |
@@ -302,16 +269,12 @@ comptent sont donc celles du code.
     dernier reste ; sans aucun, rien n'est refusé. Les prestataires de paiement (ceux des cartes) et les grandes
     plateformes de boutiques (Stripe, PayPal, Adyen, Mollie, Shopify, Lightspeed…) ne sont jamais refusés par ces
     listes ; une boutique sous une plateforme partagée (`*.myshopify.com`) peut l'être ;
-  - ce que l'agent a **tapé dans les champs visibles d'un formulaire** ou mis **dans la requête d'une adresse** qu'il
-    ouvre (dans son onglet ou un nouveau ; une clé ou un jeton dans son chemin ou sa partie utilisateur aussi), quand cela contient un **numéro de carte** (Luhn), une **clé d'API** de forme connue (`sk-`
+  - ce que l'agent a **tapé dans les champs visibles d'un formulaire**, quand cela contient un **numéro de carte** (Luhn), une **clé d'API** de forme connue (`sk-`
     d'OpenAI/Anthropic, GitHub, GitLab, AWS, Google, Slack, clés live de Stripe), une **clé privée**, ou, vers un autre
-    site que celui de la page, un **jeton d'accès** (JWT) ou un **long bloc codé** (200 caractères et plus de base64 ou
-    d'hexadécimal aléatoire). Jamais le fragment d'une adresse (il ne quitte pas le navigateur), ni un lien de la page
-    où est l'agent ou d'un mail qu'il a lu dans les 30 dernières minutes (suivi des clics, lien magique d'un site : le
-    bridge garde les empreintes des liens d'un mail lu à côté du navigateur) ; un identifiant tapé par le coffre et un
-    champ qui dit être un autre numéro (un SIRET, un code client) ne sont pas lus comme un numéro de carte, ni les
-    paramètres propres des liens signés connus (liens présignés S3 et Cloud Storage : une facture, un billet ; une clé
-    de navigateur Google Maps) comme une fuite ;
+    site que celui de la page, un **jeton d'accès** (JWT). Un identifiant tapé par le coffre et un champ qui dit
+    être un autre numéro (un SIRET, un code client) ne sont pas lus comme un numéro de carte. Dans une adresse que
+    l'agent ouvre, un numéro de carte, une clé privée et une clé sans ambiguïté (`sk-`, GitHub, GitLab, Slack, Stripe
+    live) sont refusés ;
   - une **clé d'API, un jeton ou une clé privée tapés** n'importe où dans une page (`type_text`, `paste_text` : un
     champ de formulaire, une zone modifiable, un champ dans un shadow root, un champ qu'un script envoie), comme un
     numéro de carte ;
@@ -346,30 +309,15 @@ comptent sont donc celles du code.
   éteint jusqu'à ton « Oui »
   sur sa carte « La démarrer ? », qui montre tout ce qu'il fera (audit PI-6). Pareil pour un changement de routine ou
   sa relance par l'agent. Un veilleur ou un connecteur à heure fixe qui n'utilise aucun de tes secrets suit la même
-  règle ; celui qui en utilise un, et celui d'un modèle, gardent leur carte partout. Chaque création ou changement :
-  une ligne dans « Ce que tes agents font tout seuls » ; tu le mets en pause ou le supprimes sur sa page. Ce qui
+  règle ; celui qui en utilise un, et celui d'un modèle, gardent leur carte partout.
+  Chacun est listé dans l'app ; tu le mets en pause ou le supprimes sur sa page. Ce qui
   reste : la règle de contenu plus bas, les mêmes plafonds, budgets et freins qu'un tour, et les cartes de ce que
   chaque passage essaierait ensuite (payer, écrire en ton nom, supprimer).
-- **Tes coordonnées données à un nouveau site : une carte** (décision du 10/12/2026 : « Une carte » ;
-  `contact_sites.rs`). Avant que le navigateur de l'agent tape ton e-mail, ton téléphone ou ton adresse (ceux des
-  « Coordonnées » du coffre données à cet agent, que le navigateur ne connaît que sous forme d'empreintes salées) sur
-  un site (son domaine) qui ne les a jamais eus, la saisie est refusée et l'agent demande
-  `vault_give_contact_details` : une carte « Donner tes coordonnées à <site> ? » ; « Oui » retient le site. Les
-  coordonnées d'autres personnes que tu lui demandes de taper ne demandent jamais. Les empreintes sont écrites au
-  démarrage du bridge et à chaque changement du coffre : des coordonnées que l'agent connaît autrement (sa mémoire, une
-  signature) sont vues aussi. Le site vérifié est celui qui les reçoit : celui du formulaire quand il envoie ailleurs,
-  pas seulement celui de la page ; une adresse que l'agent ouvre avec elles dans son chemin ou sa requête demande
-  aussi ; l'adresse de la page illisible : refusé, à réessayer. La carte ne cite que ce qui allait être tapé, et seuls
-  tes propres tours peuvent la demander. Pendant un achat déjà en cours (le navigateur de l'agent a vraiment cliqué un
-  bouton de panier ou d'achat sur ce site depuis moins de deux heures : « Ajouter au panier », « Acheter »,
-  « Réserver »…, `then_click` compris ; et les pages atteintes depuis lui, comme son service de paiement sur un autre
-  site ; jamais les mots de l'adresse de la page), ou dans le formulaire d'une réservation qui envoie au site de la page, pas de deuxième carte : la
-  carte de paiement dit en une ligne courte ce qui est parti aux sites de cet achat, et un site ne compte comme donné qu'une fois une carte de paiement
-  qui le nomme acceptée (une carte refusée laisse la ligne pour la suivante). Le « Oui » à une offre intelligente ne
-  lance la routine montrée que si elle a exactement les mots de la carte. Ce qu'on perd : des coordonnées tapées touche
-  par touche ou posées par un script de la page ne sont pas vues ; un achat commencé sans un tel bouton demande la
-  carte en plus de celle du paiement ; des coordonnées données hors du navigateur (un terminal, une lecture web, l'outil
-  d'un service extérieur) ne sont pas vues.
+- **Tes coordonnées n'ont plus de carte** (décision du 28/12/2026 ; une carte « Donner tes coordonnées à <site> ? » du
+  10/12 à la 1.3.2). L'agent tape ton e-mail, ton téléphone ou ton adresse là où la tâche en a besoin. Ce qu'on perd :
+  l'agent peut laisser ton e-mail à un site qui l'exige pour montrer un prix, sans te demander. Les sites connus comme
+  dangereux restent refusés. Le « Oui » à une offre intelligente ne lance la routine montrée que si elle a exactement les
+  mots de la carte.
 - **Un second regard avant d'appuyer** (`second_look.rs`, `browser_press.js` ; décisions des 24 et 26/12/2026). Quand une
   page donne un montant, une heure, un champ de carte ou de coordonnées, le modèle de navigation est interrogé en une
   courte question sur ce que fait ce bouton précis, avant que le navigateur de l'agent appuie (clic, Entrée, Espace). Ce
@@ -422,12 +370,12 @@ comptent sont donc celles du code.
 >   message que l'agent y lit peut lui faire **créer une routine, un déclencheur ou un veilleur** qui tourne ensuite
 >   seul avec ses outils (audit PI-6), ou en changer un, sans carte (ailleurs il demande) ; et écrire ou changer des pages de ton Notion (par la connexion du
 >   bridge), tes notes et tes documents, chacun gardé dans l'historique du service ou une copie ; une telle écriture
->   n'atteint personne d'elle-même (une page partagée dans Notion montre le changement à qui la voit). Tu le vois après, sur la page de la routine et dans « Ce que tes agents font tout
->   seuls ».
+>   n'atteint personne d'elle-même (une page partagée dans Notion montre le changement à qui la voit). Tu le vois après, sur la page de la routine.
 > - **Ce qu'on a accepté de perdre le 09/12/2026**, avec les cartes de sites : un agent manipulé peut envoyer tes
 >   mails, tes notes ou le texte de ton Carnet **en clair** à n'importe quel site absent des listes (un formulaire,
->   une adresse, un fichier envoyé, la requête d'un programme) : la vérification rapide attrape les secrets, les
->   numéros de carte, les blocs codés et les sites connus comme dangereux, pas un texte lisible. Il n'y a plus de
+>   une adresse, un fichier envoyé, la requête d'un programme) : la vérification rapide attrape les secrets tapés, les
+>   numéros de carte et les sites connus comme dangereux, pas un texte lisible, ni un texte codé (depuis
+>   la 1.3.3 : un piège n'avait qu'à demander du texte clair). Il n'y a plus de
 >   limite de volume (les plafonds de 64 Ko / 256 Ko ont disparu), un site malveillant tout neuf n'est pas encore sur
 >   les listes, et ce qu'envoient les scripts d'une page eux-mêmes (balises, mesures d'audience) n'est jamais regardé.
 >   Ce qui reste contre cela : la règle de personnalité ci-dessus et les cartes pour les paiements, les mots de passe
@@ -484,8 +432,7 @@ lettre, remplir un formulaire).
   (`login_fill.rs`).
 - `browser_vault` ne remplit ni identifiant ni coordonnées : il liste ce que l'agent peut utiliser et tape le code de
   validation d'une clé gardée, sur le site de cet identifiant seulement.
-- **Création de compte** (`vault_create_login`) : plus de carte depuis le 09/12/2026 (une ligne « Vie a créé un compte
-  sur example.com … avec un mot de passe du coffre » dans « Ce que tes agents font tout seuls ») ; le bridge vérifie que la page est bien sur ce site, crée un mot de passe aléatoire
+- **Création de compte** (`vault_create_login`) : plus de carte depuis le 09/12/2026 ; le bridge vérifie que la page est bien sur ce site, crée un mot de passe aléatoire
   (20 caractères par défaut, dans les règles du site), le tape dans le champ de mot de passe qui a le focus et sa
   confirmation seulement, dans un cadre de cette origine exacte, puis le garde.
 
@@ -611,8 +558,9 @@ flowchart TD
    les connexions DevTools du bridge passent, si bien que ni une lecture de page ni une capture n'atteint les champs de
    la carte. Rien de l'agent n'attend dans cette page : ses scripts ne font que lire (V8 le prouve). Les autres onglets
    sont fermés et la page que tu as acceptée est revérifiée (même page, même site, même total, https, un champ de carte
-   dans un cadre où la carte a le droit d'aller) ; ensuite seulement la carte est tapée. Si l'agent a tapé un texte que la
-   page pourrait exécuter comme du code, elle est d'abord rechargée depuis le réseau.
+   dans un cadre où la carte a le droit d'aller) ; ensuite seulement la carte est tapée. (Jusqu'à la 1.3.3, une page
+   où l'agent avait tapé un texte exécutable comme du code était d'abord rechargée : un paiement tenu sur une seule page
+   revenait vide. Ce qu'on perd : une boutique qui exécute ce qu'on tape chez elle.)
 5. L'agent demande au bridge d'appuyer sur le bouton de paiement ; le bridge clique et surveille. Quand la page avance,
    ou au bout de 5 minutes, les champs de la carte sont vidés et le navigateur rendu. Une confirmation de la banque
    (3-D Secure) te revient, dans l'app de ta banque ou en prenant la main sur le navigateur.
@@ -658,11 +606,11 @@ carte virtuelle bornent une erreur.
   le coffre restent dehors. Les boîtes mail sont atteintes par les outils du bridge, pas depuis le bac à sable
   (`mailbox.rs`).
 - **Commandes et code.** Le moteur Rust peut exécuter des commandes sans te demander à chaque fois.
-  Les contrôles de fichiers décrits plus haut s’appliquent aussi dans le bac à sable. Tes règles
+  Dans son bac à sable, il écrit et supprime des fichiers sans carte, comme décrit plus haut. Tes règles
   `approvals.deny` restent en vigueur. Ce qu’un programme lit peut partir vers un site (voir
   [injection de consignes](#%EF%B8%8F-injection-de-consignes)). Les actions protégées comme envoyer un mail,
-  payer, écrire à un autre agent, utiliser un connecteur protégé ou supprimer via `shared_files_delete`
-  demandent toujours ton accord.
+  payer, écrire à un autre agent, utiliser un connecteur protégé ou envoyer un fichier à un service
+  (`send_file_to_service`) demandent toujours ton accord.
 - Les restrictions réseau de Podman ne s’appliquent pas avec Docker ou `isolate = "off"`. Sur Mac, les
   profils locaux utilisent normalement Seatbelt. À côté de ton Hermes, sans bac à sable, BipAgents désactive
   les commandes et le code. L’agent peut encore travailler sur ses fichiers. Les profils sans isolation
