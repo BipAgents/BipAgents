@@ -2,9 +2,9 @@
 installed at first boot with nobody at the keyboard (installer/cloud/user-data.yaml).
 
 FILE, written at first boot from that setup: {"v": 1, "pair": "<base64url>", "language": "fr", "profile": "solo"}, and "port" when the door isn't on 443 (a server shared by two people).
-"keys": {"url", "grant", "signature", "token"} encrypts the space at rest from the start (space.py); "token" is the
-place's own key-service token (no other use at the guichet), never the backups' one. "vault_keys", the same settings,
-seals the vault's keys with the key service once the place is installed (vault_keys.py).
+"keys" is root's: the place's disk encrypted before this runs (installer/cloud/place-disk.py). "vault_keys", the same
+{"url", "grant", "signature", "token"}, seals the vault's keys with the key service once the place is installed
+(vault_keys.py); "token" is the place's own key-service token (no other use at the guichet), never the backups' one.
 `pair` is the one-time pairing secret the guichet hands to the app that bought the server; the profile is « mini »
 (no visible browser, for a 2 GB server) or « solo » (the default, 4 GB). No model key: the app sends it to the bridge
 once paired (bridge-rs/src/cloud_setup.rs), since the provider keeps that setup.
@@ -38,13 +38,9 @@ class CloudSetup:
     profile: str = "solo"
     port: int = DOOR_PORT    # the bridge's door; on a server shared by two people, the second one's is 444
     backup: Optional[Dict[str, str]] = None   # the guichet's backup address and this place's token (backup.py)
-    # The space encrypted at rest from the start (space.py): the key service's address, this place's own token for
-    # it (kept beside the encrypted folder, so it opens nothing else at the guichet: audit 2026-10-27, 17) and the
-    # guichet's signed grant for that token. Absent: not encrypted (this first version's default).
-    keys: Optional[Dict[str, str]] = None
     # The vault's, mailboxes' and connections' keys sealed with the key service from the start (vault_keys.py, design
-    # note « Clé du coffre », lot 3): the same settings as `keys`, checked the same way (one grant and one token when
-    # both are given). Absent: today's layout.
+    # note « Clé du coffre », lot 3): the key service's address, this place's own token for it and the guichet's signed
+    # grant for that token. Absent: today's layout.
     vault_keys: Optional[Dict[str, str]] = None
 
 
@@ -92,10 +88,9 @@ def read(path: Path) -> CloudSetup:
         if not isinstance(url, str) or not url.startswith("https://") or not isinstance(token, str) or len(token) < 16:
             raise CloudError("the backup settings are not an https address and a token")
         backup = {"url": url, "token": token}
-    keys = _key_service(data.get("keys"), backup, "encryption refused")
     vault_keys = _key_service(data.get("vault_keys"), backup, "the vault's keys stay as they are")
     return CloudSetup(pair=pair, language=language if language in LANGUAGES else "en",
-                      profile=profile if profile in PROFILES else "solo", port=port, backup=backup, keys=keys,
+                      profile=profile if profile in PROFILES else "solo", port=port, backup=backup,
                       vault_keys=vault_keys)
 
 

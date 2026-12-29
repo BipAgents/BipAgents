@@ -7,12 +7,15 @@ import json
 import os
 import platform
 import re
+import subprocess
 import time
 from pathlib import Path
 
 import httpx
 
-from . import account, app_version, bridgeconf, drain, hermes, migrations, rustbridge, space
+from . import account, app_version, bridgeconf, drain, hermes, migrations, rustbridge
+
+BRIDGE = "bipagents-bridge.service"
 
 
 class Deferred(migrations.NotYet):
@@ -86,7 +89,29 @@ def before_engine_rollback(runner, home: Path, config: Path) -> bool:
 
 
 def _system(args):
-    return space.run(args, env=account.session_env(os.getuid()))
+    return subprocess.run(args, text=True, capture_output=True, env={**os.environ, **account.session_env(os.getuid())},
+                          check=False)
+
+
+def _manager(*args: str) -> str:
+    result = _system(["systemctl", "--user", *args, BRIDGE])
+    if result.returncode:
+        raise OSError(f"systemctl {args[0]} failed ({result.returncode})")
+    return result.stdout
+
+
+def _running() -> bool:
+    """is-active's nonzero exit also means a failed bus call: an unambiguous answer, or none."""
+    out = _manager("show", "--all", "--property=Id,LoadState,ActiveState,SubState,Job,MainPID,ControlPID,KillMode")
+    props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    if (props.get("Id") == BRIDGE and props.get("LoadState") == "loaded" and props.get("Job") in ("", "0")
+            and props.get("KillMode") in ("control-group", "mixed")):
+        state, pid = (props.get("ActiveState"), props.get("SubState")), props.get("MainPID", "")
+        if state == ("inactive", "dead") and pid == props.get("ControlPID") == "0":
+            return False
+        if state == ("active", "running") and pid.isdigit() and int(pid) > 0:
+            return True
+    raise OSError("the bridge's service is busy or its state uncertain")
 
 
 def _wait_for_rust(config: Path) -> None:
@@ -134,7 +159,7 @@ def stopped(config: Path, *, resuming=False):
     """Interrupted migrations cannot serve. Drain a healthy service before its first stop."""
     try:
         if not resuming:
-            if not space._active(_system, space.BRIDGE):
+            if not _running():
                 raise migrations.NotYet("Start the bridge before changing conversations.")
             try:
                 _quiet(config)
@@ -142,18 +167,18 @@ def stopped(config: Path, *, resuming=False):
                 drain.done(config)
                 raise
         try:
-            space._manager(_system, "stop", space.BRIDGE)
+            _manager("stop")
             if resuming:
                 # A failed start may retain the failed state and the start-rate limit after stop.
-                space._manager(_system, "reset-failed", space.BRIDGE)
-            if space._active(_system, space.BRIDGE):
+                _manager("reset-failed")
+            if _running():
                 raise migrations.NotYet("The bridge is still running.")
             yield
         finally:
-            space._manager(_system, "start", space.BRIDGE)
-            if not space._active(_system, space.BRIDGE):
+            _manager("start")
+            if not _running():
                 raise migrations.NotYet("Bridge restart not confirmed.")
-    except (OSError, space.MigrationError) as exc:
+    except OSError as exc:
         raise migrations.NotYet("Cannot confirm the bridge service state. Check systemd.") from exc
 
 

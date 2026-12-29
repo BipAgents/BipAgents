@@ -118,7 +118,7 @@ see docs/self-hosting.md.
 `bipagents update` (or `curl -fsSL https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.sh | bash -s --
 update`, the same as `bash ~/BipAgents/install.sh update`) brings this account's install up to date. `bipagents` alone
 lists its commands (update, qr, voice, hermes-auto-update, hermes-update, bridge, family add, export, resume, send, backup,
-browser-refresh, encrypt, uninstall); the installer puts it in `~/.local/bin`. It shows what is new, restarts only
+browser-refresh, uninstall); the installer puts it in `~/.local/bin`. It shows what is new, restarts only
 what changed (the bridge, the Bips' voices when this account runs them, the agents' browsers when their image changed:
 rebuilt, their profiles kept), and applies the settings a fresh install now makes (`installer/bipinstall/migrations.py`:
 for instance risky commands always asking you). It then offers to update the machine's other installs
@@ -294,8 +294,8 @@ Several people share one server; one place filling its disk or its memory must n
 
 - **Disk: 5 GB a place, as its own disk.** Each place's home is an ext4 image of 5 GB (`/var/lib/bipagents/places/<account>.img`,
   sparse: it takes on the server what the place wrote), mounted at `/home/<account>` before its services start.
-  Everything the place writes is inside (its podman storage, so what an agent installs in its sandbox, its browsers,
-  its encrypted space), so `df` shows 5 GB there and a full place gets « no space left » on its own disk only. New
+  Everything the place writes is inside (its podman storage, so what an agent installs in its sandbox, its browsers),
+  so `df` shows 5 GB there and a full place gets « no space left » on its own disk only. New
   places get it before their install (`add-seat.sh`, `user-data.yaml` → `seat-agent.py --own-disk <n>`); places
   installed before move into one at their next update order (the copy stops their services a minute or two; their
   old home is kept 7 days). Every 5 minutes the seat agent reads each place's level: 80 % → its agents get one note

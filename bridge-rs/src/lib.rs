@@ -20,7 +20,6 @@ pub type Dict = serde_json::Map<String, serde_json::Value>;
 
 // -- core (plumbing that is not a Python module) ---------------------------------------------------
 pub mod assets;
-mod private_temp;
 pub mod py;
 pub mod web;
 

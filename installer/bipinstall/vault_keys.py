@@ -33,7 +33,7 @@ from typing import Callable, Dict, List, Optional
 STATE = Path(".local") / "state" / "bipagents" / "vault-keys.json"
 SPACE = Path(".local") / "share" / "bipagents" / "space"
 SPACE_ENV = "BIPAGENTS_SPACE_DIR"
-# In the space's folder (outside an encrypted space's open folder): this server's half and the key service's settings.
+# In the space's folder: this server's half and the key service's settings.
 SPACE_FILES = ("vault.share", "keyservice.json")
 SEALED = "keys.sealed.json"
 JOURNAL = Path(".keys-migration") / "journal.json"
@@ -161,13 +161,6 @@ def enable(settings: Optional[Dict], runner: Callable = run, say: Callable[[str]
         # the place's; nothing stopped, nothing asked
         say("Run this as the place's own account (its data belongs to another one): nothing changed.")
         return 1
-    if (space_dir(base) / "rollback").exists():
-        # the encrypted space's way back keeps the folders as they were, today's keys in them: never sealed beside it
-        why = "the encrypted space still keeps its rollback (`bipagents encrypt finish` first)"
-        _write_state(base, {"state": "failed", "at": time.time(), "error": why, "tried": False,
-                            "settings": _token_sha(given)})
-        say(f"The vault's keys are not sealed, nothing changed: {why}.")
-        return 1
     last = read_state(base)
     # « never twice » is for a guichet's order (its token, one release each): a reseal (`settings` None: a restore, a
     # move, a send, an import) is each time a new situation, tried each time
@@ -214,20 +207,12 @@ def enable(settings: Optional[Dict], runner: Callable = run, say: Callable[[str]
 def _take_key_service(given: Dict[str, str], base: Optional[Path]) -> Optional[Path]:
     """A guichet's order on a place not sealed: its key service takes the place of one left in the space's folder (the
     bridge reads that file first), e.g. a token forgotten at a rebind after a restore of a backup not sealed. The file
-    before is set aside, put back if the bridge's try fails (`_after_try`): it may be a live one. Never an encrypted
-    space's own (level 1), which opens that space: not when its `cipher/` is there, nor when its space.json says so
-    or can't be read (a doubt keeps the file). Returns the file set aside, None when nothing was replaced."""
+    before is set aside, put back if the bridge's try fails (`_after_try`): it may be a live one.
+    Returns the file set aside, None when nothing was replaced."""
     space = space_dir(base)
     service = space / SPACE_FILES[1]
-    if not service.is_file() or service.is_symlink() or (space / "cipher").exists():
+    if not service.is_file() or service.is_symlink():
         return None
-    settings = space / "space.json"
-    if settings.exists() or settings.is_symlink():
-        try:
-            if json.loads(settings.read_text(encoding="utf-8")).get("enabled"):
-                return None
-        except (OSError, ValueError, AttributeError):
-            return None
     tmp = service.with_name(service.name + ".tmp")
     if tmp.is_symlink() or tmp.exists():
         tmp.unlink()

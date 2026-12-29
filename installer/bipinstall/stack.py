@@ -275,8 +275,7 @@ def bridge_service(inst: Install, system: str) -> tuple[str, Path, str]:
     # purpose. In a user unit (`systemctl --user`) systemd implies PrivateUsers=yes for every mount-namespace option
     # (ProtectHome, ReadWritePaths, ProtectSystem…): the bridge would run in a user namespace mapping only this account
     # and root, where the rootless podman it starts (sandboxes, browsers, the egress proxy) can no longer map its
-    # subordinate ids (newuidmap fails), and the encrypted space it mounts (space.rs) would only exist in its own mount
-    # namespace. What it writes, for the day this moves to a system unit or a dedicated helper: its data dir
+    # subordinate ids (newuidmap fails). What it writes, for the day this moves to a system unit or a dedicated helper: its data dir
     # (`[outbox] db_path`'s folder, ~/.local/share/hermes-bridge), its config dir (bridge.toml, its lock and last-good
     # copy, ~/.config/hermes-ios), ~/.config/bipagents and ~/.local/state/bipagents (backups, credit, import, sleep),
     # the Hermes home (~/.hermes: profiles, config.yaml/.env through `hermes config set`, skills, crons), podman's

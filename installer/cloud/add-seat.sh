@@ -60,9 +60,9 @@ chown "$user:$user" "$setup"
 chmod 600 "$setup"
 ufw allow "$port/tcp" >/dev/null
 # Its own disk of 5 GB (an ext4 image mounted at its home, seat-agent.py --own-disk): all it writes stays in it, and
-# what it sees of the disk is that size. If it can't be made, the place installs on the server's disk as before (the
-# seat agent then watches it with a hard line).
-[ -f "$here/seat-agent.py" ] && python3 "$here/seat-agent.py" --own-disk "$n" >> /var/log/bipagents-disk.log 2>&1
+# what it sees of the disk is that size. Encrypted when its setup carries "keys" (place-disk.py). If it can't be made,
+# the place installs on the server's disk as before (the seat agent then watches it with a hard line).
+[ -f "$here/seat-agent.py" ] && python3 "$here/seat-agent.py" --own-disk "$n" "$setup" >> /var/log/bipagents-disk.log 2>&1
 # Its services run when nobody is logged in.
 loginctl enable-linger "$user"
 systemctl start "user@$(id -u "$user").service"

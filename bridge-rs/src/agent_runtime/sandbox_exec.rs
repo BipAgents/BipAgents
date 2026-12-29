@@ -785,9 +785,14 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     };
     // Never delete an older Rust container to add a mount. Its writable layer
     // might hold the only copy of a file under /root. Preserve it for recovery.
-    let same_home = match &home {
-        Some(h) => format!(r#"(and .Config.Labels (eq (index .Config.Labels "bipagents.home") "{}"))"#, h.identity),
-        None => r#"(not (and .Config.Labels (index .Config.Labels "bipagents.home")))"#.to_owned(),
+    // One made with a home mounted holds nothing of it: another home (the disk's number changed with a restart, or
+    // the place moved to another disk) only makes it stale.
+    let (same_home, check) = match &home {
+        Some(h) => (
+            r#"(and .Config.Labels (index .Config.Labels "bipagents.home"))"#.to_owned(),
+            format!(r#"{check} (eq (index .Config.Labels "bipagents.home") "{}")"#, h.identity),
+        ),
+        None => (r#"(not (and .Config.Labels (index .Config.Labels "bipagents.home")))"#.to_owned(), check),
     };
     // A legacy Docker container can have no label map at all.
     let format = concat!(

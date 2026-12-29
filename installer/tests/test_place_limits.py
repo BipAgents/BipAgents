@@ -157,9 +157,13 @@ def test_a_place_gets_a_disk_of_its_own_with_its_files(tmp_path, monkeypatch):
     root.calls.clear()
     assert agent.own_disk("bip2", {}, str(disks), str(units), str(mountinfo), root, lambda h: 0) and not root.calls
     # the old home goes after 7 days, not before
+    owed = []
+    monkeypatch.setattr(agent, "_place_disk", lambda: type("Disk", (), {"dirty": staticmethod(lambda: owed.append(1))}))
     agent.old_homes(str(disks), now=1000 + 6 * 86400)
+    assert not owed
     assert (disks / "bip2.before-1000").exists()
     agent.old_homes(str(disks), now=1000 + 8 * 86400)
+    assert owed == [1], "what it held is in the server's free space: written over (place-disk.py)"
     assert not (disks / "bip2.before-1000").exists() and image.exists()
     # its account removed: its disk goes with it
     root.calls.clear()

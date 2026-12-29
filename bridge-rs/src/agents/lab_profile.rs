@@ -13,8 +13,7 @@ const TABLES: &[&str] =
 const ACTIVE: &str = "SELECT generation FROM lab_migration WHERE singleton=1 AND phase='active' AND generation>=0";
 
 // Resolve only ancestors of configured roots. Never canonicalize a database,
-// "profiles" or a profile name. The encrypted switch links the hub itself,
-// but the destination is fixed by space::enable, not chosen by the link.
+// "profiles" or a profile name.
 fn physical_root(path: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute() && !path.components().any(|c| c == std::path::Component::ParentDir), "invalid root");
     let parent = path.parent().context("missing parent")?;
@@ -86,7 +85,6 @@ pub(crate) struct StateFile {
     dir: Dir,
     path: PathBuf,
     id: Id,
-    volume: Option<(crate::sealed_keys::Place, Id)>,
 }
 
 pub(crate) enum ProfileAccess {
@@ -107,7 +105,7 @@ impl StateFile {
         } else {
             file_id(&path)?
         };
-        Ok(Self { dir, path, id, volume: None })
+        Ok(Self { dir, path, id })
     }
 
     pub(crate) fn standalone(root: &Path) -> Result<Self> {
@@ -116,11 +114,9 @@ impl StateFile {
 
     pub(crate) fn for_agent(config: &Config, agent: &AgentConfig, logical: &Path) -> Result<Self> {
         let home = PathBuf::from(install_home(config));
-        let place = physical_place(config)?;
-        let mount = crate::private_temp::verified_mount(&place)?;
         let bridge = Path::new(&config.outbox.db_path);
         let mut bootstrap = false;
-        let root = if mount.is_some() || optional(bridge.symlink_metadata())?.is_some() {
+        let root = if optional(bridge.symlink_metadata())?.is_some() {
             let roots = Roots::resolve(config)?;
             let root = if logical == home {
                 roots.home.clone()
@@ -148,18 +144,10 @@ impl StateFile {
                 base.join("profiles").join(&agent.name)
             }
         };
-        let mut state = Self::pin(&root, bootstrap)?;
-        if let Some(dir) = mount {
-            state.volume = Some((place, dir_id(&dir)?));
-        }
-        Ok(state)
+        Self::pin(&root, bootstrap)
     }
 
     fn check_root(&self) -> Result<()> {
-        if let Some((place, mount)) = &self.volume {
-            let open = crate::private_temp::verified_mount(place)?.context("missing private volume")?;
-            ensure!(dir_id(&open)? == *mount, "private volume replaced");
-        }
         let root = self.dir.real_path()?;
         ensure!(root.join("state.db") == self.path && !crate::profile_files::hands_off(&root), "profile changed");
         Ok(())
@@ -221,21 +209,6 @@ struct Roots {
     file: Id,
     data: Id,
     home: PathBuf,
-    mount: Option<Id>,
-}
-
-fn physical_place(config: &Config) -> Result<crate::sealed_keys::Place> {
-    let mut place = crate::sealed_keys::Place::of(config);
-    place.data = physical_root(&place.data)?;
-    // A fresh, unencrypted home need not have a space control directory.
-    if place.space.parent().is_some_and(Path::is_dir) {
-        place.space = physical_root(&place.space)?;
-    }
-    let expected_data = place.space.join("open/data");
-    if place.data != expected_data && place.data.canonicalize()? == expected_data {
-        place.data = expected_data;
-    }
-    Ok(place)
 }
 
 impl Roots {
@@ -245,29 +218,13 @@ impl Roots {
             crate::profile_files::hands_off_home(config).is_none() && !crate::profile_files::hands_off(&logical),
             "personal Hermes"
         );
-        let place = physical_place(config)?;
-        let mount = crate::private_temp::verified_mount(&place)?;
-        let data = Dir::open_exact(&place.data)?;
-        let bridge = place.data.join(Path::new(&config.outbox.db_path).file_name().context("missing database")?);
+        let place = physical_root(Path::new(&config.data_dir()))?;
+        let data = Dir::open_exact(&place)?;
+        let bridge = place.join(Path::new(&config.outbox.db_path).file_name().context("missing database")?);
         let file = file_id(&bridge)?;
-        let home = if let Some(open) = &mount {
-            let home = open.sub_one("hermes".as_ref())?;
-            let expected = open.real_path()?.join("hermes");
-            ensure!(
-                home.real_path()? == expected
-                    && logical.canonicalize()? == expected
-                    && dir_id(&home)?.0 == dir_id(open)?.0
-                    && file.0 == dir_id(open)?.0,
-                "profile or outbox outside encrypted space"
-            );
-            expected
-        } else {
-            let home = physical_root(&logical)?;
-            ensure!(!home.starts_with(place.space.join("open")), "unverified encrypted profile");
-            home
-        };
+        let home = physical_root(&logical)?;
         ensure!(!crate::profile_files::hands_off(&home), "personal Hermes");
-        Ok(Self { bridge, file, data: dir_id(&data)?, home, mount: mount.as_ref().map(dir_id).transpose()? })
+        Ok(Self { bridge, file, data: dir_id(&data)?, home })
     }
 
     fn open_bridge(&self) -> Result<Connection> {
@@ -279,7 +236,7 @@ impl Roots {
     fn existing(&self, name: &str) -> Result<Option<Dir>> {
         ensure!(PROFILE_ID.is_match(name) && name != "default", "unsafe profile name");
         let Some(home) = optional(Dir::open_exact(&self.home))? else {
-            ensure!(self.mount.is_none() && optional(self.home.symlink_metadata())?.is_none(), "missing hub");
+            ensure!(optional(self.home.symlink_metadata())?.is_none(), "missing hub");
             return Ok(None);
         };
         let Some(profiles) = optional(home.sub_one("profiles".as_ref()))? else { return Ok(None) };
@@ -303,23 +260,16 @@ impl Roots {
         ensure!(
             dir.real_path()? == path
                 && id == dir_id(&Dir::open_exact(&path)?)?
-                && !crate::profile_files::hands_off(&path)
-                && self.mount.is_none_or(|m| m.0 == id.0),
+                && !crate::profile_files::hands_off(&path),
             "profile replaced"
         );
         Ok(())
     }
 
     fn reserve(&self, name: &str) -> Result<Dir> {
-        let home = if self.mount.is_none() {
-            Dir::open_exact(self.home.parent().context("missing parent")?)?
-                .make_dirs(Path::new(self.home.file_name().context("missing hub")?), None)?
-        } else {
-            Dir::open_exact(&self.home)?
-        };
+        let home = Dir::open_exact(self.home.parent().context("missing parent")?)?
+            .make_dirs(Path::new(self.home.file_name().context("missing hub")?), None)?;
         let profiles = home.make_dirs(Path::new("profiles"), None)?;
-        let device = dir_id(&profiles)?.0;
-        ensure!(self.mount.is_none_or(|m| m.0 == device), "profiles outside encrypted space");
         if let Some(deleted) = optional(profiles.sub_one(".deleted".as_ref()))? {
             ensure!(optional(deleted.stat(name.as_ref()))?.is_none(), "deleted profile");
         }
@@ -1205,94 +1155,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn encrypted_profile_requires_live_mount_and_exact_destinations() {
-        if crate::test_process::lab() {
-            return;
-        }
-        use std::os::unix::fs::symlink;
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let space = root.join("space");
-        if std::env::var_os("BIP_TEST_PROFILE_CHILD").is_none() {
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
-                .env("BIP_TEST_PROFILE_CHILD", "1")
-                .env(crate::space::DIR_ENV, &space)
-                .env(crate::space::FAKE_ENV, "1")
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-                "{}",
-                String::from_utf8_lossy(&result.stdout)
-            );
-            return;
-        }
-        let space = crate::space::default_dir();
-        assert!(space.starts_with(std::env::temp_dir().canonicalize().unwrap()));
-        let mount = space.join("open");
-        let data = mount.join("data");
-        let home = mount.join("hermes");
-        fs::create_dir_all(&data).unwrap();
-        fs::create_dir(&home).unwrap();
-        let alias = root.join("hub");
-        symlink(&home, &alias).unwrap();
-        let (mut cfg, _, _db) = place(&data);
-        cfg.hermes.home = alias.display().to_string();
-        let agent = hub_agent(&cfg, "lilas", "Lilas", "key");
-        let marker = mount.join(crate::space::MARKER);
-        let settings = space.join("space.json");
-        fs::write(&settings, r#"{"enabled":true,"backend":"fake"}"#).unwrap();
-        assert!(Creation::begin(&cfg, &agent, "lilas", false).is_err());
-        assert!(!home.join("profiles").exists());
-        fs::write(&marker, "open").unwrap();
-        fs::write(&settings, r#"{"enabled":true,"backend":"gocryptfs"}"#).unwrap();
-        assert!(Creation::begin(&cfg, &agent, "lilas", false).is_err());
-        fs::write(&settings, r#"{"enabled":true,"backend":"fake"}"#).unwrap();
-        symlink(&data, root.join("outbox")).unwrap();
-        cfg.outbox.db_path = root.join("outbox/bridge.db").display().to_string();
-        publish(&cfg, &agent).unwrap();
-        let mark = home.join("profiles/lilas").join(super::super::MAKING_MARK);
-        fs::write(&mark, "pending").unwrap();
-        let rose = hub_agent(&cfg, "rose", "Rose", "other");
-        let ticket = Creation::begin(&cfg, &rose, "rose", false).unwrap().unwrap();
-        let logical = alias.join("profiles/lilas");
-        let runtime = StateDb::open_for_agent(&logical, &cfg, &agent).unwrap();
-        let physical = delivery_root(&cfg, &agent).unwrap();
-        assert_eq!(physical, home.join("profiles/lilas"));
-        StateDb::sync_recovered(&physical).unwrap();
-        fs::remove_file(&marker).unwrap();
-        assert!(runtime.clone().ensure_session_for("closed", "lilas", None, false).is_err());
-        assert!(StateDb::open_for_agent(&logical, &cfg, &agent).is_err());
-        assert!(delivery_root(&cfg, &agent).is_err());
-        assert!(ticket.publish(&SharedConfig::new(cfg.clone()), &rose, || panic!("closed")).is_err());
-        assert!(!home.join("profiles/rose/state.db").exists());
-        assert!(finish_published(&cfg, &agent).is_err());
-        fs::write(&marker, "open").unwrap();
-        fs::write(space.join("locked.json"), "{}").unwrap();
-        assert!(runtime.ensure_session_for("locked", "lilas", None, false).is_err());
-        assert!(delivery_root(&cfg, &agent).is_err());
-        assert!(finish_published(&cfg, &agent).is_err());
-        fs::remove_file(space.join("locked.json")).unwrap();
-        fs::remove_file(&alias).unwrap();
-        symlink(&root, &alias).unwrap();
-        assert!(Creation::begin(&cfg, &agent, "lilas", false).is_err());
-        assert!(!root.join("profiles").exists());
-        fs::remove_file(&alias).unwrap();
-        symlink(&home, &alias).unwrap();
-        let mut clear = cfg.clone();
-        let (other, _, _clear_db) = place(&root);
-        clear.outbox.db_path = other.outbox.db_path;
-        let mint = hub_agent(&clear, "mint", "Mint", "other");
-        assert!(Creation::begin(&clear, &mint, "mint", false).is_err());
-        assert!(!home.join("profiles/mint").exists());
-        assert!(mark.exists());
-        let verified = StateDb::sync_recovered(&delivery_root(&cfg, &agent).unwrap()).unwrap();
-        assert_eq!(verified.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
-        finish_published(&cfg, &agent).unwrap();
-        assert!(!mark.exists());
-    }
     /// 23/12, public CI: « unsafe lab journal » lost a task's answer. SQLite deletes its journals all the time, and a file
     /// deleted between its lookup and its status has no link left.
     #[test]

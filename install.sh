@@ -103,12 +103,6 @@ to_version() {
 # branch that went back). No: why is said, and kept in BIPAGENTS_REFUSED for the installer; the version stays.
 can_go() {
   local has needed
-  # A restored vault can have a different grant from the disk. An older bridge would ask for the wrong one, even with
-  # sealed keys version 1.
-  if [ -e "$HOME/.local/share/bipagents/space/vault-service.json" ] &&
-      ! git -C "$DIR" cat-file -e "$1:bridge-rs/RESTORED_VAULT_SERVICE" 2>/dev/null; then
-    refuse "$2 cannot open the restored vault"; return 1
-  fi
   # A place whose vault's keys are sealed never goes to a version without them (lots 1 and 2 of the design note
   # « Clé du coffre »): its bridge would make keys again in clear and no longer read its stores. The versions that
   # carry them say so in bridge-rs/SEALED_KEYS_VERSION (installer/tests/test_review_lot3_pass2.py).

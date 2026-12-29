@@ -1,5 +1,5 @@
-"""What a backup couldn't read is never passed over in silence: a move's final copy stops there, an ordinary one keeps
-the rest and counts it. A healthy place, with all that nobody can read in it by design, passes."""
+"""What a backup couldn't read is never passed over in silence: it keeps the rest and counts it. A healthy place, with
+all that nobody can read in it by design, passes."""
 import json
 import os
 import shutil
@@ -51,67 +51,11 @@ def write(path, content=b"arrivee a midi"):
     return path
 
 
-def final(home, now=T + 3600):
-    with backup.one_at_a_time(home, 5) as (_, lock_fd):
-        return backup._backup(home, None, lock_fd, now, complete=True)
-
-
-def latest(home):
-    return backup._plain_snapshot(backup.environment(backup.settings(home), home))
-
-
 def close(doc, how):
     if how == "file":
         doc.chmod(0)
     else:   # `chmod -R 644`: its names are listed, nothing in it opens
         doc.parent.chmod(0 if how == "folder" else 0o644)
-
-
-@real_restic
-@pytest.mark.parametrize("where,how", [(where, "file") for where in AT] + [
-    ("shared", "folder"), ("sandbox-home", "folder"), ("shared", "folder-644"), ("sandbox-home", "folder-644")])
-def test_a_final_copy_stops_at_what_it_can_t_read_and_names_it(place, journal, where, how):
-    doc = write(place / AT[where])
-    before = backup.run(place, now=T)
-    assert not journal
-    close(doc, how)
-    with pytest.raises(backup.BackupError, match="incomplete"):
-        final(place)
-    assert repr(str(doc.parent if how == "folder" else doc)) in journal[0] and "midi" not in journal[0]
-    state = backup.read_json(place / backup.STATE)
-    assert (state["last_ok"], state["snapshot"]) == (T, before["snapshot"]) and "trajet" not in json.dumps(state)
-    assert latest(place) == before["snapshot"]   # what a restore takes: nothing was sent
-    doc.parent.chmod(0o700)
-    doc.chmod(0o600)
-    assert final(place)["unread"] == 0
-
-
-@real_restic
-@pytest.mark.parametrize("how", ["gone", "closed"])
-def test_a_final_copy_stops_when_a_file_goes_under_restic(place, journal, monkeypatch, how):
-    """restic 0.18 ends with 0 for a listed file it no longer finds. The place then goes on: its next look backs it up,
-    though nothing changed there."""
-    doc = write(place / AT["shared"])
-    real, away = backup.restic, doc.with_name("ailleurs")
-    backup.check(place, now=T)
-    assert not backup.check(place, now=T + 300)["backup"]
-
-    def restic(args, *a, **k):
-        if args[0] != "backup":
-            return real(args, *a, **k)
-        doc.rename(away) if how == "gone" else doc.chmod(0)
-        try:
-            return real(args, *a, **k)
-        finally:
-            away.rename(doc) if how == "gone" else doc.chmod(0o644)
-
-    monkeypatch.setattr(backup, "restic", restic)
-    with pytest.raises(backup.BackupError, match="incomplete"):
-        final(place)
-    assert how == "gone" or repr(str(doc)) in journal[0]
-    assert backup.read_json(place / backup.STATE)["last_ok"] == T
-    monkeypatch.setattr(backup, "restic", real)
-    assert backup.check(place, now=T + 3600 + backup.RETRY)["backup"]
 
 
 @real_restic
@@ -184,8 +128,7 @@ def test_a_volume_podman_can_t_export_is_said_not_one_that_doesn_t_exist(place, 
 
 
 @real_restic
-@pytest.mark.parametrize("protected", [False, True])
-def test_a_healthy_place_passes_with_all_that_is_unreadable_by_design(place, journal, monkeypatch, tmp_path, protected):
+def test_a_healthy_place_passes_with_all_that_is_unreadable_by_design(place, journal, monkeypatch, tmp_path):
     home, hub, data = place, place / ".hermes", place / "data"
     profile = hub / "profiles/vie"
     kept = [write(home / rel) for rel in AT.values()]
@@ -216,16 +159,10 @@ def test_a_healthy_place_passes_with_all_that_is_unreadable_by_design(place, jou
     listening = socket.socket(socket.AF_UNIX)
     listening.bind("prise")
     os.chmod("prise", 0)
-    if protected:   # its folders moved into the encrypted space's open one, links left at their places
-        opened = tmp_path / "open"
-        opened.mkdir()
-        for name in (".hermes", ".config/bipagents"):
-            shutil.move(home / name, opened / name.replace("/", "-"))
-            (home / name).symlink_to(opened / name.replace("/", "-"))
     with closing(listening), closing(sqlite3.connect(hub / "state.db")) as live:   # its journals beside it
         live.execute("INSERT INTO messages VALUES ('fin')")
         live.commit()
-        saved = final(home)
+        saved = backup.run(home, now=T)
     assert saved["snapshot"] and saved["unread"] == 0 and "last_error" not in saved and not journal
     env = backup.environment(backup.settings(home), home)
     out = tmp_path / "back"

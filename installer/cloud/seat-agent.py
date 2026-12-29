@@ -77,7 +77,6 @@ THIN_LOCK_NAME = "backup-thin.lock"
 ASLEEP = ".local/state/bipagents/asleep"   # its bridge put its Hermes to sleep (bridge-rs/src/sleep.rs)
 USED = ".local/state/bipagents/used"       # its last person action, epoch seconds (bridge-rs/src/used.rs)
 SETUP = ".config/bipagents/setup.json"     # its bridge's pairing secret while it waits for an app (cloud_setup.py)
-LOCKED = ".local/share/bipagents/space/locked.json"   # its encrypted space not open yet, and why (space.rs)
 CREDIT = ".local/state/bipagents/credit.json"   # its plan's AI credit as the guichet says it (bridge-rs/src/credit.rs)
 CREDIT_STATES = ("ok", "low", "full", "stopped")
 CREDIT_PERIODS = ("week", "month")   # the guichet's credit period (an older guichet says none: the month)
@@ -139,8 +138,8 @@ def accepted(order, server, done, now):
         elif body.get("action") == "vault_keys":
             grant = body["vault_keys"]
             ok = ok and (key_service_valid(grant) or grant == {"reseal": True}
-                         or (isinstance(grant, dict) and set(grant) == {"encrypt_space"}
-                             and isinstance(grant["encrypt_space"], str)
+                         or (isinstance(grant, dict) and set(grant) == {"encrypt_space", "url"}
+                             and isinstance(grant["encrypt_space"], str) and isinstance(grant["url"], str)
                              and len(grant["encrypt_space"]) == 64
                              and all(c in "0123456789abcdef" for c in grant["encrypt_space"])))
         elif body.get("action") in MOVE_ACTIONS:
@@ -183,7 +182,14 @@ def wipe(user):
     run("pkill", "-KILL", "-u", user)
     time.sleep(2)
     drop_view(user)
+    disk = _place_disk()
+    try:
+        disk.drop(user)
+    except (disk.DiskError, OSError) as exc:
+        log("%s: its encrypted disk not closed: %s" % (user, exc))
     drop_disk(user)
+    with contextlib.suppress(OSError):
+        disk.never_written("/home/" + user, False)   # the empty folder its disk was mounted on goes too
     run("userdel", "--remove", "--force", user)
     for path in ("/etc/subuid", "/etc/subgid"):
         try:
@@ -461,14 +467,20 @@ def prepare_shared(commit, repo=None):
         log("shared search not ensured: %s" % exc)
 
 
-TOOLS = ("seat-agent.py", "add-seat.sh", "place-move.py", "place_check.py", "space-hardening.sh")
+TOOLS = ("seat-agent.py", "add-seat.sh", "place-move.py", "place-disk.py", "place_check.py", "space-hardening.sh")
 
 
 def refresh_tools(repo=SHARED_REPO, lib=LIB):
     """This agent and the seat scripts taken from root's checkout once it is at the version the guichet's wave pins
     (`prepare_shared`): servers installed before get the new ones with their next update, as their places do. Root
     already runs that checkout's own code (shared_hermes build), so nothing new is trusted. The new agent runs from
-    the next round."""
+    the next round. Never back to those from before the encrypted disks while a place here has one."""
+    if not os.path.exists(os.path.join(repo, "installer", "cloud", "place-disk.py")):
+        if glob.glob(os.path.join(DISK_KEYS, "*.json")):
+            log("BipAgents' checkout can't open this server's encrypted disks: its tools stay as they are")
+            return
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(DISK_FREE)   # they say nothing of the clear places they wipe
     for name in TOOLS:
         if name == "seat-agent.py" and not shared_revision_allowed():
             continue  # another seat's ordinary rollback must not replace this guard
@@ -882,17 +894,6 @@ def backup_lock(path=BACKUP_LOCK):
         os.close(directory)
 
 
-def locked(home):
-    """Why the place's encrypted space is not open ("key service unreachable"...), else None: a place waiting
-    for its key is locked, not down (bridge-rs/src/space.rs writes the file outside the encrypted folder)."""
-    raw = home_read(home, LOCKED)
-    try:
-        reason = json.loads(raw.decode("utf-8")).get("reason")
-        return str(reason)[:120] if reason else "locked"
-    except (AttributeError, ValueError, RecursionError):   # no file (None), not a JSON object, nested too deep
-        return None
-
-
 def used(home):
     """When a person last used the place (epoch seconds its bridge writes, at most once a minute), else None: the
     guichet frees a beta place nobody used for 7 days, never one that never reported it (an old bridge)."""
@@ -1036,7 +1037,8 @@ def uptime(path="/proc/uptime"):
 # What this seat agent does of the guichet's vault_keys orders, said in every beat (F2, final review of 20/11): 3 = it
 # notes each order's outcome, tells it with the done and cites the last one in each place's beat (870bc5931). The
 # guichet's `vault-enrol` orders a server only when its last beat says 3 or more; raise it when that protocol changes.
-VAULT_AGENT = 3
+# 4 = it encrypts a place's own disk (place-disk.py): what `space-enrol` needs.
+VAULT_AGENT = 4
 
 
 def vitals(meminfo="/proc/meminfo", root="/", uptime_path="/proc/uptime", hardened=HARDENED):
@@ -1056,7 +1058,7 @@ def vitals(meminfo="/proc/meminfo", root="/", uptime_path="/proc/uptime", harden
     load = os.getloadavg()
     return {"memory_mb": info.get("MemTotal"), "available_mb": info.get("MemAvailable"),
             "swap_mb": info.get("SwapTotal"), "swap_used_mb": info.get("SwapTotal", 0) - info.get("SwapFree", 0),
-            "disk_gb": round(disk.total / 1e9, 1), "disk_free_gb": round(disk.free / 1e9, 1),
+            "disk_gb": round(disk.total / 1e9, 1), "disk_free_gb": round((CLEANING or disk.free) / 1e9, 1),
             "load": [round(load[0], 2), round(load[1], 2)], "uptime": uptime(uptime_path),
             "space_hardened": os.path.exists(hardened), "vault_agent": VAULT_AGENT,
             "protected_moves": True,
@@ -1196,7 +1198,7 @@ def _rust_engine_ready(home, uid):
 
 def health():
     """Each place of this server: its door answers, its agent runtime runs, its version, its last backup."""
-    seats = {}
+    seats, disk = {}, _place_disk()
     for number in range(1, MAX_SEATS + 1):
         user = account(number)
         try:
@@ -1208,7 +1210,7 @@ def health():
         seats[str(number)] = {"up": door_open(442 + number), "hermes": agent_up,
                               "asleep": home_stat(entry.pw_dir, ASLEEP) is not None,
                               "version": version(entry.pw_dir), "backup": last_backup(user),
-                              "locked": locked(entry.pw_dir)}
+                              "locked": disk.locked(user, entry.pw_dir)}
         backup_state = home_json(entry.pw_dir, BACKUP_STATE)
         if backup_state.get("restic_blocked") is True:
             seats[str(number)]["backup_warning"] = "restic_blocked"
@@ -1250,7 +1252,9 @@ def health():
         if cited is not None:
             seats[str(number)]["vault_done"] = cited
         seats[str(number)].update(vault_state(entry.pw_dir))
-        seats[str(number)]["space_encryption"] = space_encryption(entry.pw_dir)
+        seats[str(number)]["space_encryption"] = disk.state(user, entry.pw_dir)
+        # its half at the key service, never forgotten while it opens this disk; null, said too: a clear one
+        seats[str(number)]["disk_key_service"] = disk.key_service(user, entry.pw_dir)
         failed = vault_failed(entry.pw_dir)
         if failed:
             seats[str(number)]["vault_failed"] = failed
@@ -1440,47 +1444,11 @@ NO_LINK_DIR = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | geta
 HOME_READ_MAX = 1 << 20   # what root reads of one file of a place at most
 
 
-SPACE_ROOT = ".local/share/bipagents/space"
-
-
-def space_encryption(home):
-    settings = home_json(home, SPACE_ROOT + "/space.json")
-    retained = home_stat(home, SPACE_ROOT + "/rollback") is not None
-    if settings.get("enabled") is True:
-        if retained and not settings.get("reopen_proof"):
-            return "incomplete"
-        if home_stat(home, SPACE_ROOT + "/encryption-services-failed") is not None:
-            return "service_failed"
-        if retained or settings.get("rollback"):
-            return "cleanup_pending"
-        return "encrypted"
-    if retained:
-        return "incomplete"
-    if home_stat(home, SPACE_ROOT + "/cipher") is not None:
-        return "incomplete"
-    return "failed" if home_stat(home, SPACE_ROOT + "/encryption-failed") is not None else "plain"
-
-
-def managed_folder(home, rel):
-    # The migration replaces three roots with links. Never follow those
-    # links as root. Walk only fixed paths from the home descriptor.
-    for prefix, folder in ((".config/bipagents", "config"), (".local/state/bipagents", "state"),
-                           (".hermes", "hermes"), (BRIDGE_DATA, "data")):
-        if rel == prefix or rel.startswith(prefix + "/"):
-            if home_json(home, SPACE_ROOT + "/space.json").get("enabled") is True:
-                if home_stat(home, SPACE_ROOT + "/open/.bipagents-space") is None:
-                    raise OSError("encrypted space closed")
-                return SPACE_ROOT + "/open/" + folder + rel[len(prefix):]
-            break
-    return rel
-
-
 def home_folder(home, rel, make=None):
     """The folder `rel` (relative) under the place's home, opened by descriptor without following any link on its way:
     OSError when a link, or anything but a folder, is there. `make`: (uid, gid, mode) to make the missing ones, each
     made in its parent held open and given to the place by its descriptor (fchown), never root's; else a missing one
     raises FileNotFoundError. The caller closes the descriptor."""
-    rel = managed_folder(home, rel)
     parts = [part for part in rel.split("/") if part]
     if any(part in (".", "..") for part in parts) or rel.startswith("/"):
         raise OSError("not a folder of the place's home: %s" % rel)
@@ -1716,6 +1684,7 @@ def vault_done_of(number):
 # "any time" with this file of root's.
 VAULT_NIGHT = (1, 5)
 VAULT_ANYTIME = "/etc/bipagents/vault-keys-anytime"
+CLEANING = 0   # while the server's free space is written over (`encrypted_disks`): the room there really is, for the beat
 
 
 def vault_night(clock=None):
@@ -1758,7 +1727,7 @@ def vault_order_round(body, order_id, clock=None):
     return vault_keys_order(int(body["seat"]), body["vault_keys"], int(order_id))
 
 
-def vault_keys_order(number, settings, order_id, harden=None, run_as=None, moves=None):
+def vault_keys_order(number, settings, order_id, harden=None, run_as=None, moves=None, encrypt=None):
     """The guichet's `vault_keys` order for place n. True: done (told to the guichet, whatever happened); False: held
     (the server was just hardened, or the place moves: neither noted nor told done, served again next round). The
     stopped copy a completed move left is never enrolled (it would start again, sealed, beside the place that moved)."""
@@ -1797,15 +1766,11 @@ def vault_keys_order(number, settings, order_id, harden=None, run_as=None, moves
         return False
     note_tried(order_id)   # before the try: whatever happens next, never tried again by this agent
     if "encrypt_space" in settings:
-        held = vault_key_service(entry.pw_dir)
-        if held == settings["encrypt_space"] and vault_state(entry.pw_dir).get("vault") == "open":
-            try:
-                # The migration owns its undo. Never time out and kill it halfway through a switch.
-                run_as(entry, ["encrypt", "--enrolled", held], timeout=None)
-            except (SeatError, OSError):
-                log("place %d: space migration failed, see its encryption state" % number)
+        token = str(home_json(entry.pw_dir, SPACE_KEY_SERVICE).get("token"))   # the one the guichet names by its hash
+        if hashlib.sha256(token.encode()).hexdigest() == settings["encrypt_space"]:
+            (encrypt or _place_disk().encrypt)(user, settings["url"], token)
         note_vault_outcome(order_id, number, vault_state(entry.pw_dir).get("vault") is not None,
-                           key_service=held)
+                           key_service=vault_key_service(entry.pw_dir))
         return True
     folder_fd, name, path = None, None, None
     try:
@@ -1888,8 +1853,7 @@ def vault_key_service(home):
     """The SHA-256 (hex) of the key-service token the place holds (its keyservice.json), what the guichet keeps of
     each grant: it tells a reseal with a token still known from one whose token was forgotten. Never the token."""
     import hashlib
-    override = SPACE_ROOT + "/vault-service.json"
-    token = home_json(home, override if home_stat(home, override) else SPACE_KEY_SERVICE).get("token")
+    token = home_json(home, SPACE_KEY_SERVICE).get("token")
     return hashlib.sha256(token.encode()).hexdigest() if isinstance(token, str) and token else None
 
 
@@ -1903,17 +1867,20 @@ REBOOT_HELD_MAX = 3                                    # then it goes (and the b
 
 def sealed_key_services():
     """The key services (`KEY_SERVICES` only) of this server's places whose vault is sealed (keys.sealed.json in their
-    bridge's data_dir): what a restart of them needs to reopen their vault."""
-    urls = set()
+    bridge's data_dir) or whose disk is encrypted: what a restart of them needs to reopen them."""
+    urls, disk = set(), _place_disk()
     for number in range(1, MAX_SEATS + 1):
         try:
             home = pwd.getpwnam(account(number)).pw_dir
         except KeyError:
             continue
         try:
-            if space_encryption(home) not in ("encrypted", "service_failed", "cleanup_pending") and not sealed_here(home, home_toml(home, BRIDGE_TOML)):
+            if disk.encrypted(account(number), home):
+                url = disk.read(disk.key_file(account(number))).get("url")
+            elif sealed_here(home, home_toml(home, BRIDGE_TOML)):
+                url = home_json(home, SPACE_KEY_SERVICE).get("url")
+            else:
                 continue
-            url = home_json(home, SPACE_KEY_SERVICE).get("url")
         except (OSError, ValueError, TypeError, AttributeError):
             continue
         if isinstance(url, str) and url.rstrip("/") in KEY_SERVICES:
@@ -3255,7 +3222,7 @@ def places_memory(root=CGROUP_USERS, path=SAMPLES, proc="/proc"):
 # it deletes: mounted with discard), loop-mounted at /home/<account> by a mount unit at every boot, before the
 # account's services (a drop-in on user@<uid>.service: RequiresMountsFor). Everything the place writes is in it: its
 # bridge's and Hermes' data, its podman storage (its containers' layers: what an agent installs in its sandbox), its
-# browsers' profiles, its encrypted space (gocryptfs keeps its files in the home). So `df` in the place, in its
+# browsers' profiles. On an encrypted place that image is a LUKS volume (place-disk.py). So `df` in the place, in its
 # terminal or its containers says 5 GB, and a place that fills it gets "no space left" inside it only, never the
 # server. No blocks kept for root (-m 0), one inode every 8 KB (node_modules, venvs), nosuid and nodev.
 # A new place gets its disk before its install (add-seat.sh; user-data.yaml for place 1: --own-disk). A place
@@ -3285,6 +3252,8 @@ def places_memory(root=CGROUP_USERS, path=SAMPLES, proc="/proc"):
 # size. The reserve is taken again once the place is out of "full" with room for it twice.
 
 PLACES_DISKS = "/var/lib/bipagents/places"
+DISK_KEYS = "/var/lib/bipagents/disk-keys"             # an encrypted place's (place-disk.py)
+DISK_FREE = "/var/lib/bipagents/free-space"            # whether the server's free space is clean (its FREE)
 PLACE_DISK_GIB = 5
 GIB = 1024 * 1024 * 1024
 DISK_STATE = "/var/lib/bipagents/disk.json"            # each place's last measure and level (root's)
@@ -3360,7 +3329,7 @@ def own_disk(user, settings=None, folder=PLACES_DISKS, units="/etc/systemd/syste
     except KeyError:
         return False
     home, uid, gid = entry.pw_dir, entry.pw_uid, entry.pw_gid
-    if home in mounted_at(home, mountinfo):
+    if home in mounted_at(home, mountinfo) or os.path.exists(os.path.join(DISK_KEYS, user + ".json")):
         return True
     size = disk_gib(settings or {}) * GIB
     used = (du or du_bytes)(home)
@@ -3383,7 +3352,7 @@ def own_disk(user, settings=None, folder=PLACES_DISKS, units="/etc/systemd/syste
     # Its services stop while its files are copied (none run yet for a new place): nothing writes meanwhile.
     runner("systemctl", "stop", "user@%d.service" % uid)
     runner("pkill", "-KILL", "-u", user)
-    for point in reversed(mounted_at(home, mountinfo)):   # its encrypted space, its containers' layers
+    for point in reversed(mounted_at(home, mountinfo)):   # its containers' layers
         runner("umount", "-l", point)
     staging = os.path.join(staging_root, "disk-" + user)
     os.makedirs(staging, exist_ok=True)
@@ -3430,6 +3399,52 @@ def own_disk(user, settings=None, folder=PLACES_DISKS, units="/etc/systemd/syste
     return True
 
 
+def waits_for_its_disk(body):
+    """An order that needs what is on the place, while its encrypted disk waits for its key: held (the guichet serves it
+    again). Never one that takes the place away, nor the end of a move."""
+    if body["action"] not in ("update", "vault_keys", "reopen", "move_out", "move_in"):
+        return False
+    disk, user = _place_disk(), account(int(body["seat"]))
+    try:
+        home = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        return False
+    if not disk.encrypted(user, home) or disk.is_open(home):
+        return False
+    log("order %s of place %s held: its disk waits for its key" % (body["action"], body["seat"]))
+    return True
+
+
+def encrypted_disks():
+    """Each round, last (it may take minutes): what a cut-off encryption left put right, what each encrypted place's door
+    needs while its disk is closed kept beside it, and what clear places left in the server's free space written over: at
+    night when somebody lives here, its neighbours' disks being slower meanwhile (place-disk.py)."""
+    global CLEANING
+    disk = _place_disk()
+    for home, _, _ in place_homes().values():
+        user = os.path.basename(home)
+        try:
+            disk.tidy(user)
+            if disk.encrypted(user, home):
+                disk.remember(user, home) if disk.is_open(home) else disk.wake(user)
+        except Exception as exc:   # one place's odd files never keep the others waiting
+            log("place %s: its disk not looked after: %s: %s" % (user, type(exc).__name__, exc))
+    settings = read_json(SETTINGS)
+    if vault_night() or not any(occupied(number, settings) for number in place_homes()):
+        CLEANING = shutil.disk_usage("/").free
+        try:
+            disk.clean()
+        finally:
+            CLEANING = 0
+
+
+def disks_looked_after():
+    try:
+        encrypted_disks()
+    except Exception as exc:   # never the round's loss
+        log("encrypted disks not looked at: %s" % exc)
+
+
 def drop_disk(user, folder=PLACES_DISKS, units="/etc/systemd/system", runner=None):
     """The place's own disk goes with its account (`wipe`): unmounted, its units and its image removed."""
     runner = runner or quietly
@@ -3444,6 +3459,8 @@ def drop_disk(user, folder=PLACES_DISKS, units="/etc/systemd/system", runner=Non
                  os.path.join(folder, user + ".img"), os.path.join(RUN_DISK, "%d.json" % entry.pw_uid)):
         with contextlib.suppress(OSError):
             os.unlink(path)
+    for old in glob.glob(os.path.join(folder, user + ".before-*")):
+        shutil.rmtree(old, ignore_errors=True)
     runner("systemctl", "daemon-reload")
 
 
@@ -3457,6 +3474,7 @@ def old_homes(folder=PLACES_DISKS, now=None):
     for name in names:
         stamp = name.rpartition(".before-")[2]
         if ".before-" in name and stamp.isdigit() and now - int(stamp) > OLD_HOME_DAYS * 86400:
+            _place_disk().dirty()
             shutil.rmtree(os.path.join(folder, name), ignore_errors=True)
             log("old home %s removed" % name)
 
@@ -3941,7 +3959,7 @@ def zram(swaps="/proc/swaps", tried=ZRAM_TRIED, conf="/etc/systemd/zram-generato
 
 # -- planned moves (place-move.py, 2026-10-26): kept apart from the rest -----------------------------------------------
 
-MOVE_ACTIONS = ("move_out", "move_in", "move_cancel", "move_restore")
+MOVE_ACTIONS = ("move_out", "move_in", "move_cancel")
 MOVES = "/var/lib/bipagents/moves"
 MOVE_ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789-"
 
@@ -3957,18 +3975,6 @@ def move_valid(body):
         return False
     if body["action"] == "move_cancel":
         return True
-    if move_id.startswith("backup-") or "backup" in move or body["action"] == "move_restore":
-        def digest(value):
-            return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
-        if not move_id.startswith("backup-") or not digest(move.get("backup")):
-            return False
-        if body["action"] == "move_restore":
-            return set(move) == {"id", "backup", "snapshot"} and digest(move["snapshot"])
-        if body["action"] == "move_out":
-            if set(move) != {"id", "key", "target", "backup", "start_by"} or not isinstance(move["start_by"], int):
-                return False
-        elif set(move) != {"id", "key", "source", "port", "expires", "backup"} or not isinstance(move["expires"], int):
-            return False
     key = move.get("key")
     if not (isinstance(key, str) and 43 <= len(key) <= 88 and all(c in PAIR_CHARS for c in key.rstrip("="))):
         return False
@@ -3992,12 +3998,24 @@ def _address(text):
         return False
 
 
-def _place_move():
+def _beside(name):
+    """A script that came with this one, as a module."""
     import importlib.util
-    spec = importlib.util.spec_from_file_location("place_move", os.path.join(LIB, "place-move.py"))
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py")
+    if not os.path.exists(path):
+        refresh_tools()   # this agent came with an update whose older one didn't bring it
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _place_move():
+    return _beside("place-move")
+
+
+def _place_disk():
+    return _beside("place-disk")
 
 
 # What a move runs that a server's image may lack (program: package). rsync wasn't in user-data.yaml until 11/12: the
@@ -4032,23 +4050,6 @@ def move(body, moves=MOVES, lib=LIB, run=subprocess.run, tools=move_tools):
     own look fails it at once, saying what is missing)."""
     move_id = body["move"]["id"]
     script = os.path.join(lib, "place-move.py")
-    if body["action"] == "move_restore":
-        # Only acknowledge the exact handoff. The unit name serializes starts
-        # even across a seat-agent restart. A reboot leaves the retry state intact.
-        state = read_json(os.path.join(moves, move_id, "state.json"))
-        expected, snapshot = body["move"]["backup"], body["move"]["snapshot"]
-        if (state.get("role") != "in" or state.get("seat") != int(body["seat"])
-                or state.get("backup") != expected or state.get("snapshot", snapshot) != snapshot):
-            return False
-        if state.get("phase") == "done":
-            return state.get("snapshot") == snapshot
-        if state.get("phase") not in ("received", "restoring", "failed") or time.time() < state.get("retry_at", 0):
-            return False
-        unit = "bipagents-restore-%s" % move_id
-        if state["phase"] != "restoring" or run(["systemctl", "is-active", "--quiet", unit]).returncode:
-            run(["systemd-run", "--unit", unit, "--collect", "--property=Nice=5",
-                 "/usr/bin/python3", script, "restore", move_id, str(body["seat"]), expected, snapshot])
-        return False
     if body["action"] == "move_cancel":
         run(["/usr/bin/python3", script, "cancel", move_id])
         return
@@ -4067,7 +4068,7 @@ def move(body, moves=MOVES, lib=LIB, run=subprocess.run, tools=move_tools):
         run(["/usr/bin/python3", script, "in", path])
     else:
         run(["systemd-run", "--unit", "bipagents-move-%s" % move_id, "--collect", "--property=Nice=5",
-             "/usr/bin/python3", script, "backup" if "backup" in body["move"] else "out", path])
+             "/usr/bin/python3", script, "out", path])
 
 
 def marked_removed(body):
@@ -4793,12 +4794,9 @@ def _other_order(body, order):
     """Non-update orders also include reinstalling or moving the account."""
     if body["action"] in MOVE_ACTIONS:
         try:
-            if move(body) is False:
-                return False
+            move(body)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             log("move order %s stopped: %s" % (order.get("id"), exc))
-            if body["action"] == "move_restore":
-                return False
     elif body["action"] == "remove":
         try:
             remove(int(body["seat"]), body)
@@ -4849,7 +4847,11 @@ def main(argv=()):
         number = int(argv[at + 1]) if len(argv) > at + 1 and argv[at + 1].isdigit() else 0
         if not 1 <= number <= MAX_SEATS:
             return 2
-        return 0 if own_disk(account(number), read_json(SETTINGS)) else 1
+        setup = argv[at + 2] if len(argv) > at + 2 else setup_path(number)   # (first boot: user-data.yaml's place 1)
+        keys, settings = read_json(setup).get("keys"), read_json(SETTINGS)
+        if isinstance(keys, dict) and _place_disk().new(account(number), keys, disk_gib(settings)):
+            return 0   # its setup asks for an encrypted one (the server hardened before)
+        return 0 if own_disk(account(number), settings) else 1
     if "--ceiling" in argv:   # add-seat.sh, as soon as a place's account starts
         ceiling(vitals().get("memory_mb"), read_json(SETTINGS))
         return 0
@@ -4915,6 +4917,7 @@ def main(argv=()):
         orders = answer.get("orders") or []
     except (OSError, ValueError) as exc:
         log("guichet unreachable: %s" % exc)
+        disks_looked_after()
         zram()
         return 0
     try:
@@ -4933,7 +4936,6 @@ def main(argv=()):
     except Exception as exc:   # never the round's loss
         log("place check not started: %s" % exc)
     done = read_done()
-    restored = False
     with Beating(conf, disk):   # a long order (an update waiting for its turns...): the server still beats
         for order in orders:
             if int(order.get("id", 0)) in done:
@@ -4945,6 +4947,8 @@ def main(argv=()):
                 body = accepted(order, conf["server"], done, time.time())
                 if body is None:
                     continue
+                if waits_for_its_disk(body):
+                    continue   # held: neither noted nor told done
                 if body["action"] == "update":
                     where = {"repo": body["repo"]} if body.get("repo") else {}
                     if body.get("pretest") is True:
@@ -4957,7 +4961,6 @@ def main(argv=()):
                             continue
                         if not _other_order(body, order):
                             continue
-                restored |= body["action"] == "move_restore"
                 os.makedirs(os.path.dirname(DONE), exist_ok=True)
                 with open(DONE, "a") as fh:
                     fh.write("%d\n" % int(order["id"]))
@@ -4971,6 +4974,7 @@ def main(argv=()):
             retry_stuck_rust_rollbacks()
         except Exception as exc:   # never the round's loss
             log("stuck rust rollbacks not checked: %s" % exc)
+        disks_looked_after()
     try:
         clean_imports_start(read_json(SETTINGS))
     except Exception as exc:   # never the round's loss
@@ -4991,12 +4995,6 @@ def main(argv=()):
         move_tools()   # servers made before 11/12 had no rsync: what a move runs added (once; a move's order too)
     except Exception as exc:   # never the round's loss
         log("moves: tools not looked at: %s" % exc)
-    if restored:
-        # Report the restored vault promptly. Orders in this response remain pending as usual.
-        try:
-            send_beat(conf, beat_of(vitals(), disk))
-        except (OSError, ValueError):
-            pass
     if round_again(argv, started):
         log("the guichet rang during the round: once more")
         return main(tuple(argv) + ("--again",))

@@ -1,6 +1,6 @@
 #!/bin/bash
-# BipAgents: what a server must also do for its places' encrypted spaces (installer/bipinstall/space.py,
-# internal/space-encryption.md, private) to mean something: the open spaces' data passes through memory, and memory reaches the
+# BipAgents: what a server must also do for its places' encrypted disks (place-disk.py, internal/space-encryption.md,
+# private) and sealed vaults to mean something: what is open passes through memory, and memory reaches the
 # disk through the swap file, crash dumps and logs. Run as root before any place whose setup carries "keys" is
 # installed: by the first-boot commands (user-data.yaml, which ships this script as
 # /usr/local/lib/bipagents/space-hardening.sh) and by add-seat.sh. Done once: /var/lib/bipagents/space-hardened says
@@ -9,8 +9,7 @@
 # - the swap file emptied, then encrypted with a new random key at each boot (systemd-cryptsetup, plain mode:
 #   nothing to keep);
 # - no core dumps kept (systemd-coredump, apport), none written by the kernel;
-# - the journal in memory only (lost at a reboot; 200 MB at most), what it had kept on the disk removed;
-# - gocryptfs and FUSE installed, and user_allow_other (the agents' browser containers read the open folder).
+# - the journal in memory only (lost at a reboot; 200 MB at most), what it had kept on the disk removed.
 # Any step that fails stops it with an error: the place is then not installed.
 # ASCII only, like user-data.yaml (installer/tests/test_cloud_init.py checks it).
 set -eu
@@ -38,7 +37,7 @@ fi
 # when the install fails or the swap's unit generator still isn't there.
 if command -v apt-get >/dev/null 2>&1; then
     apt_install() {
-        DEBIAN_FRONTEND=noninteractive apt-get install -y gocryptfs fuse3 cryptsetup-bin \
+        DEBIAN_FRONTEND=noninteractive apt-get install -y cryptsetup-bin \
             $(apt-cache show systemd-cryptsetup >/dev/null 2>&1 && echo systemd-cryptsetup) >/dev/null
     }
     if ! apt_install || { ! [ -e /usr/lib/systemd/system-generators/systemd-cryptsetup-generator ] \
@@ -47,9 +46,8 @@ if command -v apt-get >/dev/null 2>&1; then
         apt_install
     fi
 elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y gocryptfs fuse3 cryptsetup >/dev/null
+    dnf install -y cryptsetup >/dev/null
 fi
-grep -q '^user_allow_other' /etc/fuse.conf 2>/dev/null || echo 'user_allow_other' >> /etc/fuse.conf
 
 # Swap: the file is taken out of use and overwritten with zeros (what memory put there in clear goes), then becomes
 # the backing of an encrypted device, keyed from /dev/urandom at each boot.

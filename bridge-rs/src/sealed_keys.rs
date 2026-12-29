@@ -14,8 +14,8 @@
 //!     <data>/keys.sealed.json                {v, sk, keys: {vault, mail, connections}}: each base64url(nonce ‖
 //!                                            ciphertext ‖ tag), its purpose bound as associated data (0600)
 //!     <space>/vault.share                    this server's half, base64url (0600); useless alone
-//!     <space>/keyservice.json                where the other half is and the place's own token: the same enrolment as
-//!                                            the encrypted space's (space.rs; `space` = ~/.local/share/bipagents/space)
+//!     <space>/keyservice.json                where the other half is and the place's own token
+//!                                            (space.rs; `space` = ~/.local/share/bipagents/space)
 //!     $XDG_RUNTIME_DIR/bipagents/vault-<id>.sk   SK, in memory (tmpfs: /run/user/<uid>), 0600 in a 0700 folder
 //!
 //! The place key stays in the tmpfs: a bridge update asks nothing; a server restart empties it, and the bridge asks
@@ -180,14 +180,7 @@ impl Place {
     }
 
     pub fn key_service_file(&self) -> PathBuf {
-        // A restored vault can follow a different grant. The mount must
-        // continue to use this machine's original keyservice.json.
-        let restored = self.space.join("vault-service.json");
-        if restored.try_exists().unwrap_or(true) {
-            restored
-        } else {
-            self.space.join(KEY_SERVICE_FILE)
-        }
+        self.space.join(KEY_SERVICE_FILE)
     }
 
     fn journal_dir(&self) -> PathBuf {
@@ -1072,11 +1065,6 @@ fn read_old(place: &Place) -> Result<Vec<Old>> {
 pub async fn enrol(place: &Place, key_service_given: Option<KeyService>, source: &dyn ShareSource) -> Result<Value> {
     if !place.data.is_dir() {
         bail!("no data folder at {}: nothing changed", place.data.display());
-    }
-    if let Ok(Some(space)) = crate::space::Space::load(&place.space) {
-        if space.settings.enabled && !space.is_open() {
-            bail!("the encrypted space is closed: open it first (nothing changed)");
-        }
     }
     let _lock = DirLock::take(&place.data, false)?;
     recover_locked(place)?;

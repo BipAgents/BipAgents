@@ -1387,16 +1387,14 @@ async fn on_by_default_on_a_place_of_the_offer_a_written_value_wins() {
 }
 
 #[test]
-fn private_temp_drive_reads_without_disk_and_keeps_limits() {
-    crate::private_temp::tests::isolated(|_| {
-        use crate::doc_text::tests::{zipped, DOCX};
-        let doc = zipped(&[("word/document.xml", DOCX)]);
-        assert!(text_of_download(doc, "a.docx", "").unwrap().contains("Inscription"));
-        assert!(text_of_download(b"broken".to_vec(), "bad.docx", "").is_err());
-        assert!(text_of_download(b" ".to_vec(), "a.txt", "").is_err());
-        let mut bytes = vec![b' '; 2 * 1024 * 1024];
-        bytes[..4].copy_from_slice(b"keep");
-        bytes.extend_from_slice(b"beyond-limit");
-        assert_eq!(text_of_download(bytes, "a", "text/plain").unwrap(), "keep");
-    });
+fn a_drive_file_is_read_without_disk_and_keeps_limits() {
+    use crate::doc_text::tests::{zipped, DOCX};
+    let doc = zipped(&[("word/document.xml", DOCX)]);
+    assert!(text_of_download(doc, "a.docx", "").unwrap().contains("Inscription"));
+    assert!(text_of_download(b"broken".to_vec(), "bad.docx", "").is_err());
+    assert!(text_of_download(b" ".to_vec(), "a.txt", "").is_err());
+    let mut bytes = vec![b' '; 2 * 1024 * 1024];
+    bytes[..4].copy_from_slice(b"keep");
+    bytes.extend_from_slice(b"beyond-limit");
+    assert_eq!(text_of_download(bytes, "a", "text/plain").unwrap(), "keep");
 }

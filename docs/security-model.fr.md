@@ -509,13 +509,13 @@ sauvegarde qui aurait fuité, même avec sa clé ; un démarrage en mode secours
 > - Un hébergeur qui mentirait dans sa propre API, ou qui lirait le disque sans démarrer le serveur, échappe au
 >   contrôle du mode secours.
 
-Le dossier chiffré de la place contient les conversations, les fichiers, les profils des navigateurs et les
-volumes gérés des agents. Une copie du disque ne suffit pas à ouvrir ce dossier. Une
-sauvegarde volée reste illisible sans sa propre clé. Après un redémarrage, la place attend sa part de clé avant
-d’ouvrir ce dossier. Le téléphone peut rester éteint. Si seul le coffre attend encore, les autres fonctions restent
-disponibles. Un accès au serveur en marche permet toujours de lire les données ouvertes. La migration tente de réécrire
-les originaux avant de les supprimer. Des traces en clair peuvent subsister, notamment sur SSD.
-Les anciennes images du disque restent hors de cette protection.
+**Le disque de la place, sur l'offre (activé place par place).** Une fois chiffré, tout ce que la place écrit est dans un
+volume chiffré : conversations, Carnet, mémoire, fichiers, journaux de la place, navigateurs et bacs à sable des agents. Sa
+clé est en deux moitiés, comme celle du coffre : une copie du disque du serveur ne suffit pas à l'ouvrir. Après un
+redémarrage, la place attend l'autre moitié, sans que personne ait rien à faire. On voit encore de l'extérieur combien
+d'espace elle occupe. Un accès au serveur en marche permet toujours de lire ce qui est ouvert, et Kerfy Studio, qui gère le
+service de clés, pourrait techniquement réunir les deux moitiés. Pour une place qui servait déjà, l'ancien disque est écrasé
+puis supprimé ; une image du disque prise avant reste lisible.
 
 ---
 
@@ -708,7 +708,7 @@ Après une coupure sur place, les téléphones connectés avec l’ancien QR gar
 | Quoi | Comment c'est gardé | Qui pourrait le lire |
 |---|---|---|
 | Coffre, mots de passe des boîtes mail, secrets des connexions | chiffrés (Fernet), fichiers en 0600 | pas les agents ; qui a le disque entier le pourrait, sauf si la place est scellée ([plus haut](#le-coffre-à-clé-en-deux-moitiés-offre)) |
-| Conversations, mémoire, Carnet, fichiers | Dans le dossier chiffré après migration, en clair auparavant | Toute personne qui contrôle le serveur ouvert |
+| Conversations, mémoire, Carnet, fichiers | Sur un disque chiffré une fois activé pour la place, en clair auparavant | Toute personne qui contrôle le serveur ouvert |
 | Sauvegardes de l'offre | restic, chiffrées sur ta place avant de partir | pas le guichet qui les stocke ; la clé est sur ta place et sur tes téléphones, plus une copie scellée par ton code de récupération |
 | Base du service de clés | sauvegardée chiffrée | ni ce serveur ni le stockage ne détiennent la clé (pratique d'exploitation, pas du code de ce dépôt) |
 

@@ -487,10 +487,10 @@ def test_search_migration_preserves_custom_endpoints_and_an_adopted_profile(tmp_
     assert env.read_text() == f"SEARXNG_URL={legacy}\n"
 
 
-@pytest.mark.parametrize("bridge_ok, encryption_ok", [(False, True), (True, False), (True, True)])
-def test_cloud_search_outage_defers_only_the_switch(tmp_path, monkeypatch, capsys, bridge_ok, encryption_ok):
+@pytest.mark.parametrize("bridge_ok", [False, True])
+def test_cloud_search_outage_defers_only_the_switch(tmp_path, monkeypatch, capsys, bridge_ok):
     from bipinstall import __main__ as cli, bridgeconf, cloud, conversations, hermes, migrations
-    from bipinstall import search, shared_images, space, stack, upgrade
+    from bipinstall import search, shared_images, stack, upgrade
 
     config = tmp_path / ".config/bipagents"
     progress = config / "setup-progress.json"
@@ -502,7 +502,7 @@ def test_cloud_search_outage_defers_only_the_switch(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(migrations, "STATE", tmp_path / "migrations.json")
     monkeypatch.setattr(migrations, "_release_cap_key", lambda: "test")
     monkeypatch.setattr(cli, "PROGRESS", None)
-    monkeypatch.setattr(cloud, "read", lambda _: cloud.CloudSetup(pair="a" * 43, keys={"test": True}))
+    monkeypatch.setattr(cloud, "read", lambda _: cloud.CloudSetup(pair="a" * 43))
     monkeypatch.setattr(cloud, "public_address", lambda: "198.51.100.1")
     monkeypatch.setattr(cli, "pick_block", lambda **kw: stack.Ports(8640))
     monkeypatch.setattr(hermes, "sandbox_runtime", lambda: "podman")
@@ -520,10 +520,6 @@ def test_cloud_search_outage_defers_only_the_switch(tmp_path, monkeypatch, capsy
         return cli.checks_and_end(inst, runner, args, iter([total]), total, False,
                                   search_ok=False, search_error="offline")
 
-    def encrypt(*args, **kwargs):
-        assert not json.loads(progress.read_text())["done"]
-        return 0 if encryption_ok else 1
-
     checks = []
 
     def offline(*args, **kwargs):
@@ -539,14 +535,12 @@ def test_cloud_search_outage_defers_only_the_switch(tmp_path, monkeypatch, capsy
         return json.dumps({"state": "inactive", "generation": 0, "dirty": False})
 
     monkeypatch.setattr(cli, "finish", finish)
-    monkeypatch.setattr(space, "encrypt", encrypt)
     monkeypatch.setattr(search, "ensure_local_search", offline)
     monkeypatch.setattr(conversations, "_command", conversations_cli)
     args = SimpleNamespace(cloud="cloud.json", languages="fr", ports=None, push_service=None, dry_run=False)
     machine = SimpleNamespace(cloud="test", memory_gib=4)
     status = cli.cloud_install(args, hermes.Runner(), machine)
     ready = bridge_ok
-    assert (tmp_path / space.SPACE / "encryption-failed").is_file() == (bridge_ok and not encryption_ok)
     assert (status == 0) == ready
     assert checks == (["search", "status"] if ready else [])
     if ready:

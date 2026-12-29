@@ -40,7 +40,6 @@ EXEC_OK = {"python3", "python", "python3.12", "python3.13", "python3.14", "bipbr
            "ionice", "flock", "timeout"}
 # Processes of a place's account outside its containers (the host side): what a place runs.
 PROC_OK = {"systemd", "(sd-pam)", "sd-pam", "bipbridge", "bip-browser-mcp", "hermes", "python3", "python",
-           "gocryptfs", "fusermount3", "fusermount",   # an encrypted place's space (bridge-rs/src/space.rs)
            "python3.12", "python3.13", "python3.14", "podman", "conmon", "catatonit", "pasta", "pasta.avx2",
            "slirp4netns", "rootlessport", "rootlessport-ch", "dbus-daemon", "dbus-broker", "dbus-broker-lau",
            "restic", "systemctl", "journalctl", "uv", "git", "aardvark-dns", "netavark", "crun", "runc",
@@ -133,9 +132,6 @@ def our_drop_in(home_fd, home, unit, name, rel):
         return unit in GATEWAY_UNITS and text == SANDBOXES_DROPIN
     if name == "70-bipagents-hermes-installs-off.conf":
         return unit in GATEWAY_UNITS and text == INSTALLS_OFF_DROPIN
-    if name == "50-bipagents-space.conf":
-        m = SPACE_DROPIN.fullmatch(text)
-        return bool(m) and m.group(1).startswith(home.rstrip("/") + "/") and "/.." not in m.group(1)
     return False
 
 
@@ -252,15 +248,12 @@ def yaml_load(data):
 
 
 # What BipAgents writes there itself, exactly (kept in step by scripts/test_places_check_persistence.py):
-# the gateway's drop-in (installer/bipinstall/migrations.py SANDBOXES_TEXT, every install and update), an encrypted
-# place's (space.py drop_in), podman's short names (hermes.py podman_short_names) and its shared images (shared_images.py
+# the gateway's drop-in (installer/bipinstall/migrations.py SANDBOXES_TEXT, every install and update), podman's short names (hermes.py podman_short_names) and its shared images (shared_images.py
 # storage_conf, both versions in service).
 SANDBOXES_DROPIN = '# BipAgents (installer/bipinstall/migrations.py): the agents\' sandboxes this gateway started die with it (their\n# fuse-overlayfs mounts live in its cgroup) and Hermes would keep the dead containers: every terminal and file tool then\n# fails (« transport endpoint is not connected », bench of 2026-10-31). Removed before it starts; Hermes makes them\n# again at their next use (the agents\' files are in their volumes, kept).\n[Service]\nExecStartPre=-/bin/sh -c \'podman ps -a --format "{{.Names}}" | grep "^hermes-" | xargs -r podman rm -f >/dev/null 2>&1; exit 0\'\n'
 INSTALLS_OFF_DROPIN = '# BipAgents (installer/bipinstall/migrations.py): Hermes fetches and installs nothing by itself (its live catalog\'s\n# default plugins, packages on demand), from the gateway\'s very first start (10/12).\n[Service]\nEnvironment=HERMES_DISABLE_LAZY_INSTALLS=1\n'
 GATEWAY_UNITS = ('hermes-gateway.service', 'bipagents-hermes.service')
 REGISTRIES = '# BipAgents: where Hermes\' sandbox images come from (podman won\'t guess in a service).\n[aliases]\n"nousresearch/hermes-sandbox" = "docker.io/nousresearch/hermes-sandbox"\n"nikolaik/python-nodejs" = "docker.io/nikolaik/python-nodejs"\n'
-SPACE_DROPIN = re.compile(r"# BipAgents: this service waits for the encrypted space to be open \(bipagents encrypt\)\.\n"
-                          r"\[Unit\]\nConditionPathExists=(/[^\n]*)/open/\.bipagents-space\n")
 STORAGE_CONF = re.compile(r'# BipAgents: the server\'s shared images \(installer/bipinstall/shared_images\.py\), read-only for '
                           r'this account\.\n\[storage\]\ndriver = "overlay"\n\n\[storage\.options\]\n'
                           r'additionalimagestores = \["/[^"\n]*"\]\n'
@@ -841,10 +834,9 @@ PODMAN_SCOPES = re.compile(r"libpod-conmon-[0-9a-f]+\.scope|podman-[0-9]+\.scope
 NETNS_SCOPE = re.compile(r"rootless-netns-[0-9a-f]+\.scope")
 NETNS_PROGRAMS = {"pasta", "pasta.avx2", "slirp4netns"}
 # The units a place's account runs that BipAgents and Hermes make without a file in ~/.config/systemd/user: name ->
-# the programs they hold (installer and bridge: bridge-rs/src/space.rs, place_import.rs, cloud_setup.rs; Hermes:
+# the programs they hold (installer and bridge: place_import.rs, cloud_setup.rs; Hermes:
 # tools/process_registry.py hermes-worker-*; podman's own scopes).
 TRANSIENT_OURS = (
-    (re.compile(r"bipagents-space-open\.service"), {"gocryptfs", "fusermount3", "fusermount"}),
     (re.compile(r"bipagents-(import|restore)\.service"), {"python3", "python", "systemctl", "podman", "conmon"}),
     (re.compile(r"hermes-worker-[A-Za-z0-9_-]+\.scope"), {"python3", "python", "podman", "conmon"}),
     (PODMAN_SCOPES,
