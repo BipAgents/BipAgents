@@ -4188,8 +4188,8 @@ fn needs_blocker_hint(name: &str, is_error: bool, output: &str) -> bool {
 /// Keep the failure format close to the latest observation. The request tail shares the
 /// clock slot, never changes history or the cached prefix and never starts another turn.
 fn reply_hint(clock: Option<String>, may_be_blocked: bool) -> Option<String> {
-    const BRIEF: &str = "[System: If you cannot complete the request, reply ONLY with what blocks you and what you \
-        need in one plain sentence under 20 words. No recap or extra details.]";
+    const BRIEF: &str = "[System: First finish what doesn't depend on this. If you still cannot complete the request, \
+        say only what blocks you and everything you need, a few words each. No recap.]";
     if !may_be_blocked {
         return clock;
     }

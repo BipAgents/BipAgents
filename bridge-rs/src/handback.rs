@@ -68,13 +68,11 @@ pub const NOTE_CHARS: usize = 6000;
 /// Word version and its map came back short of one at 4).
 pub const LINKS_MAX: usize = 6;
 
-/// Shared by the native prompt, the brake and both kinds of task report. A finished run may still
-/// have failed to reach the person's goal.
-pub const BLOCKED_RULE: &str = "When blocked, the entire reply is one short sentence (at most 20 words) in the \
-person's language. Say what blocked you and what is missing to continue, in everyday words. For example, only if \
-sign-in is required: that the site asks them to sign in. No recap, list, heading, technical \
-detail or second sentence, even for partial results. Use observed facts only, never guess or claim success, and \
-do not repeat a notice the person already saw.";
+/// Shared by the brake and both kinds of task report. A finished run may still have failed to reach the person's goal.
+/// Until 29/12 one sentence of 20 words, in conversations too: three missing things could not be asked for.
+pub const BLOCKED_RULE: &str = "When something is missing to finish, say only what blocks you and everything you need \
+from your person, all together, a few everyday words each, in their language. No recap nor technical detail. Observed \
+facts only: never guess, never claim success, never repeat a notice they already saw.";
 
 /// What the agent is told for its turn, inside the note (not as run instructions: those change the system prompt and
 /// the conversation's prompt cache with it). Since 04/12 (Alex on 1.2: « les rapports, que ça ne se mette pas dans un

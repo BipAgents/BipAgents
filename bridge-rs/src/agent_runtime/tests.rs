@@ -6844,7 +6844,7 @@ fn navigation_reply_hint_is_transient_and_preserves_the_clock_and_cache_prefix()
         assert_eq!(&wire[..history.len()], history.as_slice());
         assert_eq!(wire.len(), history.len() + 1);
         let hint = wire.last().unwrap()["content"].as_str().unwrap();
-        assert!(hint.contains("one plain sentence") && hint.contains("what you need"));
+        assert!(hint.contains("First finish") && hint.contains("everything you need"));
         assert_eq!(hint.contains(clock), update.is_some());
     }
 }
