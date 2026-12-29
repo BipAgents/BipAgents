@@ -1183,8 +1183,6 @@ pub struct RunHub {
 enum Auto {
     /// The one rule (approval_level.rs: not critical).
     Level,
-    /// One of the person's « Toujours ».
-    Always,
     /// What the person approved later on a held card (its id).
     Held(String),
 }
@@ -4827,7 +4825,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         let auto = granted.or_else(|| {
             self.config.as_ref().map(|c| c.get()).filter(|_| !elsewhere).and_then(|config| {
                 crate::approval_level::auto_hermes(&config, &sub.agent.name, &sub.run_id, data)
-                    .map(|(kind, always)| (config, kind, if always { Auto::Always } else { Auto::Level }))
+                    .map(|kind| (config, kind, Auto::Level))
             })
         });
         let answering = auto.map(|(config, kind, why)| (config, kind, why, item.clone()));
@@ -4843,7 +4841,6 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         inner.pending.insert(pending_key.clone(), item);
         if let Some((config, kind, why, mut fields)) = answering {
             let (hermes, agent, run_id) = (self.hermes.clone(), sub.agent.clone(), sub.run_id.clone());
-            let (summary, session) = (shown.clone().unwrap_or_default(), st.session_id.clone());
             tracing::info!(agent = %agent.name, run_id = %run_id, kind, why = ?why, "approval answered by the bridge");
             self.spawn(async move {
                 match hermes.answer_prompt(&agent, &run_id, "approval", "once", request_id.as_deref()).await {
@@ -4853,10 +4850,6 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                         fields.remove("created_at");
                         if let Err(err) = crate::approvals_log::record(&config, &agent.name, &fields) {
                             tracing::warn!(agent = %agent.name, error = %err, "approval decision not kept");
-                        }
-                        if !matches!(why, Auto::Held(_)) {
-                            let always = why == Auto::Always;
-                            crate::approval_level::record_hermes(&config, &agent.name, kind, &summary, &run_id, session.as_deref(), always);
                         }
                     }
                     other => {

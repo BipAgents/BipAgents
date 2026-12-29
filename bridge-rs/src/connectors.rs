@@ -778,8 +778,7 @@ pub fn runs_alone(conn: &Connector) -> bool {
     conn.watch.is_some() || conn.schedule.is_some()
 }
 
-/// A connector that needs no card, approved at once by the bridge (no push, no line in the conversation; one line in
-/// « Ce que tes agents font tout seuls »): as the person's « Oui » would (its files pinned, its tools found, its entry
+/// A connector that needs no card, approved at once by the bridge (no push, no line in the conversation): as the person's « Oui » would (its files pinned, its tools found, its entry
 /// in Hermes). False: its files changed meanwhile (the caller asks the card instead).
 /// (Boxed and `Send` by its type: a run's checks call it, and an approval starts a run's icon fetch, so its future's
 /// type would otherwise depend on itself.)
@@ -793,25 +792,13 @@ fn approve_at_once<'a>(
 
 async fn approve_at_once_now(state: &AppState, agent: &AgentConfig, id: &str) -> bool {
     let config = state.config();
-    let mut approved = None;
     for _ in 0..2 {
         let Some(conn) = get(&config, &agent.name, id) else { return false };
         if approve(state, agent, &conn, None).await == Answered::Approved {
-            approved = Some(conn);
-            break;
+            return true;
         }
     }
-    let Some(conn) = approved else { return false };
-    let conn = &conn;
-    let lang = crate::names::person_lang(&config, Some(&agent.name));
-    let change = if conn.approved_at.is_some() { "update" } else { "new" };
-    crate::approval_level::record(&config, crate::approval_level::Line {
-        agent: agent.name.clone(),
-        kind: "connector".into(),
-        summary: sentence(lang, &shown_name(&config, &agent.name), conn, change),
-        ..Default::default()
-    });
-    true
+    false
 }
 
 /// The person answered connector card `card_id` (the app or a notification).
@@ -1329,17 +1316,6 @@ async fn at_once_or_card(state: &AppState, agent: &AgentConfig, conn: &Connector
         Some(c.clone())
     })?;
     let Some(conn) = raised else { return Ok(refusal("That connector is gone.")) };
-    if runs_alone(&conn) && !needs_card(&conn) {
-        // a watcher or a connector on a clock made or changed outside its person's own turn: its card asks, and a line
-        // in « Ce que tes agents font tout seuls » records it, as each one made or changed (review point 7)
-        let lang = crate::names::person_lang(&config, Some(&agent.name));
-        crate::approval_level::record(&config, crate::approval_level::Line {
-            agent: agent.name.clone(),
-            kind: "connector".into(),
-            summary: sentence(lang, &shown_name(&config, &agent.name), &conn, &card.change),
-            ..Default::default()
-        });
-    }
     announce(state, &agent.name, &conn, &card).await;
     Ok(waited(state, &card.id, &conn.name, &conn.schedule).await)
 }

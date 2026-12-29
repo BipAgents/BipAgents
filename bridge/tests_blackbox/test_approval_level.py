@@ -3,8 +3,7 @@ decision of 10/12/2026 (« Seulement le critique » became the rule; « Tout val
 are gone). A card only to pay, write to someone in the person's name, publish, delete; the phone exit, the
 calendars, a secret, Hermes' card before a command on a machine with no sandbox, the person's choices and questions.
 What is not critical the bridge approves at once, as the person's « Oui » would (same code, same caps): no
-notification, no line in the conversation, one line in « Ce que tes agents font tout seuls » (the auto log), never in
-the Boîte. An older app still reads a level (« critical », chosen) and whatever level it sets is ignored. Each kind:
+notification, no line in the conversation, nothing in the Boîte. An older app still reads a level (« critical », chosen) and whatever level it sets is ignored. Each kind:
 mail archive/move (no card), mail trash (asked), a sort rule (no card), a trash rule (asked), a routine its agent makes
 or changes (no card, on at once), a small background task (started), Hermes' approvals as a conversation's run has
 them (a write in the person's own service through Hermes' MCP gate goes through, told by Hermes' exact words; a
@@ -26,11 +25,6 @@ def level(bridge, value, agent=None):
     put = bridge.put(path, headers=AUTH, json={"level": value})
     assert put.status_code == 200, put.text
     return put.json()
-
-
-def auto_lines(bridge, agent=None):
-    params = {"agent": agent} if agent else {}
-    return bridge.get("/v1/approvals/auto", headers=AUTH, params=params).json()["items"]
 
 
 def cards(bridge, prefix, agent):
@@ -57,7 +51,7 @@ def test_one_rule_for_everyone_and_an_older_apps_level_is_ignored(bridges, fakes
     view = bridge.get("/v1/approval-level", headers=AUTH).json()
     assert (view["level"], view["chosen"], view["agents"]) == ("critical", True, {})
     kinds = {k["kind"]: k for k in view["kinds"]}
-    assert kinds["mail_archive"] == {"kind": "mail_archive", "critical": False, "undo": True}
+    assert kinds["mail_archive"] == {"kind": "mail_archive", "critical": False, "undo": False}
     for critical in ["payment", "secret", "held_mail", "mail_trash", "command", "phone_exit", "calendar_write",
                      "calendar_delete", "files_delete", "service_send", "routine_way", "routine_change", "trigger",
                      "contact_site", "notes_delete"]:
@@ -111,7 +105,7 @@ def test_an_agents_change_of_a_routine_applies_at_once(bridges, fakes):
     assert (job["prompt"], job["state"]) == ("Résume mes e-mails importants.", "scheduled")
 
 
-def test_mail_moves_and_rules_go_alone_with_an_undo_and_a_trash_is_asked(bridges, fakes):
+def test_mail_moves_and_rules_go_alone_and_a_trash_is_asked(bridges, fakes):
     bridge, _ = mail_bridge(bridges, fakes)
     fakes.imap.folders.setdefault("Trash", [])
     fakes.imap.created.append("Trash")   # listed: the box has a trash
@@ -121,17 +115,8 @@ def test_mail_moves_and_rules_go_alone_with_an_undo_and_a_trash_is_asked(bridges
     assert not moved.get("isError") and "Approved at once" in text_of(moved), moved
     assert cards(bridge, "bip-mail-", "coach") == []
     assert wait_until(lambda: fakes.imap.message_ids("Tri") == ["<r1@banque.example>"], timeout=20), fakes.imap.commands
-    [line] = auto_lines(bridge, "coach")
-    assert (line["kind"], line["undo"], line["undone"], line["agent"]) == ("mail_move", True, False, "coach")
-    assert line["run_id"].startswith("bip-mail-") and "banque.example" in line["summary"]
     rows = [r for r in bridge.get("/v1/notifications", headers=AUTH).json()["notifications"] if r["type"] == "mail_card"]
     assert rows == []
-    # « Annuler »: put back
-    undone = bridge.post(f"/v1/approvals/auto/{line['id']}/undo", headers=AUTH)
-    assert undone.status_code == 200 and undone.json()["item"]["undone"] is True, undone.text
-    assert wait_until(lambda: "<r1@banque.example>" in fakes.imap.message_ids("INBOX"), timeout=20), fakes.imap.commands
-    again = bridge.post(f"/v1/approvals/auto/{line['id']}/undo", headers=AUTH)
-    assert again.status_code == 409 and again.json()["code"] == "undone"
     # the trash: critical, a card as before (and its notification)
     trashed = call(bridge, "mail_bulk", {"action": "trash", "domain": "shop.example"}, token=MAIL_TOKEN)
     assert not trashed.get("isError") and "Approved at once" not in text_of(trashed), trashed
@@ -140,15 +125,12 @@ def test_mail_moves_and_rules_go_alone_with_an_undo_and_a_trash_is_asked(bridges
     assert wait_until(lambda: [r for r in bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
                                if r["type"] == "mail_card"], timeout=10)
     assert "<p1@shop.example>" in fakes.imap.message_ids("INBOX")
-    # a sort rule: on at once; « Annuler » stops it
+    # a sort rule: on at once
     rule = call(bridge, "mail_bulk", {"action": "archive", "domain": "example.com", "rule": True}, token=MAIL_TOKEN)
     assert not rule.get("isError") and "Approved at once" in text_of(rule), rule
     assert cards(bridge, "bip-mailrule-", "coach") == []
     rules = bridge.get("/v1/mail/rules", headers=AUTH, params={"agent": "coach"}).json()["items"]
     assert len(rules) == 1
-    [rule_line] = [l for l in auto_lines(bridge, "coach") if l["kind"] == "mail_rule"]
-    assert bridge.post(f"/v1/approvals/auto/{rule_line['id']}/undo", headers=AUTH).status_code == 200
-    assert bridge.get("/v1/mail/rules", headers=AUTH, params={"agent": "coach"}).json()["items"] == []
     # a trash rule: asked
     call(bridge, "mail_bulk", {"action": "trash", "domain": "banque.example", "rule": True}, token=MAIL_TOKEN)
     assert len(cards(bridge, "bip-mailrule-", "coach")) == 1
@@ -161,8 +143,7 @@ def test_mail_moves_and_rules_go_alone_with_an_undo_and_a_trash_is_asked(bridges
 
 def test_a_background_task_is_started_by_the_agent_whatever_the_level(bridges, fakes):
     """1.2 (Alex 28/11): no proposal to approve any more (`propose_task` gone, no budget shown): the agent starts its
-    person's long work itself (`start_task`, under the hidden limit) at every level, and no auto line is kept for
-    it (« Validé pour toi » is gone too)."""
+    person's long work itself (`start_task`, under the hidden limit) at every level."""
     from bbkit.common import tasks
     bridge = with_device(bridges).start()
     give_token(bridge)
@@ -171,7 +152,6 @@ def test_a_background_task_is_started_by_the_agent_whatever_the_level(bridges, f
     [task] = tasks(bridge)
     assert task["state"] == "running" and task["budget_eur"] == 5.0   # 1 €, five times at home
     assert wait_until(lambda: fakes.hermes.seen("/v1/runs"), timeout=10)
-    assert auto_lines(bridge) == []
     assert not [p for p in fakes.apns.payloads() if p.get("t") == "task"]
     gone = call(bridge, "propose_task", {"title": "Grand dossier", "prompt": "Compare tout le marché.", "budget": "large"})
     assert gone["isError"] or not_done(gone), gone
@@ -243,7 +223,7 @@ def test_hermes_approvals_in_a_conversation_s_run_are_asked_but_a_notion_write_o
     assert wait_until(lambda: asked <= {a.get("request_id") for a in
                                         bridge.get("/v1/approvals", headers=AUTH).json()["items"]}, timeout=15)
     time.sleep(1)
-    assert fakes.hermes.approvals == [] and auto_lines(bridge) == []
+    assert fakes.hermes.approvals == []
     said = {a["request_id"]: a.get("bip_summary", "") for a in bridge.get("/v1/approvals", headers=AUTH).json()["items"]}
     # the deletion's card names the service, the look-alike stays a command
     assert "Notion" in said["q_del"], said
@@ -255,12 +235,11 @@ def test_hermes_approvals_in_a_conversation_s_run_are_asked_but_a_notion_write_o
 def test_nothing_in_the_boite_and_no_validated_for_you_any_more(bridges, fakes):
     """Alex 13/11 (« Rien dans la Boîte »): what went through without asking never reaches the Boîte (no line, no
     daily message). 1.2 (Alex 28/11: « Validé pour toi » n'est plus nécessaire, « déjà dans la conversation »):
-    `GET /v1/autonomous` has no `approved` any more; the auto line is still kept (the levels' own log)."""
+    `GET /v1/autonomous` has no `approved` any more."""
     bridge, _ = mail_bridge(bridges, fakes)
     assert add_mailbox(bridge, fakes).status_code == 201
     moved = call(bridge, "mail_bulk", {"action": "move:Tri", "domain": "banque.example"}, token=MAIL_TOKEN)
     assert not moved.get("isError") and "Approved at once" in text_of(moved), moved
-    assert wait_until(lambda: auto_lines(bridge, "coach"), timeout=15)
     autonomous = bridge.get("/v1/autonomous", headers=AUTH).json()
     assert "approved" not in autonomous, autonomous.keys()
     time.sleep(1.5)

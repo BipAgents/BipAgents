@@ -263,8 +263,7 @@ fn fill_agent(data: &Data, a: &str) {
     data.store("connectors/connectors.json", json!({"agents": {a: [{"id": "c1", "name": w("connector-list")}]}}));
     data.store("agent-tools.json", json!({"tokens": {a: "0".repeat(64)}}));
     data.store("shared-pages.json", json!({"made": [entry("shared-pages")]}));
-    data.store("approval-level.json", json!({"lines": [{"id": "l", "agent": a, "kind": "x", "summary": w("level"),
-        "at": crate::py::time_time()}], "always": {a: {w("always"): 1.0}}}));
+    data.store("approval-level.json", json!({"always": {a: {w("always"): 1.0}}}));
     data.store("agent_shared_memory.json", json!({"taken": {a: [w("shared-memory")]}}));
     data.store("archives.json", json!({"archives": [{"id": format!("a-{a}"), "agent": a, "name": w("archives"),
         "kind": "folder", "source": "/nowhere", "folder": "/nowhere"}]}));

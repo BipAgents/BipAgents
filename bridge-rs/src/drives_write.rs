@@ -17,9 +17,8 @@
 //! for what the agent read); more than [`WRITE_MAX_BYTES`].
 //!
 //! The one rule (owner 10/12, approval_level.rs): a document or a picture ([`AT_ONCE`]) is written at once, a new
-//! file (`drive_write`) or a new version (`drive_replace`, the old one kept in the service's history), no card, no
-//! « Annuler » shown; a line in « Ce que tes agents font tout seuls » (a new file's line keeps what would put it in the
-//! service's bin, [`undo_file`], for the undo route no app shows). Any other type (an RTF, an HTML page, an SVG, an
+//! file (`drive_write`) or a new version (`drive_replace`, the old one kept in the service's history), no card.
+//! Any other type (an RTF, an HTML page, an SVG, an
 //! archive: it may fetch something when opened, review B1) still asks the person on a `bip-ok-` card « Oui / Non »
 //! (person_ok.rs): « Enregistrer « {file} » dans {service} › {folder} ? ». After the « Oui » everything is checked
 //! again before writing: a folder taken back (or its switch turned off) while the card waited, a file changed
@@ -44,7 +43,7 @@ use crate::tools_knowledge::{tool_failure, tool_text};
 use crate::{py, Dict};
 
 pub const TOOL: &str = drives::WRITE_TOOL;
-/// A new file (approval_level.rs: not critical, undone by putting it in the bin).
+/// A new file (approval_level.rs: not critical).
 pub const KIND_CREATE: &str = "drive_write";
 /// A new version of a file (not critical since 10/12: a document or a picture at once, as a new one).
 pub const KIND_REPLACE: &str = "drive_replace";
@@ -592,20 +591,6 @@ pub fn card_detail(lang: &str, replace: bool, label: &str, content: &Content) ->
     out.join("\n")
 }
 
-/// The « Validé pour toi » line of a new file made at once.
-pub fn line_sentence(lang: &str, file: &str, place: &str) -> String {
-    pick5(
-        lang,
-        "« {f} » enregistré dans {p}",
-        "« {f} » saved in {p}",
-        "« {f} » in {p} gespeichert",
-        "« {f} » guardado en {p}",
-        "« {f} » opgeslagen in {p}",
-    )
-    .replace("{f}", file)
-    .replace("{p}", place)
-}
-
 // -- where it goes --------------------------------------------------------------------------------------------------------
 
 /// The write, checked at the service.
@@ -1091,142 +1076,6 @@ pub async fn write(plan: &Plan, content: &Content) -> Result<Item, Fault> {
     Ok(made)
 }
 
-/// « Annuler » on a new file made at once ([`undo_line`]): put in the service's bin (Google's
-/// bin, Dropbox's deleted files, OneDrive's recycle bin: all recoverable there), only while it is the file that was
-/// made (`rev`: its revision then). Gone already: nothing to do.
-pub async fn undo_file(config: &Config, service: &str, id: &str, rev: &str) -> Result<(), String> {
-    let provider = Provider::of(service).ok_or("no such drive")?;
-    let api = drives::access(config, provider).await.map_err(|f| f.words(provider))?;
-    let now = match api.item_with(id, drives::WRITE_FIELDS).await {
-        Ok(item) if item.trashed => return Ok(()),
-        Ok(item) => item,
-        Err(Fault::NotFound) => return Ok(()),
-        Err(fault) => return Err(fault.words(provider)),
-    };
-    if !rev.is_empty() && now.rev != rev {
-        return Err(format!("changed in {} since it was saved: left as it is", provider.label()));
-    }
-    let url = match provider {
-        Provider::Dropbox => format!("{}/files/delete_v2", api.ep.api),
-        Provider::Google => format!("{}/files/{}", api.ep.api, drives::path_segment(id)),
-        Provider::Microsoft => format!("{}/me/drive/items/{}", api.ep.api, drives::path_segment(id)),
-    };
-    let (id, rev, tag) = (id.to_string(), now.rev.clone(), now.etag.clone());
-    let done = api
-        .send(Box::new(move |http: &reqwest::Client, token: &str| match provider {
-            Provider::Dropbox => http.post(&url).bearer_auth(token).json(&json!({"path": id, "parent_rev": rev})),
-            Provider::Google => http.patch(&url).bearer_auth(token).json(&json!({"trashed": true})),
-            Provider::Microsoft => {
-                let request = http.delete(&url).bearer_auth(token);
-                if tag.is_empty() {
-                    request
-                } else {
-                    request.header("if-match", tag.clone())
-                }
-            }
-        }) as Build<'_>)
-        .await;
-    match done {
-        Ok(_) | Err(Fault::NotFound) => {
-            tracing::info!(service = provider.id(), "drives: a new file undone (in the service's bin)");
-            Ok(())
-        }
-        Err(Fault::Changed) => Err(format!("changed in {} since it was saved: left as it is", provider.label())),
-        Err(fault) => Err(fault.words(provider)),
-    }
-}
-
-// -- « Annuler »: what undoes a new file made at once (review C3) ---------------------------------------------------
-
-/// Kept apart from approval-level.json (whose `Undo` a bridge put back to the version before doesn't know: it would
-/// read the person's levels and « Toujours » as the defaults): data_dir/drive-undo.json (0600), by « Validé pour toi »
-/// line, as long as the line (30 days).
-const UNDO_FILE: &str = "drive-undo.json";
-const UNDO_KEEP_SECONDS: f64 = 30.0 * 86400.0;
-static UNDO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// A new file made at once: where it is, its revision then, and the account it was saved in.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Made {
-    pub service: String,
-    pub id: String,
-    pub rev: String,
-    #[serde(default)]
-    pub account: Option<String>,
-    pub at: f64,
-}
-
-fn undo_path(config: &Config) -> std::path::PathBuf {
-    std::path::PathBuf::from(config.data_dir()).join(UNDO_FILE)
-}
-
-fn load_made(config: &Config) -> std::collections::BTreeMap<String, Made> {
-    std::fs::read_to_string(undo_path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
-}
-
-fn change_made<T>(config: &Config, f: impl FnOnce(&mut std::collections::BTreeMap<String, Made>) -> T) -> T {
-    let _guard = UNDO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load_made(config);
-    let out = f(&mut all);
-    let now = py::time_time();
-    all.retain(|_, m| now - m.at < UNDO_KEEP_SECONDS);
-    let file = undo_path(config);
-    let saved = (|| -> std::io::Result<()> {
-        if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let temporary = file.with_extension("tmp");
-        let text = serde_json::to_string(&all).map_err(std::io::Error::other)?;
-        py::write_with_mode(&temporary.to_string_lossy(), text.as_bytes(), 0o600)?;
-        std::fs::rename(&temporary, &file)
-    })();
-    if let Err(e) = saved {
-        tracing::warn!(error = %e, "drives: a new file's « Annuler » not kept");
-    }
-    out
-}
-
-/// The « Validé pour toi » line of a new file made at once, and what undoes it (in its own file). The line.
-pub fn record_made(config: &Config, line: crate::approval_level::Line, made: Made) -> crate::approval_level::Line {
-    let line = crate::approval_level::record(config, crate::approval_level::Line { undo: None, ..line });
-    let id = line.id.clone();
-    change_made(config, move |all| {
-        all.insert(id, made);
-    });
-    line
-}
-
-/// The lines whose new file can still be undone.
-pub fn undoable(config: &Config) -> std::collections::BTreeSet<String> {
-    load_made(config).into_keys().collect()
-}
-
-/// « Annuler » of line `id`: its new file in the service's bin (while unchanged, in the same account). None: not a
-/// line of a new file.
-pub async fn undo_line(config: &Config, id: &str) -> Option<Result<(), String>> {
-    let made = load_made(config).get(id).cloned()?;
-    let provider = Provider::of(&made.service)?;
-    // signed in with another account since: the file is in the one it was saved in (review remark A-annuler)
-    let now_account = drives::read_stored(config).ok().and_then(|s| s.drives.get(provider.id()).cloned());
-    let Some(link) = now_account else {
-        return Some(Err(format!("{} is not connected any more: the file stays where it was saved", provider.label())));
-    };
-    if made.account.is_some() && link.account.is_some() && made.account != link.account {
-        return Some(Err(format!(
-            "{} is connected to another account now: the file stays in the account it was saved in",
-            provider.label()
-        )));
-    }
-    let done = undo_file(config, &made.service, &made.id, &made.rev).await;
-    if done.is_ok() {
-        let id = id.to_string();
-        change_made(config, move |all| {
-            all.remove(&id);
-        });
-    }
-    Some(done)
-}
-
 // -- the call -------------------------------------------------------------------------------------------------------------
 
 fn digest(name: &str, bytes: &[u8]) -> String {
@@ -1235,11 +1084,6 @@ fn digest(name: &str, bytes: &[u8]) -> String {
     hash.update([0]);
     hash.update(bytes);
     hex::encode(&hash.finalize()[..12])
-}
-
-/// The Hermes session of the call under way (its « Validé pour toi » line is grouped by it).
-fn call_session() -> Option<String> {
-    crate::runs::CALL_SESSION.try_with(|s| s.clone()).ok().flatten().filter(|s| !s.is_empty())
 }
 
 /// A call of `agent` (agent_tools.rs, with the state: its card).
@@ -1402,15 +1246,6 @@ another name, or add a new version of that file (`replace`) if your person wants
     // names from the service (the folders, the file versioned) go between the markers that say they are data
     let place_line = format!("« {shown_name} » in {}", drives::defused(&planned.place));
     if replacing {
-        if at_once {
-            crate::approval_level::record(&config, crate::approval_level::Line {
-                agent: agent.name.clone(),
-                kind: KIND_REPLACE.into(),
-                summary: line_sentence(&lang, &shown_name, &planned.place),
-                session_id: call_session(),
-                ..Default::default()
-            });
-        }
         return tool_text(
             &format!(
                 "A new version is saved (the old one stays in {label}'s history for at least 30 days): {reference}.\n{}\n\
@@ -1422,26 +1257,6 @@ Tell your person in a few words what you saved.",
     }
     let mut said = format!("Saved, a new file: {reference}.\n{}", drives::marked("Where:", &[place_line]));
     if at_once {
-        let account = drives::read_stored(&config)
-            .ok()
-            .and_then(|s| s.drives.get(planned.provider.id()).and_then(|l| l.account.clone()));
-        record_made(
-            &config,
-            crate::approval_level::Line {
-                agent: agent.name.clone(),
-                kind: KIND_CREATE.into(),
-                summary: line_sentence(&lang, &shown_name, &planned.place),
-                session_id: call_session(),
-                ..Default::default()
-            },
-            Made {
-                service: planned.provider.id().into(),
-                id: made.id.clone(),
-                rev: made.rev.clone(),
-                account,
-                at: py::time_time(),
-            },
-        );
         said.push_str("\nDone at once (no card for a document in their own space): tell your person in a few words.");
     }
     tool_text(&said, false)

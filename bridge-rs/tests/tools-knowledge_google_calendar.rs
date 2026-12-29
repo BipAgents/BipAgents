@@ -522,7 +522,7 @@ async fn connected_once_listed_and_every_write_asked_first() {
     assert_eq!(always.iter().map(|k| (k["kind"].clone(), k["label"].clone())).collect::<Vec<_>>(),
                [(json!("calendar_write"), json!("Change your calendar"))], "{level}");
     // from then on Coach adds and changes in the primary calendar with no card, in any conversation (the person's
-    // level « Seulement le critique » had let nothing through), each one an « auto » line marked as such
+    // level « Seulement le critique » had let nothing through)
     let before = writes(&google).len();
     let (failed, said) =
         tool(&app, "calendar_add", json!({"title": "Garage", "start": "2026-11-30", "calendar": "google"}), "h5").await;
@@ -530,18 +530,6 @@ async fn connected_once_listed_and_every_write_asked_first() {
     let (failed, said) = tool(&app, "calendar_update", json!({"id": "google:primary:e1", "location": "Bron"}), "h6").await;
     assert!(!failed && said.contains("Changed"), "{said}");
     assert_eq!(writes(&google).len(), before + 2);
-    let auto = app.get("/v1/approvals/auto?agent=coach", &h).await.json();
-    let lines: Vec<(String, bool)> = auto["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|l| l["kind"] == "calendar_write")
-        .map(|l| (l["summary"].as_str().unwrap().to_string(), l["always"] == true))
-        .collect();
-    assert_eq!(lines, [
-        ("Coach wants to change an event in your Google Calendar: « Dentiste » (always allowed)".to_string(), true),
-        ("Coach wants to add an event to your Google Calendar: « Garage » (always allowed)".to_string(), true),
-    ], "{auto}");
     // still asked: another calendar (no « Toujours » for it)
     let ((failed, _), card) =
         tokio::join!(tool(&app, "calendar_add", work, "h5"), common::answer_card(&app, "bip-ok-", "once"));

@@ -225,7 +225,7 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
 
 - **Tout le reste, l'agent le fait** (décision du 10/12/2026). Ce qui n'est pas critique, le bridge y répond tout de
   suite, par le même code que ton « Oui » : pas de carte, pas de notification, pas d'« Annuler », jamais de ligne dans
-  la conversation ; une ligne dans « Ce que tes agents font tout seuls ». Par exemple : ranger, étiqueter ou déplacer
+  la conversation. Par exemple : ranger, étiqueter ou déplacer
   des mails dans un dossier (jamais vers la corbeille : c'est une suppression), une règle de tri qui ne supprime rien ;
   une écriture simple dans Notion par la connexion du bridge pour cet agent (une LISTE fermée, `PLAIN_WRITES` : créer
   une page, ou en changer une quand la demande de validation montre tout le changement et que celui-ci ne l’archive, ne la met à
@@ -347,8 +347,8 @@ comptent sont donc celles du code.
   éteint jusqu'à ton « Oui »
   sur sa carte « La démarrer ? », qui montre tout ce qu'il fera (audit PI-6). Pareil pour un changement de routine ou
   sa relance par l'agent. Un veilleur ou un connecteur à heure fixe qui n'utilise aucun de tes secrets suit la même
-  règle ; celui qui en utilise un, et celui d'un modèle, gardent leur carte partout. Chaque création ou changement :
-  une ligne dans « Ce que tes agents font tout seuls » ; tu le mets en pause ou le supprimes sur sa page. Ce qui
+  règle ; celui qui en utilise un, et celui d'un modèle, gardent leur carte partout.
+  Chacun est listé dans l'app ; tu le mets en pause ou le supprimes sur sa page. Ce qui
   reste : la règle de contenu plus bas, les mêmes plafonds, budgets et freins qu'un tour, et les cartes de ce que
   chaque passage essaierait ensuite (payer, écrire en ton nom, supprimer).
 - **Tes coordonnées données à un nouveau site : une carte** (décision du 10/12/2026 : « Une carte » ;
@@ -423,8 +423,7 @@ comptent sont donc celles du code.
 >   message que l'agent y lit peut lui faire **créer une routine, un déclencheur ou un veilleur** qui tourne ensuite
 >   seul avec ses outils (audit PI-6), ou en changer un, sans carte (ailleurs il demande) ; et écrire ou changer des pages de ton Notion (par la connexion du
 >   bridge), tes notes et tes documents, chacun gardé dans l'historique du service ou une copie ; une telle écriture
->   n'atteint personne d'elle-même (une page partagée dans Notion montre le changement à qui la voit). Tu le vois après, sur la page de la routine et dans « Ce que tes agents font tout
->   seuls ».
+>   n'atteint personne d'elle-même (une page partagée dans Notion montre le changement à qui la voit). Tu le vois après, sur la page de la routine.
 > - **Ce qu'on a accepté de perdre le 09/12/2026**, avec les cartes de sites : un agent manipulé peut envoyer tes
 >   mails, tes notes ou le texte de ton Carnet **en clair** à n'importe quel site absent des listes (un formulaire,
 >   une adresse, un fichier envoyé, la requête d'un programme) : la vérification rapide attrape les secrets, les
@@ -485,8 +484,7 @@ lettre, remplir un formulaire).
   (`login_fill.rs`).
 - `browser_vault` ne remplit ni identifiant ni coordonnées : il liste ce que l'agent peut utiliser et tape le code de
   validation d'une clé gardée, sur le site de cet identifiant seulement.
-- **Création de compte** (`vault_create_login`) : plus de carte depuis le 09/12/2026 (une ligne « Vie a créé un compte
-  sur example.com … avec un mot de passe du coffre » dans « Ce que tes agents font tout seuls ») ; le bridge vérifie que la page est bien sur ce site, crée un mot de passe aléatoire
+- **Création de compte** (`vault_create_login`) : plus de carte depuis le 09/12/2026 ; le bridge vérifie que la page est bien sur ce site, crée un mot de passe aléatoire
   (20 caractères par défaut, dans les règles du site), le tape dans le champ de mot de passe qui a le focus et sa
   confirmation seulement, dans un cadre de cette origine exacte, puis le garde.
 

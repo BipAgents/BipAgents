@@ -29,8 +29,8 @@
 //!   deleted (`calendar_delete`), mails tidied in its mailbox (`mail_archive`, `mail_move`, `mail_mark_read`,
 //!   `mail_trash`) and a contact added or changed (`contacts_write`). 1.1 (Alex 24/11): the tidyings and the contacts
 //!   follow the one rule as the IMAP boxes' do — outlook_mail.rs and outlook_contacts.rs look at it BEFORE making
-//!   this card (approval_level.rs `at_once`): let through, no card, a line in « Ce que tes agents font tout seuls »;
-//!   else (a trash) this card. Once made, a card is still never answered by the bridge (approval_level.rs
+//!   this card (approval_level.rs `auto_for`): let through, no card; else (a trash) this
+//!   card. Once made, a card is still never answered by the bridge (approval_level.rs
 //!   `settled_by_level`). A new version of a document in their online documents goes through too since 10/12
 //!   (drives_write.rs); another type still asks here.
 //!

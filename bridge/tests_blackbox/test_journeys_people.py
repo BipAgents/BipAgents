@@ -208,7 +208,6 @@ def test_j36_telling_the_family_waits_for_the_persons_send(homes):
     assert proposal["to"] == [{"id": "marie", "name": "Marie"}] and "pizzas" in proposal["text"], proposal
     assert b.get("/v1/family/news", headers=AUTH, params={"agent": "coach"}).json()["received"] == [], \
         "a family message left before the person's « Envoyer »"
-    assert not [x for x in a.get("/v1/approvals/auto", headers=AUTH).json()["items"] if x["kind"] == "family_send"]
 
     sent = a.post(f"/v1/family/proposals/{proposal['id']}/send", headers=AUTH,
                   json={"text": "Pizzas ce midi, tu en veux une ?", "to": ["marie"]})

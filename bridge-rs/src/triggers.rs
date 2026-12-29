@@ -1228,25 +1228,6 @@ fn try_rotate(config: &Config, id: &str) -> io::Result<Option<Trigger>> {
 
 // --- the approval card of a proposed trigger -------------------------------------------------------------------------
 
-/// The line of a trigger its agent made (on, or waiting for its card) in « Ce que tes agents font tout seuls »
-/// (approval_level.rs `record`; review of fix-cards-rule-1012, point 7): never a line in the conversation.
-fn log_line(config: &Config, t: &Trigger) {
-    let lang = crate::names::person_lang(config, Some(&t.agent));
-    let (who, name) = (shown_agent(config, &t.agent), crate::approval_text::quoted(lang, &t.name));
-    let summary = match lang {
-        "fr" => format!("{who} a créé la routine {name}."),
-        "de" => format!("{who} hat die Routine {name} erstellt."),
-        "es" => format!("{who} ha creado la rutina {name}."),
-        _ => format!("{who} made the routine {name}."),
-    };
-    crate::approval_level::record(config, crate::approval_level::Line {
-        agent: t.agent.clone(),
-        kind: "trigger".into(),
-        summary,
-        ..Default::default()
-    });
-}
-
 fn shown_agent(config: &Config, agent: &str) -> String {
     config.agent(Some(agent)).map(|a| a.display_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| agent.into())
 }
@@ -2423,7 +2404,6 @@ pub fn call(config: &Config, agent: &str, arguments: &Dict, asked: bool) -> (Dic
             }
             match create_in(config, agent, &fields, "agent", asked) {
                 Ok(t) if t.enabled => {
-                    log_line(config, &t);
                     let link = if t.kind == LINK {
                         " The person copies its link from the routine in the app (you never see it)."
                     } else {
@@ -2438,7 +2418,6 @@ the app).",
                     (tool_text(&text, false), None)
                 }
                 Ok(t) => {
-                    log_line(config, &t);
                     let line = card_sentence(config, &t);
                     let card = t.card.as_ref().map(|c| (line, c.id.clone()));
                     let link = if t.kind == LINK {
@@ -2566,9 +2545,9 @@ mod tests {
     }
 
     /// Owner 10/12: a trigger its agent makes in the person's own turn is on at once, no card; made anywhere else it
-    /// waits for « Oui » on its card. Each one: a line in « Ce que tes agents font tout seuls » (review point 7).
+    /// waits for « Oui » on its card.
     #[test]
-    fn in_the_persons_turn_on_at_once_elsewhere_its_card_and_each_one_is_a_line() {
+    fn in_the_persons_turn_on_at_once_elsewhere_its_card() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(dir.path());
         let make = |name: &str| json!({"action": "create", "kind": "link", "name": name, "prompt": "Note."}).as_object().cloned().unwrap();
@@ -2584,9 +2563,6 @@ mod tests {
         let waiting = of_agent(&config, "vie").into_iter().find(|t| t.name == "Formulaire").unwrap();
         assert_eq!(state_of(&waiting), "waiting");
         assert_eq!(pending_items(&config, Some("vie")).len(), 1);
-        let lines = crate::approval_level::lines(&config, Some("vie"), 10);
-        assert_eq!(lines.iter().map(|l| l.kind.as_str()).collect::<Vec<_>>(), ["trigger", "trigger"]);
-        assert!(lines.iter().any(|l| l.summary.contains("Formulaire")) && lines.iter().any(|l| l.summary.contains("Raccourci")));
     }
 
     #[test]

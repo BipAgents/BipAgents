@@ -18,9 +18,7 @@
 //! 2. the bridge checks the rules can be met (else tells the agent which ones conflict), that the login is not in the
 //!    vault yet, that the page's real address (Chrome's own) is on that site, and that it has a password field;
 //! 3. no card (owner 09/12, Terra Moka: « 1 carte au maximum et seulement au paiement »; a card « Autoriser /
-//!    Refuser » from 23/10 to 09/12): a line in « Ce que tes agents font tout seuls » (approval_level.rs `record`, kind
-//!    `vault_account`), « Vie a créé un compte sur example.com (identifiant alex@example.org) avec un mot de passe du
-//!    coffre »; what we give up: docs/security-model.md, « Accounts »;
+//!    Refuser » from 23/10 to 09/12); what we give up: docs/security-model.md, « Accounts »;
 //! 4. the browser is held as for a card payment (the person's hold is respected: if they hold it, nothing
 //!    is typed and the agent is told to wait), the page checked again, a password made (CSPRNG, 20 characters of
 //!    every class by default, within the rules), typed into the focused password field and its confirmation only,
@@ -331,30 +329,6 @@ pub fn generate(rules: &Rules) -> Result<Zeroizing<String>, String> {
     Ok(Zeroizing::new(chars.iter().collect()))
 }
 
-// --- its line -------------------------------------------------------------------------------------------------------
-
-/// The kind of its line in « Ce que tes agents font tout seuls » (approval_level.rs).
-pub const KIND: &str = "vault_account";
-
-/// Its line in « Ce que tes agents font tout seuls », in `lang`.
-pub fn sentence(lang: &str, shown: &str, host: &str, username: &str) -> String {
-    match crate::task_frame::lang_of(lang) {
-        "fr" => format!("{shown} a créé un compte sur {host} (identifiant {username}) avec un mot de passe du coffre"),
-        "de" => format!("{shown} hat ein Konto auf {host} angelegt (Benutzername {username}), mit einem Passwort aus dem Tresor"),
-        "es" => format!("{shown} ha creado una cuenta en {host} (usuario {username}) con una contraseña de la caja fuerte"),
-        _ => format!("{shown} created an account on {host} (username {username}) with a password from the vault"),
-    }
-}
-
-fn shown_name(config: &Config, agent: &str) -> String {
-    config.agent(Some(agent)).map(|a| a.display_name.clone()).filter(|n| !n.is_empty()).unwrap_or(agent.to_string())
-}
-
-fn line(config: &Config, agent: &str, host: &str, username: &str, run: Option<String>) -> crate::approval_level::Line {
-    let summary = sentence(crate::names::person_lang(config, Some(agent)), &shown_name(config, agent), host, username);
-    crate::approval_level::Line { agent: agent.to_string(), kind: KIND.to_string(), summary, run_id: run, ..Default::default() }
-}
-
 // --- the tools ----------------------------------------------------------------------------------------------------
 
 /// One account at a time per agent.
@@ -628,8 +602,6 @@ async fn create(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> anyh
         Err(say) => return Ok(refusal(&say)),
     };
     tracing::info!(agent = %agent.name, site = %host, fields = filled, item = %item.id, "account password typed and kept, no card (owner 09/12)");
-    let run = state.hub.turn_of(&agent.name, CREATE).map(|t| t.run_id);
-    crate::approval_level::record(&config, line(&config, &agent.name, &host, &username, run));
     crate::vault_contacts::note_mark(state, &agent.name, SERVER_NAME, CREATE, &crate::vault_contacts::mark(&item.id, &item.label))
         .await;
     crate::vault_used::note(&state.vault.folder, &item.id, &agent.name);
@@ -1030,15 +1002,9 @@ mod tests {
         assert_eq!(parse_rules(None).unwrap(), Rules::default());
     }
 
-    /// Owner 09/12: an account made with the vault asks no card; its line says what was made, in the person's words,
-    /// a known kind that is not critical.
+    /// Owner 09/12: an account made with the vault asks no card.
     #[test]
-    fn an_account_is_a_line_of_what_the_agents_do_alone() {
-        let config = Config::with_key("k");
-        let made = line(&config, "vie", "shop.example", "alex@example.org", Some("run_1".into()));
-        assert_eq!((made.kind.as_str(), made.run_id.as_deref()), (KIND, Some("run_1")));
-        assert!(made.summary.contains("shop.example") && made.summary.contains("alex@example.org"), "{}", made.summary);
-        assert!(!crate::approval_level::rule_of(KIND).critical);
+    fn an_account_asks_no_card() {
         let description = tools().into_iter().find(|t| t["name"] == CREATE).unwrap()["description"].as_str().unwrap().to_string();
         assert!(!description.contains("approves") && !description.contains("no new approval"), "{description}");
     }

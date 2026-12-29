@@ -197,10 +197,6 @@ def create(bridge, arguments=None):
     return result
 
 
-def auto_lines(bridge):
-    return bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "vie"}).json()["items"]
-
-
 def vault_records(bridge):
     folder = bridge.state_dir / "vault"
     key = Fernet((folder / "vault.key").read_bytes().strip())
@@ -223,10 +219,6 @@ def test_no_card_then_the_password_typed_into_password_fields_only_never_returne
         bridge = login_bridge(bridges, fakes, chrome)
         result = create(bridge)
         assert result["isError"] is False, result
-        # No card: a line in « Ce que tes agents font tout seuls », in the person's words
-        [line] = auto_lines(bridge)
-        assert (line["kind"], line["summary"]) == ("vault_account", "Vie a créé un compte sur shop.example (identifiant "
-                                                                    "alex@example.org) avec un mot de passe du coffre")
         text = result["content"][0]["text"]
         assert "saved as « shop.example »" in text and "vault_confirm_login" in text
         password = chrome.value("password")
@@ -258,9 +250,9 @@ def test_no_card_then_the_password_typed_into_password_fields_only_never_returne
         assert vault_records(bridge)[0]["secret"] == {"password": password}
         [add] = [json.loads(e["stdin"]) for e in bridge.commands.entries("podman") if e["argv"][:3] == ["exec", "-i", "hermes-vie"]]
         assert add["op"] == "add" and add["origin"] == "https://shop.example" and add["secret"]["password"] == password
-        # Never shown to the agent, never in a log or a line; the person can see it (the app asks for Face ID).
+        # Never shown to the agent, never in a log; the person can see it (the app asks for Face ID).
         assert answered(bridge, "vie") == []
-        for where in (json.dumps(result), json.dumps(auto_lines(bridge)), bridge.get("/v1/vault", headers=AUTH).text,
+        for where in (json.dumps(result), bridge.get("/v1/vault", headers=AUTH).text,
                       (bridge.root / "bridge.log").read_text()):
             assert password not in where
         shown = bridge.post(f"/v1/vault/{item['id']}/reveal", headers=AUTH)
@@ -289,7 +281,7 @@ def test_conflicting_rules_another_site_or_a_known_login_type_nothing(bridges, f
         assert "a special character is required but none is allowed" in conflict["content"][0]["text"]
         elsewhere = tool(bridge, "vault_create_login", {**ARGS, "site": "other.example"})
         assert not_done(elsewhere) and "not https://other.example" in elsewhere["content"][0]["text"]
-        assert cards(bridge) == [] and auto_lines(bridge) == []
+        assert cards(bridge) == []
         assert chrome.typed == [] and bridge.get("/v1/vault", headers=AUTH).json()["items"] == []
         assert not [c for c in bridge.commands.of("podman") if "printf" in c[-1]]
         # A login the person entered for that site and identifier: no account to create.

@@ -335,8 +335,6 @@ def test_only_the_person_answers_an_offer(bridges, fakes):
     time.sleep(1.5)
     [card] = offer_cards(bridge)
     assert "bip_always" not in card
-    autos = bridge.get("/v1/approvals/auto", headers=AUTH).json()["items"]
-    assert not [a for a in autos if a.get("run_id") == card["run_id"]]
     assert fakes.hermes.started == {}
     # « Initiative » off: the card waiting goes without a word, the tool is gone, a call refused
     assert set_initiative(bridge, 'coach', "off").status_code == 200

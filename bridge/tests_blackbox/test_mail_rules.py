@@ -46,14 +46,11 @@ def test_a_rule_files_what_is_there_then_new_mail_by_itself_until_stopped(bridge
         assert not_done(result), (bad, result)
     assert rule_cards(bridge) == []
 
-    # on at once (owner 10/12): no card; its line says it in the agent's language (here English)
+    # on at once (owner 10/12): no card
     result = call(bridge, "mail_bulk", {"action": "move:Serveurs", "mark_read": True, "domain": "hetzner.com",
                                         "rule": True}, token=TOKEN)
     assert not result.get("isError") and "Approved at once" in text_of(result), result
     assert rule_cards(bridge) == []
-    [line] = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "coach"}).json()["items"]
-    assert line["kind"] == "mail_rule" and line["summary"] == (
-        "Coach suggests a rule: from now on, e-mails from hetzner.com go to “Serveurs”, marked as read — 2 already there")
 
     # the folder made, the two there filed and read, the starred one left
     assert wait_until(lambda: len(fakes.imap.folders.get("Serveurs", [])) == 2, timeout=20), fakes.imap.commands

@@ -219,15 +219,14 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   seulement au paiement. Je veux qu'on arrête de bloquer autant »). On the way to the payment nothing asks: no site
   card (above), a site's **terms or consent box** ticked by the agent's own click (since 26/12/2026),
   an **account made with a vault
-  password** (`vault_create_login`, `vault_logins.rs`) typed and kept without a card. The account leaves a line in « Ce
-  que tes agents font tout seuls » (kind `vault_account`), never in the conversation; an approval the
-  bridge let through by itself is never a line in the conversation either (`threads/mod.rs` `answered_line_shown`).
+  password** (`vault_create_login`, `vault_logins.rs`) typed and kept without a card; an approval the
+  bridge let through by itself is never a line in the conversation (`threads/mod.rs` `answered_line_shown`).
   The payment card stays, one per payment, never asked twice (the agents' rule: what a card asks is never asked in
   words too). The file checks above still apply to commands and scripts in the Rust runtime’s sandbox. What still asks the person on the way: a password the vault doesn't
   have (`ask_secret`: the person types it, it is input, not an approval), a captcha (theirs to solve).
   **What we give up:** a steered agent can accept a site's terms or open an account there in the person's name
   (with a strong vault password, their e-mail or details from « Coordonnées ») without the person seeing it before;
-  they see the account afterwards in « Ce que tes agents font tout seuls ». The cards that protect irreversible acts on the
+  they see the account afterwards in their vault. The cards that protect irreversible acts on the
   person's own data keep their behaviour outside a purchase: an event deleted from their calendar
   (`calendar_delete`), mail to the trash (`mail_trash`, `mail_rule_trash`), a deletion in a shared folder
   (`files_delete`), mail in their name to a new address (`held_mail`), a message to the family, a connector with a
@@ -235,7 +234,7 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
 
 - **Everything else the agent just does** (owner decision 10/12/2026). What is not critical is answered by the bridge
   at once, through the same code as the person's « Oui »: no card, no notification, no « Annuler », never a line in the
-  conversation; one line in « Ce que tes agents font tout seuls » (the auto log). Among them: filing, labelling or
+  conversation. Among them: filing, labelling or
   moving mail into a folder (never into the trash: that is a delete) and a mail rule that doesn't delete; a plain
   write in Notion through the bridge's own connection for that agent (an ALLOWLIST, `PLAIN_WRITES`: creating a page,
   or changing one when the approval request shows the change whole and it neither archives, bins, empties nor replaces the
@@ -346,8 +345,8 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   any turn the person didn't start, any turn after outside content): off until the person's « Oui » to its card
   « La démarrer ? », which shows all it will run (audit PI-6). The same for the agent's change of a routine or turning
   it back on. A watcher or a connector on a clock (a connector with `watch` or a schedule) that uses none of the
-  person's secrets follows the same rule; one that uses a secret, and a template's, keeps its card everywhere. Each
-  one made or changed: a line in « Ce que tes agents font tout seuls »; the person pauses or deletes it on its page.
+  person's secrets follows the same rule; one that uses a secret, and a template's, keeps its card everywhere.
+  Each is listed in the app; the person pauses or deletes it on its page.
   What still stands: the content rule below, a routine's runs with the same caps, budget and brakes as any turn, and
   the cards of what each run may then try (a payment, a message in the person's name, a deletion).
 - **The person's own contact details to a new site: one card** (owner decision 10/12/2026: « Une carte »;
@@ -413,8 +412,7 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 >   tools (audit PI-6), or change one, with no card (anywhere else it asks); and write or change pages in their Notion
 >   (through the bridge's own connection), their notes and their
 >   documents, each kept in the service's history or a copy; such a write reaches nobody by itself (a page shared in
->   Notion shows the change to whoever it is shared with). The person sees it afterwards on the routine's page and in
->   « Ce que tes agents font tout seuls ».
+>   Notion shows the change to whoever it is shared with). The person sees it afterwards on the routine's page.
 > - **What we gave up on 09/12/2026**, with the site cards: a steered agent can send the person's mail, notes or
 >   Carnet text **in plain words** to any site not on the lists (a form, an address, an upload, a program's request):
 >   the quick check catches secrets, card numbers, encoded blobs and known-bad sites, not readable text. There is no
@@ -423,7 +421,7 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 >   rule above and the cards for payments, passwords and sending in the person's name.
 > - **What we gave up on 09/12/2026**, for « one card per purchase, at the payment »: a steered agent can tick a site's
 >   terms or consent box and create an account on a site with a vault password, with no card; the person reads the
->   account afterwards in « Ce que tes agents font tout seuls », not the box (see [approvals](#-approvals)).
+>   account afterwards in their vault, not the box (see [approvals](#-approvals)).
 > - **An approved action can still be the wrong one.** If the person approves a card, the action happens. Cards say
 >   what is done, in plain words, so the person can judge it; a misleading but accurate request (« send this form to
 >   shop.example ») can still be approved.
@@ -472,8 +470,7 @@ agent the person gave an entry to can read it (to write a letter, fill a form).
   site's frame is never typed into (`login_fill.rs`).
 - `browser_vault` fills no login and no contact details: it lists what the agent may use and types the 2FA code of a
   saved key, on that login's own site only.
-- **Account creation** (`vault_create_login`): no card since 09/12/2026 (a line « Vie a créé un compte sur
-  example.com … avec un mot de passe du coffre » in « Ce que tes agents font tout seuls », see [approvals](#-approvals));
+- **Account creation** (`vault_create_login`): no card since 09/12/2026 (see [approvals](#-approvals));
   the bridge checks the page is on that site, makes a random password (20
   characters by default, within the site's rules), types it into the focused password field and its confirmation only,
   in a frame of that exact origin, and saves it.

@@ -33,18 +33,12 @@ async fn cards(app: &common::TestApp, h: &[(&str, &str)], prefix: &str) -> Vec<V
         .collect()
 }
 
-/// « Ce que tes agents font tout seuls » › « Validé pour toi »: Coach's lines.
-async fn approved_lines(app: &common::TestApp, h: &[(&str, &str)]) -> Vec<Value> {
-    app.get("/v1/approvals/auto?agent=coach", h).await.json()["items"].as_array().cloned().unwrap_or_default()
-}
+// -- 1. tidied at once, with its undo ---------------------------------------------------------------------------
 
-// -- 1. tidied by the level, with « Annuler » ---------------------------------------------------------------------------
-
-/// The one rule (owner 10/12): an Outlook tidying is done at once, no card, as an IMAP box's: its line in « Ce que tes
-/// agents font tout seuls », whose undo route (no app shows an « Annuler » any more) puts back only the mails still
-/// where it put them. An older app's level changes nothing. The trash stays a card.
+/// The one rule (owner 10/12): an Outlook tidying is done at once, no card, as an IMAP box's; the agent's own undo
+/// (`mail_bulk`, the job it was told) puts back only the mails still where it put them. An older app's level changes nothing. The trash stays a card.
 #[tokio::test]
-async fn tidying_goes_at_once_as_the_imap_boxes_and_its_line_undoes_it() {
+async fn tidying_goes_at_once_as_the_imap_boxes_and_its_job_undoes_it() {
     let (url, graph) = fake_graph().await;
     let dir = tempfile::tempdir().unwrap();
     let app = common::TestApp::new(config_for(dir.path(), &url, true));
@@ -64,23 +58,18 @@ async fn tidying_goes_at_once_as_the_imap_boxes_and_its_line_undoes_it() {
         assert_eq!(g.messages["m4"]["parentFolderId"], "inbox-id", "the flagged one moved");
         assert_eq!(g.messages["m6"]["parentFolderId"], "inbox-id", "the person's own moved");
     }
-    let lines = approved_lines(&app, &h).await;
-    let line = lines.iter().find(|l| l["kind"] == "mail_archive").cloned().unwrap_or_else(|| panic!("no line: {lines:?}"));
-    assert_eq!(line["summary"], "Coach wants to archive 2 e-mails (from shop.example)", "{line}");
-    assert_eq!(line["undo"], true, "{line}");
-    // the person files one of the two elsewhere herself, then « Annuler » on the line
+    let job_of = |said: &str| said.split_once("Job ").unwrap().1.split_once(':').unwrap().0.to_string();
+    let undo = json!({"action": "undo", "job": job_of(&said)});
+    // the person files one of the two elsewhere herself, then has the agent undo it
     graph.lock().unwrap().messages.get_mut("m2").unwrap()["parentFolderId"] = json!("factures-id");
-    let undone = app.send_json("POST", &format!("/v1/approvals/auto/{}/undo", line["id"].as_str().unwrap()), &h, &json!({})).await;
-    assert_eq!(undone.status, 200, "{}", undone.text());
+    let (failed, said) = tool(&app, "mail_bulk", undo.clone(), "h1").await;
+    assert!(!failed, "{said}");
     {
         let g = graph.lock().unwrap();
-        assert_eq!(g.messages["m3"]["parentFolderId"], "inbox-id", "« Annuler » put nothing back");
+        assert_eq!(g.messages["m3"]["parentFolderId"], "inbox-id", "the undo put nothing back");
         assert_eq!(g.messages["m2"]["parentFolderId"], "factures-id", "the person's own filing undone");
     }
-    let line = approved_lines(&app, &h).await.into_iter().find(|l| l["kind"] == "mail_archive").unwrap();
-    assert_eq!((line["undo"].clone(), line["undone"].clone()), (json!(false), json!(true)), "{line}");
-    let again = app.send_json("POST", &format!("/v1/approvals/auto/{}/undo", line["id"].as_str().unwrap()), &h, &json!({})).await;
-    assert_ne!(again.status, 200, "undone twice");
+    assert!(tool(&app, "mail_bulk", undo, "h1").await.0, "undone twice");
 
     // the person puts hers back in the inbox herself
     graph.lock().unwrap().messages.get_mut("m2").unwrap()["parentFolderId"] = json!("inbox-id");
@@ -98,11 +87,9 @@ async fn tidying_goes_at_once_as_the_imap_boxes_and_its_line_undoes_it() {
     let (failed, said) = tool(&app, "mail_bulk", json!({"action": "mark_read", "domain": "shop.example"}), "h1").await;
     assert!(!failed && said.contains("marked read") && said.contains("at once"), "{said}");
     assert!(cards(&app, &h, "bip-ok-").await.is_empty());
-    let marked = approved_lines(&app, &h).await.into_iter().find(|l| l["kind"] == "mail_mark_read").unwrap();
-    assert_eq!(marked["always"], false, "{marked}");
-    // its undo route (no app shows it): unread again
-    let undone = app.send_json("POST", &format!("/v1/approvals/auto/{}/undo", marked["id"].as_str().unwrap()), &h, &json!({})).await;
-    assert_eq!(undone.status, 200, "{}", undone.text());
+    // undone: unread again
+    let (failed, said) = tool(&app, "mail_bulk", json!({"action": "undo", "job": job_of(&said)}), "h1").await;
+    assert!(!failed, "{said}");
     assert_eq!(graph.lock().unwrap().messages["m2"]["isRead"], false);
 }
 
@@ -125,7 +112,7 @@ async fn a_tidying_card_is_still_never_answered_by_another_calls_level() {
     let bulk = tool(&app, "mail_bulk", json!({"action": "trash", "domain": "shop.example"}), "h1");
     let other = async {
         card_shown(&app, &h, "bip-ok-").await;
-        bipbridge::approval_level::settle_new(&state, &coach, &before, None, None).await
+        bipbridge::approval_level::settle_new(&state, &coach, &before, None).await
     };
     let ((failed, said), auto) = tokio::join!(bulk, other);
     assert!(auto.is_empty(), "answered by the level: {auto:?} / {said}");
@@ -146,13 +133,11 @@ async fn standing_rules_on_outlook_as_on_the_imap_boxes() {
     let (k, v) = auth();
     let h = [(k, v.as_str())];
     assert_eq!(connect(&app, &h, "good").await.0, 200);
-    // a rule that files, never deletes: on at once (the one rule, owner 10/12), no card, its line says what
+    // a rule that files, never deletes: on at once (the one rule, owner 10/12), no card
     let (failed, said) =
         tool(&app, "mail_bulk", json!({"action": "archive", "rule": true, "domain": "shop.example", "mailbox": "Outlook"}), "h1").await;
     assert!(!failed && said.contains("Approved at once"), "{said}");
     assert!(cards(&app, &h, "bip-mailrule-").await.is_empty());
-    let line = approved_lines(&app, &h).await.into_iter().find(|l| l["kind"] == "mail_rule").expect("its line");
-    assert!(line["summary"].as_str().unwrap().contains("shop.example"), "{line}");
     // the mails already there, filed in the background
     for _ in 0..100 {
         if graph.lock().unwrap().messages["m3"]["parentFolderId"] == "archive-id" {
@@ -195,12 +180,10 @@ async fn standing_rules_on_outlook_as_on_the_imap_boxes() {
     let (failed, said) = tool(&app, "mail_bulk", json!({"action": "archive", "rule": true, "list_id": "news.shop.example", "mailbox": "Outlook"}), "h1").await;
     assert!(failed && said.contains("sender"), "{said}");
 
-    // another rule: through as an IMAP box's, its line's undo route stops it
+    // another rule: through as an IMAP box's
     let (failed, said) = tool(&app, "mail_bulk", json!({"action": "mark_read", "rule": true, "from": "help@service.example", "mailbox": "Outlook"}), "h1").await;
     assert!(!failed && said.contains("Approved at once"), "{said}");
     assert!(cards(&app, &h, "bip-mailrule-").await.is_empty());
-    let line = approved_lines(&app, &h).await.into_iter().filter(|l| l["kind"] == "mail_rule").find(|l| l["summary"].as_str().is_some_and(|s| s.contains("help@service.example"))).expect("its line");
-    assert_eq!(line["undo"], true);
     for _ in 0..100 {
         if graph.lock().unwrap().messages["m5"]["isRead"] == true {
             break;
@@ -208,13 +191,9 @@ async fn standing_rules_on_outlook_as_on_the_imap_boxes() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(graph.lock().unwrap().messages["m5"]["isRead"], true);
-    let undone = app.send_json("POST", &format!("/v1/approvals/auto/{}/undo", line["id"].as_str().unwrap()), &h, &json!({})).await;
-    assert_eq!(undone.status, 200, "{}", undone.text());
-    assert_eq!(app.get("/v1/mail/rules?agent=coach", &h).await.json()["items"], json!([]), "stopped by « Annuler »");
-    assert_eq!(graph.lock().unwrap().messages["m5"]["isRead"], false, "its run put back");
 }
 
-/// « Annuler » on a rule's line while its first run is still going on (09/12: this file's test above red twice under
+/// A rule's last run undone while that first run is still going on (09/12: this file's test above red twice under
 /// load, the undo between Microsoft's answer and the run kept): the undo waits for the run, then puts back what it did,
 /// never « nothing to undo » with the mails left filed. Microsoft made slow, so the window is always there.
 #[tokio::test]
@@ -229,7 +208,7 @@ async fn an_undo_while_the_rule_runs_waits_for_it_and_puts_it_back() {
     graph.lock().unwrap().slow_patch = Some(std::time::Duration::from_millis(400));
     let (failed, said) = tool(&app, "mail_bulk", json!({"action": "mark_read", "rule": true, "from": "help@service.example", "mailbox": "Outlook"}), "h1").await;
     assert!(!failed && said.contains("Approved at once"), "{said}");
-    let line = approved_lines(&app, &h).await.into_iter().find(|l| l["kind"] == "mail_rule").expect("its line");
+    let id = app.get("/v1/mail/rules?agent=coach", &h).await.json()["items"][0]["id"].as_str().unwrap().to_string();
     for _ in 0..200 {
         if graph.lock().unwrap().messages["m5"]["isRead"] == true {
             break;
@@ -237,10 +216,9 @@ async fn an_undo_while_the_rule_runs_waits_for_it_and_puts_it_back() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(graph.lock().unwrap().messages["m5"]["isRead"], true, "marked read by the run, its answer not back yet");
-    let undone = app.send_json("POST", &format!("/v1/approvals/auto/{}/undo", line["id"].as_str().unwrap()), &h, &json!({})).await;
+    let undone = app.send_json("POST", &format!("/v1/mail/rules/{id}/undo"), &h, &json!({})).await;
     assert_eq!(undone.status, 200, "{}", undone.text());
     assert_eq!(graph.lock().unwrap().messages["m5"]["isRead"], false, "the run put back once it was done");
-    assert_eq!(app.get("/v1/mail/rules?agent=coach", &h).await.json()["items"], json!([]), "stopped");
 }
 
 // -- 3. several Microsoft accounts ------------------------------------------------------------------------------------
@@ -426,8 +404,6 @@ async fn a_contact_created_then_changed_on_cards_by_the_level() {
     }
     let patch = graph.lock().unwrap().requests.iter().rev().find(|r| r.0 == "PATCH").cloned().unwrap();
     assert!(!patch.4.is_empty(), "written without its etag: {patch:?}");
-    let line = approved_lines(&app, &h).await.into_iter().find(|l| l["kind"] == "contacts_write").expect("its line");
-    assert!(line["summary"].as_str().unwrap().contains("Nina Durand"), "{line}");
     // never a deletion, never someone else's contact id
     let (failed, said) = tool(&app, "contacts_update", json!({"id": "outlook:99999", "job": "x"}), "h2").await;
     assert!(failed && said.contains("unknown contact id"), "{said}");

@@ -2232,7 +2232,7 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     crate::jobs::repair_titles(&config); // tasks titled with Hermes' wrapper of a steer (21/11), before any task runs
     crate::jobs::repair_reports(&config); // reports kept with their hidden spoken version (25/11)
     crate::jobs::forget_shown_tasks(&config); // 1.2: no proposal, no budget pause left (sub-tasks hidden)
-    crate::approval_level::forget_task_lines(&config); // 1.2: nor the auto lines of tasks started at once
+    let _ = std::fs::remove_file(std::path::Path::new(&config.data_dir()).join("drive-undo.json")); // no « Annuler » reads it (1.3.3)
     if options.start_background {
         if let Err(error) = state.outbox.resume() {
             tracing::warn!(%error, "outbox replay skipped");

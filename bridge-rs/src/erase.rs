@@ -214,7 +214,6 @@ pub const FILES: &[(&str, Goes)] = &[
     ("shared-files", Ages("app.rs `purge_loop`: the files of an agent that is gone, at the next round")),
     ("shared-files.json", Ages("as shared-files")),
     ("shared-held", Ages("a relative's file waiting for its message: a day")),
-    ("drive-undo.json", Ages("30 days: ids, no words")),
     ("meet.json", Ages("30 days once over: the person's own appointments with a relative")),
     ("map-routes", Ages("30 days: routes, no agent")),
     ("audio", Ages("the outbox's readings: with their rows (`outbox`)")),

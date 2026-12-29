@@ -2839,9 +2839,7 @@ async fn mcp_call(
                 // a standing rule's card it made (outlook_rules.rs: the IMAP boxes' `bip-mailrule-`), as theirs: in this
                 // turn's conversation, let through by the person's level (`settle_new`), else pushed
                 crate::card_place::place_new(&state, &agent, &cards_before, turn_run.as_deref()).await;
-                let session =
-                    turn_run.as_deref().and_then(|r| state.hub.subscription(&agent.name, r)).and_then(|s| s.session_id());
-                let auto = crate::approval_level::settle_new(&state, &agent, &cards_before, session.as_deref(), turn_run.as_deref()).await;
+                let auto = crate::approval_level::settle_new(&state, &agent, &cards_before, turn_run.as_deref()).await;
                 if !auto.is_empty() {
                     crate::loop_brake::add_note(&mut result, &crate::approval_level::told(&auto));
                 }
@@ -2967,9 +2965,8 @@ async fn mcp_call(
         };
         crate::card_place::place_new(&card_state, &agent, &cards_before, turn_run.as_deref()).await;
         // the cards the person's level approves at once (approval_level.rs): answered, told in the result
-        let session = turn_run.as_deref().and_then(|r| card_state.hub.subscription(&agent.name, r)).and_then(|s| s.session_id());
         let auto =
-            crate::approval_level::settle_new(&card_state, &agent, &cards_before, session.as_deref(), turn_run.as_deref()).await;
+            crate::approval_level::settle_new(&card_state, &agent, &cards_before, turn_run.as_deref()).await;
         if let (Ok(done), false) = (&mut result, auto.is_empty()) {
             crate::loop_brake::add_note(done, &crate::approval_level::told(&auto));
         }
