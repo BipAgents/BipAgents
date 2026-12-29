@@ -110,15 +110,12 @@ pub async fn ask_model(
                           "messages": [{"role": "system", "content": SYSTEM},
                                        {"role": "user", "content": user_message(ask, agent_name, language)}]});
     crate::model_route::short_effort(call.base_url, &mut body);
-    if crate::archives::records_fill::is_local(call.base_url) {
-        crate::model_route::no_thinking(call.base_url, &mut body);
-    }
     crate::model_route::add_to_body(provider_order, call.base_url, &mut body);
-    let mut request = http.post(format!("{}/chat/completions", call.base_url.trim_end_matches('/'))).json(&body);
+    let mut request = http.post(format!("{}/chat/completions", call.base_url.trim_end_matches('/')));
     if !call.key.is_empty() {
         request = request.header("Authorization", format!("Bearer {}", call.key));
     }
-    let response = request.send().await.ok()?;
+    let response = crate::model_route::post_short(request, &body).await.ok()?;
     if !response.status().is_success() {
         tracing::info!(status = response.status().as_u16(), "voice escalation: the agent's model refused");
         return None;

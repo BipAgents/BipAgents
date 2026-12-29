@@ -854,14 +854,11 @@ pub async fn night(config: &Config, http: &reqwest::Client, record: &mut Dict) -
         let most = most_cost(config, &user);
         reserve(config, &batch, most, once.is_some())?;
         let body = request_body(config, &base, &model, &user);
-        let sent = http
+        let request = http
             .post(format!("{base}/chat/completions"))
             .header("Authorization", format!("Bearer {key}"))
-            .json(&body)
-            .timeout(Duration::from_secs(120))
-            .send()
-            .await;
-        let resp = match sent {
+            .timeout(Duration::from_secs(120));
+        let resp = match crate::model_route::post_short(request, &body).await {
             Ok(r) => r,
             Err(err) if err.is_connect() => {
                 // it never left (the model is off: the Spark): nothing spent, its pages go again another night

@@ -454,17 +454,12 @@ async fn extract(
     let mut body = json!({"model": model["model"], "max_tokens": (120 * mails.len() + 200).max(800),
                           "messages": [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": text}]});
     crate::model_route::short_effort(&model["base_url"], &mut body);
-    if crate::archives::records_fill::is_local(&model["base_url"]) {
-        crate::model_route::no_thinking(&model["base_url"], &mut body);
-    }
     crate::model_route::add_to_body(order, &model["base_url"], &mut body);
-    let resp = http
+    let request = http
         .post(format!("{}/chat/completions", model["base_url"]))
         .header("Authorization", format!("Bearer {}", model["key"]))
-        .json(&body)
-        .timeout(Duration::from_secs(180))
-        .send()
-        .await?;
+        .timeout(Duration::from_secs(180));
+    let resp = crate::model_route::post_short(request, &body).await?;
     let status = resp.status().as_u16();
     if status == 402 {
         return Err(scan_error("the AI credit is used up"));

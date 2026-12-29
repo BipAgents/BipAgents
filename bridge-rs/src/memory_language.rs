@@ -337,11 +337,11 @@ pub async fn follow(config: &Config, http: &reqwest::Client, agent: &AgentConfig
     crate::model_route::short_effort(&model["base_url"], &mut body);
     crate::model_route::add_to_body(&crate::model_route::order_of(config, &agent.name), &model["base_url"], &mut body);
     let mut request =
-        http.post(format!("{}/chat/completions", model["base_url"])).json(&body).timeout(Duration::from_secs(120));
+        http.post(format!("{}/chat/completions", model["base_url"])).timeout(Duration::from_secs(120));
     if !model["key"].is_empty() {
         request = request.header("Authorization", format!("Bearer {}", model["key"]));
     }
-    let resp = match request.send().await {
+    let resp = match crate::model_route::post_short(request, &body).await {
         Ok(resp) => resp,
         Err(err) => return Outcome::Failed(format!("the model can't be reached ({err})")),
     };

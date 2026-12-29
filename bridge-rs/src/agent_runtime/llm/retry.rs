@@ -154,7 +154,7 @@ pub(super) struct Failure {
     delay: Option<Duration>,
     pub(super) abandoned: bool,
     pub(super) mandatory_reasoning: bool,
-    pub(super) refused_effort: bool,
+    pub(super) refused: bool,
     // Both timeouts count toward the cap. Only a first-byte timeout can be retried.
     first_byte_timeout: bool,
 }
@@ -212,11 +212,8 @@ fn http_failure(provider: &str, status: u16, body: &str, delay: Option<Duration>
     Failure {
         message: format!("{provider} HTTP {status}: {snippet}"),
         mandatory_reasoning: crate::model_route::mandatory_reasoning(status, body),
-        // xAI says « reasoningEffort », Ollama « does not support thinking », a llama.cpp template fails with a 500.
-        refused_effort: matches!(status, 400 | 422 | 500) && {
-            let said = body.to_ascii_lowercase();
-            ["reasoning_effort", "reasoningeffort", "thinking"].iter().any(|word| said.contains(word))
-        },
+        // whatever it says: a server may not name the field, and a llama.cpp template fails with a 500
+        refused: matches!(status, 400 | 422 | 500),
         delay: (transient(status) && refusal.is_none()).then_some(delay.unwrap_or_default()),
         ..Failure::default()
     }

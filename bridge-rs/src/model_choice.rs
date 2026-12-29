@@ -395,11 +395,11 @@ async fn check_model(http: &reqwest::Client, preset: &Preset, base_url: &str, mo
         if let Some(provider) = crate::model_route::routing(&[], base_url, model) {
             body["provider"] = provider;
         }
-        let mut request = http.post(&url).json(&body).timeout(Duration::from_secs(55));
+        let mut request = http.post(&url).timeout(Duration::from_secs(55));
         if let Some(key) = key {
             request = request.bearer_auth(key);
         }
-        request.send()
+        async move { crate::model_route::post_short(request, &body).await }
     };
     let resp = send(json!(hello)).await.map_err(|_| failed("unreachable", None))?;
     if !resp.status().is_success() {
