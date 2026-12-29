@@ -464,8 +464,14 @@ async fn a_document_is_read_at_once_by_either_tool() {
         let read = builtin_tools::exec_read_file_with_config(&cfg, &p, json!({"path": path}).as_object().unwrap()).await.unwrap();
         assert!(read.contains(said), "{path}: {read}");
         let args = json!({"image_url": path, "question": "Le revenu ?"});
-        let (seen, _) = builtin_tools::exec_vision_analyze_with_config(&http, &cfg, &p, args.as_object().unwrap()).await.unwrap();
+        let (seen, _) = builtin_tools::exec_vision_analyze(&http, &p, args.as_object().unwrap()).await.unwrap();
         assert_eq!(seen, read, "{path}");
+    }
+    // a text: bytes that aren't UTF-8, and a line too long for one answer, said cut
+    fs::write(mail.join("export.csv"), [b"caf\xe9\n".to_vec(), "é".repeat(60_000).into_bytes(), b"\nfin".to_vec()].concat()).unwrap();
+    for (offset, start, end) in [(1, "1|caf\u{fffd}\n[3 lines", "offset=2]"), (2, "2|éé", "é [line cut here]\n[3 lines in all: read on with offset=3]"), (3, "3|fin", "3|fin")] {
+        let page = builtin_tools::exec_read_file(&p, json!({"path": "/fichiers/export.csv", "offset": offset}).as_object().unwrap()).await.unwrap();
+        assert!(page.starts_with(start) && page.ends_with(end) && page.len() < 100_100, "{offset}: {} {}", page.len(), &page[page.len() - 60..]);
     }
     let rest = json!({"path": "/fichiers/long.docx", "offset": 401});
     let rest = builtin_tools::exec_read_file_with_config(&cfg, &p, rest.as_object().unwrap()).await.unwrap();

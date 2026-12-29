@@ -3401,13 +3401,12 @@ impl RustAgentRuntime {
                     }
                 }
                 "vision_analyze" => {
-                    let cfg = self.config.get();
                     let vision_model_name = profile
                         .vision_model
                         .as_ref()
                         .map(|m| m.model.as_str())
                         .unwrap_or(profile.model.model.as_str());
-                    match builtin_tools::exec_vision_analyze_with_config(&self.http, &cfg, profile, &args_map).await {
+                    match builtin_tools::exec_vision_analyze(&self.http, profile, &args_map).await {
                         Ok((s, u)) => {
                             if let Some(u) = u {
                                 usage_tracker.record(vision_model_name, &u);
@@ -4242,11 +4241,16 @@ fn effective_tool_name(name: &str, raw_args: &str) -> String {
 }
 
 /// Returns true when the tool's output comes from an external/untrusted source (MCP servers, stealth browser,
-/// `web_search`, `web_extract`) and MUST be wrapped in `<untrusted_tool_result>` (Claude Re-measurement #4).
+/// `web_search`, `web_extract`, a document's words) and MUST be wrapped in `<untrusted_tool_result>` (Claude Re-measurement #4).
 fn should_wrap_untrusted(toolset: &tools::ResolvedToolset, name: &str, raw_args: &str) -> bool {
     let eff = effective_tool_name(name, raw_args);
     if matches!(eff.as_str(), "web_search" | "web_extract") {
         return true;
+    }
+    if matches!(eff.as_str(), "read_file" | "vision_analyze") {
+        let args = parse_args_map(raw_args);
+        let at = |key| args.get(key).or_else(|| args.get("arguments")?.get(key)).and_then(Value::as_str);
+        return at("path").or_else(|| at("image_url")).is_some_and(crate::doc_text::is_document);
     }
     matches!(
         toolset.by_name.get(&eff).map(|d| &d.source),

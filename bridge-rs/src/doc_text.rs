@@ -126,7 +126,10 @@ fn text_bytes(bytes: &[u8], ext: &str, mime: &str) -> Read {
 
 /// A short-lived copy of the bridge, with no config, environment or file paths. An eager
 /// parser (notably legacy XLS and ODS) can exhaust its own budget without taking down the bridge.
+/// One at a time: each may take 256 MB.
 fn isolated(bytes: &[u8], format: &str) -> Result<String, Read> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut child = Command::new(std::env::current_exe().map_err(|_| Read::Unreadable)?)
         .args(["--read-document", format])
         .env_clear()

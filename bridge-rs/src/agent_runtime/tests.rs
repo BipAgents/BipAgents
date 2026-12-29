@@ -2832,51 +2832,6 @@ async fn late_title_keeps_the_rename_and_counts_once_after_stop() {
     assert_eq!(session["api_call_count"], 2);
 }
 
-#[test]
-fn claude_step3c_read_file_container_volumes_partage_and_envoi() {
-    use super::builtin_tools::container_read_file_python_cmd;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let partage = tmp.path().join("partage");
-    let envoi = tmp.path().join("envoi");
-    std::fs::create_dir_all(&partage).unwrap();
-    std::fs::create_dir_all(&envoi).unwrap();
-    let p_file = partage.join("note.txt");
-    let e_file = envoi.join("rapport.txt");
-    std::fs::write(&p_file, "ligne1\nligne2\nligne3\nligne4\n").unwrap();
-    std::fs::write(&e_file, "alpha\nbeta\ngamma\n").unwrap();
-
-    let run_sh = |cmd: &str| -> String {
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .output()
-            .expect("sh + python3 must run");
-        assert!(
-            out.status.success(),
-            "read_file container python helper failed (stderr: {})",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
-    };
-
-    // File read with offset=1 (default) on /partage
-    let cmd1 = container_read_file_python_cmd(p_file.to_str().unwrap(), 1, 400).unwrap();
-    assert_eq!(run_sh(&cmd1), "1|ligne1\n2|ligne2\n3|ligne3\n4|ligne4");
-
-    // File read with offset=2, limit=2 on /partage (exact regression case for `'enumerate' object is not subscriptable`!)
-    let cmd2 = container_read_file_python_cmd(p_file.to_str().unwrap(), 2, 2).unwrap();
-    assert_eq!(run_sh(&cmd2), "2|ligne2\n3|ligne3");
-
-    // Directory listing on /partage
-    let cmd_dir = container_read_file_python_cmd(partage.to_str().unwrap(), 1, 400).unwrap();
-    assert_eq!(run_sh(&cmd_dir), "note.txt");
-
-    // File read on /envoi with offset=2, limit=5
-    let cmd_env = container_read_file_python_cmd(e_file.to_str().unwrap(), 2, 5).unwrap();
-    assert_eq!(run_sh(&cmd_env), "2|beta\n3|gamma");
-}
-
 #[tokio::test]
 async fn claude_step3c_batch_tool_call_enforces_closed_tools_and_guest_turn_guards() {
     use axum::body::Body;

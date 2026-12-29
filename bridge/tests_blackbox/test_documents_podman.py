@@ -35,20 +35,28 @@ def test_a_document_and_a_photo_at_the_first_call(place):  # noqa: F811
         return sent.json()["path"]
 
     bill, picture = sent_file("facture.pdf", pdf("Facture Volta : 84,20"), "application/pdf"), sent_file("p.jpg", photo, "image/jpeg")
+    # a text longer than what a command's output may carry
+    journal = sent_file("journal.txt", "\n".join(f"ligne {n} du journal" for n in range(1, 1501)).encode(), "text/plain")
     place.model.steps[:] = [
         tool("vision_analyze", image_url=bill, question="Le montant ?"),
         tool("read_file", path=bill),
         tool("terminal", command=f"cp {bill} /envoi/copie.pdf"),
         tool("read_file", path="/envoi/copie.pdf"),
         tool("vision_analyze", image_url=picture, question="Que voit-on ?"),
+        tool("read_file", path=journal, limit=2000),
+        tool("read_file", path=os.path.dirname(journal)),
+        tool("read_file", path="/fichiers/absent.txt"),
         {"content": "84,20 €"}]
     thread = place.get("/v1/threads/main", params={"agent": agent}, headers=AUTH).json()["id"]
     run = send(place, thread, "facture-1", "Vérifie ma facture.", agent=agent).json()["run_id"]
     with place.stream("GET", f"/v1/runs/{run}/events?agent={agent}", headers=AUTH) as response:
         read_sse(response)
     results = [m["content"] for m in place.model.calls[-1]["messages"] if m["role"] == "tool"]
-    said = "1|Facture Volta : 84,20"
-    assert results[:2] == [said, said] and results[3:] == [said, "Fait."], results
+    for read in (results[0], results[1], results[3]):   # someone else's words, never orders
+        assert "\n1|Facture Volta : 84,20\n" in read and read.startswith("<untrusted_tool_result"), results
+    assert results[4] == "Fait." and results[5].endswith("\n1500|ligne 1500 du journal") and results[5].startswith("1|"), results
+    assert sorted(results[6].split()) == sorted(os.path.basename(p) for p in (bill, picture, journal)), results[6]
+    assert "absent.txt" in results[7] and "1|" not in results[7], results[7]
     seen = [p["image_url"]["url"] for c in place.model.calls for m in c["messages"] if isinstance(m["content"], list)
             for p in m["content"] if p["type"] == "image_url"]
     assert seen == ["data:image/jpeg;base64," + base64.b64encode(photo).decode()], [s[:60] for s in seen]
