@@ -61,9 +61,11 @@ def test_a_rule_files_what_is_there_then_new_mail_by_itself_until_stopped(bridge
     assert all("\\Seen" in fakes.imap.flags_of("Serveurs", m) for m in ("<h110@hetzner.com>", "<h111@hetzner.com>"))
     assert "<h112@hetzner.com>" in fakes.imap.message_ids("INBOX")
     assert rule_cards(bridge) == []
+    # counted once the mails are moved: a moment after the folder shows them
+    assert wait_until(lambda: [r["applied"] for r in rules(bridge)] == [2], timeout=20), rules(bridge)
     [row] = rules(bridge)
     assert row["line"] == "E-mails from hetzner.com go to “Serveurs”, marked as read"
-    assert (row["applied"], row["domain"], row["action"]) == (2, "hetzner.com", "move:Serveurs+mark_read")
+    assert (row["domain"], row["action"]) == ("hetzner.com", "move:Serveurs+mark_read")
 
     # a new mail: filed by itself through IDLE, no card, its text never read; the friend's mail stays
     assert wait_until(lambda: fakes.imap.idling >= 1, timeout=20)
