@@ -5227,8 +5227,7 @@ mod tests {
     #[test]
     fn a_purchase_without_a_payment_keeps_the_findings_and_stop_reason() {
         let findings = "La boutique exige une connexion. Elle a envoyé un code de validation.";
-        let report = format!("{findings} Je t’ai envoyé la validation du paiement.");
-        let result = payment::without_request("fr", &report, Some(LIMIT_REASON));
+        let result = payment::without_request("fr", findings, Some(LIMIT_REASON));
         assert!(result.starts_with("Je n’ai rien payé, aucune demande de paiement n’est partie."));
         assert!(result.contains("budget"));
         assert!(result.ends_with(findings));
