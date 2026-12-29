@@ -268,17 +268,19 @@ def the_report_comes(hermes, said="Three rabbit names: Noisette, Caramel, Pompon
 @pytest.mark.parametrize("session", ["api_task", "api_asked"])
 def test_a_sub_agent_that_only_says_where_its_report_is(bridges, fakes, session):
     """Review of 29/12: a sub-agent (a task's, or the conversation's own) wrote its report in a file and only said
-    where: the note gives its text, as a task's does; the file its `MEDIA:` line hands over goes with the message."""
+    where: the file goes with the message, as the one its `MEDIA:` line hands over. Its words come in Hermes' own
+    block (goal, context), longer than a short report: nothing here is measured against them."""
     bridge, hermes = a_tasks_sub_agent_scene(bridges, fakes)
     folder = bridge.state_dir / "shares" / "wellness"
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "lapins.md").write_text("# Lapins\n- Noisette\n- Caramel\n")
-    the_report_comes(hermes, "C'est écrit dans /partage/lapins.md.\nMEDIA:/partage/portrait.png", session)
+    the_report_comes(hermes, f"Goal: {'three rabbit names. ' * 40}\n--- RESULT ---\nC'est écrit dans /partage/lapins.md.\n"
+                             "MEDIA:/partage/portrait.png", session)
     assert wait_until(lambda: "r1" in hermes.started, timeout=20)
     turn = hermes.started["r1"]
     assert turn["session_id"] == "api_asked"
-    assert "/partage/lapins.md:\n# Lapins\n- Noisette\n- Caramel\n---\n" in turn["input"], turn["input"]
-    assert "End your message with these lines:\nMEDIA:/partage/portrait.png\nThis work also left" in turn["input"]
+    lines = "End your message with these lines:\nMEDIA:/partage/portrait.png\nMEDIA:/partage/lapins.md\n"
+    assert lines in turn["input"], turn["input"]
 
 
 @pytest.mark.slow

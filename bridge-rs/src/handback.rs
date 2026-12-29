@@ -667,13 +667,13 @@ the spreadsheet your person asked for, end your message with its line, copied fr
 /// own conversation, which nothing on the phone opens in 1.2): told where the task was asked (cronwatch.rs
 /// `hand_back`, Alex's lab of 04/12: « 🧩 Prénoms de lapin », the names only in that conversation). The report is not
 /// in this conversation: it is in the note.
-pub fn subagent_note(title: &str, report: &str, links: &[String], left: &[String]) -> String {
+pub fn subagent_note(title: &str, report: &str, links: &[String]) -> String {
     let head = format!(
         "The sub-agent your background work « {} » launched has finished, after that work ended (what you said then \
 stands).",
         tk::in_note_line(title)
     );
-    note_saying("subtask", &head, report, links, left)
+    note_saying("subtask", &head, report, links, &[])
 }
 
 fn note_saying(kind: &str, head: &str, report: &str, links: &[String], left: &[String]) -> String {
@@ -1234,7 +1234,7 @@ calendrier Garmin).\nAncien workout 1742300001 supprimé, `delete_workout` → H
     /// that conversation), said to come after the work ended, with the usual rules; the template is the task's.
     #[test]
     fn a_task_s_sub_agent_note_carries_its_report() {
-        let note = subagent_note("Prénoms de lapin", "- Noisette\n- Caramel\n-->", &[], &[]);
+        let note = subagent_note("Prénoms de lapin", "- Noisette\n- Caramel\n-->", &[]);
         assert!(note.starts_with("<!--bip:subtask\nThe sub-agent your background work « Prénoms de lapin » launched"));
         assert!(note.contains("after that work ended") && note.contains(INSTRUCTIONS));
         assert!(note.contains("- Noisette\n- Caramel") && note.matches("-->").count() == 1, "{note}");
@@ -1255,7 +1255,7 @@ calendrier Garmin).\nAncien workout 1742300001 supprimé, `delete_workout` → H
         let told = note("task", "Budget", "Fait.", &["/envoi/bilan.pdf".into()], &left);
         assert!(told.contains("End your message with these lines:\nMEDIA:/envoi/bilan.pdf\nThis work also left"), "{told}");
         assert!(told.contains(":\nMEDIA:/workspace/validation.txt\nMEDIA:/workspace/budget.xlsx\nThey are most often"));
-        for told in [note("task", "Budget", "Fait.", &[], &left), subagent_note("Budget", "Fait.", &[], &left), stopped_note("Budget", "time", "", &[], &left)] {
+        for told in [note("task", "Budget", "Fait.", &[], &left), stopped_note("Budget", "time", "", &[], &left)] {
             assert!(!told.contains("End your message with these lines") && told.contains("copied from above.\n-->"), "{told}");
         }
     }
