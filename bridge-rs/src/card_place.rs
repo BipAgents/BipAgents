@@ -1034,6 +1034,12 @@ fn told_words(config: &Config, card: &str, summary: &str, ok: bool) -> String {
     if let Some(words) = crate::tool_asks::resume_words(config, card, ok) {
         return words;
     }
+    if ok && card.starts_with(crate::routines::RUN_PREFIX) {
+        // a routine's own question (routines.rs `ask_once`), the only card of a routine told to its agent
+        return "« your question about your routine » (do it now with what that run found, then say in a few words that you \
+                will do it every time, until they say stop; the app has already added it to the routine: don't change it)"
+            .into();
+    }
     let by_bridge = card.starts_with(crate::mail_tidy::RUN_PREFIX) || card.starts_with(crate::mail_rules::RUN_PREFIX);
     match (ok && by_bridge, summary.is_empty()) {
         (true, true) => "« your request » — being done now by the app itself: don't do it again".to_string(),
@@ -1380,7 +1386,7 @@ pub(crate) fn owner_notices(
     notices
 }
 
-fn private_recipient(config: &Config, name: &str) -> bool {
+pub(crate) fn private_recipient(config: &Config, name: &str) -> bool {
     matches!(crate::family_agent::family_for_delivery(config, name), Ok(false))
         && matches!(crate::project_agent::project_for_delivery(config, name), Ok(false))
         && matches!(crate::agent_shares::shared_for_delivery(config, name), Ok(false))

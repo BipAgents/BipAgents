@@ -786,6 +786,7 @@ fn template_routine(agent: &str, routine: &Value, skills: &BTreeSet<String>) -> 
         suggested_silent: None,
         awaits_start: false,
         change: None,
+        asked: None,
         by: None,
         asker: None,
         say: None,

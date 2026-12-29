@@ -19,7 +19,8 @@
 //! its agent says so; made anywhere else (a task's, a routine's or a trigger's run, a watcher, a mail scan, a
 //! relative's turn, any turn the person didn't start): OFF until the person says « Oui » to ONE card (`bip-rout-<card>`)
 //! showing all it will run (Alex 11/11, audit PI-6). An agent's change (its words, its time, its end, back on): applied
-//! at once in the person's own turn, elsewhere a proposal with a card of its own. Each one made or changed: a line in
+//! at once in the person's own turn, elsewhere a proposal with a card of its own. A run may ask ONE question in the
+//! routine's life (`ask_once`, 1.3.3): « Oui » adds it to its words and does it at once. Each one made or changed: a line in
 //! « Ce que tes agents font tout seuls ». The apps make them with these routes (the bridge key), in Hermes' job shape
 //! so their models stay; their form asks whether it is silent (`muted`):
 //!
@@ -129,6 +130,9 @@ pub struct Routine {
     /// Changed or turned back on by its agent (`update`, `resume`): off until the person answers this change's card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<Change>,
+    /// Its one question to the person (`ask_once`): asked, it never asks again unless they said « Oui ».
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Asked>,
     /// A family agent's routine a member asked for (family_thread.rs, 12/11): her household. Its cards are hers
     /// (answered from her bridge, never in the creator's Boîte), its reports land in the family's conversation for
     /// everyone, its runs are counted to her.
@@ -188,6 +192,19 @@ pub struct Change {
     pub repeat: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approx: Option<bool>,
+    /// Asked by the routine's own run (`ask_once`): the question its card shows. « Oui » goes on with that run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Asked {
+    /// Answered « Oui », what it added still there: it may ask again one day.
+    #[serde(default)]
+    pub yes: bool,
+    /// Its words before that « Oui » when it was silent: the person back to them, it is silent again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<String>,
 }
 
 fn yes() -> bool {
@@ -218,6 +235,12 @@ static RUNNING: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::n
 /// Routine `id` runs now (task_frame.rs leaves it alone meanwhile).
 pub fn is_running(id: &str) -> bool {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner()).contains(id)
+}
+/// The cards of questions whose run still goes on (`ask_once`): a « Oui » then would change the routine under its report.
+static ASKING: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default);
+
+fn asking() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    ASKING.lock().unwrap_or_else(|e| e.into_inner())
 }
 /// When each agent's Hermes was last asked for its jobs (`migrate`).
 static TRIED: LazyLock<Mutex<std::collections::HashMap<String, f64>>> = LazyLock::new(Default::default);
@@ -936,6 +959,7 @@ fn build_framed(
         card: waits.then(|| Card { id: py::token_hex(6), at: now }),
         suggested_silent: None,
         change: None,
+        asked: None,
         awaits_start: waits,
         by: None,
         asker: None,
@@ -1057,6 +1081,7 @@ pub fn said(
         suggested_silent: None,
         awaits_start: false,
         change: None,
+        asked: None,
         by: None,
         asker: None,
         say: Some(say.to_string()),
@@ -1341,7 +1366,7 @@ fn items_of(config: &Config, agent: Option<&str>, keep: impl Fn(&Routine) -> boo
         if let Some(c) = &r.card {
             items.push((c.at, card_item(config, &r, c)));
         }
-        if let Some(ch) = &r.change {
+        if let Some(ch) = r.change.as_ref().filter(|ch| !asking().contains(&ch.card.id)) {
             items.push((ch.card.at, change_item(config, &r, ch)));
         }
     }
@@ -1563,6 +1588,18 @@ fn change_detail(r: &Routine, ch: &Change, zone: Tz, lang: &str) -> String {
     lines.join("\n")
 }
 
+/// Behind « i » of a routine's question: exactly what « Oui » adds to its words (`ask_once`: the rest is untouched).
+fn added_detail(r: &Routine, ch: &Change, lang: &str) -> String {
+    let (name, added) = (flat(&r.name, NAME_MAX), flat(&ch.prompt.replacen(&r.prompt, "", 1), PROMPT_MAX));
+    match lang {
+        "fr" => format!("Ajouté à la routine « {name} », à chaque fois : {added}"),
+        "de" => format!("Kommt jedes Mal zur Routine „{name}“ dazu: {added}"),
+        "es" => format!("Se añade a la rutina «{name}», cada vez: {added}"),
+        "nl" => format!("Komt er elke keer bij in de routine ‘{name}’: {added}"),
+        _ => format!("Added to the routine “{name}”, every time: {added}"),
+    }
+}
+
 /// The routine as `ch` would make it (its words, its clock, its end, « vers »).
 fn proposed_routine(r: &Routine, ch: &Change) -> Routine {
     let mut p = r.clone();
@@ -1575,6 +1612,9 @@ fn proposed_routine(r: &Routine, ch: &Change) -> Routine {
 fn change_line(config: &Config, r: &Routine, ch: &Change) -> String {
     let lang = crate::names::names(&crate::names::agent_language(config, &r.agent)).lang;
     let (who, name) = (flat(&shown_agent(config, &r.agent), 80), flat(&r.name, 80));
+    if let Some(question) = &ch.question {
+        return question.clone();
+    }
     let once = |s: &Schedule| matches!(s, Schedule::Once { .. });
     if once(&r.schedule) && !once(&ch.schedule) {
         let (p, zone) = (proposed_routine(r, ch), zone(config));
@@ -1586,11 +1626,15 @@ fn change_line(config: &Config, r: &Routine, ch: &Change) -> String {
 pub fn change_item(config: &Config, r: &Routine, ch: &Change) -> Dict {
     let lang = crate::names::names(&crate::names::agent_language(config, &r.agent)).lang;
     let summary = change_line(config, r, ch);
+    let detail = match ch.question {
+        Some(_) => added_detail(r, ch, &crate::names::agent_language(config, &r.agent)),
+        None => change_detail(r, ch, zone(config), lang),
+    };
     let item = json!({
         "agent": r.agent, "run_id": format!("{RUN_PREFIX}{}", ch.card.id), "request_id": ch.card.id,
         "command": format!("{TOOL_NAME} · {}", flat(&r.name, 80)), "description": summary,
         "choices": ["once", "deny"], "created_at": ch.card.at, "session_id": null,
-        "bip_summary": summary, "bip_detail": change_detail(r, ch, zone(config), lang),
+        "bip_summary": summary, "bip_detail": detail, "bip_detail_plain": ch.question.is_some(),
     });
     item.as_object().cloned().unwrap_or_default()
 }
@@ -1654,6 +1698,16 @@ fn settle_change(r: &mut Routine, ch: Change, yes: bool, zone: Tz) {
     }
     if moved {
         r.next_run = if r.enabled { next_run_of(r, py::time_time(), zone) } else { None };
+    }
+}
+
+/// The person's own change of its words (`before`: what they were) after a « Oui » to its question: something taken
+/// away (« stop ») and it never asks again; back to what it was, silent again if it was.
+fn taken_back(r: &mut Routine, before: &str) {
+    let Some(asked) = r.asked.as_mut().filter(|_| !r.prompt.contains(before)) else { return };
+    asked.yes = false;
+    if asked.silent.take_if(|words| flat(words, usize::MAX) == flat(&r.prompt, usize::MAX)).is_some() {
+        r.muted = true;
     }
 }
 
@@ -1818,6 +1872,13 @@ pub(crate) fn try_answer(config: &Config, agent: &str, card_id: &str, choice: &s
                 r.last_status.clear();
             }
             if let Some(ch) = r.change.take() {
+                if ch.question.is_some() && yes {
+                    let before = r.asked.take().and_then(|a| a.silent);
+                    let silent = if r.muted { Some(r.prompt.clone()) } else { before };
+                    (r.asked, r.muted) = (Some(Asked { yes: true, silent }), false);
+                } else if ch.question.is_some() {
+                    withdrawn = Some(ch.card.id.clone()); // « Non »: nothing to go on with, no turn
+                }
                 settle_change(r, ch, yes, zone);
             }
             return Some(r.clone());
@@ -1874,10 +1935,10 @@ pub(crate) fn try_answer(config: &Config, agent: &str, card_id: &str, choice: &s
 /// The hidden note a run reads after the routine's words: its rules travel in the message, never as run
 /// instructions (the system prompt stays the conversations', and with it the prompt cache).
 pub fn note(r: &Routine) -> String {
-    note_with_rule(r, SILENT_RULE)
+    note_with_rule(r, SILENT_RULE, "")
 }
 
-fn note_with_rule(r: &Routine, rule: &str) -> String {
+fn note_with_rule(r: &Routine, rule: &str, ask: &str) -> String {
     let ending = if rule.is_empty() { String::new() } else { format!(" If there is nothing new worth telling, {rule}.") };
     let skills = match r.skills.as_slice() {
         [] => String::new(),
@@ -1886,9 +1947,103 @@ fn note_with_rule(r: &Routine, rule: &str) -> String {
     format!(
         "{}\n\n<!--bip:routine\nThis is your routine « {} », started by its schedule: your person is not in this \
 conversation. Do it on your own with your tools, then end with a short message for them in their language, written \
-like a background task's report (what you did, what you found or made).{ending}{skills}\n-->",
+like a background task's report (what you did, what you found or made).{ending}{skills}{ask}\n-->",
         r.prompt, r.name
     )
+}
+
+/// Whether a run of `r` going on may ask its person one thing (`ask_once`): never asked (or « Oui » last time), working,
+/// coming back, no card of its waiting, and its agent nobody else's.
+fn may_ask(config: &Config, r: &Routine) -> bool {
+    is_running(&r.id)
+        && r.asked.as_ref().is_none_or(|a| a.yes)
+        && r.enabled
+        && !matches!(r.schedule, Schedule::Once { .. })
+        && r.repeat.is_none_or(|n| n > 1)
+        && r.frame.failures == 0
+        && r.frame.fix.is_none()
+        && r.change.is_none()
+        && r.by.is_none()
+        && r.asker.is_none()
+        && crate::card_place::private_recipient(config, &r.agent)
+}
+
+/// What a run that `may_ask` reads, last in its note: the model alone judges whether there is something to ask.
+fn ask_rule(config: &Config, r: &Routine) -> String {
+    if !may_ask(config, r) {
+        return String::new();
+    }
+    let others: Vec<String> = all(config, Some(&r.agent)).into_iter().filter(|x| x.id != r.id && x.plan.is_none())
+        .map(|x| format!("« {} »", flat(&x.name, NAME_MAX))).collect();
+    let others = if others.is_empty() { String::new() } else { format!(" (you also have {})", others.join(", ")) };
+    format!(
+        " One question is yours to ask, once: if what came this time could clearly give them more than this routine does, \
+with what it already reads, call {TOOL_NAME}: update, prompt (only the sentence to add to this routine) and question (the \
+short question, in their language). They answer on a card, never here: leave it out of your message. Their yes does it \
+now and every time. Nothing new, not sure, or another routine does it{others}: don't ask."
+    )
+}
+
+/// `routine_schedule` update of routine `id` by its own run: its one question, kept aside with its card (`Change`). None:
+/// not a question, the ordinary call.
+pub(crate) fn ask_once(config: &Config, id: &str, arguments: &Dict) -> Option<Called> {
+    let r = get(config, id)?;
+    let (name, question, added) = (arg(arguments, "name"), flat(&arg(arguments, "question"), 200), runnable(&arg(arguments, "prompt")));
+    // (in the turn that goes on after « Oui » too: the app has added it already)
+    let open = r.asked.as_ref().is_none_or(|a| a.yes && is_running(id));
+    if arg(arguments, "action") != "update"
+        || !(name.is_empty() || name == r.id || name.eq_ignore_ascii_case(&r.name))
+        || r.frame.repairing
+        || (open && question.is_empty() && (added.is_empty() || !may_ask(config, &r)))
+    {
+        return None;
+    }
+    let failed = |message: &str| Some(Called { result: tool_text(message, true), ..Called::default() });
+    if open && (question.is_empty() || added.is_empty()) {
+        return failed("Give both: prompt (only the sentence to add) and question (the short question to your person).");
+    }
+    // added to its words as they are: nothing of what the person approved is rewritten
+    let words = if added.contains(&r.prompt) { added } else { format!("{}\n{added}", r.prompt) };
+    if let Some(why) = too_long(&words) {
+        return failed(&why);
+    }
+    let card = Card { id: py::token_hex(6), at: py::time_time() };
+    let asked = update(config, id, |x| {
+        if !may_ask(config, x) || x.prompt != r.prompt {
+            return Err("Not done: this routine asks nothing more. Finish its work as it is.".into());
+        }
+        asking().insert(card.id.clone());
+        x.asked = Some(Asked { yes: false, ..x.asked.take().unwrap_or_default() });
+        x.change = Some(Change { card: card.clone(), resumed: false, prompt: words, schedule: x.schedule.clone(), until: None,
+                                 default_end: false, repeat: None, approx: None, question: Some(question.clone()) });
+        Ok(())
+    });
+    match asked {
+        Ok(Some(x)) => {
+            log_line(config, &x, false, true);
+            Some(Called {
+                result: tool_text("Asked: they answer on a card once this run is over. Finish your run as usual, without the \
+question; nothing else to tell: stay silent.", false),
+                touched: Some((x.id, false)),
+                card: Some((question, card.id)),
+                ..Called::default()
+            })
+        }
+        Ok(None) => failed("That routine is gone."),
+        Err(why) => failed(&why),
+    }
+}
+
+/// Its question's card (placed in its run's conversation already), shown and pushed once that run is over, silent or not.
+pub(crate) async fn show_question(state: AppState, agent: AgentConfig, id: String, line: String, card: String) {
+    while is_running(&id) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    asking().remove(&card);
+    if get(&state.config(), &id).and_then(|r| r.change).is_some_and(|ch| ch.card.id == card) {
+        crate::threads::threads_of(&state).touch(&agent.name, None, "asked").await;
+        state.push.notify_bridge_card(&agent.name, &line, "routine_request", &card).await;
+    }
 }
 
 /// Looks for due routines every `TICK_SECONDS`; each runs apart (one at a time per routine). The first look migrates
@@ -3028,7 +3183,8 @@ pub(crate) async fn run_report_with_clock(
     pipeline: &Pipeline, agent: &AgentConfig, r: &Routine, thread: &str, session: &str, generation: Option<i64>,
     clock: Option<&lab_delivery::ClockStart>,
 ) -> Result<crate::background_turn::Ran, crate::background_turn::NotRun> {
-    let prompt = if generation.is_some() { note_with_rule(r, "") } else { note(r) };
+    let rule = if generation.is_some() { "" } else { SILENT_RULE };
+    let prompt = note_with_rule(r, rule, &ask_rule(&pipeline.config.get(), r));
     let mut turn = Turn::new(agent, Kind::Routine, thread, prompt);
     turn.max_seconds = TURN_MAX_SECONDS;
     if generation.is_some() || clock.is_some() {
@@ -3405,6 +3561,7 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
             suggested_silent: None,
             awaits_start: false,
             change: None,
+            asked: None,
             by: None,
             asker: None,
             say: None,
@@ -3471,19 +3628,19 @@ pub fn tool() -> Value {
     what to do in your person's words), `update` (name, schedule and/or prompt), `pause`, `resume`, `delete`. \
     A schedule: a cron expression (`30 7 * * 1-5`), `every 2h`, `every day at 7:30`, `weekdays at 9am`, \
     `every monday 18h`, or a date and time (`2026-11-04T18:00`). Asked in a conversation with your person, `create` \
-    makes it on at once (and `update` changes it at once): tell them in a few plain words what it does and when. Made \
+    makes it on at once (and `update` changes it at once). Made \
     anywhere else (a task, a routine's run, a trigger) or after reading a web page, it waits for their yes on a card in \
     the app (an `update` too). \
     Its reports come to them in the \
     conversation, with a notification; they can make it silent, pause or delete it on the routine's page. Say how it ends: `until` (a date) or \
-    `repeat` (a number of runs) when your person said so; one you set up on your own with no end: after 90 days your \
-    person is asked whether to keep it, and it never stops without them. On a clock it runs « around » its time (a few minutes before or after): `approx: false` only when your person \
+    `repeat` (a number of runs) when your person said so. On a clock it runs « around » its time (a few minutes before or after): `approx: false` only when your person \
     asked for an exact time. For something that should react to an e-mail or a link, use routine_trigger instead.",
         "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["create", "list", "update", "pause", "resume", "run", "delete"]},
             "name": {"type": "string", "description": "a few words, in the person's language"},
             "schedule": {"type": "string"},
             "prompt": {"type": "string"},
+            "question": {"type": "string", "description": "only when your routine's note offers one"},
             "until": {"type": "string", "description": "its end: a date (2026-11-30, through that day) or a date and time"},
             "repeat": {"type": "integer", "minimum": 2, "description": "its end: how many runs"},
             "approx": {"type": "boolean", "description": "false: exactly at its time (your person asked so); default: around it"}},
@@ -3858,8 +4015,10 @@ turns it back on.",
                                 // applied at once (owner 10/12: no card in the person's own turn), as a « Oui »
                                 let card = Card { id: String::new(), at: now };
                                 let change = Change { card, resumed: back, prompt: words, schedule: clock, until,
-                                                      default_end, repeat, approx };
+                                                      default_end, repeat, approx, question: None };
+                                let before = x.prompt.clone();
                                 settle_change(x, change, true, zone);
+                                taken_back(x, &before);
                                 applied = Some(back);
                             }
                         } else if !changes {
@@ -3867,7 +4026,7 @@ turns it back on.",
                         } else {
                             let card = Card { id: py::token_hex(6), at: py::time_time() };
                             let proposal = Change { card, resumed: back, prompt: words, schedule: clock, until,
-                                                    default_end, repeat, approx };
+                                                    default_end, repeat, approx, question: None };
                             asked_card = Some(x.change.replace(proposal).map(|c| c.card.id));
                         }
                     }
@@ -3992,7 +4151,8 @@ fn person_edit(r: &mut Routine, b: Body, zone: Tz) -> Result<Option<String>, Str
         r.name = n.trim().into();
     }
     if let Some(p) = b.prompt.filter(|p| !p.trim().is_empty()) {
-        r.prompt = p.trim().into();
+        let before = std::mem::replace(&mut r.prompt, p.trim().into());
+        taken_back(r, &before);
         if r.say.is_some() {
             // a plan's moment: the person's new words are what it says
             r.say = Some(r.prompt.clone());
@@ -4252,6 +4412,7 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
             suggested_silent: None,
             awaits_start: false,
             change: None,
+            asked: None,
             by: None,
             asker: None,
             say: None,
@@ -4432,7 +4593,7 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         let mut r = said(&config);
         let proposal = Change { card: Card { id: "c1".into(), at: 0.0 }, resumed: false, prompt: "Ouvert : tap.pt".into(),
                                 schedule: r.schedule.clone(), until: None, default_end: false, repeat: None,
-                                approx: None };
+                                approx: None, question: None };
         settle_change(&mut r, proposal, true, Tz::UTC);
         assert_eq!(r.say.as_deref(), Some("Ouvert : tap.pt"));
     }
@@ -4572,7 +4733,7 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         update(config, id, |x| {
             x.change = Some(Change { card: card.clone(), resumed: back, prompt: prompt.unwrap_or(&x.prompt).into(),
                                      schedule: schedule.clone().unwrap_or(x.schedule.clone()), until: None,
-                                     default_end: false, repeat: None, approx: None });
+                                     default_end: false, repeat: None, approx: None, question: None });
             Ok(())
         })
         .unwrap();
@@ -4826,6 +4987,128 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         assert!(!page.enabled && page.frame.until.is_none(), "{:?}", page.frame);
     }
 
+    /// A routine of `vie`'s going on: what its run reads, and its question.
+    fn running(config: &Config, muted: bool) -> (Routine, RunningRoutine) {
+        let r = create(config, "vie", "Relevé", "every 6h", "Relève les mesures.\nRange-les.", None, Maker::Person { muted }).unwrap();
+        let guard = RunningRoutine::claim(&r.id).unwrap();
+        (r, guard)
+    }
+
+    fn agent_config(dir: &tempfile::TempDir) -> Config {
+        let mut config = fr_config(dir);
+        config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), ..Default::default() });
+        config
+    }
+
+    fn question(added: &str) -> Dict {
+        args(json!({"action": "update", "name": "Relevé", "prompt": added, "question": "Veux-tu que je les\ncompare ?"}))
+    }
+
+    /// The question of `r`'s run, its run over: its card's id.
+    fn asked(config: &Config, r: &Routine) -> String {
+        let called = ask_once(config, &r.id, &question("Compare-les aux précédentes.")).unwrap();
+        let (line, card) = called.card.clone().unwrap_or_else(|| panic!("{}", text_of(&called)));
+        assert_eq!(line, "Veux-tu que je les compare ?");
+        assert!(pending_items(config, None).is_empty(), "not before its run is over");
+        super::asking().remove(&card);
+        card
+    }
+
+    #[test]
+    fn a_routine_asks_once_on_a_card_and_silence_or_a_non_closes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = agent_config(&dir);
+        let (r, _run) = running(&config, true);
+        let rule = ask_rule(&config, &r);
+        assert!(rule.contains("One question is yours") && note_with_rule(&r, SILENT_RULE, &rule).ends_with("don't ask.\n-->"), "{rule}");
+        // its words without the question: told to give both, nothing asked
+        let half = ask_once(&config, &r.id, &args(json!({"action": "update", "prompt": "Compare."}))).unwrap();
+        assert!(half.card.is_none() && half.result["isError"] == true && get(&config, &r.id).unwrap().asked.is_none());
+        let card = asked(&config, &r);
+        let [item] = pending_items(&config, Some("vie")).try_into().unwrap();
+        assert_eq!((item["bip_summary"].as_str(), &item["choices"]), (Some("Veux-tu que je les compare ?"), &json!(["once", "deny"])));
+        assert_eq!(item["bip_detail"], "Ajouté à la routine « Relevé », à chaque fois : Compare-les aux précédentes.");
+        assert_eq!(crate::approval_level::classify_card(&item), "routine_change", "asked at every level");
+        // unanswered: the routine as it was, nothing more offered nor taken, whatever the words
+        let waiting = get(&config, &r.id).unwrap();
+        assert!(waiting.prompt == r.prompt && waiting.muted && ask_rule(&config, &waiting).is_empty());
+        for again in [question("Autre chose."), args(json!({"action": "update", "name": "Relevé", "schedule": "every 1h"}))] {
+            let again = ask_once(&config, &r.id, &again).unwrap();
+            assert!(again.card.is_none() && text_of(&again).contains("asks nothing more"), "{}", text_of(&again));
+        }
+        assert_eq!(get(&config, &r.id).unwrap().change, waiting.change);
+        // « Non »: as before, silent, and never again
+        let no = try_answer(&config, "vie", &card, "deny").unwrap().unwrap();
+        assert!(no.muted && no.prompt == r.prompt && no.change.is_none() && ask_rule(&config, &no).is_empty());
+        assert!(ask_once(&config, &r.id, &question("Autre chose.")).unwrap().card.is_none());
+    }
+
+    #[test]
+    fn a_oui_adds_its_words_and_stop_takes_them_back_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = agent_config(&dir);
+        let (r, run) = running(&config, true);
+        let card = asked(&config, &r);
+        let yes = try_answer(&config, "vie", &card, "once").unwrap().unwrap();
+        assert_eq!(yes.prompt, "Relève les mesures.\nRange-les.\nCompare-les aux précédentes.");
+        assert!(!yes.muted && yes.next_run == r.next_run && !ask_rule(&config, &yes).is_empty(), "heard, open again");
+        // the turn that goes on after « Oui » changes nothing more
+        drop(run);
+        assert!(ask_once(&config, &r.id, &args(json!({"action": "update", "prompt": "Compare-les."}))).unwrap().card.is_none());
+        let _run = RunningRoutine::claim(&r.id).unwrap();
+        // more asked by the person: kept, heard
+        let more = format!("{} En une ligne.", yes.prompt);
+        let chat = |prompt: &str| {
+            let a = args(json!({"action": "update", "name": "Relevé", "prompt": prompt}));
+            let called = call_for_household(&config, "vie", &a, None, true, false, None, None);
+            assert!(called.card.is_none(), "at once");
+            get(&config, &r.id).unwrap()
+        };
+        let kept = chat(&more);
+        assert!(!kept.muted && kept.asked.as_ref().is_some_and(|a| a.yes));
+        // « stop »: at once, no card, silent as it was, and it never asks again
+        let stopped = chat(&r.prompt);
+        assert!(stopped.muted && stopped.prompt == r.prompt && ask_rule(&config, &stopped).is_empty());
+    }
+
+    #[test]
+    fn a_routine_that_fails_ends_or_is_shared_asks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = agent_config(&dir);
+        let (r, run) = running(&config, false);
+        assert!(may_ask(&config, &r));
+        let closed: [fn(&mut Routine); 6] = [
+            |r| r.frame.failures = 1,
+            |r| r.enabled = false,
+            |r| r.schedule = Schedule::Once { at: 1.0 },
+            |r| r.repeat = Some(1),
+            |r| r.by = Some("lea".into()),
+            |r| r.asked = Some(Asked::default()),
+        ];
+        for (i, close) in closed.iter().enumerate() {
+            let mut x = r.clone();
+            close(&mut x);
+            assert!(!may_ask(&config, &x) && ask_rule(&config, &x).is_empty(), "case {i}");
+        }
+        std::fs::write(dir.path().join("read-shares.json"), r#"{"shares":{"x":{"agent":"vie","ends":9999999999}}}"#).unwrap();
+        assert!(!may_ask(&config, &r), "read by others");
+        assert!(ask_once(&config, &r.id, &question("Compare.")).unwrap().card.is_none());
+        std::fs::remove_file(dir.path().join("read-shares.json")).unwrap();
+        drop(run);
+        assert!(!may_ask(&config, &r), "only while it runs");
+    }
+
+    #[test]
+    fn a_book_without_asked_reads_and_one_never_asked_writes_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = agent_config(&dir);
+        let (r, _run) = running(&config, false);
+        let text = || std::fs::read_to_string(path(&config)).unwrap();
+        assert!(!text().contains("asked") && !text().contains("question"), "{}", text());
+        asked(&config, &r);
+        assert!(text().contains("\"asked\"") && try_load(&config).unwrap().unwrap().routines[0].asked == Some(Asked::default()));
+    }
+
     /// A place in French (the cards' words follow the agent's language, else the place's).
     fn fr_config(dir: &tempfile::TempDir) -> Config {
         let mut config = config_in(dir);
@@ -5037,7 +5320,7 @@ comme avant.\u{2029}\u{85}\u{b}\u{c}fin\u{61c}\u{2060}\u{ad}."
         let made = create(&config_in(&dir), "vie", "M", "every 2h", "x", None, Maker::Person { muted: false }).unwrap();
         let r = Routine { schedule: Schedule::Cron { expr: "0 8 * * 1".into() }, ..made };
         let card = Card { id: "c".into(), at: 0.0 };
-        let ch = Change { card, resumed: false, prompt: "x".into(), schedule: Schedule::Interval { minutes: 120 }, until: None, default_end: false, repeat: None, approx: None };
+        let ch = Change { card, resumed: false, prompt: "x".into(), schedule: Schedule::Interval { minutes: 120 }, until: None, default_end: false, repeat: None, approx: None, question: None };
         let d = change_detail(&r, &ch, Tz::UTC, "en");
         assert_eq!(d, "When: every Monday at 8:00 → every 2 h\nWhat it does: x\nUntil you answer, it carries on as before.");
         assert!(change_detail(&r, &ch, Tz::UTC, "es").ends_with("Mientras no respondas, sigue como antes."));
