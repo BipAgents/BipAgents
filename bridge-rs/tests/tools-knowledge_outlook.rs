@@ -99,7 +99,7 @@ async fn connected_once_mail_read_searched_drafted_and_tidied_after_a_card() {
     let (failed, text) = tool(&app, "mail_search", json!({}), "h1").await;
     assert!(!failed, "{text}");
     // (the folder's name as Graph gives it; an English agent reads the app's « Boîte » as « Inbox »: names.rs)
-    assert!(text.contains("Outlook › ") && text.contains("réception") && text.contains("id outlook|inbox|"), "{text}");
+    assert!(text.contains("Outlook › ") && text.contains("réception") && text.contains("id \"outlook|inbox|"), "{text}");
     one_block(&text);
     assert!(text.find("Votre facture").unwrap() < text.find("Soldes").unwrap(), "newest first: {text}");
     let (failed, text) = tool(&app, "mail_search", json!({"query": "facture", "sender": "edf.fr"}), "h1").await;
@@ -107,7 +107,7 @@ async fn connected_once_mail_read_searched_drafted_and_tidied_after_a_card() {
     let search = graph.lock().unwrap().requests.iter().rev().find(|r| r.1.ends_with("/messages")).cloned().unwrap();
     assert_eq!(params(&search.2)["$search"], "\"facture from:edf.fr\"");
     assert!(search.5.contains("ImmutableId"), "Graph's ids that never change: {search:?}");
-    let id = text.split("id ").nth(1).unwrap().split(' ').next().unwrap().to_string();
+    let id = text.split("id \"").nth(1).unwrap().split('"').next().unwrap().to_string();
     let (failed, none) = tool(&app, "mail_search", json!({"query": "introuvable"}), "h1").await;
     assert!(!failed && none.contains("No e-mail found"), "{none}");
     let (failed, none) = tool(&app, "mail_search", json!({"folder": "Rangement"}), "h1").await;
@@ -131,7 +131,7 @@ async fn connected_once_mail_read_searched_drafted_and_tidied_after_a_card() {
 
     // a reply drafted: to the mail's Reply-To, never to an address read in its text; one per mail; never sent
     let (_, tickets) = tool(&app, "mail_search", json!({"query": "Ticket"}), "h1").await;
-    let ticket = tickets.split("id ").nth(1).unwrap().split(' ').next().unwrap().to_string();
+    let ticket = tickets.split("id \"").nth(1).unwrap().split('"').next().unwrap().to_string();
     let (failed, said) =
         tool(&app, "mail_draft", json!({"reply_to_id": ticket, "to": "pirate@evil.example", "subject": "Re", "body": "x"}), "h1").await;
     assert!(failed && said.contains("support@service.example"), "{said}");
@@ -210,7 +210,7 @@ async fn an_outlook_draft_encloses_files_and_the_agent_replaces_only_its_own() {
     let (k, v) = auth();
     assert_eq!(connect(&app, &[(k, v.as_str())], "good").await.0, 200);
     let (_, tickets) = tool(&app, "mail_search", json!({"query": "Ticket"}), "h1").await;
-    let ticket = tickets.split("id ").nth(1).unwrap().split(' ').next().unwrap().to_string();
+    let ticket = tickets.split("id \"").nth(1).unwrap().split('"').next().unwrap().to_string();
     let reply = |body: &str, files: Value, replace: bool| {
         json!({"reply_to_id": ticket, "subject": "Re: Ticket 42", "body": body, "files": files, "replace": replace})
     };

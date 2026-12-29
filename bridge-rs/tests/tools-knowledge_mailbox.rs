@@ -309,7 +309,7 @@ fn the_agent_searches_reads_and_drafts_in_its_mailboxes_only() {
     let owner = format!("{}{}", mailbox::owner_line(&["alex@gmail.com".to_string()]), mailbox::UNTRUSTED);
     assert!(found.starts_with(&owner), "{found}");
     assert!(
-        found.contains("id a1|INBOX|102") && found.contains("Repas dimanche") && found.contains("Relevé d'octobre"),
+        found.contains("id \"a1|INBOX|102\"") && found.contains("Repas dimanche") && found.contains("Relevé d'octobre"),
         "{found}"
     );
     assert!(found.find("a1|INBOX|102").unwrap() < found.find("a1|INBOX|101").unwrap()); // newest first
@@ -542,7 +542,7 @@ fn hydroxide_in_clear_on_this_machine_is_a_normal_mailbox() {
     let call = |name: &str, a: Value| text(mailbox::call(&config, "wellness", name, &args(a), &opener));
     let (failed, found) = call("mail_search", json!({"query": "facture", "days": 30}));
     assert!(!failed, "{found}");
-    assert!(found.contains("id p1|INBOX|7") && found.contains("from Energie <factures@energie.example>"), "{found}");
+    assert!(found.contains("id \"p1|INBOX|7\"") && found.contains("from Energie <factures@energie.example>"), "{found}");
     assert!(found.contains("\n  Votre facture est disponible, montant 42,10 €.") && !found.contains("Content-"));
     let (_, read) = call("mail_read", json!({"id": "p1|INBOX|7"}));
     assert!(read.contains("Votre facture est disponible") && read.contains("not opened): facture-octobre.pdf"));

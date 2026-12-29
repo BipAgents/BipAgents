@@ -119,7 +119,7 @@ fn the_support_routine_through_hydroxide() {
         listed
             .lines()
             .filter(|l| l.starts_with("- id "))
-            .map(|l| (l.rsplit(" · ").next().unwrap().to_string(), l[5..].split(" · ").next().unwrap().to_string()))
+            .map(|l| (l.rsplit(" · ").next().unwrap().to_string(), l[5..].split(" · ").next().unwrap().trim_matches('"').to_string()))
             .collect()
     };
     let bulk = |a: Value| {

@@ -613,7 +613,7 @@ pub fn one_block(text: &str) {
 
 /// The id of the line of `text` that names `what` (« - id <id> · … »).
 pub fn id_of(text: &str, what: &str) -> String {
-    text.lines().find(|l| l.contains(what)).unwrap().split("id ").nth(1).unwrap().split(' ').next().unwrap().to_string()
+    text.lines().find(|l| l.contains(what)).unwrap().split("id ").nth(1).unwrap().split(' ').next().unwrap().trim_matches('"').to_string()
 }
 
 /// The card `prefix…` once it shows (not answered).

@@ -1080,17 +1080,24 @@ pub(super) fn workspace_relative(profile: &LoadedProfile, raw: &str) -> Option<P
     relative_within_root(&profile.terminal.cwd, raw, true)
 }
 
+fn escapes(profile: &LoadedProfile, raw: &str, write: bool) -> String {
+    let said = format!("path `{raw}` escapes the {}agent workspace", if write { "writable " } else { "" });
+    if profile.coexist_without_sandbox() {
+        return said;
+    }
+    format!("{said}: your files are in /workspace, /partage, /envoi, and to read only /fichiers and /lecture")
+}
+
 /// Where `raw` is: in the folder mounted there (the most specific one, what the agent's programs see), else in its
 /// workspace. The open folder and the name inside it. To write: the workspace and the agent's own folders only.
 pub(super) fn placed(profile: &LoadedProfile, raw: &str, write: bool) -> Result<(crate::beneath::Dir, PathBuf), String> {
-    let refused = || format!("path `{raw}` escapes the {}agent workspace", if write { "writable " } else { "" });
+    let refused = || escapes(profile, raw, write);
     let inside = workspace_relative(profile, raw);
     let path = inside.as_ref().map_or_else(|| raw.trim().into(), |rel| Path::new("/workspace").join(rel));
     let volume = super::volume::Volume::at(profile, &path)
         .filter(|v| v.target != Path::new("/workspace") || !super::work_folder::left_aside(profile, v.source));
     let (dir, rel) = if let Some(v) = volume {
-        // The bridge's own named volumes are only read in the container.
-        if profile.coexist_without_sandbox() || !(v.own() || (!write && v.source.starts_with('/'))) {
+        if profile.coexist_without_sandbox() || write && !v.own() {
             return Err(refused());
         }
         let dir = v.folder()
@@ -1116,7 +1123,7 @@ fn open_readable_file_beneath(profile: &LoadedProfile, raw: &str) -> Result<std:
         }
     }
     if profile.coexist_without_sandbox() {
-        return Err(format!("path `{raw}` escapes the agent workspace"));
+        return Err(escapes(profile, raw, false));
     }
     for ro in &profile.read_only_paths {
         if ro.exists() {
@@ -1129,22 +1136,16 @@ fn open_readable_file_beneath(profile: &LoadedProfile, raw: &str) -> Result<std:
             }
         }
     }
-    Err(format!("path `{raw}` escapes the agent workspace"))
+    Err(escapes(profile, raw, false))
 }
 
-/// A file whole, up to `max` bytes. The container's output is cut far too soon to carry one out of the bridge's own volumes:
-/// opened there as elsewhere, name by name, never through a link.
+/// A file whole, up to `max` bytes, opened name by name, never through a link: in the bridge's own volumes too, the
+/// container's output is cut far too soon to carry one out.
 async fn read_whole(profile: &LoadedProfile, raw: &str, max: u64) -> Result<Vec<u8>, String> {
     let (profile, raw) = (profile.clone(), raw.trim().to_owned());
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
-        let file = open_readable_file_beneath(&profile, &raw).or_else(|refused| {
-            let path = Path::new(&raw);
-            let volume = super::volume::Volume::at(&profile, path)
-                .filter(|v| !v.source.starts_with('/') && !profile.coexist_without_sandbox()).ok_or(refused)?;
-            let rel = path.strip_prefix(volume.target).map_err(|e| e.to_string())?;
-            crate::beneath::open_file(&volume.folder()?, rel).map_err(|e| format!("can't open `{raw}`: {e}"))
-        })?;
+        let file = open_readable_file_beneath(&profile, &raw)?;
         let mut bytes = Vec::new();
         file.take(max + 1).read_to_end(&mut bytes).map_err(|e| format!("can't read `{raw}`: {e}"))?;
         if bytes.len() as u64 > max {
@@ -1184,9 +1185,22 @@ pub async fn exec_read_file_with_config(
     profile: &LoadedProfile,
     args: &Map<String, Value>,
 ) -> Result<String, String> {
-    let read = exec_read_file(profile, args).await;
-    // What a folder of the bridge's own volumes holds, `/lecture` above them too, is only seen in the agent's container.
     let raw = args.get("path").and_then(Value::as_str).unwrap_or("");
+    // what its browser downloaded, by the name its other tools take (sent_files.rs): on no mount of its sandbox
+    if Path::new(raw.trim()).starts_with(crate::browsers::DOWNLOADS) {
+        let mut read = Ok("Your browser has downloaded nothing yet.".to_string());
+        for dir in crate::browsers::downloads_dirs(config, &profile.agent_name).iter().filter(|dir| dir.is_dir()) {
+            let mut seen = profile.clone();
+            seen.terminal.docker_volumes.push(format!("{}:{}:ro", dir.display(), crate::browsers::DOWNLOADS));
+            read = exec_read_file(&seen, args).await;
+            if read.is_ok() {
+                break;
+            }
+        }
+        return read;
+    }
+    let read = exec_read_file(profile, args).await;
+    // `/lecture` above the shared folders is only seen in the agent's container.
     if read.is_err() && is_container_volume_path(raw)
         && matches!(
             super::sandbox_exec::resolve_sandbox_mode(config, profile).await,
@@ -1311,7 +1325,7 @@ pub async fn exec_search_files(profile: &LoadedProfile, args: &Map<String, Value
         let start_dir = if let Ok((root, rel)) = &place {
             root.sub(rel).map_err(|e| format!("search_files path error: {e}"))?
         } else if prof.coexist_without_sandbox() {
-            return Err(format!("path `{sub}` escapes the agent workspace"));
+            return Err(escapes(&prof, &sub, false));
         } else {
             let mut found = None;
             for ro in &prof.read_only_paths {
@@ -1324,7 +1338,7 @@ pub async fn exec_search_files(profile: &LoadedProfile, args: &Map<String, Value
                     }
                 }
             }
-            found.ok_or_else(|| format!("path `{sub}` escapes the agent workspace"))?
+            found.ok_or_else(|| escapes(&prof, &sub, false))?
         };
         let mut hits = Vec::new();
         // The folders mounted below, by their name from there: searched in place of what they hide.
