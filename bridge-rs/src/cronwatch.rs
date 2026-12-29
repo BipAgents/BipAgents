@@ -577,15 +577,13 @@ impl CronWatcher {
                 links.push(path);
             }
         }
-        // a file of its agent's own folders the report only cites (« c'est dans /partage/rapport.md »): attached too
-        // (07/12, cited_files.rs `of_work`; never another agent's it reads)
-        for path in crate::cited_files::of_work(&config, agent, report, &[], 0.0) {
-            if !links.contains(&path) && links.len() < hb::LINKS_MAX {
-                links.push(path);
-            }
-        }
-        let lines: String = links.iter().map(|l| format!("MEDIA:{l}\n")).collect();
-        let end = if lines.is_empty() { String::new() } else { format!("End your message with these lines:\n{lines}") };
+        // a file of its agent's own folders the report only cites (« c'est dans /partage/rapport.md »): told to the
+        // agent, which attaches it if its person wants it (cited_files.rs `of_work`; never another agent's it reads)
+        let (given, mut left) = crate::cited_files::of_work(&config, agent, report, &[], 0.0);
+        links.extend(given);
+        links.truncate(hb::LINKS_MAX);
+        left.retain(|path| !links.contains(path));
+        let end = hb::files_rule(&links, &left);
         let finished = if count > 1 {
             format!(
                 "The {count} background sub-tasks you delegated are finished: their reports are the {count} \
@@ -611,7 +609,7 @@ messages just before this note"
         if let Some(job) = &task {
             let title = crate::tools_knowledge::str_or_empty(job.get("title"));
             request.title = title.clone();
-            request.note = hb::subagent_note(&title, report, &request.links);
+            request.note = hb::subagent_note(&title, report, &request.links, &left);
             request.fallback = hb::subagent_template(&lang, &title, report, &request.links, hb::today(&config));
             request.recap = Some(hb::recap(&title, report));
             request.since = job.get("created").and_then(Value::as_f64).or(since);

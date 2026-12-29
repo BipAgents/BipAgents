@@ -6557,9 +6557,9 @@ fn navigation_blocker_is_explained_once_even_on_rescue_and_handback() {
     let profile = load_profile(&cfg, &agent);
     for text in [
         build_prompt(&profile, None, false, &HashSet::new()).system_prompt,
-        handback::stopped_note("Order", "loop", "", &[]),
-        handback::note("task", "Order", "A login is required.", &[]),
-        handback::note("task", "Order", "", &["/bipagents/pages/test/p.html".into()]),
+        handback::stopped_note("Order", "loop", "", &[], &[]),
+        handback::note("task", "Order", "A login is required.", &[], &[]),
+        handback::note("task", "Order", "", &["/bipagents/pages/test/p.html".into()], &[]),
         loop_brake::rescue_input_said(&loop_brake::Over::PageReads, "fr", &[], None),
     ] {
         for rule in ["one short sentence", "what is missing", "never guess", "do not repeat", "20 words", "No recap"] {
