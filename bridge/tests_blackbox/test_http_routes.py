@@ -48,6 +48,7 @@ def test_agents_listing(bridge):
     resp = bridge.get("/v1/agents", headers=AUTH)
     listing = resp.json()
     assert all(a.pop("group", "") == "" for a in listing["agents"])   # agent groups: Rust only
+    assert all(a.pop("ordered", False) is False for a in listing["agents"])   # the person's order: Rust only
     assert all((a.pop("outfit", ""), a.pop("costumes", True)) == ("", True) for a in listing["agents"])   # costumes: Rust only
     assert all(a.pop("family", False) is False for a in listing["agents"])   # the family's agent: Rust only
     assert all(a.pop("project", None) is None for a in listing["agents"])   # project agents: Rust only

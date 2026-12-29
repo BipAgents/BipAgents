@@ -169,7 +169,7 @@ pub const FILES: &[(&str, Goes)] = &[
     ("connector-data", WithAgent(|c, g| child(c, "connector-data", &g.agent))),
     ("templates", WithAgent(crate::templates::erase)),
     ("agent_proactive.json", WithAgent(crate::agent_proactive::erase)),
-    ("agent_groups.json", WithAgent(|c, g| crate::agent_groups::set_group(c, &g.agent, "").map(|_| ()))),
+    ("agent_groups.json", WithAgent(|c, g| crate::agent_groups::forget(c, &g.agent))),
     ("agent-shares.json", WithAgent(crate::agent_shares::erase)),
     ("family-news.json", WithAgent(crate::family_news::erase)),
     ("sent-photos.json", WithAgent(crate::files_kept::erase)),

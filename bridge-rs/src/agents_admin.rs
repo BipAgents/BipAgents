@@ -3877,7 +3877,7 @@ async fn forget_rights(state: &AppState, agent: &AgentConfig, family: bool) -> a
     if family {
         crate::family_agent::deleted(state, agent); // the members' apps drop it at once
     }
-    crate::agent_groups::set_group(&state.config(), &agent.name, "")?;
+    crate::agent_groups::forget(&state.config(), &agent.name)?;
     crate::connectors::forget(&state.config(), &agent.name); // its connectors (connectors.rs)
     crate::drives::forget_agent(&state.config(), &agent.name).await; // its online documents' folders
     crate::obsidian::forget_agent(&state.config(), &agent.name); // the Obsidian vault's agents

@@ -57,6 +57,28 @@ def test_a_new_agent_in_a_group_and_its_group_gone_with_it(bridges, fakes):
     assert "budget" not in (bridge.state_dir / "agent_groups.json").read_text()
 
 
+def test_one_order_for_every_app(bridges, fakes):
+    """Alex 29/12: moved on his iPhone, the Mac kept the bridge's order."""
+    bridge = bridges.new()
+    managed_install(bridge, fakes, agents=(), public_hub_url="https://mini.ts.net:8642")
+    bridge.start()
+    for name in ("Budget", "Vie", "Maison"):
+        assert bridge.post("/v1/agents", headers=AUTH, json={"name": name, "kind": "finance"}).status_code == 201
+
+    def listed():
+        return [(a["id"], a["ordered"]) for a in bridge.get("/v1/agents", headers=AUTH).json()["agents"]]
+    before = [i for i, ordered in listed() if not ordered]
+    assert before[-3:] == ["budget", "vie", "maison"] and len(before) == len(listed())   # no order given yet
+    told = bridge.put("/v1/agent-order", headers=AUTH, json={"agents": ["maison", "nobody", "budget"]})
+    assert told.status_code == 200 and told.json() == {"agents": ["maison", "budget"]}
+    assert listed()[:3] == [("maison", True), ("budget", True), ([i for i in before if i not in ("maison", "budget")][0], False)]
+    assert bridge.delete("/v1/agents/maison", headers=AUTH).status_code == 204
+    assert listed()[0] == ("budget", True)
+    assert json.loads((bridge.state_dir / "agent_groups.json").read_text())["order"] == ["budget"]
+    assert bridge.put("/v1/agent-order", json={"agents": []}).status_code in (401, 403)
+    assert bridge.put("/v1/agent-order", headers=AUTH, json={"agents": "budget"}).status_code == 422
+
+
 def kept_before(bridge, days):
     """The choice a person made before 1.2 (its switch is gone from the apps, the value kept: files_kept.rs)."""
     (bridge.state_dir / "files.json").write_text(json.dumps({"kept_days": days}))

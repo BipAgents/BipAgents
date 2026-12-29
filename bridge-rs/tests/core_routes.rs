@@ -71,7 +71,7 @@ async fn agents_listing() {
         json!({"bridge": {"url": null, "lan": null},
                "agents": [{"id": "wellness", "name": "Wellness", "voice": "pocket:colibri", "server_voice": null, "category": null,
                            "color": null, "outfit": "", "costumes": true, "language": null, "url": null, "family": false, "project": null,
-                           "requested": null, "group": ""}],
+                           "requested": null, "group": "", "ordered": false}],
                "unclaimed": []})
     );
     // FastAPI's JSON: compact, keys in the dict's order.
