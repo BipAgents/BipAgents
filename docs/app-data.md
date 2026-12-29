@@ -107,10 +107,10 @@ their server on the all-included offer. Everything personal goes here, with that
   first, never both phones): its description also carries the task's mark
   (`BipAgents · Carnet ^t…`, « Rappel de BipAgents » for the person's own task); ticked or removed in the Carnet, its
   event is taken off the same way. The Android app says a task or a proposal's « Oui » comes from it (`phone`).
-- **Shared to the app** (`ShareExtension/`, `App/Model/SharedInbox.swift`, Android `ui/SharedMessage.kt`): a message or
-  screenshots shared to BipAgents are handed to the agent the person picks, as a draft and attachments in its
+- **Shared to the app** (`ShareExtension/`, `App/Model/SharedInbox.swift`, Android `ui/SharedMessage.kt`): a message,
+  photos or files shared to BipAgents are handed to the agent the person picks, as a draft and attachments in its
   conversation, sent only when the person taps Send. The iOS share extension writes them to the App Group
-  (`share/<id>/`, deleted when opened, or after an hour). A reply the agent drafts (a ```draft block) gets « Envoyer
+  once the agent is picked (`share/<id>/`, deleted when opened, or after an hour). A reply the agent drafts (a ```draft block) gets « Envoyer
   avec… », the system share sheet: the app never sends it. The share sheet also lists the agents relatives share with
   the person (read from the app's own list in the App Group, `share-targets.json`).
 - **An agent a relative hosts** (`bridge-rs/src/family_thread.rs`, `agent_shares.rs`, `shared_files.rs`,

@@ -114,10 +114,10 @@ de l’offre tout compris. Tout ce qui est personnel va ici, avec la clé de ce 
   jamais les deux) : sa description porte aussi la marque de la tâche (`BipAgents · Carnet ^t…`,
   « Rappel de BipAgents » pour une tâche de la personne elle-même) ; cochée ou retirée dans le Carnet, son événement
   est retiré de la même façon. L’app Android dit qu’une tâche ou le « Oui » à une proposition vient d’elle (`phone`).
-- **Partagé vers l’app** (`ShareExtension/`, `App/Model/SharedInbox.swift`, Android `ui/SharedMessage.kt`) : un message
-  ou des captures partagés vers BipAgents vont à l’agent que la personne choisit, en brouillon et pièces jointes dans sa
+- **Partagé vers l’app** (`ShareExtension/`, `App/Model/SharedInbox.swift`, Android `ui/SharedMessage.kt`) : un message,
+  des photos ou des fichiers partagés vers BipAgents vont à l’agent que la personne choisit, en brouillon et pièces jointes dans sa
   conversation, envoyés seulement quand elle touche Envoyer. L’extension de partage iOS les écrit dans l’App Group
-  (`share/<id>/`, effacé à l’ouverture, ou au bout d’une heure). Une réponse que l’agent rédige (un bloc ```draft) a
+  une fois l’agent choisi (`share/<id>/`, effacé à l’ouverture, ou au bout d’une heure). Une réponse que l’agent rédige (un bloc ```draft) a
   « Envoyer avec… », la feuille de partage du système : l’app ne l’envoie jamais. La feuille de partage liste aussi les
   agents que des proches partagent avec la personne (lus dans la liste de l’app, dans l’App Group,
   `share-targets.json`).
