@@ -16,10 +16,11 @@
 //! vanished (Alex, 17/11). Before the first measure it is null, and one is asked of the background loop.
 //!
 //! A photo sent in a conversation and never filed is erased after 30 days whatever the choice (Carnet v2, Alex 9/11):
-//! « filed » is a photo the Carnet names (a page holds its file's name) or one under `notebook/` (the Papiers, B3).
+//! « filed » is a photo the Carnet names (a page holds its file's name), as long as it does.
 //!
 //! A file one of the agent's routines reads (paused ones too) stays as long as one cites it ([`cited`]), then follows the
-//! rules above (29/12: Support's reply kit, read twice a day, went after 30 days).
+//! rules above (29/12: Support's reply kit, read twice a day, went after 30 days). So does any file a page of the Carnet
+//! names, by its stored name.
 //! No Python counterpart.
 
 use std::collections::{HashMap, HashSet};
@@ -108,27 +109,29 @@ fn photo_file(config: &Config, agent: &str, path: &str) -> Option<PathBuf> {
     Some(Path::new(host).join(relative))
 }
 
-/// Whether the Carnet holds the photo: a page names its file, or it is under `notebook/`.
-fn filed(config: &Config, file: &Path) -> bool {
-    let notebook = crate::notebook::root(config);
-    if file.starts_with(&notebook) {
-        return true;
-    }
-    let Some(name) = file.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
-    [crate::notebook::Part::Main, crate::notebook::Part::Health].into_iter().any(|part| {
-        crate::notebook::all_pages(config, part).iter().any(|(_, page)| page.body.contains(&name))
-    })
-}
-
-/// The agent's stored uploads (`<month>/<id12>-<name>`) its routines cite, its triggers included: in their words, or in
-/// its own skills they name. An error when its routines can't be read now: nothing of its may be purged on it.
+/// The agent's stored uploads (`<month>/<id12>-<name>`) the Carnet names, or its routines cite, its triggers included: in
+/// their words, or in its own skills they name. An error when its routines can't be read now: nothing of its may be purged on it.
 pub async fn cited(state: &AppState, agent: &AgentConfig) -> anyhow::Result<HashSet<String>> {
     let config = state.config();
     let mut said = crate::routines::said_by(state, agent).await?;
     let triggers = crate::triggers::snapshot(&config)?.triggers;
     said.extend(triggers.into_iter().filter(|t| t.agent == agent.name).map(|t| t.prompt));
     let agent = agent.clone();
-    Ok(tokio::task::spawn_blocking(move || cited_in(&config, &agent, said)).await?)
+    Ok(tokio::task::spawn_blocking(move || {
+        let mut out = cited_in(&config, &agent, said);
+        out.extend(in_pages(&config, &agent));
+        out
+    }).await?)
+}
+
+/// Those a page of the Carnet names.
+fn in_pages(config: &Config, agent: &AgentConfig) -> Vec<String> {
+    use crate::notebook::{all_pages, Part};
+    let pages: String = [Part::Main, Part::Health].into_iter().flat_map(|part| all_pages(config, part)).map(|(_, p)| p.body + "\n").collect();
+    crate::sandbox::stored_files(Path::new(agent.upload_dir_host.as_deref().unwrap_or_default())).into_keys()
+        .filter(|file| file.file_name().is_some_and(|name| pages.contains(&*name.to_string_lossy())))
+        .map(|file| file.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Cited: by its stored name, whatever the folders before it (this machine's, the sandbox's); by the path of its month's
@@ -208,15 +211,9 @@ pub fn purge_photos(config: &Config, cited: &HashMap<String, HashSet<String>>, n
         let path = item.get("path").and_then(Value::as_str).unwrap_or("").to_string();
         let at = item.get("at").and_then(Value::as_f64).unwrap_or(now);
         let Some(file) = photo_file(config, &agent, &path).filter(|f| f.is_file()) else { continue };
-        let read = cited.get(&agent).is_none_or(|c| c.iter().any(|stored| file.ends_with(stored)));
-        if now - at < PHOTO_DAYS * 86400.0 || read {
+        if now - at < PHOTO_DAYS * 86400.0 || cited.get(&agent).is_none_or(|c| c.iter().any(|stored| file.ends_with(stored))) {
             kept.push(item);
-            continue;
-        }
-        if filed(config, &file) {
-            continue; // the Carnet's now: no longer followed
-        }
-        if std::fs::remove_file(&file).is_ok() {
+        } else if std::fs::remove_file(&file).is_ok() {
             removed += 1;
             if !agents.contains(&agent) {
                 agents.push(agent);
@@ -339,18 +336,22 @@ mod tests {
             ..Default::default()
         });
         let now = 1_800_000_000.0;
-        for (name, age) in [("a1-old.jpg", 31.0), ("b2-filed.jpg", 31.0), ("c3-new.jpg", 2.0)] {
+        for (name, age) in [("a1-old.jpg", 31.0), ("0123456789b2-filed.jpg", 31.0), ("c3-new.jpg", 2.0)] {
             std::fs::write(uploads.join("2026-10").join(name), b"jpg").unwrap();
             note_photo(&config, &agent, &format!("/uploads/2026-10/{name}"), now - age * 86400.0).unwrap();
         }
         let who = crate::notebook::Who::you(&config);
-        crate::notebook::note(&config, crate::notebook::Part::Main, "subject", "Maison", "", &["Photo du compteur : b2-filed.jpg".into()], &[], "", "", &who).unwrap();
+        crate::notebook::note(&config, crate::notebook::Part::Main, "subject", "Maison", "", &["Photo du compteur : 0123456789b2-filed.jpg".into()], &[], "", "", &who).unwrap();
         let none = HashMap::from([(agent.clone(), HashSet::new())]);
-        let (removed, agents) = purge_photos(&config, &none, now);
+        let named = HashMap::from([(agent.clone(), in_pages(&config, &config.agents[&agent]).into_iter().collect())]);
+        let (removed, agents) = purge_photos(&config, &named, now);
         assert_eq!((removed, agents), (1, vec![agent.clone()]));
         assert!(!uploads.join("2026-10/a1-old.jpg").exists());
-        assert!(uploads.join("2026-10/b2-filed.jpg").exists(), "filed in the Carnet: kept");
+        assert!(uploads.join("2026-10/0123456789b2-filed.jpg").exists(), "filed in the Carnet: kept");
         assert!(uploads.join("2026-10/c3-new.jpg").exists(), "2 days old: kept");
+        // the page forgotten (« oublie ça »), whatever the days kept
+        assert_eq!(purge_photos(&config, &none, now).0, 1);
+        assert!(!uploads.join("2026-10/0123456789b2-filed.jpg").exists());
         assert_eq!(photos(&config).len(), 1, "only the new one is still followed");
         // a path that leads out of the uploads is never followed
         note_photo(&config, &agent, "/uploads/../etc/passwd", now - 40.0 * 86400.0).unwrap();

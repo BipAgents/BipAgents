@@ -494,7 +494,7 @@ async fn purge_loop(state: AppState) {
             let mut cited = std::collections::HashMap::new();
             for agent in config.agents.values() {
                 if let Some(root) = agent.upload_dir_host.clone().filter(|r| !r.is_empty()) {
-                    // the files its routines read stay as long as they do (files_kept.rs)
+                    // the files its routines or the Carnet name stay as long as they do (files_kept.rs)
                     let mut kept = match crate::files_kept::cited(&state, agent).await {
                         Ok(files) => files,
                         Err(exc) => {

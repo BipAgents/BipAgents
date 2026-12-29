@@ -151,3 +151,22 @@ def test_the_purge_follows_the_choice(bridge):
     kept_before(bridge, 30)
     bridge.restart()
     assert wait_until(lambda: not old.exists(), timeout=15)
+
+
+@pytest.mark.parametrize("folder", ["carnet/Maison.md", "private/Vaccins.md"])
+def test_a_file_the_carnet_names_stays(bridge, folder):
+    month = bridge.root / "uploads" / "wellness" / "2026-01"
+    month.mkdir(parents=True, exist_ok=True)
+    named, old = month / "0123456789ab-compteur.jpg", month / "0123456789ac-compteur.jpg"
+    page = bridge.state_dir / "notebook" / folder
+    page.parent.mkdir(parents=True, exist_ok=True)
+    page.write_text(f"# Maison\n\n- Photo : /fichiers/2026-01/{named.name}\n")
+    for file in (named, old):
+        file.write_bytes(b"jpg")
+        os.utime(file, (time.time() - 40 * 86400,) * 2)
+    bridge.restart()
+    assert wait_until(lambda: bridge.logged("uploads purged"), timeout=15)
+    assert named.exists() and not old.exists()
+    page.write_text("# Maison\n")   # named no more: as any other
+    bridge.restart()
+    assert wait_until(lambda: not named.exists(), timeout=15)

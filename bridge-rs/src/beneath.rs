@@ -176,8 +176,8 @@ impl Dir {
     }
 
     /// The absolute `path` opened one name at a time from `/`, its links followed: `allow` sees the folder holding each
-    /// link (its real path) before the link is read from that same open folder. So what is opened went through those
-    /// links only, whatever is swapped meanwhile.
+    /// link (its real path) before the link is read from that same open folder, and the one holding a name that can't be
+    /// opened. So what is opened went through those links only, whatever is swapped meanwhile.
     pub(crate) fn open_following(path: &Path, mut allow: impl FnMut(&Path) -> io::Result<()>) -> io::Result<Dir> {
         // to go through a folder, not to list it: /home may be closed to reading
         #[cfg(target_os = "linux")]
@@ -210,6 +210,10 @@ impl Dir {
                             }
                             allow(&here.real_path()?)?;
                             left.extend(parts(&to));
+                        }
+                        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                            allow(&here.real_path()?)?;
+                            return Err(err);
                         }
                         next => at.push(next?),
                     }

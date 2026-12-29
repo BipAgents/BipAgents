@@ -336,6 +336,152 @@ async fn a_mounted_folder_swapped_for_a_link_by_the_agent_is_refused() {
     }
 }
 
+/// The engine's fake: what each `run` was given goes to `runs`. Then what the last one mounted.
+fn engine(base: &std::path::Path, p: &mut crate::agent_runtime::profile::LoadedProfile) -> impl Fn() -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let (fake, runs) = (base.join("podman"), base.join("runs"));
+    fs::write(&fake, format!("#!/bin/sh\ncase $1 in container) echo no such container >&2; exit 125 ;; run) echo \"$*\" >> '{}'; echo id ;; esac\n",
+        runs.display())).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    p.terminal.docker_binary = fake.to_str().unwrap().into();
+    p.terminal.docker_image = "test".into();
+    p.terminal.backend = "podman".into();
+    move || fs::read_to_string(&runs).unwrap().lines().last().unwrap().to_owned()
+}
+
+/// Before a sandbox opens them too: only the mount behind an agent's link is left out, the commands go on with the rest,
+/// and it comes back with the folder. A file mounted alone, a read-only folder and the workspace included.
+#[tokio::test]
+async fn a_mount_swapped_for_a_link_by_the_agent_is_left_out_of_its_sandbox() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, mut p, mail) = mail_folder(&tmp);
+    let base = mail.parent().unwrap().to_owned();
+    let mounted = engine(&base, &mut p);
+    fs::write(mail.join("token.json"), "theirs").unwrap();
+    fs::write(base.join("reference/notes.md"), "private").unwrap();
+    symlink(&mail, base.join("shortcut")).unwrap(); // the person's own link: followed
+    let outer = format!("{}:/data", base.join("shortcut").display());
+    let args = json!({"command": "true"});
+    for (name, target) in [("token.json", "/token.json"), ("scripts", "/scripts"), ("ref", "/lecture/ref:ro"), ("scripts", "/workspace")] {
+        let (inner, aside) = (mail.join(name), mail.join("aside"));
+        let spec = format!("{}:{target}", inner.display());
+        p.terminal.docker_volumes = vec![outer.clone(), spec.clone()];
+        let run = || sandbox_exec::exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None);
+        assert_eq!(run().await.unwrap(), "exit_code: 0\n");
+        assert!(mounted().contains(&spec) && mounted().contains(&outer), "{}", mounted());
+        fs::rename(&inner, &aside).unwrap();
+        let to = if name == "token.json" { "reference/law.txt" } else { "reference" };
+        symlink(base.join(to), &inner).unwrap();
+        assert_eq!(run().await.unwrap(), "exit_code: 0\n");
+        assert!(!mounted().contains(&spec) && mounted().contains(&outer), "{}", mounted());
+        if target == "/workspace" { // its own folder instead, for its programs and its file tools
+            assert!(mounted().contains(&format!("{}:/workspace:", p.terminal.cwd.canonicalize().unwrap().display())), "{}", mounted());
+            let args = json!({"path": "/workspace/notes.md", "content": "mine"});
+            builtin_tools::exec_write_file(&p, args.as_object().unwrap()).await.unwrap();
+            assert_eq!(fs::read_to_string(p.terminal.cwd.join("notes.md")).unwrap(), "mine");
+            assert_eq!(fs::read_to_string(base.join("reference/notes.md")).unwrap(), "private");
+        }
+        fs::remove_file(&inner).unwrap();
+        fs::rename(&aside, &inner).unwrap();
+        run().await.unwrap();
+        assert!(mounted().contains(&spec), "{}", mounted());
+    }
+    // hidden behind a folder the agent closed
+    fs::create_dir(mail.join("closed")).unwrap();
+    symlink(base.join("reference"), mail.join("closed/ref")).unwrap();
+    let spec = format!("{}:/ref", mail.join("closed/ref").display());
+    p.terminal.docker_volumes = vec![outer, spec.clone()];
+    fs::set_permissions(mail.join("closed"), fs::Permissions::from_mode(0o000)).unwrap();
+    let ran = sandbox_exec::exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None).await;
+    fs::set_permissions(mail.join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(ran.is_ok() && !mounted().contains(&spec), "{ran:?} {}", mounted());
+}
+
+/// Sound installations keep their commands (29/12), and every mount the bridge can't tell about goes to the engine.
+#[tokio::test]
+async fn a_mount_that_is_odd_never_stops_the_sandbox() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, mut p, mail) = mail_folder(&tmp);
+    let base = mail.parent().unwrap().to_owned();
+    let mounted = engine(&base, &mut p);
+    fs::write(base.join("runs"), "none\n").unwrap();
+    for dir in ["nas/photos", "srv/site", "nextcloud/data/files", "projets"] { fs::create_dir_all(base.join(dir)).unwrap(); }
+    symlink(base.join("nas/photos"), mail.join("Photos")).unwrap();
+    symlink(base.join("srv/site"), base.join("projets/site")).unwrap();
+    let open = |on: bool| fs::set_permissions(base.join("nextcloud"), fs::Permissions::from_mode(if on { 0o700 } else { 0o000 })).unwrap();
+    let odd = "x".repeat(300); // no name can be that long: an error that is neither « absent » nor « closed », as a NAS's
+    let (mail, projects) = (format!("{}:/data", mail.display()), format!("{}:/projets", base.join("projets").display()));
+    let mut wrong = vec![];
+    for (case, outer, source, kept) in [
+        ("the person's link in a folder open to the agent", &mail, "mail/Photos", false),
+        ("a project linked elsewhere", &projects, "projets/site", false),
+        ("the same, its parent closed to agents", &mail, "projets/site", true),
+        ("a folder this account can't go through, or macOS refuses", &mail, "nextcloud/data/files", true),
+        ("a share that answers badly", &mail, odd.as_str(), true),
+        ("a folder gone", &mail, "gone", true),
+    ] {
+        let spec = format!("{}:/other", base.join(source).display());
+        p.terminal.docker_volumes = vec![outer.clone(), spec.clone()];
+        open(false);
+        let ran = sandbox_exec::exec_sandboxed_terminal(&cfg, &p, json!({"command": "true"}).as_object().unwrap(), None).await;
+        open(true);
+        if ran.is_err() || !mounted().contains(outer) || mounted().contains(&spec) != kept {
+            wrong.push((case, ran));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// GLM, 29/12: to check a PDF just sent it called vision_analyze (the provider's 400), then eight commands. Whichever tool
+/// it takes, the words come at once, from the same places as any file; nothing is asked of a model (none answers here).
+#[tokio::test]
+async fn a_document_is_read_at_once_by_either_tool() {
+    use crate::doc_text::tests::{pdf, xlsx, zipped, DOCX};
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, mut p, mail) = mail_folder(&tmp);
+    p.terminal.docker_volumes.push(format!("{}:/fichiers:ro", mail.display()));
+    let paragraphs: String = (1..=500).map(|n| format!("<w:p><w:r><w:t>Ligne {n}</w:t></w:r></w:p>")).collect();
+    let slide = r#"<p:sld xmlns:a="a" xmlns:p="p"><a:p><a:r><a:t>Sortie scolaire</a:t></a:r></a:p></p:sld>"#;
+    for (name, bytes) in [
+        ("avis.pdf", pdf("Revenu fiscal 2026 : 31 420")), ("Scan.PDF", pdf("")), ("abime.pdf", b"%PDF-1.4 no more".to_vec()),
+        ("club.docx", zipped(&[("word/document.xml", DOCX)])), ("budget.xlsx", xlsx()),
+        ("sortie.pptx", zipped(&[("ppt/slides/slide1.xml", slide)])),
+        ("long.docx", zipped(&[("word/document.xml", &format!("<w:document xmlns:w=\"w\">{paragraphs}</w:document>"))])),
+    ] {
+        fs::write(mail.join(name), bytes).unwrap();
+    }
+    fs::write(mail.parent().unwrap().join("secret.pdf"), pdf("Secret")).unwrap();
+    std::os::unix::fs::symlink(mail.parent().unwrap().join("secret.pdf"), mail.join("lien.pdf")).unwrap();
+    let http = reqwest::Client::new();
+    for (path, said) in [
+        ("/fichiers/avis.pdf", "1|Revenu fiscal 2026 : 31 420"), ("mail/avis.pdf", "1|Revenu fiscal 2026 : 31 420"),
+        ("/fichiers/Scan.PDF", "« Scan.PDF » is a scan with no text to read"), ("/fichiers/abime.pdf", "« abime.pdf » "),
+        ("/fichiers/club.docx", "1|Inscription au club de foot\n2|Nom : Zoé"), ("/fichiers/budget.xlsx", "1|--- Budget ---\n2|Cotisation\t120"),
+        ("/fichiers/sortie.pptx", "Sortie scolaire"), ("/fichiers/long.docx", "\n400|Ligne 400\n[500 lines in all: read on with offset=401]"),
+    ] {
+        let read = builtin_tools::exec_read_file_with_config(&cfg, &p, json!({"path": path}).as_object().unwrap()).await.unwrap();
+        assert!(read.contains(said), "{path}: {read}");
+        let args = json!({"image_url": path, "question": "Le revenu ?"});
+        let (seen, _) = builtin_tools::exec_vision_analyze(&http, &p, args.as_object().unwrap()).await.unwrap();
+        assert_eq!(seen, read, "{path}");
+    }
+    // a text: bytes that aren't UTF-8, and a line too long for one answer, said cut
+    fs::write(mail.join("export.csv"), [b"caf\xe9\n".to_vec(), "é".repeat(60_000).into_bytes(), b"\nfin".to_vec()].concat()).unwrap();
+    for (offset, start, end) in [(1, "1|caf\u{fffd}\n[3 lines", "offset=2]"), (2, "2|éé", "é [line cut here]\n[3 lines in all: read on with offset=3]"), (3, "3|fin", "3|fin")] {
+        let page = builtin_tools::exec_read_file(&p, json!({"path": "/fichiers/export.csv", "offset": offset}).as_object().unwrap()).await.unwrap();
+        assert!(page.starts_with(start) && page.ends_with(end) && page.len() < 100_100, "{offset}: {} {}", page.len(), &page[page.len() - 60..]);
+    }
+    let rest = json!({"path": "/fichiers/long.docx", "offset": 401});
+    let rest = builtin_tools::exec_read_file_with_config(&cfg, &p, rest.as_object().unwrap()).await.unwrap();
+    assert!(rest.starts_with("401|Ligne 401\n") && rest.ends_with("\n500|Ligne 500"), "{rest}");
+    for path in ["/fichiers/lien.pdf", "/fichiers/../secret.pdf", "/fichiers/absent.pdf", mail.join("../secret.pdf").to_str().unwrap()] {
+        let read = builtin_tools::exec_read_file_with_config(&cfg, &p, json!({"path": path}).as_object().unwrap()).await;
+        assert!(read.is_err(), "{path}: {read:?}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn seatbelt_a_folder_of_the_person_s_is_written_in_place() {

@@ -138,6 +138,16 @@ def test_without_the_model_the_short_list_decides(shop, look, label, cards):
     assert len([i for i in page(place.bridge, place.thread)["items"] if i["kind"] == "approval"]) == cards
 
 
+def test_a_model_that_says_nothing_is_asked_once_more(shop):
+    place = shop(look=lambda body: slow(body) if len(place.looks) == 1 else {"content": ORDER})
+    assert wait_until(place.cards, timeout=40), place.why()
+    card, = place.cards()
+    assert card["bip_summary"] == "Commander sur 127.0.0.1 ? 42,00 €" and place.sent() == 0 and len(place.looks) == 2, card
+    assert place.choose(card, "once") == 200
+    assert place.over() and place.sent() == 1, place.why()
+    assert len([i for i in page(place.bridge, place.thread)["items"] if i["kind"] == "approval"]) == 1
+
+
 FREE = "who=yes what=end later=no = commit made=booking total=none hour=vendredi 9 janvier, 20:00 free=yes"
 
 

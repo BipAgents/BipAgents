@@ -183,7 +183,7 @@ def test_without_the_model_only_the_last_buttons_wait(shop, silent, label, press
     page(shop, ORDER.format(label))
     began = time.monotonic()
     said = shop.tool("click_element", selector="#go")
-    assert time.monotonic() - began < 8, "never blocked"
+    assert time.monotonic() - began < 14, "never blocked"   # the engine asks its model twice, 6 s each
     # an engine that doesn't answer can't ask the person: said at once, never a long wait
     assert sent(shop) == pressed and len(engine.cards) == (silent == {} and not pressed), said
     assert pressed or ("said no" if silent == {} else "take over your browser") in said, said

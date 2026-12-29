@@ -24,7 +24,7 @@ pub enum Read {
 
 /// A text file read at most.
 const TEXT_FILE_MAX: u64 = 2 * 1024 * 1024;
-const INPUT_MAX: u64 = crate::config::DEFAULT_UPLOAD_MB * 1024 * 1024;
+pub(crate) const INPUT_MAX: u64 = crate::config::DEFAULT_UPLOAD_MB * 1024 * 1024;
 const EXPANDED_MAX: u64 = 32 * 1024 * 1024;
 const OUTPUT_MAX: usize = 8 * 1024 * 1024;
 const ROWS_MAX: usize = 2000;
@@ -66,14 +66,8 @@ fn extract<T>(
     text: impl FnOnce(T, &str) -> Read,
 ) -> Read {
     let ext = extension(name);
-    let format = match ext.as_str() {
-        _ if ext == "pdf" || mime == "application/pdf" => "pdf",
-        "docx" | "docm" | "dotx" => "docx",
-        "pptx" | "pptm" | "ppsx" => "pptx",
-        "odt" | "odp" | "ott" => "odf",
-        "xlsx" | "xlsm" | "xls" | "xlsb" | "ods" => &ext,
-        _ if is_text(&ext, mime) => return text(source, &ext),
-        _ => return Read::Unreadable,
+    let Some(format) = format_of(&ext, mime) else {
+        return if is_text(&ext, mime) { text(source, &ext) } else { Read::Unreadable };
     };
     let Some(bytes) = read(source) else { return Read::Unreadable };
     if bytes.len() as u64 > INPUT_MAX {
@@ -86,6 +80,22 @@ fn extract<T>(
         Ok(_) => Read::NoText,
         Err(error) => error,
     }
+}
+
+fn format_of<'a>(ext: &'a str, mime: &str) -> Option<&'a str> {
+    Some(match ext {
+        _ if ext == "pdf" || mime == "application/pdf" => "pdf",
+        "docx" | "docm" | "dotx" => "docx",
+        "pptx" | "pptm" | "ppsx" => "pptx",
+        "odt" | "odp" | "ott" => "odf",
+        "xlsx" | "xlsm" | "xls" | "xlsb" | "ods" => ext,
+        _ => return None,
+    })
+}
+
+/// A document by its name: its words are read here, never the file as a text or a picture.
+pub(crate) fn is_document(name: &str) -> bool {
+    format_of(&extension(name.trim()), "").is_some()
 }
 
 fn is_text(ext: &str, mime: &str) -> bool {
@@ -116,7 +126,10 @@ fn text_bytes(bytes: &[u8], ext: &str, mime: &str) -> Read {
 
 /// A short-lived copy of the bridge, with no config, environment or file paths. An eager
 /// parser (notably legacy XLS and ODS) can exhaust its own budget without taking down the bridge.
+/// One at a time: each may take 256 MB.
 fn isolated(bytes: &[u8], format: &str) -> Result<String, Read> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut child = Command::new(std::env::current_exe().map_err(|_| Read::Unreadable)?)
         .args(["--read-document", format])
         .env_clear()
@@ -452,6 +465,26 @@ pub mod tests {
             zip.finish().unwrap();
         }
         out.into_inner()
+    }
+
+    /// A PDF of one page that says `words`; none: a scan's, with nothing to read.
+    pub fn pdf(words: &str) -> Vec<u8> {
+        let page = if words.is_empty() { "0 0 200 200 re f".into() } else { format!("BT /F1 12 Tf 20 100 Td ({words}) Tj ET") };
+        let mut out = String::from("%PDF-1.4\n");
+        let mut at = Vec::new();
+        for (n, object) in [
+            "<</Type/Catalog/Pages 2 0 R>>".into(),
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>".into(),
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Resources<</Font<</F1 5 0 R>>>>/Contents 4 0 R>>".into(),
+            format!("<</Length {}>>stream\n{page}\nendstream", page.len()),
+            "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>".to_string(),
+        ].into_iter().enumerate() {
+            at.push(format!("{:010} 00000 n \n", out.len()));
+            out.push_str(&format!("{} 0 obj\n{object}\nendobj\n", n + 1));
+        }
+        let table = out.len();
+        out.push_str(&format!("xref\n0 6\n0000000000 65535 f \n{}trailer<</Size 6/Root 1 0 R>>\nstartxref\n{table}\n%%EOF\n", at.concat()));
+        out.into_bytes()
     }
 
     pub const DOCX: &str = r#"<?xml version="1.0"?><w:document xmlns:w="w"><w:body>
