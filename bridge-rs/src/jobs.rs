@@ -3568,9 +3568,9 @@ pub const START_TASK: &str = "start_task";
 pub fn start_task_tool() -> Value {
     json!({
         "name": START_TASK,
-        "description": "Start a background task now, for long work your person asked you for: anything that needs \
-    many steps or minutes (sorting mails, a deep research, comparing many offers, going through many files), \
-    and, if you have a browser, for everything done on a website in it, however short (browser true). \
+        "description": "Start a background task now, for work of several minutes your person asked you for (sorting \
+    mails, a deep research, comparing many offers, going through many files) and, if you have a browser, for everything \
+    done on a website in it, however short (browser true). Advice, an idea or an answer is done here, look-ups included. \
     It runs on its own, in a conversation of its own with all your tools, while you go on \
     talking with your person here; your report comes back here as your message when it ends. Then tell them in one \
     plain sentence what you started, and stop: don't do the work here as well. For an idea of your own, ask them \

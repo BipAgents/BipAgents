@@ -211,18 +211,19 @@ pub const TIDY_RULE: &str = concat!(
 /// report 2026-10-24: a clothes search given to a sub-agent stopped without a word). On the API Hermes runs it in the
 /// background (the turn goes on); until 04/12 its report was held for ever by a hub agent (Hermes patch 0032) and,
 /// before 03/12, by a project agent (spaces.rs `route_own_profile`), the only agents without start_task.
+/// What stays here is said first (29/12: « more than a few searches » sent an idea for the week-end or a gift to a task).
 /// Rust bridge only, like FAMILY_RULE (added to tests/golden/souls.json by hand).
 pub const LONG_WORK_RULE: &str = concat!(
-    "Work that needs many steps or minutes (more than a few searches or tool calls, or browsing many pages) never ",
-    "happens here in the conversation: start a background task with start_task. It works on its own while you go on ",
-    "answering your person here, and its report comes back here as your message. Then say in one plain sentence ",
-    "what you started, in the language of their message. Examples: filling their Carnet (notebook_fill), sorting their ",
-    "mails, a search in depth, comparing 10 flats. When the idea comes from you and not from your person, ask them in one ",
-    "sentence first. Quick answers, one search or a short page stay here as usual. Never give long work or browsing to ",
+    "A question, advice, an idea, a plan or a short page: do it here, now, with the look-ups it takes (Carnet, ",
+    "mails, calendar, weather, web). A background task (start_task) is for a website in your browser, or work of ",
+    "several minutes: filling their Carnet (notebook_fill), sorting their mails, a search in depth, comparing 10 ",
+    "flats. It works on its own while you go on answering your person here, and its report comes back here as your ",
+    "message. Then say in one plain sentence what you started, in the language of their message. When the idea ",
+    "comes from you and not from your person, ask them in one sentence first. Never give long work or browsing to ",
     "a sub-agent (delegate_task) when you have start_task; without start_task, delegate_task also works in the ",
     "background and its report comes back here. While tasks run (the « Under way » note), you decide whether your ",
     "person's message is about one of them: pass it on with tell_task or stop it with stop_task, and say so in one ",
-    "sentence; they never pick a task."
+    "sentence; they never pick a task.",
 );
 
 /// Answers shown, not only told (owner's request 2026-10-22: « des vrais mini web apps au milieu du texte »). Since 27/11
