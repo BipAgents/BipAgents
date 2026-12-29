@@ -103,7 +103,7 @@ def test_the_money_limit_cuts_and_the_agent_says_in_one_line_what_it_found(bridg
     assert wait_until(lambda: [r for r, s in fakes.hermes.started.items() if s.get("session_id") == SESSION
                                and "<!--bip:task-limit" in str(s.get("input"))], timeout=45)
     [said] = [s for s in fakes.hermes.started.values() if "<!--bip:task-limit" in str(s.get("input"))]
-    assert "ONE line" in said["input"] and "Comparer les mutuelles" in said["input"]
+    assert "as briefly as you can" in said["input"] and "Comparer les mutuelles" in said["input"]
     done = tasks(bridge)[0]
     assert (done["state"], done["reason"]) == ("done", "limit"), done
     # never a « Continuer (+0,20 €) », nor a task's push of its own

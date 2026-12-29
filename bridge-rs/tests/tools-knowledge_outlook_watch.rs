@@ -56,7 +56,7 @@ async fn a_routine_starts_on_a_new_outlook_mail_its_text_kept_as_data() {
     assert_eq!(text.matches("-->").count(), 1, "the mail closed the note: {text}");
     assert_eq!(text.matches("<!--").count(), 1, "{text}");
     assert!(text.ends_with("-->"), "{text}");
-    assert!(text.contains("mail_read, id: outlook|inbox|"), "{text}");
+    assert!(text.contains("mail_read, id: \"outlook|inbox|"), "{text}");
     // the mail is still unread for the person (only read, never marked)
     assert!(writes(&graph).is_empty(), "the watch wrote: {:?}", writes(&graph));
     // read whole with its id
