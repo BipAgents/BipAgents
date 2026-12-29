@@ -2710,10 +2710,18 @@ async fn mcp_call(
         };
         // (owner 10/12: in the person's own chat turn that read no page, no card; anywhere else « La démarrer ? »)
         let page = turn_run.as_deref().is_some_and(|run| state.hub.read_a_page(&agent.name, run));
-        let called = crate::routines::call_for_household(
+        // a routine's own run: its one question to the person (routines.rs `ask_once`)
+        let session = turn_run.as_deref().and_then(|r| state.hub.subscription(&agent.name, r)).and_then(|s| s.session_id());
+        let own = match session {
+            Some(s) if !asked => crate::routines::of_session(&state, &agent, &s).await,
+            _ => None,
+        };
+        let question = own.and_then(|r| crate::routines::ask_once(&state.config(), &r.id, &arguments, page));
+        let asks = question.is_some();
+        let called = question.unwrap_or_else(|| crate::routines::call_for_household(
             &state.config(), &agent.name, &arguments, origin.as_deref(), asked, page, turn_run.as_deref(),
             member.as_ref().map(|m| m.household.as_str()),
-        );
+        ));
         let mut result = called.result;
         if let Some(id) = called.run {
             let state = state.clone();
@@ -2727,7 +2735,11 @@ async fn mcp_call(
             // its card, made outside the person's own turn (owner 10/12: « Une routine qui vient d'une page doit être
             // validée »): a routine to start or a proposal; critical (approval_level.rs), `settle_new` answers none
             let run_id = format!("{}{card}", crate::routines::RUN_PREFIX);
-            if member.is_some() {
+            if let Some((id, _)) = called.touched.filter(|_| asks) {
+                // not `taken`: « Oui » goes on with this run (card_place.rs `settle`)
+                crate::card_place::place_for(&state, &agent, &run_id, turn_run.as_deref()).await;
+                tokio::spawn(crate::routines::show_question(state.clone(), agent.clone(), id, line, card));
+            } else if member.is_some() {
                 // in the family's conversation (family_thread.rs): her card, answered from her bridge (it follows her
                 // turn: her Boîte, her push), never the creator's
                 crate::card_place::taken(&state.config(), &run_id);
