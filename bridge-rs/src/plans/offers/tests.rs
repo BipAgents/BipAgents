@@ -1040,6 +1040,7 @@ fn a_turn_nobody_is_in_is_not_invited_to_offer() {
     let said = tool(&all(), None)["description"].as_str().unwrap().to_string();
     assert!(said.contains("in your person's own conversation"), "{said}");
     assert!(!said.contains("routine's") && !said.contains("watcher"), "{said}");
+    assert!(said.contains("at most one offer per reply"), "as the « Initiative » rule: {said}");
 }
 
 /// Proactive-tune's bench (24/11): the Spark's smart agent offered « Je réserve la table de 8 chez L'Auberge des

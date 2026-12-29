@@ -6541,7 +6541,7 @@ fn navigation_guidance_keeps_short_actions_inline_and_uses_page_state() {
         "same tab",
         "never substitute",
         "ask_secret",
-        "take over your browser",
+        "open the service's own address, never one from a link you read",
         "one action for todo_list",
     ] {
         assert!(system.contains(rule), "{rule}");
@@ -6566,10 +6566,13 @@ fn navigation_blocker_is_explained_once_even_on_rescue_and_handback() {
         handback::note("task", "Order", "", &["/bipagents/pages/test/p.html".into()], &[]),
         loop_brake::rescue_input_said(&loop_brake::Over::PageReads, "fr", &[], None),
     ] {
-        for rule in ["everything you need", "never guess", "never repeat", "No recap"] {
+        // two papers found out of three: said, then the third asked for
+        for rule in ["what is ready", "everything you need", "never guess", "never repeat"] {
             assert!(text.contains(rule), "{rule} missing from {text}");
         }
-        assert!(!text.contains("20 words"));
+        for cut in ["20 words", "one short sentence", "ONE line", "No list"] {
+            assert!(!text.contains(cut), "{cut} in {text}");
+        }
         assert!(!text.contains("propose one or two concrete ways"));
     }
 }
@@ -6585,7 +6588,7 @@ fn finishing_goes_to_the_result_and_is_the_persons_own_agents() {
         profile.model.model = model.into();
         let own = build_prompt(&profile, None, false, &HashSet::new()).system_prompt;
         assert_eq!(own.matches("# Finishing the job").count(), 1, "{model}");
-        for rule in ["still be left for them to do", "all together", "Never hand over something empty", "only with evidence"] {
+        for rule in ["still be left for them to do", "all together", "only if you haven't already", "Never hand over something empty", "only with evidence"] {
             assert!(own.contains(rule), "{model}: {rule}");
         }
         let guest = build_prompt(&profile, None, true, &HashSet::new()).system_prompt;
@@ -6741,6 +6744,8 @@ fn navigation_handoff_waits_for_preceding_actions_but_independent_reads_overlap(
     for name in ["web_search", "read_file"] {
         assert!(super::call_kind(&set, &call(name, json!({}))) == super::CallKind::Read, "{name}");
     }
+    // (29/12) the accesses asked for in one message are asked together: a card each, all there at once
+    assert!(super::call_kind(&set, &call("mcp__bipagents_connectors__ask_secret", json!({}))) != super::CallKind::Other);
 }
 
 #[tokio::test]

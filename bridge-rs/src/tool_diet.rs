@@ -1160,7 +1160,7 @@ mod tests {
                 let entry = format!("!{BRIDGE_PREFIX}{name}");
                 assert_eq!(d.defer.iter().filter(|n| **n == entry).count(), 1, "{kind} {name}");
             }
-            assert!(!d.defer.iter().any(|n| n.ends_with("mail_attachment")) || *kind == "work", "{kind}");
+            assert!(d.defer.contains(&format!("!{BRIDGE_PREFIX}mail_attachment")), "{kind}");
         }
         // only the mail tools the agent has
         let mut defer = Vec::new();

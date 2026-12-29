@@ -46,6 +46,8 @@ pub struct Graph {
     pub second: Option<Shared>,
     /// A slow Microsoft: each PATCH done at once, its answer only after this wait (a run still going on).
     pub slow_patch: Option<std::time::Duration>,
+    /// The person writes in the drafts there while a new one is made.
+    pub edits_meanwhile: bool,
     /// No file is taken on a draft.
     pub no_attachments: bool,
     /// The `Content-Range` of each piece put at an upload session's address.
@@ -259,6 +261,11 @@ async fn graph_answer(graph: Shared, method: Method, uri: Uri, headers: HeaderMa
         }
         ("POST", ["messages"]) => {
             g.made += 1;
+            if g.edits_meanwhile {
+                for m in g.messages.values_mut().filter(|m| m["parentFolderId"] == "drafts-id") {
+                    m["body"]["content"] = json!("De ma main");
+                }
+            }
             let mut draft: Value = serde_json::from_str(&body).unwrap();
             let id = format!("draft-{}", g.made);
             draft["id"] = json!(id);

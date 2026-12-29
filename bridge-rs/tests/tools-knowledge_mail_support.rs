@@ -51,6 +51,8 @@ struct Proton {
     next: HashMap<String, u32>,
     /// hydroxide: no In-Reply-To in the header of a draft it serves. false: a server that keeps it.
     hide_in_reply_to: bool,
+    /// No trash folder in its list.
+    no_trash: bool,
     /// Stock hydroxide on today's API: only its own folders, all \Noinferiors; the person's are not there.
     stock: bool,
     log: Vec<String>,
@@ -287,6 +289,9 @@ impl Imap for Fake {
             ("Sent", "\\Noinferiors \\Sent"),
             ("Trash", "\\Noinferiors \\Trash"),
         ] {
+            if name == "Trash" && s.no_trash {
+                continue;
+            }
             rows.push(Data::Line(format!("({flags}) \"/\" \"{name}\"").into_bytes()));
         }
         for name in s.folders.iter().filter(|f| !s.stock && !SYSTEM.contains(&f.as_str())) {
@@ -1057,6 +1062,7 @@ fn a_draft_encloses_the_agents_files_and_says_which() {
         [("relevé final.pdf".to_string(), b"%PDF-1.4 un".to_vec()), ("plan.png".to_string(), b"\x89PNG deux".to_vec())]
     );
     assert!(said.contains("Attached: relevé final.pdf (1 KB), plan.png (1 KB)."), "{said}");
+    assert!(said.contains("name each attached file"), "the person is told what is in it: {said}");
     // the text is still read as the mail's text
     let read = mailbox::message_text(&[header_of(&made[0], false), made[0].body.clone().into_bytes()].concat());
     assert_eq!(read.1, "Voici.");
@@ -1155,6 +1161,35 @@ fn a_new_mails_draft_is_replaced_and_the_persons_own_stays() {
     let (error, said) = draft("Trois pièces.", true);
     assert!(!error && said.contains("could not be removed"), "{said}");
     assert_eq!(bodies(appended(&server)), ["Le mien.", "Deux pièces.", "Trois pièces."]);
+    // known before: nothing is made
+    server.lock().unwrap().no_trash = true;
+    let (error, said) = draft("Quatre pièces.", true);
+    assert!(error && said.contains("no trash"), "{said}");
+    assert_eq!(appended(&server).len(), 3);
+}
+
+/// Review of 29/12: only the first text was looked at; the person's words under an attachment went to the trash.
+#[test]
+fn what_the_person_writes_under_an_attachment_makes_the_draft_theirs() {
+    for (kind, theirs) in [("plain", "PS : de ma main."), ("html", "<p>PS : de ma main.</p>")] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = setup_with_files(dir.path(), "f5");
+        let server = proton();
+        let open = opener(&server);
+        let draft = |body: &str, replace: bool| {
+            drafted(&config, &open, json!({"to": "lea@example.org", "subject": "Dossier", "body": body,
+                "files": [format!("{FILES}/2026-12/plan.png")], "replace": replace}))
+        };
+        assert!(!draft("Voici.", false).0);
+        server.lock().unwrap().mails.iter_mut().filter(|m| m.folder == "Drafts").for_each(|m| {
+            let end = m.body.rfind("--=_").unwrap();
+            let mark = m.body[end..].trim_end().trim_end_matches("--").to_string();
+            m.body.insert_str(end, &format!("{mark}\r\nContent-Type: text/{kind}; charset=utf-8\r\n\r\n{theirs}\r\n"));
+        });
+        let (error, said) = draft("Autre.", true);
+        assert!(error && said.contains("they edit that draft"), "{kind}: {said}");
+        assert!(appended(&server)[0].body.contains(theirs) && trashed(&server).is_empty(), "{kind}");
+    }
 }
 
 #[test]

@@ -2032,7 +2032,7 @@ mod tests {
             assert_eq!(stop, (n == 7).then_some(Over::Browser));
             assert!(turn.take_warning().is_none(), "short form at {n}");
         }
-        assert!(RESCUE_ANSWER_NOW.contains("one short sentence"));
+        assert!(RESCUE_ANSWER_NOW.contains("everything that is missing") && !RESCUE_ANSWER_NOW.contains("sentence"));
     }
 
     #[test]

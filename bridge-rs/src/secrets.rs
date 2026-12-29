@@ -1037,10 +1037,12 @@ mod tests {
         let request = |name: &str| Request { name: name.into(), kind: "password".into(), ..Default::default() };
         let a = open("unit-a", request("garmin")).unwrap();
         assert!(open("unit-a", request("garmin")).unwrap_err().contains("already waiting"));
-        let _b = open("unit-a", request("strava")).unwrap();
+        for name in ["strava", "impots", "caf"] {
+            open("unit-a", request(name)).unwrap();
+        }
         assert!(open("unit-a", request("ovh")).unwrap_err().contains("Several cards"));
         assert!(cards().get(&a).unwrap().request.identifier_required());
-        assert_eq!(cards().values().filter(|c| c.agent == "unit-a").count(), 2);
+        assert_eq!(cards().values().filter(|c| c.agent == "unit-a").count(), 4);
         cards().retain(|_, c| c.agent != "unit-a");
     }
 

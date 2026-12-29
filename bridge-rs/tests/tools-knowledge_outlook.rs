@@ -244,6 +244,19 @@ async fn an_outlook_draft_encloses_files_and_the_agent_replaces_only_its_own() {
     let (failed, said) = tool(&app, "mail_draft", reply("Autre", json!([]), true), "h1").await;
     assert!(failed && said.contains("they edit that draft"), "{said}");
     assert_eq!(drafts("drafts-id")[0]["body"]["content"], "Voici, merci");
+
+    // a new mail's (no e-mail answered): one entry kept for it, the replaced one's gone
+    let new = |body: &str, replace: bool| json!({"to": "paul@example.org", "subject": "Dîner", "body": body, "replace": replace});
+    assert!(!tool(&app, "mail_draft", new("Jeudi ?", false), "h1").await.0);
+    let (failed, said) = tool(&app, "mail_draft", new("Vendredi ?", true), "h1").await;
+    assert!(!failed && said.contains("in place of your earlier one"), "{said}");
+    let noted: Value = serde_json::from_slice(&std::fs::read(dir.path().join("data/outlook/drafts.json")).unwrap()).unwrap();
+    assert_eq!(noted.as_array().unwrap().iter().filter(|d| d["to"] == "paul@example.org").count(), 1, "{noted}");
+    // the person writes in it while the new one is made: it stays, both are told
+    graph.lock().unwrap().edits_meanwhile = true;
+    let (failed, said) = tool(&app, "mail_draft", new("Samedi ?", true), "h1").await;
+    assert!(!failed && said.contains("could not be removed"), "{said}");
+    assert!(drafts("drafts-id").iter().any(|m| m["body"]["content"] == "De ma main" && m["subject"] == "Dîner"));
 }
 
 #[tokio::test]
