@@ -736,7 +736,7 @@ async fn list_agents(State(state): State<AppState>, headers: HeaderMap) -> ApiRe
     // made on the person's request (a card accepted): their apps add these at once, in this order
     let guide = crate::guide::load(&config);
     let receipts = agents_admin::initial_settings::listed_receipts(&config, &guide, &headers);
-    let agents: Vec<Value> = config
+    let mut agents: Vec<Value> = config
         .agents
         .values()
         .map(|a| {
@@ -774,15 +774,7 @@ async fn list_agents(State(state): State<AppState>, headers: HeaderMap) -> ApiRe
         })
         .collect();
     let unclaimed = agents_admin::unclaimed_profiles(&config);
-    let groups = crate::agent_groups::all(&config);
-    let agents: Vec<Value> = agents
-        .into_iter()
-        .map(|mut a| {
-            let group = a["id"].as_str().and_then(|id| groups.get(id)).cloned().unwrap_or_else(|| json!(""));
-            a["group"] = group;
-            a
-        })
-        .collect();
+    crate::agent_groups::arrange(&config, &mut agents);
     let mut response = web::ok(
         json!({"bridge": {"url": config.public_url, "lan": lan_info(&config)}, "agents": agents, "unclaimed": unclaimed}),
     );
