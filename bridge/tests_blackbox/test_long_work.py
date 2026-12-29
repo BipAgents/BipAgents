@@ -821,12 +821,9 @@ def test_a_sub_agent_at_work_shows_its_agent_working_until_its_report_comes(brid
     assert wait_until(lambda: background_of(bridge, "api_d") == ([], 0), timeout=45)
 
 
-@pytest.mark.slow
-def test_a_report_the_task_wrote_in_a_file_comes_in_the_message(bridges, fakes):
-    """Alex 07/12 (Wellness, 1.2): the task wrote its report in its shared folder and only said where (« le rapport est
-    là »); nothing was in the conversation. Now the file it wrote (named in its tool calls, changed since it started)
-    is attached to the message, its text is in the note (the message gives the result itself), and a file of another
-    agent's it only reads (/lecture) is never attached."""
+def handed_back(bridges, fakes, files, report, told):
+    """A task of Wellness's writes `files` ({name in /partage: text}) and ends with `report`; its agent's message is
+    `told`. The note that turn got, the message as the apps show it, and the bridge."""
     bridge = bridges.new()
     bridge.config["jobs"] = {}
     bridge.config["agents"]["Wellness"]["shares"] = "external"
@@ -840,7 +837,8 @@ def test_a_report_the_task_wrote_in_a_file_comes_in_the_message(bridges, fakes):
     (bridge.state_dir / "shares.json").write_text(json.dumps({"reads": [["wellness", "vie"]]}) + "\n")
     hermes = fakes.hermes
     hermes.rounds = 1
-    hermes.add_session("api_c", [{"role": "user", "content": "Fais-moi un rapport sur mon sommeil"}], title="Sommeil")
+    ask = {"role": "user", "content": "Fais-moi un point sur mon sommeil"}
+    hermes.add_session("api_c", [ask], title="Sommeil")
     gate = threading.Event()
     hermes.runs["run_c"] = [sse("tool.started", run_id="run_c", tool="mcp_bipagents_start_task", preview="x"), gate,
                             sse("run.completed", run_id="run_c", output="Je m'en occupe en arrière-plan.")]
@@ -850,33 +848,25 @@ def test_a_report_the_task_wrote_in_a_file_comes_in_the_message(bridges, fakes):
     result = call(bridge, "start_task", {"title": "Rapport sommeil", "instructions": "Rapport sur mon sommeil"})
     assert not result["isError"], text_of(result)
     job = jobs(bridge)[0]
-    # what the task did in its own conversation: it wrote the report in /partage, then only said where
+    # what the task did in its own conversation: it wrote its files in /partage, then its report
     time.sleep(1.1)
     (shares / "wellness").mkdir(parents=True, exist_ok=True)
-    (shares / "wellness" / "rapport-sommeil.md").write_text("# Sommeil\n\n- **7 h 10** en moyenne\n- Coucher 23 h 40\n")
+    for name, text in files.items():
+        (shares / "wellness" / name).write_text(text)
     # as GLM did it at the lab (07/12): the bridge's shared_files_write, its path in the shared folder, inside Hermes'
     # batch of calls
     args = json.dumps({"calls": [{"name": "mcp__bipagents_files__shared_files_write",
-                                  "arguments": {"path": "rapport-sommeil.md", "content": "# Sommeil\n..."}}]})
+                                  "arguments": {"path": name, "content": text}} for name, text in files.items()]})
     hermes.add_session(job["session_id"], [
         {"role": "user", "content": "Rapport sur mon sommeil"},
         {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "tool_call", "arguments": args}}]},
         {"role": "tool", "content": "ok", "tool_call_id": "c1"},
-        {"role": "assistant", "content": "Le rapport est écrit dans le dossier partagé. Voir aussi /lecture/vie/notes.md."},
+        {"role": "assistant", "content": report},
     ], title="🧩 Rapport sommeil")
-    told = "C'est fait ! Tu dors **7 h 10** en moyenne."
-    hermes.run_outputs = {"r1": "Le rapport est écrit dans le dossier partagé. Voir aussi /lecture/vie/notes.md.",
-                          "r2": told}
-    hermes.add_session("api_c", [{"role": "user", "content": "Fais-moi un rapport sur mon sommeil"},
-                                 {"role": "assistant", "content": told}], title="Sommeil")
+    hermes.run_outputs = {"r1": report, "r2": told}
+    hermes.add_session("api_c", [ask, {"role": "assistant", "content": told}], title="Sommeil")
     gate.set()
-    assert wait_until(lambda: "r2" in hermes.started, timeout=40)
-    turn = hermes.started["r2"]
-    # the report's own words for the agent's message, the file to end it with; never « the result is in this
-    # conversation », never another agent's file
-    assert "- **7 h 10** en moyenne" in turn["input"], turn["input"]
-    assert "MEDIA:/partage/rapport-sommeil.md" in turn["input"] and "/lecture/vie/notes.md\n-->" not in turn["input"]
-    assert "MEDIA:/lecture" not in turn["input"] and "the result is in this conversation" not in turn["input"]
+    assert wait_until(lambda: jobs(bridge)[0].get("handed_back"), timeout=60)
 
     def handed():
         rows = bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
@@ -886,8 +876,44 @@ def test_a_report_the_task_wrote_in_a_file_comes_in_the_message(bridges, fakes):
     row = handed()[0]
     timeline = bridge.get(f"/v1/threads/{row['c']}/timeline", headers=AUTH, params={"agent": "wellness"}).json()
     [said] = [i for i in timeline["items"] if i["id"] == row["m"]]
+    return hermes.started["r2"]["input"], said, bridge
+
+
+@pytest.mark.slow
+def test_a_report_the_task_wrote_in_a_file_comes_in_the_message(bridges, fakes):
+    """Alex 07/12 (Wellness, 1.2): the task wrote its report in its shared folder and only said where (« le rapport est
+    là »); nothing was in the conversation. Its text is in the note (the message gives the result itself), and a file of
+    another agent's it only reads (/lecture) is never told as one to attach."""
+    told = "C'est fait ! Tu dors **7 h 10** en moyenne."
+    note, said, bridge = handed_back(
+        bridges, fakes, {"rapport-sommeil.md": "# Sommeil\n\n- **7 h 10** en moyenne\n- Coucher 23 h 40\n"},
+        "Le rapport est écrit dans le dossier partagé. Voir aussi /lecture/vie/notes.md.", told)
+    # the report's own words for the agent's message; never « the result is in this conversation », never another
+    # agent's file
+    assert "- **7 h 10** en moyenne\n- Coucher 23 h 40" in note, note
+    assert "MEDIA:/partage/rapport-sommeil.md" in note and "MEDIA:/lecture" not in note, note
+    assert "the result is in this conversation" not in note
+    assert said["text"] == told and not said.get("attachments")
+    assert jobs(bridge)[0]["handed_back"]["links"] == []
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("files,chosen", [
+    # Alex 29/12: five working files under a message of Wellness's (« pas intéressant pour les users »)
+    (["calendrier_avant.txt", "bibliotheque.txt", "inspect_tempo.txt", "tempo.json", "validation_tempo.txt"], None),
+    # a spreadsheet the task made without handing it over: attached by the line its agent writes
+    (["budget.xlsx", "brut.json"], "budget.xlsx"),
+])
+def test_the_files_a_task_leaves_are_attached_only_when_its_agent_says_so(bridges, fakes, files, chosen):
+    report = "Ta séance est prête.\n\n" + "- Échauffement de 15 minutes, puis 2 fois 12 minutes à allure tempo.\n" * 8
+    told = "Ta séance est prête : 2 fois 12 minutes."
+    note, said, bridge = handed_back(bridges, fakes, {name: f"relevé de {name}" for name in files}, report,
+                                     told + (f"\nMEDIA:/partage/{chosen}" if chosen else ""))
+    assert all(f"\nMEDIA:/partage/{name}\n" in note for name in files) and "End your message with these lines" not in note, note
+    assert "relevé de" not in note, "a full report needs no file's text"
     assert said["text"] == told
-    assert wait_until(lambda: [a["path"] for a in ([i for i in bridge.get(
-        f"/v1/threads/{row['c']}/timeline", headers=AUTH, params={"agent": "wellness"}).json()["items"]
-        if i["id"] == row["m"]][0].get("attachments") or [])] == ["/partage/rapport-sommeil.md"], timeout=10)
-    assert jobs(bridge)[0]["handed_back"]["links"] == ["/partage/rapport-sommeil.md"]
+    assert [a["path"] for a in said.get("attachments") or []] == ([f"/partage/{chosen}"] if chosen else [])
+    assert jobs(bridge)[0]["handed_back"]["links"] == []
+    if chosen:
+        got = bridge.get("/v1/media", headers=AUTH, params={"agent": "wellness", "path": f"/partage/{chosen}"})
+        assert got.status_code == 200 and got.text == f"relevé de {chosen}"

@@ -2844,9 +2844,9 @@ tell them in one plain sentence that {} finished it and has its result for them;
         let lang = crate::agent_runtime::language_in(&config, agent, from);
         let controlled = payment::controlled_report(job).then_some(report);
         let (_, mut links) = crate::media::extract_media(report);
-        // the work's files wherever it wrote them, not only its `MEDIA:` lines (Alex 07/12: Wellness's report written
-        // in /partage, its message « le rapport est là » with nothing in the conversation): what the bridge made for
-        // its run, what its report cites, what its tool calls wrote since it started (cited_files.rs `of_work`)
+        // attached: what the agent gave (its `MEDIA:` lines, give_file) and what the bridge made for its run. The other
+        // files its report cites or its calls wrote (cited_files.rs `of_work`) are told to the agent, which attaches
+        // the ones its person wants (handback.rs `files_rule`; Alex 29/12: five working files under a message)
         // (never a vault chip, `<!--bip:vault …-->`: as a « MEDIA: » line it closed the hand-back's note early and its
         // « --> » showed as the person's message in the conversation — lab journey of 10/12)
         links.extend(
@@ -2862,34 +2862,33 @@ tell them in one plain sentence that {} finished it and has its result for them;
         let found = tokio::task::spawn_blocking(move || {
             let config = shared.get();
             let mut files = before;
-            files.extend(crate::cited_files::of_work(&config, &owner, &said, &calls, since));
+            let (given, left) = crate::cited_files::of_work(&config, &owner, &said, &calls, since);
+            files.extend(given);
             let mut seen = std::collections::HashSet::new();
             files.retain(|l| file_link(l) && seen.insert(l.clone()));
             files.truncate(hb::LINKS_MAX - 1);
-            let text = crate::cited_files::report_text(&config, &owner, &files, hb::NOTE_CHARS);
-            (files, text)
+            let text = crate::cited_files::report_text(&config, &owner, &said, &[&files[..], &left].concat(), hb::NOTE_CHARS);
+            (files, left, text)
         })
         .await;
-        let text = match found {
-            Ok((files, text)) => {
+        let (left, text) = match found {
+            Ok((files, left, text)) => {
                 links = files;
-                text
+                (left, text)
             }
             Err(_) => {
                 links.dedup();
                 links.truncate(hb::LINKS_MAX - 1);
-                None
+                (Vec::new(), None)
             }
         };
         // the report it wrote, its text given with its answer: an answer that only points to it or describes it (lab
         // 07/12: « écrit dans /partage/sieste.md… il contient 3 points ») leaves the message nothing to give; the
-        // message gives the report's own words (handback.rs `INSTRUCTIONS`: the message is the result), the file
-        // attached beside them (the note is cut at `NOTE_CHARS`)
-        let told = match text.map(|t| t.trim().to_string()) {
-            Some(text) if !report.contains(&text) => {
-                format!("{}\n\n{text}", report.trim_end())
-            }
-            _ => report.to_string(),
+        // message gives the report's own words (handback.rs `INSTRUCTIONS`: the message is the result; the note is cut
+        // at `NOTE_CHARS`)
+        let told = match text {
+            Some(text) => format!("{}\n\n{text}", report.trim_end()),
+            None => report.to_string(),
         };
         let report = told.as_str();
         // a task that made its own page delivers it: no « Rapport — » page beside it saying the same (2026-10-31, the
@@ -2915,7 +2914,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         let req_key = task_result_key(&id, my_runs);
         let mut request = match why {
             None => {
-                let mut request = hb::Request::new(agent, from, req_key, &title, crate::names::in_theirs(&hb::note("task", &title, report, &links), &lang));
+                let mut request = hb::Request::new(agent, from, req_key, &title, crate::names::in_theirs(&hb::note("task", &title, report, &links, &left), &lang));
                 request.fallback = if silent {
                     hb::stopped_template(&lang, SILENT_REASON, &links)
                 } else {
@@ -2926,7 +2925,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
             }
             Some(why) => {
                 let mut request =
-                    hb::Request::new(agent, from, req_key, &title, crate::names::in_theirs(&hb::stopped_note(&title, why, report, &links), &lang));
+                    hb::Request::new(agent, from, req_key, &title, crate::names::in_theirs(&hb::stopped_note(&title, why, report, &links, &left), &lang));
                 if why == "loop" {
                     request.on_brake(&lang, brake_report(job), step, &links);
                 } else if why == LIMIT_REASON && job.get("used_browser") == Some(&Value::Bool(true)) {
