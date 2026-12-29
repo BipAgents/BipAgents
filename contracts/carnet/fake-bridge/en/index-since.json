@@ -21,8 +21,8 @@
       "id": "task:t00000e",
       "kind": "task",
       "path": "Tasks/Tasks.md",
-      "title": "Call Marc back about the quote",
-      "line": "Call Marc back about the quote",
+      "title": "Call Mark back about the quote",
+      "line": "Call Mark back about the quote",
       "categories": [
         "home"
       ],
@@ -33,7 +33,7 @@
       "open": {
         "task": "t00000e"
       },
-      "fold": "call marc back about the quote"
+      "fold": "call mark back about the quote"
     }
   ],
   "removed": [

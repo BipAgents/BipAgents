@@ -603,6 +603,9 @@ fn fake_bridge(lang: &str) -> BTreeMap<String, Value> {
     // the family's Carnet (S6): the demo written as `family-notebook.json`, filed, copied and counted by the bridge's
     // own code (family_carnet.rs); the copy's tables stay the drafts (the parity cases are written on them)
     let family = read("App/Resources/Demo/family-notebook-demo.json")[lang].clone();
+    // its people, by their first names in that language
+    let people = read("App/Resources/Demo/demo.json")["names"].clone();
+    let named = |n: &str| people[n][lang].as_str().unwrap_or(n).to_string();
     let made = today().and_hms_opt(7, 0, 0).unwrap().and_utc().timestamp() as f64;
     let ago = |v: &Value| made - 3600.0 * v["hours_ago"].as_f64().unwrap_or(0.0);
     let lists: Vec<Value> = family["lists"]
@@ -620,7 +623,7 @@ fn fake_bridge(lang: &str) -> BTreeMap<String, Value> {
                            "by": i["by"], "at": ago(i)})
                 })
                 .collect();
-            json!({"id": l["id"], "title": l["title"], "kind": l["kind"], "items": items, "updated": made, "by": "Marie"})
+            json!({"id": l["id"], "title": l["title"], "kind": l["kind"], "items": items, "updated": made, "by": named("Marie")})
         })
         .collect();
     let pages: Vec<Value> = family["pages"]
@@ -641,7 +644,7 @@ fn fake_bridge(lang: &str) -> BTreeMap<String, Value> {
     out.insert("family-index.json".into(), json!({"v": 1, "epoch": "e3p8q1", "version": 7, "since": null, "full": true, "lang": lang,
         "made": "2026-11-22T07:00:00Z", "dated": {"before": 90, "after": 730}, "items": fam_sent, "removed": [], "stop": stop, "neighbours": tables(lang).0,
         "dates": tables(lang).1, "kept": [{"id": "k9f8e7d", "q": fam_kept, "title": fam_kept}]}));
-    let names: Vec<String> = ["Marie", "Léa", "Tom"].iter().map(|n| n.to_string()).collect();
+    let names: Vec<String> = ["Marie", "Léa", "Tom"].iter().map(|n| named(n)).collect();
     let mut summary = crate::family_carnet::summary_at(&config, &[lang.to_string()], today(), &names);
     summary["version"] = json!(7);
     summary["epoch"] = json!("e3p8q1");

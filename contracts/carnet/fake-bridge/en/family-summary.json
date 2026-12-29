@@ -2,7 +2,7 @@
   "v": 1,
   "lang": "en",
   "title": "Notebook",
-  "with": "With Marie, Léa and Tom",
+  "with": "With Sarah, Leah and Tom",
   "kept": [
     {
       "id": "k9f8e7d",
@@ -32,7 +32,7 @@
         "categories": [
           "shopping"
         ],
-        "who": "Léa",
+        "who": "Leah",
         "noted": "2026-11-22",
         "open": {
           "list": "courses",
@@ -57,7 +57,7 @@
           "dates"
         ],
         "yearly": "11-28",
-        "who": "Marie",
+        "who": "Sarah",
         "noted": "2026-11-14",
         "open": {
           "list": "dates",
@@ -81,7 +81,7 @@
           "dates"
         ],
         "date": "2026-11-25",
-        "who": "Léa",
+        "who": "Leah",
         "noted": "2026-11-21",
         "open": {
           "list": "taches",
@@ -99,11 +99,11 @@
         "id": "fam:page:p2",
         "kind": "page",
         "title": "Useful codes and numbers",
-        "line": "Wifi: see the router.\nPlumber: Mr Garnier, 06 00 00 00 00.\nTom's school: 01 00 00 00 00.",
+        "line": "Wifi: see the router.\nPlumber: Mr Gardner, 06 00 00 00 00.\nTom's school: 01 00 00 00 00.",
         "categories": [
           "home"
         ],
-        "who": "Marie",
+        "who": "Sarah",
         "noted": "2026-11-21",
         "open": {
           "path": "p2"
@@ -124,7 +124,7 @@
         "categories": [
           "holidays"
         ],
-        "who": "Maison",
+        "who": "Family",
         "noted": "2026-11-22",
         "open": {
           "path": "p1"
@@ -145,7 +145,7 @@
         "categories": [
           "school"
         ],
-        "who": "Marie",
+        "who": "Sarah",
         "noted": "2026-11-21",
         "open": {
           "list": "taches",
@@ -169,7 +169,7 @@
           "dates"
         ],
         "date": "2026-11-28",
-        "who": "Marie",
+        "who": "Sarah",
         "noted": "2026-11-20",
         "open": {
           "list": "taches",

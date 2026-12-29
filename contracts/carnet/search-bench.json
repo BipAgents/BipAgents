@@ -3027,7 +3027,7 @@
    "lang": "en",
    "carnet": "personal",
    "type": "exact",
-   "q": "Marc Durand",
+   "q": "Mark Carter",
    "expect": [
     "page:marc"
    ],
@@ -3038,7 +3038,7 @@
    "lang": "de",
    "carnet": "personal",
    "type": "exact",
-   "q": "Marc Durand",
+   "q": "Markus Weber",
    "expect": [
     "page:marc"
    ],
@@ -3049,7 +3049,7 @@
    "lang": "es",
    "carnet": "personal",
    "type": "exact",
-   "q": "Marc Durand",
+   "q": "Marcos García",
    "expect": [
     "page:marc"
    ],
@@ -3192,7 +3192,7 @@
    "lang": "en",
    "carnet": "personal",
    "type": "typo",
-   "q": "bday marc",
+   "q": "bday mark",
    "expect": [
     "fact:marc/dates/0"
    ],
@@ -3203,7 +3203,7 @@
    "lang": "de",
    "carnet": "personal",
    "type": "typo",
-   "q": "geburtstg marc",
+   "q": "geburtstg markus",
    "expect": [
     "fact:marc/dates/0"
    ],
@@ -3214,7 +3214,7 @@
    "lang": "es",
    "carnet": "personal",
    "type": "typo",
-   "q": "cumple marc",
+   "q": "cumple marcos",
    "expect": [
     "fact:marc/dates/0"
    ],
@@ -3258,7 +3258,7 @@
    "lang": "de",
    "carnet": "personal",
    "type": "typo",
-   "q": "Claire Geburstag",
+   "q": "Clara Geburstag",
    "expect": [
     "fact:claire/dates/0"
    ],
@@ -3269,7 +3269,7 @@
    "lang": "es",
    "carnet": "personal",
    "type": "typo",
-   "q": "cumpleanos clare",
+   "q": "cumpleanos clra",
    "expect": [
     "fact:claire/dates/0"
    ],
@@ -3412,7 +3412,7 @@
    "lang": "en",
    "carnet": "personal",
    "type": "accent",
-   "q": "ines birthday",
+   "q": "ivy birthday",
    "expect": [
     "page:ines"
    ],
@@ -3962,7 +3962,7 @@
    "lang": "en",
    "carnet": "personal",
    "type": "question",
-   "q": "What is Marc allergic to?",
+   "q": "What is Mark allergic to?",
    "expect": [
     "fact:marc/tastes/1"
    ],
@@ -3973,7 +3973,7 @@
    "lang": "de",
    "carnet": "personal",
    "type": "question",
-   "q": "Wogegen ist Marc allergisch?",
+   "q": "Wogegen ist Markus allergisch?",
    "expect": [
     "fact:marc/tastes/1"
    ],
@@ -3984,7 +3984,7 @@
    "lang": "es",
    "carnet": "personal",
    "type": "question",
-   "q": "¿A qué es alérgico Marc?",
+   "q": "¿A qué es alérgico Marcos?",
    "expect": [
     "fact:marc/tastes/1"
    ],
@@ -4028,7 +4028,7 @@
    "lang": "de",
    "carnet": "personal",
    "type": "question",
-   "q": "Wann hat Lucas Geburtstag?",
+   "q": "Wann hat Lukas Geburtstag?",
    "expect": [
     "fact:lucas/dates/0"
    ],
@@ -4628,7 +4628,7 @@
    "lang": "en",
    "carnet": "personal",
    "type": "voice",
-   "q": "um what should I get Marc as a present",
+   "q": "um what should I get Mark as a present",
    "expect": [
     "task:t0004",
     "fact:marc/gifts/0"
@@ -4640,7 +4640,7 @@
    "lang": "de",
    "carnet": "personal",
    "type": "voice",
-   "q": "äh was schenke ich Marc nochmal",
+   "q": "äh was schenke ich Markus nochmal",
    "expect": [
     "task:t0004",
     "fact:marc/gifts/0"
@@ -4652,7 +4652,7 @@
    "lang": "es",
    "carnet": "personal",
    "type": "voice",
-   "q": "eh qué le regalo a Marc",
+   "q": "eh qué le regalo a Marcos",
    "expect": [
     "task:t0004",
     "fact:marc/gifts/0"
@@ -4743,7 +4743,7 @@
    "lang": "en",
    "carnet": "personal",
    "type": "voice",
-   "q": "remind me what I agreed with Marc",
+   "q": "remind me what I agreed with Mark",
    "expect": [
     "fact:marc/agreed/0",
     "fact:marc/agreed/1"
@@ -4755,7 +4755,7 @@
    "lang": "de",
    "carnet": "personal",
    "type": "voice",
-   "q": "erinner mich was ich mit Marc ausgemacht habe",
+   "q": "erinner mich was ich mit Markus ausgemacht habe",
    "expect": [
     "fact:marc/agreed/0",
     "fact:marc/agreed/1"
@@ -4767,7 +4767,7 @@
    "lang": "es",
    "carnet": "personal",
    "type": "voice",
-   "q": "recuérdame qué quedé con Marc",
+   "q": "recuérdame qué quedé con Marcos",
    "expect": [
     "fact:marc/agreed/0",
     "fact:marc/agreed/1"
@@ -5937,7 +5937,7 @@
    "lang": "es",
    "carnet": "family",
    "type": "exact",
-   "q": "colegio de Tom",
+   "q": "colegio de Tomás",
    "expect": [
     "fam:page:p2",
     "fam:list:taches/t3"

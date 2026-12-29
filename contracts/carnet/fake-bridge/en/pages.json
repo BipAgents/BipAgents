@@ -24,14 +24,14 @@
           "id": "page:p0000000013",
           "kind": "page",
           "page_kind": "person",
-          "title": "Claire Durand",
-          "path": "People/Claire Durand.md",
+          "title": "Claire Carter",
+          "path": "People/Claire Carter.md",
           "notes": 5,
           "group": "family",
           "archived": false,
           "close": true,
           "open": {
-            "path": "People/Claire Durand.md"
+            "path": "People/Claire Carter.md"
           },
           "link": "Sister"
         },
@@ -53,14 +53,14 @@
           "id": "page:p0000000015",
           "kind": "page",
           "page_kind": "person",
-          "title": "Marc Durand",
-          "path": "People/Marc Durand.md",
+          "title": "Mark Carter",
+          "path": "People/Mark Carter.md",
           "notes": 13,
           "group": "family",
           "archived": false,
           "close": true,
           "open": {
-            "path": "People/Marc Durand.md"
+            "path": "People/Mark Carter.md"
           },
           "link": "Brother-in-law"
         },
@@ -68,14 +68,14 @@
           "id": "page:p0000000014",
           "kind": "page",
           "page_kind": "person",
-          "title": "Lucas Bernard",
-          "path": "People/Lucas Bernard.md",
+          "title": "Lucas Bennett",
+          "path": "People/Lucas Bennett.md",
           "notes": 4,
           "group": "friends",
           "archived": false,
           "close": true,
           "open": {
-            "path": "People/Lucas Bernard.md"
+            "path": "People/Lucas Bennett.md"
           },
           "link": "Friend"
         },
@@ -83,14 +83,14 @@
           "id": "page:p0000000016",
           "kind": "page",
           "page_kind": "person",
-          "title": "Sophie Laurent",
-          "path": "People/Sophie Laurent.md",
+          "title": "Sophie Lawson",
+          "path": "People/Sophie Lawson.md",
           "notes": 3,
           "group": "others",
           "archived": false,
           "close": false,
           "open": {
-            "path": "People/Sophie Laurent.md"
+            "path": "People/Sophie Lawson.md"
           },
           "link": "Neighbour"
         },
@@ -98,14 +98,14 @@
           "id": "page:p0000000018",
           "kind": "page",
           "page_kind": "subject",
-          "title": "Inès’s birthday",
-          "path": "Subjects/Inès’s birthday.md",
+          "title": "Ivy’s birthday",
+          "path": "Subjects/Ivy’s birthday.md",
           "notes": 3,
           "group": "subjects",
           "archived": false,
           "close": false,
           "open": {
-            "path": "Subjects/Inès’s birthday.md"
+            "path": "Subjects/Ivy’s birthday.md"
           }
         }
       ],
@@ -156,14 +156,14 @@
           "id": "page:p0000000014",
           "kind": "page",
           "page_kind": "person",
-          "title": "Lucas Bernard",
-          "path": "People/Lucas Bernard.md",
+          "title": "Lucas Bennett",
+          "path": "People/Lucas Bennett.md",
           "notes": 4,
           "group": null,
           "archived": false,
           "close": true,
           "open": {
-            "path": "People/Lucas Bernard.md"
+            "path": "People/Lucas Bennett.md"
           },
           "link": "Friend",
           "next": {
@@ -239,14 +239,14 @@
           "id": "page:p0000000015",
           "kind": "page",
           "page_kind": "person",
-          "title": "Marc Durand",
-          "path": "People/Marc Durand.md",
+          "title": "Mark Carter",
+          "path": "People/Mark Carter.md",
           "notes": 13,
           "group": null,
           "archived": false,
           "close": true,
           "open": {
-            "path": "People/Marc Durand.md"
+            "path": "People/Mark Carter.md"
           },
           "link": "Brother-in-law",
           "next": {
@@ -281,14 +281,14 @@
           "id": "page:p0000000013",
           "kind": "page",
           "page_kind": "person",
-          "title": "Claire Durand",
-          "path": "People/Claire Durand.md",
+          "title": "Claire Carter",
+          "path": "People/Claire Carter.md",
           "notes": 5,
           "group": null,
           "archived": false,
           "close": true,
           "open": {
-            "path": "People/Claire Durand.md"
+            "path": "People/Claire Carter.md"
           },
           "link": "Sister",
           "next": {
@@ -373,8 +373,8 @@
           "id": "line:p0000000014:0000000041",
           "kind": "line",
           "part": "main",
-          "path": "People/Lucas Bernard.md",
-          "title": "Lucas Bernard",
+          "path": "People/Lucas Bennett.md",
+          "title": "Lucas Bennett",
           "line": "Birthday: December 1",
           "categories": [
             "people",
@@ -391,7 +391,7 @@
           "answer": "December 1",
           "page": "page:p0000000014",
           "open": {
-            "path": "People/Lucas Bernard.md",
+            "path": "People/Lucas Bennett.md",
             "section": "dates"
           }
         },
@@ -537,8 +537,8 @@
           "id": "line:p0000000015:0000000045",
           "kind": "line",
           "part": "main",
-          "path": "People/Marc Durand.md",
-          "title": "Marc Durand",
+          "path": "People/Mark Carter.md",
+          "title": "Mark Carter",
           "line": "Birthday: December 15",
           "categories": [
             "people",
@@ -555,7 +555,7 @@
           "answer": "December 15",
           "page": "page:p0000000015",
           "open": {
-            "path": "People/Marc Durand.md",
+            "path": "People/Mark Carter.md",
             "section": "dates"
           }
         },
@@ -592,8 +592,8 @@
           "id": "line:p0000000013:000000003c",
           "kind": "line",
           "part": "main",
-          "path": "People/Claire Durand.md",
-          "title": "Claire Durand",
+          "path": "People/Claire Carter.md",
+          "title": "Claire Carter",
           "line": "Birthday: January 2",
           "categories": [
             "people",
@@ -610,7 +610,7 @@
           "answer": "January 2",
           "page": "page:p0000000013",
           "open": {
-            "path": "People/Claire Durand.md",
+            "path": "People/Claire Carter.md",
             "section": "dates"
           }
         },

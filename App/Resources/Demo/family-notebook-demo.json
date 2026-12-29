@@ -28,73 +28,73 @@
  "en": {
   "lists": [
    {"id": "courses", "title": "Shopping", "kind": "list", "items": [
-    {"id": "c1", "text": "Milk", "by": "Marie", "hours_ago": 5},
-    {"id": "c2", "text": "Wholewheat pasta", "by": "Léa", "hours_ago": 20},
-    {"id": "c3", "text": "Lemons", "by": "Famille", "hours_ago": 26},
-    {"id": "c4", "text": "Toilet paper", "by": "Marie", "hours_ago": 30},
-    {"id": "c5", "text": "Coffee", "by": "Léa", "done": true, "hours_ago": 2}]},
+    {"id": "c1", "text": "Milk", "by": "Sarah", "hours_ago": 5},
+    {"id": "c2", "text": "Wholewheat pasta", "by": "Leah", "hours_ago": 20},
+    {"id": "c3", "text": "Lemons", "by": "Family", "hours_ago": 26},
+    {"id": "c4", "text": "Toilet paper", "by": "Sarah", "hours_ago": 30},
+    {"id": "c5", "text": "Coffee", "by": "Leah", "done": true, "hours_ago": 2}]},
    {"id": "taches", "title": "Tasks", "kind": "tasks", "items": [
-    {"id": "t1", "text": "Boiler appointment", "due_in": 3, "by": "Léa", "hours_ago": 30},
-    {"id": "t2", "text": "Book the Christmas caterer", "due_in": 6, "by": "Marie", "hours_ago": 48},
-    {"id": "t3", "text": "Sign Tom up for judo", "by": "Marie", "hours_ago": 12},
-    {"id": "t4", "text": "Return the library books", "due_in": -1, "by": "Léa", "done": true, "hours_ago": 4}]},
+    {"id": "t1", "text": "Boiler appointment", "due_in": 3, "by": "Leah", "hours_ago": 30},
+    {"id": "t2", "text": "Book the Christmas caterer", "due_in": 6, "by": "Sarah", "hours_ago": 48},
+    {"id": "t3", "text": "Sign Tom up for judo", "by": "Sarah", "hours_ago": 12},
+    {"id": "t4", "text": "Return the library books", "due_in": -1, "by": "Leah", "done": true, "hours_ago": 4}]},
    {"id": "dates", "title": "Dates", "kind": "dates", "items": [
-    {"id": "d1", "text": "Grandma's birthday", "due_in": 6, "born": 1948, "by": "Marie", "hours_ago": 200},
-    {"id": "d2", "text": "Christmas dinner at Marie's", "due_in": 39, "by": "Famille", "hours_ago": 72},
-    {"id": "d3", "text": "Tom's birthday", "due_in": 107, "born": 2017, "by": "Léa", "hours_ago": 400}]}
+    {"id": "d1", "text": "Grandma's birthday", "due_in": 6, "born": 1948, "by": "Sarah", "hours_ago": 200},
+    {"id": "d2", "text": "Christmas dinner at Sarah's", "due_in": 39, "by": "Family", "hours_ago": 72},
+    {"id": "d3", "text": "Tom's birthday", "due_in": 107, "born": 2017, "by": "Leah", "hours_ago": 400}]}
   ],
   "pages": [
-   {"id": "p1", "title": "February holidays", "text": "Cottage in Annecy, 14 to 21 February.\nStill to book: the train there.", "by": "Famille", "hours_ago": 3},
-   {"id": "p2", "title": "Useful codes and numbers", "text": "Wifi: see the router.\nPlumber: Mr Garnier, 06 00 00 00 00.\nTom's school: 01 00 00 00 00.", "by": "Marie", "hours_ago": 26},
-   {"id": "p3", "title": "This week's meals", "text": "Monday: lemon pasta.\nTuesday: soup and toast.", "by": "Léa", "hours_ago": 50}
+   {"id": "p1", "title": "February holidays", "text": "Cottage in Annecy, 14 to 21 February.\nStill to book: the train there.", "by": "Family", "hours_ago": 3},
+   {"id": "p2", "title": "Useful codes and numbers", "text": "Wifi: see the router.\nPlumber: Mr Gardner, 06 00 00 00 00.\nTom's school: 01 00 00 00 00.", "by": "Sarah", "hours_ago": 26},
+   {"id": "p3", "title": "This week's meals", "text": "Monday: lemon pasta.\nTuesday: soup and toast.", "by": "Leah", "hours_ago": 50}
   ]
  },
  "de": {
   "lists": [
    {"id": "courses", "title": "Einkäufe", "kind": "list", "items": [
-    {"id": "c1", "text": "Milch", "by": "Marie", "hours_ago": 5},
-    {"id": "c2", "text": "Vollkornnudeln", "by": "Léa", "hours_ago": 20},
-    {"id": "c3", "text": "Zitronen", "by": "Famille", "hours_ago": 26},
-    {"id": "c4", "text": "Toilettenpapier", "by": "Marie", "hours_ago": 30},
-    {"id": "c5", "text": "Kaffee", "by": "Léa", "done": true, "hours_ago": 2}]},
+    {"id": "c1", "text": "Milch", "by": "Julia", "hours_ago": 5},
+    {"id": "c2", "text": "Vollkornnudeln", "by": "Lea", "hours_ago": 20},
+    {"id": "c3", "text": "Zitronen", "by": "Familie", "hours_ago": 26},
+    {"id": "c4", "text": "Toilettenpapier", "by": "Julia", "hours_ago": 30},
+    {"id": "c5", "text": "Kaffee", "by": "Lea", "done": true, "hours_ago": 2}]},
    {"id": "taches", "title": "Aufgaben", "kind": "tasks", "items": [
-    {"id": "t1", "text": "Termin Heizungswartung", "due_in": 3, "by": "Léa", "hours_ago": 30},
-    {"id": "t2", "text": "Caterer für Weihnachten buchen", "due_in": 6, "by": "Marie", "hours_ago": 48},
-    {"id": "t3", "text": "Tom beim Judo anmelden", "by": "Marie", "hours_ago": 12},
-    {"id": "t4", "text": "Bücher in die Bibliothek zurückbringen", "due_in": -1, "by": "Léa", "done": true, "hours_ago": 4}]},
+    {"id": "t1", "text": "Termin Heizungswartung", "due_in": 3, "by": "Lea", "hours_ago": 30},
+    {"id": "t2", "text": "Caterer für Weihnachten buchen", "due_in": 6, "by": "Julia", "hours_ago": 48},
+    {"id": "t3", "text": "Tom beim Judo anmelden", "by": "Julia", "hours_ago": 12},
+    {"id": "t4", "text": "Bücher in die Bibliothek zurückbringen", "due_in": -1, "by": "Lea", "done": true, "hours_ago": 4}]},
    {"id": "dates", "title": "Termine", "kind": "dates", "items": [
-    {"id": "d1", "text": "Omas Geburtstag", "due_in": 6, "born": 1948, "by": "Marie", "hours_ago": 200},
-    {"id": "d2", "text": "Weihnachtsessen bei Marie", "due_in": 39, "by": "Famille", "hours_ago": 72},
-    {"id": "d3", "text": "Toms Geburtstag", "due_in": 107, "born": 2017, "by": "Léa", "hours_ago": 400}]}
+    {"id": "d1", "text": "Omas Geburtstag", "due_in": 6, "born": 1948, "by": "Julia", "hours_ago": 200},
+    {"id": "d2", "text": "Weihnachtsessen bei Julia", "due_in": 39, "by": "Familie", "hours_ago": 72},
+    {"id": "d3", "text": "Toms Geburtstag", "due_in": 107, "born": 2017, "by": "Lea", "hours_ago": 400}]}
   ],
   "pages": [
-   {"id": "p1", "title": "Winterferien", "text": "Ferienhaus in Annecy, 14. bis 21. Februar.\nNoch zu buchen: der Zug hin.", "by": "Famille", "hours_ago": 3},
-   {"id": "p2", "title": "Nützliche Codes und Nummern", "text": "WLAN: siehe Router.\nKlempner: Herr Garnier, 06 00 00 00 00.\nToms Schule: 01 00 00 00 00.", "by": "Marie", "hours_ago": 26},
-   {"id": "p3", "title": "Essen der Woche", "text": "Montag: Zitronennudeln.\nDienstag: Suppe und Brote.", "by": "Léa", "hours_ago": 50}
+   {"id": "p1", "title": "Winterferien", "text": "Ferienhaus in Annecy, 14. bis 21. Februar.\nNoch zu buchen: der Zug hin.", "by": "Familie", "hours_ago": 3},
+   {"id": "p2", "title": "Nützliche Codes und Nummern", "text": "WLAN: siehe Router.\nKlempner: Herr Gärtner, 06 00 00 00 00.\nToms Schule: 01 00 00 00 00.", "by": "Julia", "hours_ago": 26},
+   {"id": "p3", "title": "Essen der Woche", "text": "Montag: Zitronennudeln.\nDienstag: Suppe und Brote.", "by": "Lea", "hours_ago": 50}
   ]
  },
  "es": {
   "lists": [
    {"id": "courses", "title": "Compras", "kind": "list", "items": [
-    {"id": "c1", "text": "Leche", "by": "Marie", "hours_ago": 5},
-    {"id": "c2", "text": "Pasta integral", "by": "Léa", "hours_ago": 20},
-    {"id": "c3", "text": "Limones", "by": "Famille", "hours_ago": 26},
-    {"id": "c4", "text": "Papel higiénico", "by": "Marie", "hours_ago": 30},
-    {"id": "c5", "text": "Café", "by": "Léa", "done": true, "hours_ago": 2}]},
+    {"id": "c1", "text": "Leche", "by": "María", "hours_ago": 5},
+    {"id": "c2", "text": "Pasta integral", "by": "Laura", "hours_ago": 20},
+    {"id": "c3", "text": "Limones", "by": "Familia", "hours_ago": 26},
+    {"id": "c4", "text": "Papel higiénico", "by": "María", "hours_ago": 30},
+    {"id": "c5", "text": "Café", "by": "Laura", "done": true, "hours_ago": 2}]},
    {"id": "taches", "title": "Tareas", "kind": "tasks", "items": [
-    {"id": "t1", "text": "Cita de la caldera", "due_in": 3, "by": "Léa", "hours_ago": 30},
-    {"id": "t2", "text": "Reservar el catering de Navidad", "due_in": 6, "by": "Marie", "hours_ago": 48},
-    {"id": "t3", "text": "Apuntar a Tom a judo", "by": "Marie", "hours_ago": 12},
-    {"id": "t4", "text": "Devolver los libros a la biblioteca", "due_in": -1, "by": "Léa", "done": true, "hours_ago": 4}]},
+    {"id": "t1", "text": "Cita de la caldera", "due_in": 3, "by": "Laura", "hours_ago": 30},
+    {"id": "t2", "text": "Reservar el catering de Navidad", "due_in": 6, "by": "María", "hours_ago": 48},
+    {"id": "t3", "text": "Apuntar a Tomás a judo", "by": "María", "hours_ago": 12},
+    {"id": "t4", "text": "Devolver los libros a la biblioteca", "due_in": -1, "by": "Laura", "done": true, "hours_ago": 4}]},
    {"id": "dates", "title": "Fechas", "kind": "dates", "items": [
-    {"id": "d1", "text": "Cumpleaños de la abuela", "due_in": 6, "born": 1948, "by": "Marie", "hours_ago": 200},
-    {"id": "d2", "text": "Cena de Navidad en casa de Marie", "due_in": 39, "by": "Famille", "hours_ago": 72},
-    {"id": "d3", "text": "Cumpleaños de Tom", "due_in": 107, "born": 2017, "by": "Léa", "hours_ago": 400}]}
+    {"id": "d1", "text": "Cumpleaños de la abuela", "due_in": 6, "born": 1948, "by": "María", "hours_ago": 200},
+    {"id": "d2", "text": "Cena de Navidad en casa de María", "due_in": 39, "by": "Familia", "hours_ago": 72},
+    {"id": "d3", "text": "Cumpleaños de Tomás", "due_in": 107, "born": 2017, "by": "Laura", "hours_ago": 400}]}
   ],
   "pages": [
-   {"id": "p1", "title": "Vacaciones de febrero", "text": "Casa rural en Annecy, del 14 al 21 de febrero.\nQueda por reservar: el tren de ida.", "by": "Famille", "hours_ago": 3},
-   {"id": "p2", "title": "Códigos y números útiles", "text": "Wifi: ver el router.\nFontanero: Sr. Garnier, 06 00 00 00 00.\nColegio de Tom: 01 00 00 00 00.", "by": "Marie", "hours_ago": 26},
-   {"id": "p3", "title": "Menús de la semana", "text": "Lunes: pasta al limón.\nMartes: sopa y tostadas.", "by": "Léa", "hours_ago": 50}
+   {"id": "p1", "title": "Vacaciones de febrero", "text": "Casa rural en Annecy, del 14 al 21 de febrero.\nQueda por reservar: el tren de ida.", "by": "Familia", "hours_ago": 3},
+   {"id": "p2", "title": "Códigos y números útiles", "text": "Wifi: ver el router.\nFontanero: Sr. Garrido, 06 00 00 00 00.\nColegio de Tomás: 01 00 00 00 00.", "by": "María", "hours_ago": 26},
+   {"id": "p3", "title": "Menús de la semana", "text": "Lunes: pasta al limón.\nMartes: sopa y tostadas.", "by": "Laura", "hours_ago": 50}
   ]
  }
 }

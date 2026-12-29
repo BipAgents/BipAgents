@@ -537,14 +537,14 @@
    "id": "en-title",
    "index": "fake-bridge/en/index.json",
    "today": "2026-11-22",
-   "q": "Marc Durand",
+   "q": "Mark Carter",
    "first": "page:p0000000015"
   },
   {
    "id": "en-neighbour-and-title",
    "index": "fake-bridge/en/index.json",
    "today": "2026-11-22",
-   "q": "bday marc",
+   "q": "bday mark",
    "first": "line:p0000000015:0000000045"
   },
   {
