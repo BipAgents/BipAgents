@@ -336,6 +336,42 @@ async fn a_mounted_folder_swapped_for_a_link_by_the_agent_is_refused() {
     }
 }
 
+/// The same before a sandbox opens them, a file mounted alone and a read-only folder included: `podman`, and on a Mac
+/// Seatbelt for the other one. A link of the person's own is followed, to a file as to a folder.
+#[tokio::test]
+async fn a_sandbox_never_opens_a_mount_swapped_for_a_link_by_the_agent() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, mut p, mail) = mail_folder(&tmp);
+    let base = mail.parent().unwrap().to_owned();
+    let engine = base.join("podman");
+    fs::write(&engine, "#!/bin/sh\ncase $1 in container) echo no such container >&2; exit 125 ;; run) echo id ;; esac\n").unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+    p.terminal.docker_binary = engine.to_str().unwrap().into();
+    p.terminal.docker_image = "test".into();
+    fs::write(mail.join("token.json"), "theirs").unwrap();
+    symlink(base.join("reference/law.txt"), base.join("law")).unwrap();
+    symlink(&mail, base.join("shortcut")).unwrap();
+    let outer = format!("{}:/data", base.join("shortcut").display());
+    for backend in ["podman", "local"] {
+        p.terminal.backend = backend.into();
+        for (name, target) in [("token.json", "/token.json"), ("scripts", "/scripts"), ("ref", "/lecture/ref:ro")] {
+            let (inner, aside) = (mail.join(name), mail.join("aside"));
+            p.terminal.docker_volumes = vec![outer.clone(), format!("{}:/law", base.join("law").display()),
+                                             format!("{}:{target}", inner.display())];
+            let args = json!({"command": "true"});
+            let run = || sandbox_exec::exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None);
+            assert_eq!(run().await.unwrap(), "exit_code: 0\n", "{backend} {name}");
+            fs::rename(&inner, &aside).unwrap();
+            symlink(base.join(if name == "token.json" { "reference/law.txt" } else { "reference" }), &inner).unwrap();
+            let refused = run().await.unwrap_err();
+            assert!(refused.contains("where an agent can write"), "{backend} {name}: {refused}");
+            fs::remove_file(&inner).unwrap();
+            fs::rename(&aside, &inner).unwrap();
+        }
+    }
+}
+
 /// GLM, 29/12: to check a PDF just sent it called vision_analyze (the provider's 400), then eight commands. Whichever tool
 /// it takes, the words come at once, from the same places as any file; nothing is asked of a model (none answers here).
 #[tokio::test]

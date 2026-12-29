@@ -175,6 +175,8 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   It is refused when it leads to a private folder (BipAgents, Hermes, keys, your home folder) or goes through a
   folder an agent can write in. On a system with SELinux (Fedora), that agent’s container runs without SELinux
   labelling, so your folder is not relabelled; its other limits stay.
+  Each folder or file you mount in its sandbox follows the second rule: the sandbox does not start when one is reached
+  through a link in a folder an agent can write in.
 
   **Manually installed local tools.** Profile stdio MCP servers remain available for calls and probes
   on a linked computer. They keep their sessions and run with your local account’s permissions.

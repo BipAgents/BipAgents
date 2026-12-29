@@ -909,18 +909,12 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     let target = super::skill_files::MOUNT;
     let access = if cfg!(target_os = "linux") { "ro,Z" } else { "ro" };
     start.args(["--label", &format!("bipagents.skills={version}"), "-v", &format!("{}:{target}:{access}", skills.display())]);
+    super::work_folder::check_mounts(profile)?;
     for spec in &profile.terminal.docker_volumes {
         let volume = super::volume::Volume::parse(spec)?;
         if volume.target.starts_with(target) { continue; }
-        if volume.readonly {
-            if !spec.split(':').nth(2).is_some_and(|o| o.split(',').any(|s| s == "ro")) {
-                return Err("terminal: read-only volume requires ro".into());
-            }
-            start.args(["-v", spec]);
-            continue;
-        }
-        if volume.source.starts_with('/') && Path::new(volume.source).is_dir() {
-            super::work_folder::follow(profile, Path::new(volume.source)).map_err(|e| format!("terminal: {e}"))?;
+        if volume.readonly && !spec.split(':').nth(2).is_some_and(|o| o.split(',').any(|s| s == "ro")) {
+            return Err("terminal: read-only volume requires ro".into());
         }
         start.args(["-v", spec]);
     }
@@ -1106,6 +1100,7 @@ pub(super) async fn exec_local_or_sandboxed(
         SandboxMode::MacSeatbelt => {
             let at = root.real_path().map_err(|e| format!("terminal: workspace invalid: {e}"))?;
             let agent_tmp = private_temp(&root)?;
+            super::work_folder::check_mounts(profile)?;
             let shares = shared_folder_mounts(profile);
             let (skills, _) = refresh_skills(profile).await?;
             let mut sbpl = build_macos_seatbelt_profile(&profile.terminal.cwd, &at, &agent_tmp, &shares, false);

@@ -73,6 +73,19 @@ pub(super) fn follow(profile: &LoadedProfile, path: &Path) -> io::Result<Dir> {
     })
 }
 
+/// Each folder or file mounted by its path, before a sandbox opens it: the same check. What isn't there is the engine's
+/// to say.
+pub(super) fn check_mounts(profile: &LoadedProfile) -> Result<(), String> {
+    for (source, _) in mounts_of(&profile.terminal.docker_volumes) {
+        match follow(profile, &source) {
+            // every link on the way was seen, and a file is at the end
+            Err(e) if !matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ENOENT)) => return Err(format!("terminal: {e}")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn open(profile: &LoadedProfile) -> io::Result<Dir> {
     let cwd = &profile.terminal.cwd;
     let follow = || follow(profile, cwd);
