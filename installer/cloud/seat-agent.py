@@ -1214,6 +1214,8 @@ def health():
             seats[str(number)]["backup_warning"] = "restic_blocked"
         elif backup_state.get("sqlite_raw") is True:
             seats[str(number)]["backup_warning"] = "sqlite_locked"
+        if type(backup_state.get("unread")) is int:   # how many, 0 too (it clears the alert), never which
+            seats[str(number)]["backup_unread"] = backup_state["unread"]
         # Before the first separate cleanup, older places still keep the incident in the backup state.
         cleanup = home_json(entry.pw_dir, BACKUP_THIN) or backup_state
         since, failed = cleanup.get("thin_failing_since"), cleanup.get("thin_failed_at")

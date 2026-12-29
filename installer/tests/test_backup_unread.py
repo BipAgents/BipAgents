@@ -138,15 +138,13 @@ def test_an_ordinary_copy_keeps_the_rest_counts_and_tries_once_more(place, journ
     assert str(other) in listed and str(doc) not in listed
     assert backup.check(place, now=T + 300)["backup"]          # one more try
     assert not backup.check(place, now=T + 600)["backup"]      # then the day's, as before
-    assert "current_at" not in backup.read_json(place / backup.CHECK)   # not all of it is in the last backup
+    assert backup.read_json(place / backup.CHECK)["current_at"] == T + 600   # what is missing: `unread` alone says it
     monkeypatch.setattr(backup, "restic", real)
     doc.parent.chmod(0o700)
     doc.chmod(0o600)
     if how == "under-restic":
         write(doc, b"autre")
     assert backup.check(place, now=T + 1200)["unread"] == 0    # readable again: at once, nothing else changed
-    backup.check(place, now=T + 1500)
-    assert backup.read_json(place / backup.CHECK)["current_at"] == T + 1500
 
 
 @real_restic

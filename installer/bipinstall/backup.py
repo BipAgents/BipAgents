@@ -9,8 +9,8 @@ app: GET /v1/backup). The guichet only stores what it can't read; restic sends w
     ~/.config/bipagents/backup.json         {url, token, password} (chmod 600): the guichet's address and this
                                             place's token (from its setup), the key
     ~/.local/state/bipagents/backup.json    {last_ok, last_error, snapshot, files, bytes, unread}: the seat agent
-                                            tells the guichet the time and a raw-copy warning, never paths; unread:
-                                            how many it couldn't read (which ones: the place's journal)
+                                            tells the guichet the time, a raw-copy warning and `unread`, how many
+                                            it couldn't read, never paths (which ones: the place's journal)
     ~/.local/state/bipagents/backup-thin.json   separate retention and failure state for the cleanup timer
     ~/.local/state/bipagents/backup-check.json  the timer's looks: what the place looked like at its last backup that
                                             worked (`backed`), at the last look, when it last changed, and when a look
@@ -732,7 +732,7 @@ def check(base: Optional[Path] = None, config: Optional[Path] = None, now: Optio
     was = backed.get("areas") or {}
     seen = {"sum": found["sum"], "at": now, "change": change, "files": found["files"], "why": why,
             "changed": sorted(k for k in set(found["areas"]) | set(was) if found["areas"].get(k) != was.get(k))[:20]}
-    if not changed and last_ok and not (failed_at and failed_at > last_ok) and not state.get("unread"):
+    if not changed and last_ok and not (failed_at and failed_at > last_ok):
         seen["current_at"] = now   # all of it is in the last backup that worked (the seat agent tells the guichet)
     write_private(base / CHECK, {**read_json(base / CHECK), **seen})   # read again: a backup may have just ended
     if not go:

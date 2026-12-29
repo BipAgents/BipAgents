@@ -310,7 +310,11 @@ def test_the_seat_agent_s_heartbeat_says_only_states_a_version_a_time_and_number
     (home / agent.BACKUP_STATE).write_text('{"restic_blocked":true,"last_error":"private details"}')
     assert agent.health()["1"]["backup_warning"] == "restic_blocked"
     assert "private details" not in str(agent.health())
-    (home / agent.BACKUP_STATE).write_text('{"thin_failing_since":8,"thin_failed_at":8}')
+    for unread in ("2", "0"):
+        (home / agent.BACKUP_STATE).write_text('{"unread":' + unread + '}')
+        assert agent.health()["1"]["backup_unread"] == int(unread)
+    (home / agent.BACKUP_STATE).write_text('{"thin_failing_since":8,"thin_failed_at":8,"unread":"private"}')
+    assert "backup_unread" not in agent.health()["1"]
     assert agent.health()["1"]["thin_failing_since"] == 8
     thin = home / agent.BACKUP_THIN
     thin.write_text('{"thin_preemptions":2}')
