@@ -1367,7 +1367,7 @@ where
         }
         // A server that doesn't know the field, or not this level: its own default, rather than no answer. Never at the
         // offer's router: GLM without its « low » costs more.
-        Err(err) if err.refused_effort && !call.no_effort && !call.exhausted()
+        Err(err) if err.refused && !call.no_effort && !call.exhausted()
             && !crate::model_route::pins(&endpoint.base_url)
             && payload.as_object_mut().is_some_and(|body| body.remove("reasoning_effort").is_some()) => {
             call.no_effort = true;
