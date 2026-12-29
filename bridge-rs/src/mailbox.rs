@@ -1393,6 +1393,8 @@ pub(crate) fn shown_name(account: &Dict) -> String {
 }
 
 /// Whether `text` has the shape of a mail's id as `mail_search` gives it: `<box>|<folder>|<uid>` (tool_diet.rs `meant`).
+/// Between quotes wherever it is given: without them GLM took what is before the first « | » for the whole (29/12, 94
+/// calls of 222).
 pub fn is_mail_id(text: &str) -> bool {
     let (account, folder, uid) = split_id(text);
     text.matches('|').count() == 2
@@ -1408,7 +1410,7 @@ fn unknown_id(accounts: &[Dict], given: &str) -> Dict {
     tool_text(
         &format!(
             "unknown e-mail id « {} »: give the id exactly as mail_search lists it, « box|folder|uid » (e.g. \
-{example}|INBOX|12)",
+\"{example}|INBOX|12\")",
             tk::head(given, 80)
         ),
         true,
@@ -1494,7 +1496,7 @@ subject, then the sender; some mailboxes (Proton through hydroxide) cannot searc
                     let g = |k: &str| py::py_str(m.get(k).unwrap_or(&Value::Null));
                     let cc = if m.get("cc_only").map(py::truthy).unwrap_or(false) { " (your person only in Cc)" } else { "" };
                     format!(
-                        "- id {} · {} · from {}{cc} · {}\n  {}",
+                        "- id \"{}\" · {} · from {}{cc} · {}\n  {}",
                         g("id"),
                         g("date"),
                         g("from"),

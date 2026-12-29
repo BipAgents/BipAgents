@@ -289,7 +289,7 @@ fn builtin_error(error: String) -> (String, bool, Option<ToolExtra>) {
     let invalid = error.split_once(": ").is_some_and(|(_, detail)| {
         detail.starts_with("missing `") || detail.starts_with("unknown action `") || detail.starts_with("unsupported ")
     });
-    if invalid || error == sandbox_exec::COMMAND_DENIED || error.ends_with(" escapes the agent workspace")
+    if invalid || error == sandbox_exec::COMMAND_DENIED || error.contains(" escapes the agent workspace")
         || error.starts_with("write_file refused:") || error.starts_with("invalid regex:")
     {
         refused(error)

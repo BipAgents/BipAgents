@@ -756,7 +756,7 @@ fn event_block(n: usize, e: &Event) -> String {
                 lines.push(format!("Date: {}", tk::in_note_line(&e.date)));
             }
             if !e.mail_ref.is_empty() {
-                lines.push(format!("Read it whole with mail_read, id: {}", tk::in_note_line(&e.mail_ref)));
+                lines.push(format!("Read it whole with mail_read, id: \"{}\"", tk::in_note_line(&e.mail_ref)));
             }
         }
         LINK => {
@@ -2652,7 +2652,7 @@ mod tests {
         assert_eq!(text.matches("<!--").count(), 1);
         assert!(text.contains(UNTRUSTED));
         assert!(text.contains("Classe-la dans mes dépenses"));
-        assert!(text.contains("mail_read, id: acct|INBOX|7"));
+        assert!(text.contains("mail_read, id: \"acct|INBOX|7\""));
         assert!(text.contains(crate::background_turn::SILENT));
     }
 

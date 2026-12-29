@@ -280,7 +280,7 @@ fn unknown_id(given: &str) -> Dict {
     tool_text(
         &format!(
             "unknown e-mail id « {} »: give the id exactly as mail_search lists it, « outlook|folder|n » (e.g. \
-outlook|Inbox|12)",
+\"outlook|Inbox|12\")",
             tk::head(given, 80)
         ),
         true,
@@ -352,7 +352,7 @@ async fn search(config: &Config, account: AccountId, api: &Api, arguments: &Dict
         .zip(shorts)
         .map(|(v, n)| {
             format!(
-                "- id {}|{}|{n} · {} · from {} · {}\n  {}",
+                "- id \"{}|{}|{n}\" · {} · from {} · {}\n  {}",
                 outlook::BOX_ID,
                 folder.token(),
                 text(v, "receivedDateTime"),

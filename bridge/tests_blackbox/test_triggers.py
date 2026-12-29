@@ -102,7 +102,7 @@ def test_a_new_email_starts_the_routine_through_idle_once(bridges, fakes):
     text = turn["input"]
     assert text.startswith("⚡ Factures\n<!--bip:trigger\nYour routine « Factures » starts because a new e-mail arrived.")
     assert "Range la facture dans mes dépenses" in text and UNTRUSTED in text
-    assert "Subject: Votre facture de novembre" in text and f"mail_read, id: {account}|INBOX|104" in text
+    assert "Subject: Votre facture de novembre" in text and f'mail_read, id: "{account}|INBOX|104"' in text
     assert "promo" not in text                      # the filter left the shop's mail out
     assert text.count("-->") == 1 and text.endswith("-->")   # the e-mail can't close the note
     created = [body for agent, body in fakes.hermes.created if agent == "coach"]

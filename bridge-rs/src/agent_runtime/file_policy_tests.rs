@@ -254,8 +254,19 @@ async fn a_folder_mounted_in_the_workspace_is_one_folder_for_every_file_tool() {
         assert!(found.contains("scripts/pass.py:1: second line") && found.contains("ref/law.txt:1:"), "{path}: {found}");
         assert!(!found.contains("hidden"), "{path}: {found}");
     }
-    // read-only stays read-only, without a card for what can't be done; nothing else is writable by these tools
-    for path in ["/workspace/mail/ref/law.txt", "/partage/a.txt", "/workspace/mail"] {
+    // (29/12) the folder it shares as its workspace: one list of names, whatever the tool
+    let args = json!({"path": "/partage/a.txt", "content": "first line", "old_string": "first", "new_string": "second"});
+    let shared = args.as_object().unwrap();
+    builtin_tools::exec_write_file(&p, shared).await.unwrap();
+    builtin_tools::exec_patch_file(&p, shared).await.unwrap();
+    assert_eq!(builtin_tools::exec_read_file(&p, shared).await.unwrap(), "1|second line");
+    let look = json!({"path": "/partage", "pattern": "second"});
+    let found = builtin_tools::exec_search_files(&p, look.as_object().unwrap()).await;
+    assert!(found.unwrap().contains("a.txt:1: second line"));
+    let lost = builtin_tools::exec_read_file(&p, json!({"path": "/Releves/a.csv"}).as_object().unwrap()).await.unwrap_err();
+    assert!(lost.contains("/workspace") && lost.contains("/fichiers"), "told where its files are: {lost}");
+    // read-only stays read-only, without a card for what can't be done
+    for path in ["/workspace/mail/ref/law.txt", "/workspace/mail"] {
         let args = json!({"path": path, "content": "x", "old_string": "before", "new_string": "x"});
         let args = args.as_object().unwrap();
         assert!(work_files::replacement(&cfg, &p, "write_file", args, false).is_none(), "{path}");
@@ -267,23 +278,62 @@ async fn a_folder_mounted_in_the_workspace_is_one_folder_for_every_file_tool() {
 }
 
 /// Alex 28/12: the database of his nights, in a folder of his mounted outside /workspace, was read-only since the guard.
-/// Its file tools write there too, but not where the bridge itself puts files.
+/// Its file tools write there too, as in every folder it may write (29/12), never in the received files nor the skills.
 #[tokio::test]
 async fn a_folder_of_the_person_s_is_the_agent_s_own_wherever_it_is_mounted() {
     use crate::agent_runtime::volume::Volume;
     let tmp = tempfile::tempdir().unwrap();
     let (cfg, mut p, mail) = mail_folder(&tmp);
     for (spec, own) in [("/x:/data", true), ("suivi:/data:rw,z", true), ("/x:/partage/docs", true), ("/x:/data:ro", false),
-                        ("/x:/partage:z", false), ("x:/envoi/", false), ("/x:/lecture/vie", false), ("/x:/fichiers", false),
+                        ("/x:/partage:z", true), ("x:/envoi/", true), ("/x:/lecture/vie", false), ("/x:/fichiers", false),
                         ("/x:/root/.hermes/skills", false)] {
         assert_eq!(Volume::parse(spec).unwrap().own(), own, "{spec}");
     }
     let places = crate::sandbox::wanted_volumes(&cfg, "bip", &[], &[]);
-    assert!(places.len() == 3 && !places.iter().any(|v| Volume::parse(v).unwrap().own()), "{places:?}");
+    let own: Vec<_> = places.iter().filter(|v| Volume::parse(v).unwrap().own()).collect();
+    assert!(places.len() == 3 && own.len() == 2 && !own.iter().any(|v| v.contains("/fichiers")), "{places:?}");
     p.terminal.docker_volumes = vec![format!("{}:/data/nights", mail.display())];
     let args = json!({"path": "/data/nights/notes.md", "content": "tonight"});
     builtin_tools::exec_write_file(&p, args.as_object().unwrap()).await.unwrap();
     assert_eq!(fs::read_to_string(mail.join("notes.md")).unwrap(), "tonight");
+}
+
+/// 29/12: GLM looked eight times for what its browser had downloaded under the name every other tool takes.
+#[tokio::test]
+async fn read_file_opens_the_browser_s_downloads_by_their_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, p, _) = mail_folder(&tmp);
+    let downloads = crate::browsers::downloads_dir(&cfg, "bip");
+    let read = |path: &str| {
+        let (cfg, p, args) = (cfg.clone(), p.clone(), json!({"path": path}));
+        async move { builtin_tools::exec_read_file_with_config(&cfg, &p, args.as_object().unwrap()).await }
+    };
+    assert!(read("/telechargements").await.unwrap().contains("downloaded nothing yet"));
+    fs::create_dir_all(&downloads).unwrap();
+    fs::write(downloads.join("comptes.csv"), "date;montant\n3;12").unwrap();
+    assert_eq!(read("/telechargements/").await.unwrap(), "comptes.csv");
+    assert_eq!(read("/telechargements/comptes.csv").await.unwrap(), "1|date;montant\n2|3;12");
+    assert!(read("/telechargements/../../secrets.json").await.is_err());
+}
+
+/// On a place its shared folder is a volume of Podman's.
+#[tokio::test]
+#[ignore = "requires rootless Podman"]
+async fn file_policy_live_podman_a_named_volume_is_one_folder_for_every_file_tool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, mut p, _) = mail_folder(&tmp);
+    let volume = format!("bip-test-{}", std::process::id());
+    p.terminal.docker_volumes = vec![format!("{volume}:/partage")];
+    let args = json!({"path": "/partage/liste.txt", "content": "pain", "old_string": "pain", "new_string": "lait", "pattern": "lait"});
+    let args = args.as_object().unwrap();
+    let wrote = builtin_tools::exec_write_file(&p, args).await;
+    let patched = builtin_tools::exec_patch_file(&p, args).await;
+    let read = builtin_tools::exec_read_file(&p, args).await;
+    let found = builtin_tools::exec_search_files(&p, json!({"path": "/partage", "pattern": "lait"}).as_object().unwrap()).await;
+    let _ = std::process::Command::new("podman").args(["volume", "rm", "-f", &volume]).output();
+    assert!(wrote.is_ok() && patched.is_ok(), "{wrote:?} {patched:?}");
+    assert_eq!(read.unwrap(), "1|lait");
+    assert!(found.unwrap().contains("liste.txt:1: lait"));
 }
 
 /// The card says « replace that file »: the « Oui » of the morning covers it whatever the model writes then, at that

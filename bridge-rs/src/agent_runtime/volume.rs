@@ -37,10 +37,10 @@ impl<'a> Volume<'a> {
             .filter(|v| path.starts_with(v.target)).max_by_key(|v| v.target.components().count())
     }
 
-    /// A folder the person mounted writable is the agent's own, wherever it is: its file tools write there too.
+    /// A folder mounted writable is the agent's own, wherever it is (the person's, /partage, /envoi): its file tools
+    /// write there as its programs do.
     pub fn own(&self) -> bool {
         !self.readonly && !self.target.starts_with(super::skill_files::MOUNT)
-            && !crate::sandbox::MANAGED.iter().any(|dir| self.target == Path::new(dir))
     }
 
     pub fn folder(&self) -> Result<PathBuf, String> {

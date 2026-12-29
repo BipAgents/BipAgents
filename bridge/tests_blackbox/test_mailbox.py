@@ -177,7 +177,7 @@ def test_the_agent_searches_reads_and_drafts_in_its_mailboxes_only(bridges, fake
     fakes.imap.commands.clear()
     found = text_of(call(bridge, "mail_search", {"query": "relevé", "days": 30}, token=TOKEN))
     assert found.startswith(OWNER + UNTRUSTED + "\n<<<\n") and found.endswith("\n>>>")
-    assert f"id {account}|INBOX|101" in found and "Relevé d'octobre" in found and "Repas dimanche" not in found
+    assert f'id "{account}|INBOX|101"' in found and "Relevé d'octobre" in found and "Repas dimanche" not in found
     every = text_of(call(bridge, "mail_search", {}, token=TOKEN))
     assert every.index(f"{account}|INBOX|103") < every.index(f"{account}|INBOX|102") < every.index(f"{account}|INBOX|101")
     # The snippet: the body's first 2000 bytes, a multipart's parts read (not its MIME lines), spaces folded.
@@ -216,7 +216,7 @@ def test_hydroxide_in_clear_and_an_attachment_saved_into_the_agents_files(bridge
     account = added.json()["id"]
     assert fakes.imap.tls_seen == 0 and fakes.imap.logins == [("alex@proton.me", True)]
     found = text_of(call(bridge, "mail_search", {"query": "relevé", "days": 30}, token=TOKEN))
-    assert f"id {account}|INBOX|101" in found and "Relevé d'octobre" in found
+    assert f'id "{account}|INBOX|101"' in found and "Relevé d'octobre" in found
     read = text_of(call(bridge, "mail_read", {"id": f"{account}|INBOX|102"}, token=TOKEN))
     assert "Attachments (not opened): menu.pdf\n(mail_attachment saves one into your files)" in read
     fakes.imap.commands.clear()

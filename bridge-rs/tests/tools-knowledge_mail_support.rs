@@ -438,7 +438,8 @@ fn call(config: &Config, open: &Connect, name: &str, a: Value) -> (bool, String)
 fn ids(listed: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for line in listed.lines().filter(|l| l.starts_with("- id ")) {
-        let id = line["- id ".len()..].split(" · ").next().unwrap().to_string();
+        // between quotes: without them GLM gave the part before the first « | » (29/12, 94 calls of 222)
+        let id = line.strip_prefix("- id \"").unwrap().split("\" · ").next().unwrap().to_string();
         let subject = line.rsplit(" · ").next().unwrap().to_string();
         out.insert(subject, id);
     }

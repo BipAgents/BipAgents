@@ -1774,7 +1774,7 @@ pub fn yes_note(_config: &Config, offer: &Offer) -> Option<String> {
                 .map(|(i, (m, item))| {
                     let uid = m.get("uid").and_then(Value::as_u64).unwrap_or(0);
                     format!(
-                        "=== e-mail {n} ===\nid: {account}|{}|{uid}\nFrom: {}\nSubject: {}\n=== end {n} ===",
+                        "=== e-mail {n} ===\nid: \"{account}|{}|{uid}\"\nFrom: {}\nSubject: {}\n=== end {n} ===",
                         crate::triggers_mail::FOLDER,
                         tk::in_note_line(item.get("from").and_then(Value::as_str).unwrap_or("")),
                         tk::in_note_line(item.get("subject").and_then(Value::as_str).unwrap_or("")),
