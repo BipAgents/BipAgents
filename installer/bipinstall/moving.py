@@ -145,11 +145,13 @@ def _sandbox_content(root: Path, parts: Tuple[str, ...], profile: str) -> bool:
             return any(own_task(t.name) and folder(t) and (folder(t / "home") or folder(t / "workspace"))
                        for t in tasks)
         except OSError:
-            return False
+            return True   # closed to this account: not left out in silence
     try:
         info = path.lstat()
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        return True   # its folder closed to this account: what copies it says it couldn't
     return stat.S_ISDIR(info.st_mode) or (len(parts) > 3 and stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
 
 
