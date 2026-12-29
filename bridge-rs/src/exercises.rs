@@ -408,6 +408,29 @@ name in data-exo and update the page; else take the tag out.",
     )
 }
 
+static BY_HAND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<svg\b|<pre\b[^>]*>(.*?)</pre\s*>").expect("valid regex"));
+
+/// What to tell the agent about a page it drew itself, SVG or characters, without one of the real movements ("": none): an
+/// earlier page with drawings made it draw again, whatever create_page's description says (Alex 29/12). Its words may be
+/// in any language, the names here are English: the agent knows what its drawings show.
+pub fn by_hand(html: &str) -> String {
+    if html.contains("data-exo") {
+        return String::new();
+    }
+    // (a <pre> of « A -> B » lines only is a diagram the kit draws)
+    let arrow = |line: &str| line.contains("->") || line.contains("-&gt;");
+    let drawing = |text: &str| text.lines().any(|line| !line.trim().is_empty() && !arrow(line));
+    let drawn = BY_HAND.captures_iter(html).filter(|c| c.get(1).is_none_or(|text| drawing(text.as_str()))).count();
+    if drawn == 0 {
+        return String::new();
+    }
+    format!(
+        "\nYou drew {drawn} picture(s) by hand in this page. If they show gym exercises, the kit has the real movements, {} of \
+them in 3D: put <div data-exo=\"english name\"></div> in place of each drawing and update the page. Else leave it as it is.",
+        CATALOGUE.exercises.len()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,6 +498,16 @@ mod tests {
 
     fn named(name: &str) -> &'static str {
         find(name).map_or("", |i| CATALOGUE.exercises[i].name)
+    }
+
+    #[test]
+    fn a_page_drawn_by_hand_is_told_of_the_real_movements() {
+        let said = by_hand("<h2>Planche</h2><svg><circle/></svg><h2>Chaise</h2><pre class=\"diagram\"> (o)\n /|\\ -> up</pre>");
+        assert!(said.contains("2 picture(s)") && said.contains("682 of them") && said.contains("data-exo"), "{said}");
+        for quiet in ["<h1>Budget</h1><table></table>", "<pre class=\"diagram\">A -> B\nB -&gt; C</pre>",
+                      "<svg></svg><div data-exo=\"front plank\"></div>", "<script>Bip.bars(\"#c\",{})</script>"] {
+            assert_eq!(by_hand(quiet), "", "{quiet}");
+        }
     }
 
     #[test]

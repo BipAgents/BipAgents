@@ -1581,6 +1581,7 @@ inline, or do without, and update the page.",
     // exercises a script of the page names (those of its HTML are said already)
     let drawn = layout.iter().flatten().flat_map(|f| &f.exo).filter(|n| !exercises.contains(n.to_lowercase().as_str()));
     exercises += &crate::exercises::unknown(drawn.map(String::as_str));
+    exercises += &crate::exercises::by_hand(&html);
     let layout = crate::page_check::note(&agent.name, &id, layout.as_deref(), py::time_time());
     Ok(tool_text(
         &format!(
