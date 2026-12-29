@@ -1564,9 +1564,14 @@ fn send_notice(state: &AppState, name: &str, mut pending: Followup, now: f64) {
 async fn resume_turn(state: &AppState, agent: &AgentConfig, conversation: &str, decisions: &Decisions) {
     use crate::background_turn::{Delivery, Kind, Pipeline, Turn};
     let pipeline = Pipeline::of(state);
-    let told: Vec<(String, bool)> = decisions.iter().map(|(_, what, ok)| (what.clone(), *ok)).collect();
     // a routine's run (a card it asked at night): the reply is its report, in the Boîte as the routine's
     let routine = crate::routines::of_session(state, agent, conversation).await;
+    let paused = routine.as_ref().is_some_and(|r| !r.enabled);
+    let told: Vec<(String, bool)> = decisions.iter().map(|(card, what, ok)| {
+        let asked = paused && *ok && card.starts_with(crate::routines::RUN_PREFIX);
+        let more = if asked { " (the routine is paused: not « every time », only once they turn it back on)" } else { "" };
+        (format!("{what}{more}"), *ok)
+    }).collect();
     let note = resume_note_for(&told, routine.as_ref().map(|r| r.name.as_str()));
     let mut turn = Turn::new(agent, Kind::Card, conversation, note);
     turn.budget = Some(RESUME_BUDGET);

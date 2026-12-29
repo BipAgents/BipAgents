@@ -2715,7 +2715,7 @@ async fn mcp_call(
             Some(s) if !asked => crate::routines::of_session(&state, &agent, &s).await,
             _ => None,
         };
-        let question = own.and_then(|r| crate::routines::ask_once(&state.config(), &r.id, &arguments));
+        let question = own.and_then(|r| crate::routines::ask_once(&state.config(), &r.id, &arguments, page));
         let asks = question.is_some();
         let called = question.unwrap_or_else(|| crate::routines::call_for_household(
             &state.config(), &agent.name, &arguments, origin.as_deref(), asked, page, turn_run.as_deref(),

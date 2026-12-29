@@ -36,7 +36,7 @@ class Greenhouse:
 
     def __init__(self, report):
         self.report, self.bridge, self.runs, self.resumed, self.told, self.during = report, None, [], [], [], []
-        self.asks, self.insists, self.meddles = True, False, False
+        self.asks, self.insists, self.meddles, self.breaks = True, False, False, False
 
     def cards(self):
         items = self.bridge.get("/v1/approvals", headers=AUTH, params={"agent": "wellness"}).json()["items"]
@@ -66,7 +66,7 @@ class Greenhouse:
         if results and "Relevé 749-B" not in results[-1]:
             self.told.append(results[-1])
             self.during.append(len(self.cards()))
-            return self.end()
+            return {"http_status": 400} if self.breaks else self.end()
         if not results:
             self.runs.append(said)
             return tool("mcp__bipagents__routine_schedule", action="run", name="Relevé 749-B")  # its data: the marker
@@ -158,7 +158,7 @@ def test_the_click_writes_the_routine_whatever_the_model_does_next(place):
     model.meddles = True
     oui(b, model)
     # it changed the routine again in the turn after « Oui »: refused, no second card
-    assert "asks nothing more" in model.told[-1] and not model.cards(), model.told
+    assert "no question now" in model.told[-1] and not model.cards(), model.told
     assert job(b)["prompt"] == f"{WORDS}\n{ADDED}"
 
 
@@ -191,6 +191,27 @@ def test_a_silent_routine_is_heard_after_oui_and_silent_again_after_stop(place):
     assert len(reports(b)) == heard + (not silent) and not model.cards()
 
 
+def test_a_paused_routine_does_it_now_without_promising_every_time(place):
+    b, model = place
+    card = asked(b, model)
+    assert b.post(f"/v1/routines/{job(b)['id']}/pause", headers=AUTH).status_code == 200
+    answer(b, card, "once")
+    assert wait_until(lambda: model.resumed, timeout=60), b.log_tail()
+    assert "the routine is paused: not « every time »" in model.resumed[0][0], model.resumed[0][0]
+
+
+def test_a_run_that_fails_after_its_question_shows_no_card_and_may_ask_later(place):
+    b, model = place
+    model.breaks = True
+    assert wait_until(lambda: model.during, timeout=60), b.log_tail()
+    book = b.state_dir / "routines.json"
+    row = lambda: json.loads(book.read_text())["routines"][0]
+    assert wait_until(lambda: "change" not in row(), timeout=90), (row(), b.log_tail())
+    time.sleep(3)
+    assert not model.cards() and row()["asked"]["yes"] and row()["prompt"] == WORDS
+    assert not [n for n in journal(b) if n.get("type") == "routine_request"], journal(b)
+
+
 @pytest.mark.parametrize("choice", ["deny", None], ids=["non", "silence"])
 def test_non_or_silence_is_never_asked_again(place, choice):
     b, model = place
@@ -206,7 +227,7 @@ def test_non_or_silence_is_never_asked_again(place, choice):
     b.restart(write=False)
     model.insists = True
     again(b, model)
-    assert wait_until(lambda: len(model.told) == 2, timeout=20) and "asks nothing more" in model.told[-1], model.told
+    assert wait_until(lambda: len(model.told) == 2, timeout=20) and "no question now" in model.told[-1], model.told
     assert [c["run_id"] for c in model.cards()] == ([] if choice else [card["run_id"]])
     assert len(pushed(b, card)) == 1
     with closing(b.db()) as db:
