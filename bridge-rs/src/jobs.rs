@@ -2744,7 +2744,7 @@ impl Jobs {
         } else {
             tk::head(report, REPORT_CHARS).to_string()
         };
-        if let Err(err) = crate::agent_pairs::record(&config, &agent.name, &asker.name, "answer", &said, py::time_time()) {
+        if let Err(err) = crate::agent_pairs::record_with(&config, &agent.name, &asker.name, "answer", &said, py::time_time(), None, Some(&session)) {
             tracing::warn!(agent = %agent.name, error = %format!("{err:#}"), "a started task's report not kept in the pair's thread");
         }
         // never an automatic turn in a conversation others read (« Partagée en lecture », a project agent's, one
