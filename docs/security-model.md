@@ -140,8 +140,7 @@ sends, posts or isn't recognised); deleting (mail to the trash, a trash rule, an
 delete in an outside service); a password or a secret typed for the agent; a connector or watcher that uses one of the
 person's secrets (or comes from a template); the phone exit (each time); the calendars' adds and changes (as before);
 on older installations without isolation, the gateway's card before a risky command or code; a routine, a trigger or a watcher its
-agent makes or changes outside the person's own conversation (below); the person's own e-mail, phone or postal address
-typed into a site that never had them, once per site (below); the person's choices (an agent, a plan, an offer, a
+agent makes or changes outside the person's own conversation (below); the person's choices (an agent, a plan, an offer, a
 repair) and the agents' questions. No site needs the person's OK otherwise (since 09/12/2026: see
 [prompt injection](#%EF%B8%8F-prompt-injection)).
 
@@ -344,24 +343,11 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   Each is listed in the app; the person pauses or deletes it on its page.
   What still stands: the content rule below, a routine's runs with the same caps, budget and brakes as any turn, and
   the cards of what each run may then try (a payment, a message in the person's name, a deletion).
-- **The person's own contact details to a new site: one card** (owner decision 10/12/2026: « Une carte »;
-  `contact_sites.rs`). Before the agent's browser types the person's e-mail, phone number or postal address (those of
-  the vault's « Coordonnées » given to that agent, known to the browser as salted digests only) into a site (its
-  registrable domain) that never had them, the typing is refused and the agent asks `vault_give_contact_details`: a card
-  « Donner tes coordonnées à <site> ? »; « Oui » remembers the site. Other people's details the person asked it to
-  type never ask. The digests are written at the bridge's start and at each change of the vault, so details the agent
-  knows otherwise (its memory, a signature) are caught too. The site checked is the one that receives them: the
-  form's when the field is in a form that sends elsewhere, not only the page's; an address the agent opens with them
-  in its path or query asks too; the page's address unreadable: refused, to try again. The card names only what was
-  about to be typed, and only the person's own turns may ask it. Inside a purchase already under way (the agent's
-  browser clicked, really, a cart or buy button on that site within two hours: « Ajouter au panier », « Acheter »,
-  « Réserver »…, a `then_click` included; and the pages reached from it, such as its payment service on another
-  site; never words in the page's address), or in a booking's own form that sends to the page's site, no second card: the payment card says in one
-  short line which details went to this purchase's sites, and a site counts as given only once a payment card naming it is answered yes (a
-  refused one leaves the line for the next). A smart offer's « Oui » starts the routine its card showed only with
-  exactly the words the card showed. Given up: details typed key by key or set by a page script are not seen; a
-  purchase started with no such button asks the card beside the payment's; details given outside the browser (a
-  terminal, a web fetch, an outside service's tool) are not seen.
+- **The person's own contact details have no card** (owner decision 28/12/2026; a card « Donner tes coordonnées à
+  <site> ? » from 10/12 to 1.3.2). The agent types the person's e-mail, phone number or postal address where the task
+  needs them. Given up: the agent can leave the person's e-mail with a site that asks for it to show a price, without
+  asking. Known-bad sites stay refused. A smart offer's « Oui » starts the routine its card showed only with exactly the
+  words the card showed.
 - **A second look before a press** (`second_look.rs`, `browser_press.js`; owner decisions 24 and 26/12/2026). Where a page
   names an amount, an hour, a card field or a contact field, the browsing model is asked in one short call what pressing
   this very button does, before the agent's browser presses it (a click, Enter, Space). What orders, books, subscribes,

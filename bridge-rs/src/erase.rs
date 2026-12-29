@@ -159,7 +159,6 @@ pub const FILES: &[(&str, Goes)] = &[
     ("agent-pairs.json", WithAgent(crate::agent_pairs::erase)),
     ("agent-hops.json", WithAgent(crate::agent_hops::erase)),
     ("agent-firsts.json", Forget(crate::agent_hops::forget_first)),
-    ("contact-sites.json", WithAgent(crate::contact_sites::erase)),
     ("tips.json", WithAgent(crate::feature_tips::erase)),
     ("heavy_work.json", WithAgent(crate::heavy_work::erase)),
     ("space-tidy.json", WithAgent(crate::space_tidy::erase)),

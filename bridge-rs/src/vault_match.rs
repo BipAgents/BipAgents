@@ -71,6 +71,12 @@ pub fn registrable(host: &str) -> Option<String> {
     std::str::from_utf8(domain.as_bytes()).ok().map(str::to_string)
 }
 
+/// The site a host belongs to (its registrable name), else the host itself without its « www. ».
+pub fn site_name(host: &str) -> String {
+    let host = host.trim().trim_end_matches('.').to_lowercase();
+    registrable(&host).unwrap_or_else(|| host.strip_prefix("www.").unwrap_or(&host).to_string())
+}
+
 /// Whether a login kept for `origin` may be filled on `page` (a page's or a frame's address, Chrome's own).
 pub fn fills_on(origin: &str, page: &str) -> bool {
     let (Some(kept), Some(here)) = (site_of(origin), site_of(page)) else { return false };

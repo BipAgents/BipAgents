@@ -394,7 +394,7 @@ impl Loading {
 /// A page's site as Chrome separates them: its scheme and its registrable domain.
 fn frame_site(url: &str) -> Option<String> {
     let url = url::Url::parse(url).ok()?;
-    Some(format!("{}://{}", url.scheme(), crate::contact_sites::site_of(url.host_str()?)))
+    Some(format!("{}://{}", url.scheme(), crate::vault_match::site_name(url.host_str()?)))
 }
 
 impl Cdp {

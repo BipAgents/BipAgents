@@ -172,15 +172,13 @@ pub const CREDENTIALS_DIRECT: [&str; 1] = ["!mcp__bipagents_connectors__ask_secr
 /// Flash, 20 sign-ups on a fake shop): `vault_create_login` was called in 10, the agent otherwise looking for the
 /// person's details in the Carnet until the brake stopped it, asking `ask_secret` or `browser_vault` to keep a password,
 /// typing one of its own, or asking the person to type it.
-pub const VAULT_DIRECT: [&str; 6] = [
+pub const VAULT_DIRECT: [&str; 5] = [
     "!mcp__bipagents_vault__vault_create_login",
     "!mcp__bipagents_vault__vault_confirm_login",
     "!mcp__bipagents_vault__vault_contact_details",
     "!mcp__bipagents_vault__vault_save_contact_details",
     // logging in with a saved login (16/11): identifier and password typed by the vault
     "!mcp__bipagents_vault__vault_login",
-    // the person's details to a new site: its card (owner 10/12, contact_sites.rs), named in the browser's refusal
-    "!mcp__bipagents_vault__vault_give_contact_details",
 ];
 
 /// Paying with the person's card (card_pay.rs), in view for an agent its person lets pay, with its browser (a card for
@@ -940,7 +938,6 @@ mod tests {
         assert_eq!(VAULT_DIRECT[2], entry(crate::vault_contacts::READ));
         assert_eq!(VAULT_DIRECT[3], entry(crate::vault_contacts::SAVE));
         assert_eq!(VAULT_DIRECT[4], entry(crate::vault_logins::LOGIN));
-        assert_eq!(VAULT_DIRECT[5], entry(crate::contact_sites::TOOL));
         let tools: Vec<String> =
             crate::vault_logins::tools().iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
         for name in VAULT_DIRECT {

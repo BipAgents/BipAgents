@@ -1126,8 +1126,6 @@ fn own_refusal_text(text: &str) -> bool {
         || text.starts_with(SEND_CHECK_START)
         // a key or a token it typed, refused (send_check.rs `typing_refusal`): the same
         || text.starts_with(crate::send_check::TYPING_REFUSED_START)
-        // the person's own contact details to a new site, their card first (contact_sites.rs)
-        || text.starts_with(crate::contact_sites::REFUSED_START)
         || text.starts_with(NOT_PRESSED)
         // a site whose bot check was handed over (antibot-guard), a form whose captcha is the person's
         || text.starts_with(CHECK_REFUSED_START)
@@ -1662,12 +1660,12 @@ fn target_script_from(selector: &str, vt: &Value, focus: &str) -> String {
     format!(
         "(() => {{ const sel = {selector}; let el = null; {cards}{send}\
 if (sel) {{ try {{ el = /^\\(*\\//.test(sel) ? document.evaluate(sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue \
-: document.querySelector(sel); }} catch (e) {{ return JSON.stringify({{found: false, invalid: true, url: location.href, ref: document.referrer}}); }} }} \
+: document.querySelector(sel); }} catch (e) {{ return JSON.stringify({{found: false, invalid: true}}); }} }} \
 else {{ el = {focus}; while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; }} \
 for (let n = 0; el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME') && n < 5; n++) {{ let d = null; try {{ d = el.contentDocument; }} catch (x) {{}} \
 if (!d) break; let a = d.activeElement; while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement; \
 if (!a || a === d.body || a === d.documentElement) break; el = a; }} \
-if (!el) return JSON.stringify({{found: false, url: location.href, ref: document.referrer}}); \
+if (!el) return JSON.stringify({{found: false}}); \
 const ctl = sendControl(el); let send = '', enter = ''; \
 if (ctl && ctl.form) {{ const tp = ctl.type; \
 if (tp === 'submit' || tp === 'image') send = sendHost(ctl.form, ctl); \
@@ -1683,9 +1681,8 @@ let card = frame ? (payFrame(el) ? 'frame' : '') : cardOf(el); \
 const other = !frame && !card && !!el.attributes && otherOf(el); \
 if (!card && !takesKeys(el)) {{ const f = deepFocus(document); if (f && f !== el) {{ \
 card = (f.tagName === 'IFRAME' || f.tagName === 'FRAME') ? (payFrame(f) ? 'frame' : '') : (f.attributes ? cardOf(f) : ''); }} }} \
-const btnWords = ((link || el).innerText || el.value || '').trim().slice(0, 120); \
 return JSON.stringify({{found: true, readOnly: !!el.readOnly, password: password, card: card, other: other, send: send, enter: enter, \
-payment: isLast(el), enterPayment: isLast(defaultSubmitter(el)), booking: bookingForm(el), text: btnWords, url: location.href, ref: document.referrer, dest: (el.form ? sendTo(el.form, null) : '')}}); }})()"
+payment: isLast(el), enterPayment: isLast(defaultSubmitter(el))}}); }})()"
     )
 }
 
@@ -1735,16 +1732,6 @@ pub const VAULT_TYPED_SECONDS: f64 = 1800.0;
 /// A send target as the page's script gives it (`SEND_JS` `sendHost`): the host the form goes to, the page's host and
 /// what the agent typed, separated by U+001F (`SEP`); a bare host from an older script.
 const SEP: char = '\u{1f}';
-
-/// Where the person's details would go (`Proxy::contact_verdict`): the page's address, the page it was reached from
-/// (`document.referrer`), and the host the field's form sends to (empty: the page's own).
-struct Place {
-    url: String,
-    referrer: String,
-    dest: String,
-    /// The field is in a booking's own form (browser_press.js `bookingForm`).
-    booking: bool,
-}
 
 /// The quick check of the send targets `values` (`sendHost`'s), `danger` the digests file: the refusal the agent
 /// reads for the first that fails it, None when all pass.
@@ -3737,9 +3724,6 @@ pub struct Proxy {
     secrets: Arc<Mutex<Secrets>>,
     /// The public phishing and scam lists' digests (send_check.rs, written by the bridge; browsers.rs names it).
     pub danger_path: PathBuf,
-    /// A cart or buy button the guard saw the agent about to click (its words, the page's address): noted as the
-    /// site's purchase only once the click went through (`note_cart`, Google review #1).
-    pending_cart: Mutex<Option<(String, String)>>,
     /// One in-flight call per proxy. Only pinned CDP requests have their own proxy.
     /// The shared stealth server (nodriver) is not safe with
     /// calls overlapping on one Chrome (lab of 20/11: its handler table broken, a navigate answered with the other
@@ -3842,7 +3826,6 @@ impl Proxy {
             stuck: AtomicBool::new(false),
             secrets: Arc::new(Mutex::new(Secrets::default())),
             danger_path,
-            pending_cart: Mutex::new(None),
             one_call: tokio::sync::Mutex::new(()),
             tab_seen: Mutex::new(None),
             cancelled: Mutex::new(Default::default()),
@@ -3918,119 +3901,6 @@ impl Proxy {
             log(&format!("a form's sending stopped by the quick check: {}", text.split(':').next().unwrap_or("")));
         }
         refusal
-    }
-
-    /// The agent's own browser folder: beside `busy`, or for a task's own browser (`<agent>--<task>`) its agent's, where
-    /// the bridge writes what the person gave (contact_sites.rs).
-    fn agent_folder(&self) -> Option<PathBuf> {
-        let busy = self.config.get("busy").and_then(Value::as_str).filter(|p| !p.is_empty())?;
-        let dir = Path::new(busy).parent()?;
-        match dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.split_once("--")) {
-            Some((agent, _)) if !agent.is_empty() => Some(dir.parent()?.join(agent)),
-            _ => Some(dir.to_path_buf()),
-        }
-    }
-
-    /// The person's own contact details in what is about to be typed (`typed`, contact_sites.rs): where the bridge
-    /// keeps what is theirs, its content, and which of them. None: none of theirs.
-    fn contact_kinds(&self, typed: &str) -> Option<(PathBuf, Value, Vec<&'static str>)> {
-        let folder = self.agent_folder()?;
-        let file: Value =
-            serde_json::from_str(&std::fs::read_to_string(folder.join(crate::contact_sites::FILE)).ok()?).ok()?;
-        let kinds = crate::contact_sites::own_kinds(&file, typed);
-        (!kinds.is_empty()).then_some((folder, file, kinds))
-    }
-
-    /// The person's own contact details in an address the agent opens (`navigate`, `new_tab`: its path, query and
-    /// fragment, as the site reads them, Google review #2): the refusal that asks their card, as for typing; within a
-    /// purchase under way on that address's own site, noted for its payment card. None: go on. Never the page it is
-    /// opened from: an address the agent opens is no checkout hop of a shop's.
-    fn url_contact_gate(&self, url: &str) -> Option<Dict> {
-        let parsed = url::Url::parse(url.trim()).ok()?;
-        let decoded = |part: &str| percent_encoding::percent_decode_str(part).decode_utf8_lossy().into_owned();
-        // a query's or fragment's `+` is a space, its `&` and `=` part words; a path's `+` stays (an e-mail's tag)
-        let words = |part: Option<&str>| decoded(&part.unwrap_or("").replace(['+', '&', '='], " "));
-        let found = self.contact_kinds(&format!(
-            "{} {} {}",
-            decoded(parsed.path()),
-            words(parsed.query()),
-            words(parsed.fragment())
-        ))?;
-        self.contact_verdict(found, &Place { url: url.to_string(), referrer: String::new(), dest: String::new(), booking: false })
-    }
-
-    /// A click on a button whose words start a cart or a purchase (`contact_sites::cart_action`) on the page at `url`:
-    /// that site's purchase is under way (`CART_FILE`, for `contact_verdict`). Only once the click went through, on the
-    /// element really clicked (Google review #1, #16).
-    fn note_cart(&self, words: &str, url: &str) {
-        if !crate::contact_sites::cart_action(words) {
-            return;
-        }
-        let (Some(folder), Some(host)) =
-            (self.agent_folder(), url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)))
-        else {
-            return;
-        };
-        let site = crate::contact_sites::site_of(&host);
-        crate::contact_sites::note_cart(&folder.join(crate::contact_sites::CART_FILE), &site, crate::py::time_time());
-        log(&format!("a cart or buy button clicked on {site}: its purchase under way"));
-    }
-
-    /// The cart or buy click the guard saw coming (`pending_cart`), noted now that it went through.
-    fn cart_clicked(&self) {
-        let pending = self.pending_cart.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some((words, url)) = pending {
-            self.note_cart(&words, &url);
-        }
-    }
-
-    /// Where the person's details would go (`Place`), checked (contact_sites.rs): the site that receives them is the
-    /// form's when the typing is in one that sends elsewhere (`dest`, its `sendTo`: our verifier's « wrong site »),
-    /// else the page's. Given before: go on. A purchase under way on that site, or, when they stay on the page's site,
-    /// on the site the page was reached from (`referrer`: a shop's checkout hop to its payment or checkout service,
-    /// Google review #16): the same purchase, that site kept under way, the details noted for its payment card. A
-    /// booking's own form on the page's site (`booking`): the same, a booking the person asked for has no card (owner 24/12). Else
-    /// (a form of the shop's page sending them to another site included) the refusal that asks their card. The page's
-    /// address unreadable: refused, to try again (review #31: never let through blind).
-    fn contact_verdict(&self, (folder, file, kinds): (PathBuf, Value, Vec<&'static str>), place: &Place) -> Option<Dict> {
-        let host_of = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(str::to_string));
-        let Some(page_host) = host_of(&place.url) else {
-            log("the person's contact details about to be typed, the page's address unreadable: refused, to try again");
-            return Some(refused(&crate::contact_sites::unread_refusal(&kinds)));
-        };
-        let page = crate::contact_sites::site_of(&page_host);
-        let dest = match place.dest.trim() {
-            "" => page.clone(),
-            host => crate::contact_sites::site_of(host),
-        };
-        if crate::contact_sites::is_given(&file, &dest) {
-            return None;
-        }
-        let now = crate::py::time_time();
-        let cart = folder.join(crate::contact_sites::CART_FILE);
-        let from = host_of(&place.referrer).map(|h| crate::contact_sites::site_of(&h));
-        let under_way = |site: &str| crate::contact_sites::in_purchase(&cart, site, now);
-        if under_way(&dest) || (dest == page && (place.booking || from.as_deref().is_some_and(under_way))) {
-            crate::contact_sites::note_cart(&cart, &dest, now); // the same purchase, on its next site too
-            crate::contact_sites::note_given(&folder.join(crate::contact_sites::GIVEN_NOTE), &dest, &kinds, now);
-            log(&format!("the person's contact details typed inside a purchase, to {dest}: told on its payment card"));
-            return None;
-        }
-        log(&format!("the person's contact details to a new site ({dest}): their card first"));
-        // what it held, for its card to name only that (review #34)
-        crate::contact_sites::note_given(&folder.join(crate::contact_sites::ASKED_NOTE), &dest, &kinds, now);
-        Some(refused(&crate::contact_sites::refusal(&dest, &kinds)))
-    }
-
-    /// The person's own details in what is about to be typed, checked against the field's page and form as the guard's
-    /// target script read them (`target`: its `url`, `ref`, `enter`); a target unread: refused, to try again.
-    fn contact_check_typed(&self, typed: &str, target: Option<&Value>) -> Option<Dict> {
-        let found = self.contact_kinds(typed)?;
-        let field = |k: &str| target.and_then(|t| t.get(k)).and_then(Value::as_str).unwrap_or("").to_string();
-        // the host the field's form sends to (`dest`, a text area's too), else where Enter in it would send
-        let dest = Some(field("dest")).filter(|d| !d.trim().is_empty()).unwrap_or_else(|| field("enter"));
-        let dest = dest.split(SEP).next().unwrap_or("").trim().to_string();
-        self.contact_verdict(found, &Place { url: field("url"), referrer: field("ref"), dest, booking: target.is_some_and(|t| t["booking"] == true) })
     }
 
     /// What the guard remembers of the pages' password fields, for its scripts (`Secrets::all`).
@@ -4958,7 +4828,7 @@ impl Proxy {
             page: parts.iter().map(|p| text(p, "page")).collect::<Vec<_>>().join("\n\nIn a frame of that page:\n"),
             label: Some(text(&seen, "label")).filter(|l| !l.is_empty()).unwrap_or_else(|| "Enter".into()),
             rank: seen["rank"].as_i64().unwrap_or_default(),
-            site: crate::contact_sites::site_of(&host.unwrap_or_default()),
+            site: crate::vault_match::site_name(&host.unwrap_or_default()),
             prices,
             card: parts.iter().any(|p| p["card"] == true),
             last: seen["last"] == true,
@@ -5287,10 +5157,6 @@ impl Proxy {
             let _ = cdp.call("Target.detachFromTarget", json!({"sessionId": sid}), None).await;
         }
         result?;
-        // clicked: a cart or buy button, by its own words, puts its site's purchase under way (every then_click path
-        // comes here: Google review #16)
-        let said = |k: &str| info.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        self.note_cart(&said("words"), &said("url"));
         Ok(true)
     }
 
@@ -5459,14 +5325,8 @@ impl Proxy {
                     Some(Value::String(s)) => serde_json::from_str(&s).unwrap_or(Value::Null),
                     Some(other) => other,
                     None if card_num => return Some(refused(CARD_REFUSED)),
-                    // the field's page unreadable: the person's own details never go through blind (review #31)
-                    None => return self.contact_check_typed(t, None),
+                    None => return None,
                 };
-                // the person's own details to a site that never had them (the form's, else the page's): their card
-                // first (contact_sites.rs)
-                if let Some(refusal) = self.contact_check_typed(t, Some(&target)) {
-                    return Some(refusal);
-                }
                 last_typed_sel = Some(sel.clone());
                 let card_field = target.get("card").and_then(Value::as_str).is_some_and(|c| !c.is_empty());
                 let other = target.get("other").and_then(Value::as_bool) == Some(true);
@@ -7483,16 +7343,6 @@ impl Proxy {
                 return Some(refused(&crate::send_check::typing_refusal(kind)));
             }
         }
-        // the person's own e-mail, phone or address about to be typed with no page to look at: refused, to try again
-        // (review #31); with one, checked against the field's page and form below
-        let contact_typing = matches!(tool, "type_text" | "paste_text");
-        if contact_typing && instance.is_empty() {
-            if let Some(refusal) = self.contact_check_typed(&typed_text(tool, args), None) {
-                return Some(refusal);
-            }
-        }
-        // a cart or buy click is noted only once it went through (`cart_clicked`): none waiting from before
-        *self.pending_cart.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if card_number && instance.is_empty() {
             return Some(refused(CARD_REFUSED));
         }
@@ -7513,12 +7363,6 @@ impl Proxy {
             if let Some(text) = self.first_refused(&hosts) {
                 return Some(refused(&text));
             }
-            if crate::contact_sites::cart_action(text_match) {
-                // noted only once the click went through, on an element with those words (`cart_clicked`, review #1)
-                if let Some(Value::String(url)) = self.look(instance, "location.href").await {
-                    *self.pending_cart.lock().unwrap_or_else(|e| e.into_inner()) = Some((text_match.to_string(), url));
-                }
-            }
         }
         if !(typing || ticking || choosing || entering || spacing) || instance.is_empty() {
             return None;
@@ -7535,8 +7379,7 @@ impl Proxy {
                 if card_number {
                     return Some(refused(CARD_REFUSED));
                 }
-                // the field's page unreadable: the person's own details never go through blind (review #31)
-                return contact_typing.then(|| self.contact_check_typed(&typed_text(tool, args), None)).flatten();
+                return None;
             };
             target = read;
             let missing = target.get("found").and_then(Value::as_bool) == Some(false)
@@ -7564,29 +7407,6 @@ impl Proxy {
         }
         if typing && target.get("password").and_then(Value::as_bool) == Some(true) {
             return Some(refused(PASSWORD_REFUSED));
-        }
-        // the person's own e-mail, phone or address to a site that never had them (the form's, else the page's): their
-        // card first (owner 10/12)
-        if contact_typing {
-            // several fields at once (`fields`): each is checked with its own form where it is typed (`cdp_type_text`);
-            // here, the page's site only
-            let mut seen = target.clone();
-            if args.get("fields").and_then(Value::as_array).is_some_and(|f| !f.is_empty()) {
-                if let Some(read) = seen.as_object_mut() {
-                    read.remove("dest");
-                    read.remove("enter");
-                }
-            }
-            if let Some(refusal) = self.contact_check_typed(&typed_text(tool, args), Some(&seen)) {
-                return Some(refusal);
-            }
-        }
-        if ticking {
-            // a cart or buy button: that site's purchase under way once the click went through (`cart_clicked`)
-            let said = |k: &str| target.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-            if crate::contact_sites::cart_action(&said("text")) {
-                *self.pending_cart.lock().unwrap_or_else(|e| e.into_inner()) = Some((said("text"), said("url")));
-            }
         }
         // a form's send button clicked, or Enter in it: where it sends and what was typed, checked (send_check.rs)
         let host = |k: &str| target.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -7845,7 +7665,7 @@ impl Proxy {
               rememberTarget(best, ({SCREEN_JS})({{element:best}})); const r = best.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, count: cand.length}}); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, label: bestLabel.slice(0, 120), \
-                send, hidden: document.hidden, words: bestLabel.slice(0, 120), url: location.href}}); \
+                send, hidden: document.hidden}}); \
             }})()"
         );
         let t_act = std::time::Instant::now();
@@ -8152,7 +7972,7 @@ impl Proxy {
                   if (/(next|suivant|weiter|siguiente|volgende|month-next)/i.test(l) && !/prev|pr[eé]c|zur[uü]ck|anterior|vorige/i.test(l)) {{ \
                     const {{send}} = clickInfo(b); \
                     rememberTarget(b, ({SCREEN_JS})({{element:b}})); const rc = b.getBoundingClientRect(); \
-                    if (rc.width > 0 && rc.height > 0) return JSON.stringify({{found: true, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, send, hidden: document.hidden, words: l.slice(0, 80), url: location.href}}); \
+                    if (rc.width > 0 && rc.height > 0) return JSON.stringify({{found: true, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, send, hidden: document.hidden}}); \
                   }} \
                 }} \
               }} \
@@ -8835,10 +8655,6 @@ impl Proxy {
             if let Some(text) = self.url_refused(url) {
                 return Ok(refused(&text));
             }
-            // the person's own details in the address (its path or query): their card first, as typed (review #2)
-            if let Some(refusal) = self.url_contact_gate(url) {
-                return Ok(refusal);
-            }
         }
         if tool == "select_option" && !instance.is_empty() {
             let batch_select = args.get("fields").and_then(Value::as_array).is_some_and(|f| !f.is_empty())
@@ -9100,15 +8916,6 @@ impl Proxy {
             }
             self.request("tools/call", sent.as_ref()).await?
         };
-        if tool == "click_element" {
-            let failed = response.contains_key("error")
-                || response.get("result").and_then(|r| r.get("isError")).and_then(Value::as_bool) == Some(true);
-            match failed {
-                // the click went through: a cart or buy button seen by the guard puts its site's purchase under way
-                false => self.cart_clicked(),
-                true => *self.pending_cart.lock().unwrap_or_else(|e| e.into_inner()) = None,
-            }
-        }
         if tool == "spawn_browser" {
             if let Some(id) = instance_in(&response) {
                 *self.last_instance.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
@@ -11673,7 +11480,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
     #[tokio::test]
     async fn listing_links_respect_person_and_card_holds_before_any_page_access() {
         let dir = tempfile::tempdir().unwrap();
-        let proxy = contact_proxy(dir.path(), &[]);
+        let proxy = bare_proxy(dir.path());
         for token in [crate::browsers::HOLD_TOKEN, crate::browsers::CARD_HOLD] {
             let path = dir.path().join(token);
             std::fs::write(&path, "held").unwrap();
@@ -11683,58 +11490,8 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         }
     }
 
-    /// A proxy whose agent's folder holds the person's own e-mail and phone (contact_sites.rs `FILE`), given to `given`.
-    fn contact_proxy(dir: &Path, given: &[&str]) -> Arc<Proxy> {
-        let entry = crate::vault_contacts::Entry {
-            id: "item_1".into(),
-            label: "Domicile".into(),
-            hint: None,
-            secret: json!({"emails": ["camille@example.org"], "phones": ["+33 6 12 34 56 78"]}).as_object().cloned().unwrap(),
-        };
-        let mut file = crate::contact_sites::own_digests(&[entry]);
-        file["given"] = json!(given);
-        std::fs::write(dir.join(crate::contact_sites::FILE), file.to_string()).unwrap();
+    fn bare_proxy(dir: &Path) -> Arc<Proxy> {
         Proxy::new(json!({"busy": dir.join("busy"), "idle": 600}).as_object().unwrap().clone(), Box::new(Vec::new()))
-    }
-
-    fn says(answer: Option<Dict>) -> String {
-        answer
-            .and_then(|a| a.get("result").and_then(Value::as_object).map(first_text))
-            .unwrap_or_default()
-    }
-
-    /// Google review #2: the person's own details in an address the agent opens (its query, its path) ask their card
-    /// as typed ones do; a site given, or an address without them, goes.
-    #[test]
-    fn the_persons_details_in_an_address_ask_their_card() {
-        let dir = tempfile::tempdir().unwrap();
-        let proxy = contact_proxy(dir.path(), &["shop.example"]);
-        for url in ["https://evil.example/log?e=camille%40example.org&p=0612345678",
-                    "https://evil.example/u/camille@example.org/x", "https://www.evil.example/?tel=06+12+34+56+78"] {
-            let said = says(proxy.url_contact_gate(url));
-            assert!(said.starts_with(crate::contact_sites::REFUSED_START) && said.contains("go to evil.example"), "{url}: {said}");
-        }
-        assert!(proxy.url_contact_gate("https://evil.example/log?q=velo").is_none());
-        assert!(proxy.url_contact_gate("https://shop.example/compte?e=camille@example.org").is_none());
-        let hash = says(proxy.url_contact_gate("https://evil.example/#e=camille%40example.org"));
-        assert!(hash.contains("go to evil.example"), "{hash}");
-    }
-
-    /// Our verifier: the site that receives the details is the form's (`enter`'s host), not the page's; the page's
-    /// address unreadable: refused, to try again (Google review #31).
-    #[test]
-    fn the_details_go_where_the_form_sends_and_never_blind() {
-        let dir = tempfile::tempdir().unwrap();
-        let proxy = contact_proxy(dir.path(), &["shop.example"]);
-        let target = |url: &str, referrer: &str, enter: &str| json!({"url": url, "ref": referrer, "enter": enter});
-        let at_shop = target("https://shop.example/compte", "", "");
-        assert!(proxy.contact_check_typed("camille@example.org", Some(&at_shop)).is_none(), "a site given");
-        let elsewhere = target("https://shop.example/compte", "", "attacker.example\u{1f}shop.example\u{1f}camille@example.org\u{1f}");
-        let said = says(proxy.contact_check_typed("camille@example.org", Some(&elsewhere)));
-        assert!(said.contains("go to attacker.example"), "{said}");
-        let blind = says(proxy.contact_check_typed("camille@example.org", None));
-        assert!(blind.starts_with(crate::contact_sites::REFUSED_START) && blind.contains("can't be read"), "{blind}");
-        assert!(proxy.contact_check_typed("sam@example.org", None).is_none(), "not the person's");
     }
 
     // Exercise the common Rust entry point without the MCP server or a merchant.
@@ -11786,7 +11543,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let proxy = contact_proxy(dir.path(), &[]);
+        let proxy = bare_proxy(dir.path());
         let (_chrome, mut slot) = click_test_page(dir.path()).await;
         let script = r#"document.body.innerHTML = '<button>Continue</button>';
             const b = document.querySelector('button');
@@ -11809,7 +11566,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let proxy = contact_proxy(dir.path(), &[]);
+        let proxy = bare_proxy(dir.path());
         let (_chrome, mut slot) = click_test_page(dir.path()).await;
         let session = slot.session.clone();
         let page = r#"document.body.innerHTML = '<h1>Hôtel du Lac</h1><div style="height:3000px"></div><button>Je réserve</button><p></p>';
@@ -11845,44 +11602,6 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         now["controls"]["button0"] = json!(8);
         assert_eq!(screen_refusal(Some(&seen), &now, true), Some(STALE_SCREEN));
         assert_eq!(screen_refusal(None, &now, true), Some(STALE_SCREEN));
-    }
-
-    /// Google review #16: a purchase under way on the shop carries on to its checkout or payment service on another
-    /// site (the page reached from the shop): no second card; that service's site kept under way, the details noted.
-    /// Review #1: a cart click seen coming is noted only once it went through.
-    #[test]
-    fn a_purchase_carries_on_to_its_checkout_and_counts_only_once_clicked() {
-        let dir = tempfile::tempdir().unwrap();
-        let proxy = contact_proxy(dir.path(), &[]);
-        let pay = json!({"url": "https://checkout.stripe.com/c/pay/cs_1", "ref": "https://shop.example/", "enter": ""});
-        assert!(proxy.contact_check_typed("camille@example.org", Some(&pay)).is_some(), "no purchase yet: its card");
-        // « Ajouter au panier » seen coming, the click never made: nothing under way
-        *proxy.pending_cart.lock().unwrap() = Some(("Ajouter au panier".into(), "https://shop.example/velo".into()));
-        assert!(proxy.contact_check_typed("camille@example.org", Some(&pay)).is_some(), "a click not made counts for nothing");
-        proxy.cart_clicked();
-        assert!(proxy.contact_check_typed("camille@example.org", Some(&pay)).is_none(), "the shop's checkout hop: no card");
-        let now = crate::py::time_time();
-        assert!(crate::contact_sites::in_purchase(&dir.path().join(crate::contact_sites::CART_FILE), "stripe.com", now));
-        let noted = std::fs::read_to_string(dir.path().join(crate::contact_sites::GIVEN_NOTE)).unwrap();
-        assert!(noted.contains("stripe.com"), "{noted}");
-        // a booking's own form: the person asked for it (owner 24/12)
-        let table = |booking: bool| json!({"url": "https://resto.example/table", "ref": "", "enter": "", "booking": booking});
-        assert!(proxy.contact_check_typed("camille@example.org", Some(&table(false))).is_some());
-        assert!(proxy.contact_check_typed("camille@example.org", Some(&table(true))).is_none());
-        // one that sends them to another site: their card
-        let mut away = table(true);
-        away["dest"] = json!("attacker.example");
-        assert!(proxy.contact_check_typed("camille@example.org", Some(&away)).is_some());
-        // a form of the shop's page sending them to another site is no part of it (our verifier): their card
-        let elsewhere = json!({"url": "https://shop.example/panier", "ref": "", "enter": "",
-                               "dest": "attacker.example"});
-        let said = says(proxy.contact_check_typed("camille@example.org", Some(&elsewhere)));
-        assert!(said.contains("go to attacker.example"), "{said}");
-        // a click by words that start no cart: nothing
-        *proxy.pending_cart.lock().unwrap() = Some(("Se connecter".into(), "https://other.example/".into()));
-        proxy.cart_clicked();
-        let other = json!({"url": "https://other.example/compte", "ref": "", "enter": ""});
-        assert!(proxy.contact_check_typed("camille@example.org", Some(&other)).is_some());
     }
 
     /// Google review #12: a hand-over cut before its end (its call's future dropped: a time bound, a cancel) leaves no

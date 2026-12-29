@@ -120,7 +120,6 @@ pub fn tools() -> Vec<Value> {
     ]
     .into_iter()
     .chain(crate::vault_contacts::tools()) // « Coordonnées » (vault_contacts.rs)
-    .chain(std::iter::once(crate::contact_sites::tool())) // the person's details to a new site: a card (contact_sites.rs)
     // logging in with a saved login: identifier and password (16/11)
     .chain(std::iter::once(json!({
         "name": LOGIN,
@@ -858,7 +857,7 @@ pub async fn call(
     _asker: &Asker,
 ) -> anyhow::Result<Dict> {
     // « Isoler » (Alex 30/11, isolated = out of everything): no login nor contact detail of the person's vault
-    if [LOGIN, CREATE, CONFIRM, crate::vault_contacts::READ, crate::vault_contacts::SAVE, crate::contact_sites::TOOL].contains(&name)
+    if [LOGIN, CREATE, CONFIRM, crate::vault_contacts::READ, crate::vault_contacts::SAVE].contains(&name)
         && crate::agent_shared_memory::isolated_now(&state.config(), agent)
     {
         return Ok(refusal(&crate::agent_shared_memory::isolated_refusal_message(&state.config(), &agent.name)));
@@ -884,7 +883,6 @@ pub async fn call(
         crate::vault_contacts::READ | crate::vault_contacts::SAVE => {
             Ok(crate::vault_contacts::call(state, agent, name, arguments).await)
         }
-        crate::contact_sites::TOOL => Ok(crate::contact_sites::call(state, agent, arguments).await),
         other => Ok(refusal(&format!("unknown tool: {other}"))),
     }
 }
@@ -895,8 +893,7 @@ const INSTRUCTIONS: &str = "BipAgents vault: vault_login logs in on the page you
 person keeps for that site (identifier and password typed for you, never shown); vault_create_login creates an account on a website with a password the \
 person's vault makes and types into your browser (you never see it, you never type one yourself); \
 vault_confirm_login once the site has accepted it. Only for accounts the person asked for. vault_contact_details reads the contact details (coordonnées) the person keeps for you: never make one up, ask for a \
-missing one; vault_save_contact_details keeps ones they give you; vault_give_contact_details asks them before their \
-details go to a new site, when your browser says so.";
+missing one; vault_save_contact_details keeps ones they give you.";
 
 fn call_boxed<'a>(
     state: &'a AppState,

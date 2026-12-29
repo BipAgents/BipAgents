@@ -458,12 +458,6 @@ impl AppState {
             self.spawn(crate::welcome::restore_moved_aside_all(self.clone()));
             let shared = self.config.clone();
             self.spawn(async move { crate::browsers::vault_only_all(&shared.get()).await });
-            // the person's own contact details, for the agents' browsers (contact_sites.rs): known from the start
-            let (shared, vault) = (self.config.clone(), self.vault.clone());
-            self.spawn(async move {
-                let config = shared.get();
-                let _ = tokio::task::spawn_blocking(move || crate::contact_sites::refresh_all(&config, &vault)).await;
-            });
             // a card payment's hold left by this bridge's previous run (or cut off since): tabs left, lifted (card_pay.rs)
             self.spawn(crate::card_pay::end_stale_holds_forever(self.config.clone()));
             // Kerfy Studio's remote switch for the agents' card payments (cards.rs): payments under way stopped
@@ -2232,7 +2226,10 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     crate::jobs::repair_titles(&config); // tasks titled with Hermes' wrapper of a steer (21/11), before any task runs
     crate::jobs::repair_reports(&config); // reports kept with their hidden spoken version (25/11)
     crate::jobs::forget_shown_tasks(&config); // 1.2: no proposal, no budget pause left (sub-tasks hidden)
-    let _ = std::fs::remove_file(std::path::Path::new(&config.data_dir()).join("drive-undo.json")); // no « Annuler » reads it (1.3.3)
+    // 1.3.3: nothing reads them any more
+    for gone in ["drive-undo.json", "contact-sites.json"] {
+        let _ = std::fs::remove_file(std::path::Path::new(&config.data_dir()).join(gone));
+    }
     if options.start_background {
         if let Err(error) = state.outbox.resume() {
             tracing::warn!(%error, "outbox replay skipped");

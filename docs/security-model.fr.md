@@ -145,8 +145,7 @@ qui supprime, un rendez-vous, un fichier d'un dossier partagé, une suppression 
 un secret tapé pour l'agent ; un connecteur ou un veilleur qui utilise un de tes secrets (ou vient d'un modèle) ; la
 sortie par le téléphone (à chaque fois) ; les ajouts et changements dans tes agendas (comme avant) ; sur une machine
 sans bac à sable sur une ancienne installation, la carte de la passerelle avant une commande ou du code à risque ; une routine, un déclencheur ou un
-veilleur que l'agent crée ou change en dehors de ta propre conversation (plus bas) ; ton e-mail, ton téléphone ou ton
-adresse tapés sur un site qui ne les a jamais eus, une fois par site (plus bas) ; tes choix (un agent, un plan, une
+veilleur que l'agent crée ou change en dehors de ta propre conversation (plus bas) ; tes choix (un agent, un plan, une
 offre, une réparation) et les questions des agents. Aucun site ne demande ton accord sinon (depuis le 09/12/2026 : voir
 [injection de consignes](#%EF%B8%8F-injection-de-consignes)).
 
@@ -346,26 +345,11 @@ comptent sont donc celles du code.
   Chacun est listé dans l'app ; tu le mets en pause ou le supprimes sur sa page. Ce qui
   reste : la règle de contenu plus bas, les mêmes plafonds, budgets et freins qu'un tour, et les cartes de ce que
   chaque passage essaierait ensuite (payer, écrire en ton nom, supprimer).
-- **Tes coordonnées données à un nouveau site : une carte** (décision du 10/12/2026 : « Une carte » ;
-  `contact_sites.rs`). Avant que le navigateur de l'agent tape ton e-mail, ton téléphone ou ton adresse (ceux des
-  « Coordonnées » du coffre données à cet agent, que le navigateur ne connaît que sous forme d'empreintes salées) sur
-  un site (son domaine) qui ne les a jamais eus, la saisie est refusée et l'agent demande
-  `vault_give_contact_details` : une carte « Donner tes coordonnées à <site> ? » ; « Oui » retient le site. Les
-  coordonnées d'autres personnes que tu lui demandes de taper ne demandent jamais. Les empreintes sont écrites au
-  démarrage du bridge et à chaque changement du coffre : des coordonnées que l'agent connaît autrement (sa mémoire, une
-  signature) sont vues aussi. Le site vérifié est celui qui les reçoit : celui du formulaire quand il envoie ailleurs,
-  pas seulement celui de la page ; une adresse que l'agent ouvre avec elles dans son chemin ou sa requête demande
-  aussi ; l'adresse de la page illisible : refusé, à réessayer. La carte ne cite que ce qui allait être tapé, et seuls
-  tes propres tours peuvent la demander. Pendant un achat déjà en cours (le navigateur de l'agent a vraiment cliqué un
-  bouton de panier ou d'achat sur ce site depuis moins de deux heures : « Ajouter au panier », « Acheter »,
-  « Réserver »…, `then_click` compris ; et les pages atteintes depuis lui, comme son service de paiement sur un autre
-  site ; jamais les mots de l'adresse de la page), ou dans le formulaire d'une réservation qui envoie au site de la page, pas de deuxième carte : la
-  carte de paiement dit en une ligne courte ce qui est parti aux sites de cet achat, et un site ne compte comme donné qu'une fois une carte de paiement
-  qui le nomme acceptée (une carte refusée laisse la ligne pour la suivante). Le « Oui » à une offre intelligente ne
-  lance la routine montrée que si elle a exactement les mots de la carte. Ce qu'on perd : des coordonnées tapées touche
-  par touche ou posées par un script de la page ne sont pas vues ; un achat commencé sans un tel bouton demande la
-  carte en plus de celle du paiement ; des coordonnées données hors du navigateur (un terminal, une lecture web, l'outil
-  d'un service extérieur) ne sont pas vues.
+- **Tes coordonnées n'ont plus de carte** (décision du 28/12/2026 ; une carte « Donner tes coordonnées à <site> ? » du
+  10/12 à la 1.3.2). L'agent tape ton e-mail, ton téléphone ou ton adresse là où la tâche en a besoin. Ce qu'on perd :
+  l'agent peut laisser ton e-mail à un site qui l'exige pour montrer un prix, sans te demander. Les sites connus comme
+  dangereux restent refusés. Le « Oui » à une offre intelligente ne lance la routine montrée que si elle a exactement les
+  mots de la carte.
 - **Un second regard avant d'appuyer** (`second_look.rs`, `browser_press.js` ; décisions des 24 et 26/12/2026). Quand une
   page donne un montant, une heure, un champ de carte ou de coordonnées, le modèle de navigation est interrogé en une
   courte question sur ce que fait ce bouton précis, avant que le navigateur de l'agent appuie (clic, Entrée, Espace). Ce

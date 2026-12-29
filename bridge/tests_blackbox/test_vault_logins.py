@@ -1,5 +1,5 @@
 """Accounts an agent creates with a password of the vault (`/v1/agent-tools/vault`): no card since 09/12 (owner: « 1
-carte au maximum et seulement au paiement »), a line in « Ce que tes agents font tout seuls »; then a password made by the bridge typed into a fake Chrome's
+carte au maximum et seulement au paiement »); a password made by the bridge typed into a fake Chrome's
 password fields only (its DevTools protocol), kept encrypted « en attente de confirmation » and never handed back to
 the agent nor logged; corrected rules replace the waiting login; the person's hold on the browser is
 respected; only a frame of the approved site is typed into, its origin checked again in the page before typing."""
@@ -208,7 +208,7 @@ def test_the_tools_are_listed_for_an_agent_that_may_hold_credentials(bridges, fa
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
     listed = bridge.post(VAULT, json=body, headers={"Authorization": f"Bearer {TOKEN}"}).json()["result"]["tools"]
     assert [t["name"] for t in listed] == ["vault_create_login", "vault_confirm_login", "vault_contact_details",
-                                         "vault_save_contact_details", "vault_give_contact_details", "vault_login"]
+                                         "vault_save_contact_details", "vault_login"]
     assert "captchas stay the person's" in listed[0]["description"]
     assert bridge.post(VAULT, json=body, headers={"Authorization": "Bearer nope"}).status_code == 401
 

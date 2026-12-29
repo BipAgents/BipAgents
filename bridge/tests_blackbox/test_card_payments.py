@@ -531,39 +531,6 @@ def test_the_delivery_is_one_of_the_agents_coordonnees_and_shown_with_the_paymen
         chrome.stop()
 
 
-def test_details_given_inside_the_purchase_are_one_line_of_its_payment_card(bridges, fakes):
-    """Owner 10/12: the person's own details its browser typed into the shop inside this purchase, with no card of
-    their own (contact_sites.rs, the browser's note), are one short line at the very end of the payment card; only this
-    purchase's site, never another site's note (Google review #15); the line stays until a card is answered yes (a
-    refused one, then the next card: said again), and only that yes gives the site."""
-    chrome = FakeChrome()
-    try:
-        bridge = pay_bridge(bridges, fakes, chrome)
-        turn_on(bridge)
-        bridge.post("/v1/vault", headers=AUTH, json=CARD)
-        note = bridge.data / "browsers" / "vie" / "contact-given.json"
-        given = bridge.data / "contact-sites.json"
-        now = time.time()
-        note.write_text(json.dumps([{"s": "other.example", "k": ["phone"], "t": now - 5},
-                                    {"s": "shop.example", "k": ["email", "address"], "t": now}]))
-        line = "Approve in the BipAgents app with the card's security code. Details given to shop.example: email, address."
-        _, asked = pay(bridge, ARGS, hermes="decline", app=None)
-        assert asked.endswith(line) and "other.example" not in asked, asked
-        assert not given.exists() or "shop.example" not in json.loads(given.read_text()).get("vie", []), \
-            "a refused payment card gives nothing"
-        _, again = pay(bridge, ARGS, hermes="decline", app=None)
-        assert again and again.endswith(line), again   # kept after the refusal
-        bridge.commands.rule("podman", ["exec", "bipagents-browser-vie", "sh", "-c", CALLS_CHECK], exit=4, times=4)
-        _, yes = pay(bridge, ARGS)
-        assert yes.endswith(line), yes
-        assert wait_until(lambda: given.exists() and json.loads(given.read_text()).get("vie") == ["shop.example"],
-                          timeout=10)
-        left = json.loads(note.read_text())
-        assert [n["s"] for n in left] == ["other.example"], left   # said and given: gone; another site's kept
-    finally:
-        chrome.stop()
-
-
 def test_a_single_use_card_waits_for_its_new_numbers(bridges, fakes):
     chrome = FakeChrome()
     try:

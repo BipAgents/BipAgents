@@ -8750,8 +8750,8 @@ async fn listening_page(origin: &'static str) -> (String, Arc<std::sync::Mutex<V
     (format!("http://{base}"), typed)
 }
 
-/// Review of 21/12, point 7: `browser_vault fill` wrote the person's address and phone into a site that never had them,
-/// without the card of 10/12 (contact_sites.rs). It types nothing any more; the 2FA code of a saved key still goes in, on
+/// Review of 21/12, point 7: `browser_vault fill` wrote the person's address and phone into a page by itself.
+/// It types nothing any more; the 2FA code of a saved key still goes in, on
 /// its own site only.
 #[tokio::test]
 async fn browser_vault_never_fills_the_persons_details_nor_a_login() {
@@ -8767,7 +8767,7 @@ async fn browser_vault_never_fills_the_persons_details_nor_a_login() {
     let (page, typed) = listening_page("https://jamais-vu.example").await;
     profile.browser_cdp_url = Some(page);
     let said = super::browser_vault::exec_browser_vault(&http, &cfg, &profile, &ask("fill", "Domicile")).await;
-    assert!(typed.lock().unwrap().is_empty(), "typed into a new site with no card: {:?}", typed.lock().unwrap());
+    assert!(typed.lock().unwrap().is_empty(), "typed: {:?}", typed.lock().unwrap());
     let said = said.unwrap_err();
     assert!(said.contains("vault_login") && said.contains("vault_contact_details"), "{said}");
 }
