@@ -199,6 +199,9 @@ pub struct Change {
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Asked {
+    /// When: one question a day in the whole place, answered or not (`may_ask`).
+    #[serde(default)]
+    pub at: f64,
     /// Answered « Oui », what it added still there: it may ask again one day.
     #[serde(default)]
     pub yes: bool,
@@ -1878,9 +1881,11 @@ pub(crate) fn try_answer(config: &Config, agent: &str, card_id: &str, choice: &s
             }
             if let Some(ch) = r.change.take() {
                 if ch.question.is_some() && yes {
-                    let before = r.asked.take().and_then(|a| a.silent);
-                    let silent = if r.muted { Some(r.prompt.clone()) } else { before };
-                    (r.asked, r.muted) = (Some(Asked { yes: true, silent }), false);
+                    let asked = r.asked.get_or_insert_default();
+                    asked.yes = true;
+                    if std::mem::take(&mut r.muted) {
+                        asked.silent = Some(r.prompt.clone());
+                    }
                 } else if ch.question.is_some() {
                     withdrawn = Some(ch.card.id.clone()); // « Non »: nothing to go on with, no turn
                 }
@@ -1969,8 +1974,8 @@ fn may_ask(config: &Config, r: &Routine) -> bool {
         && r.frame.fix.is_none()
         && r.change.is_none()
         && crate::card_place::private_recipient(config, &r.agent)
-        && !all(config, None).iter().filter_map(|x| x.change.as_ref())
-            .any(|ch| ch.question.is_some() && py::time_time() - ch.card.at < crate::task_frame::DAY)
+        && !all(config, None).iter().filter_map(|x| x.asked.as_ref())
+            .any(|asked| py::time_time() - asked.at < crate::task_frame::DAY)
 }
 
 /// What a run that `may_ask` reads, last in its note: the model alone judges whether there is something to ask.
@@ -2022,7 +2027,7 @@ pub(crate) fn ask_once(config: &Config, id: &str, arguments: &Dict, page: bool) 
             return Err("Not done: no question now. Finish the routine's work as it is.".into());
         }
         asking().insert(card.id.clone());
-        x.asked = Some(Asked { yes: false, ..x.asked.take().unwrap_or_default() });
+        x.asked = Some(Asked { yes: false, at: card.at, ..x.asked.take().unwrap_or_default() });
         x.change = Some(Change { card: card.clone(), resumed: false, prompt: words, schedule: x.schedule.clone(), until: None,
                                  default_end: false, repeat: None, approx: None, question: Some(question.clone()) });
         Ok(())
@@ -5054,7 +5059,8 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         assert_eq!(get(&config, &r.id).unwrap().change, waiting.change);
         // « Non »: as before, silent, and never again
         let no = try_answer(&config, "vie", &card, "deny").unwrap().unwrap();
-        assert!(no.muted && no.prompt == r.prompt && no.change.is_none() && ask_rule(&config, &no).is_empty());
+        asked_days_ago(&config, &r.id, 40.0);
+        assert!(no.muted && no.prompt == r.prompt && no.change.is_none() && ask_rule(&config, &get(&config, &r.id).unwrap()).is_empty());
         assert!(ask_once(&config, &r.id, &question("Autre chose."), false).unwrap().card.is_none());
     }
 
@@ -5066,7 +5072,9 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         let card = asked(&config, &r);
         let yes = try_answer(&config, "vie", &card, "once").unwrap().unwrap();
         assert_eq!(yes.prompt, "Relève les mesures.\nRange-les.\nCompare-les aux précédentes.");
-        assert!(!yes.muted && yes.next_run == r.next_run && !ask_rule(&config, &yes).is_empty(), "heard, open again");
+        assert!(!yes.muted && yes.next_run == r.next_run && ask_rule(&config, &yes).is_empty(), "heard, no second question today");
+        asked_days_ago(&config, &r.id, 1.1);
+        assert!(!ask_rule(&config, &get(&config, &r.id).unwrap()).is_empty(), "open again");
         // the turn that goes on after « Oui » changes nothing more
         drop(run);
         assert!(ask_once(&config, &r.id, &args(json!({"action": "update", "prompt": "Compare-les."})), false).unwrap().card.is_none());
@@ -5083,7 +5091,8 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         assert!(!kept.muted && kept.asked.as_ref().is_some_and(|a| a.yes));
         // « stop »: at once, no card, silent as it was, and it never asks again
         let stopped = chat(&r.prompt);
-        assert!(stopped.muted && stopped.prompt == r.prompt && ask_rule(&config, &stopped).is_empty());
+        asked_days_ago(&config, &r.id, 40.0);
+        assert!(stopped.muted && stopped.prompt == r.prompt && ask_rule(&config, &get(&config, &r.id).unwrap()).is_empty());
     }
 
     #[test]
@@ -5120,7 +5129,8 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         let text = || std::fs::read_to_string(path(&config)).unwrap();
         assert!(!text().contains("asked") && !text().contains("question"), "{}", text());
         asked(&config, &r);
-        assert!(text().contains("\"asked\"") && try_load(&config).unwrap().unwrap().routines[0].asked == Some(Asked::default()));
+        assert!(text().contains("\"asked\"") && try_load(&config).unwrap().unwrap().routines[0].asked.as_ref().is_some_and(|a| !a.yes));
+        assert_eq!(serde_json::from_str::<Asked>("{\"yes\":true}").unwrap(), Asked { yes: true, ..Asked::default() });
     }
 
     /// Review of 29/12: « stop » said in a conversation that read an e-mail goes through a card.
@@ -5133,7 +5143,8 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         let stop = args(json!({"action": "update", "name": "Relevé", "prompt": r.prompt}));
         let (_, card) = call_for_household(&config, "vie", &stop, None, true, true, None, None).card.unwrap();
         let stopped = try_answer(&config, "vie", &card, "once").unwrap().unwrap();
-        assert!(stopped.muted && stopped.prompt == r.prompt && ask_rule(&config, &stopped).is_empty(), "{stopped:?}");
+        asked_days_ago(&config, &r.id, 40.0);
+        assert!(stopped.muted && stopped.prompt == r.prompt && ask_rule(&config, &get(&config, &r.id).unwrap()).is_empty(), "{stopped:?}");
     }
 
     #[test]
@@ -5164,6 +5175,31 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         assert_eq!((line.as_str(), pending_items(&config, None)[0]["bip_summary"].as_str()), (title, Some(title)));
     }
 
+    fn asked_days_ago(config: &Config, id: &str, days: f64) {
+        let at = py::time_time() - days * 86400.0;
+        update(config, id, |x| {
+            x.asked.as_mut().unwrap().at = at;
+            x.change.iter_mut().for_each(|ch| ch.card.at = at);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_question_answered_still_counts_for_the_day() {
+        for choice in ["once", "deny"] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = agent_config(&dir);
+            let (r, _run) = running(&config, false);
+            let other = create(&config, "vie", "Comptes", "every 6h", "Relève.", None, Maker::Person { muted: false }).unwrap();
+            let _other = RunningRoutine::claim(&other.id).unwrap();
+            try_answer(&config, "vie", &asked(&config, &r), choice).unwrap().unwrap();
+            assert!(!may_ask(&config, &other) && ask_rule(&config, &other).is_empty(), "{choice}: silent until tomorrow");
+            asked_days_ago(&config, &r.id, 1.1);
+            assert!(may_ask(&config, &other), "{choice}: tomorrow");
+        }
+    }
+
     #[test]
     fn one_question_a_day_for_the_whole_place_and_its_card_three_days() {
         let dir = tempfile::tempdir().unwrap();
@@ -5175,13 +5211,7 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         assert!(may_ask(&config, &other));
         asked(&config, &r);
         assert!(!may_ask(&config, &other) && ask_rule(&config, &other).is_empty(), "another one was asked today");
-        let aged = |days: f64| {
-            update(&config, &r.id, |x| {
-                x.change.as_mut().unwrap().card.at = py::time_time() - days * 86400.0;
-                Ok(())
-            })
-            .unwrap();
-        };
+        let aged = |days: f64| asked_days_ago(&config, &r.id, days);
         aged(1.1);
         assert!(may_ask(&config, &other) && get(&config, &other.id).unwrap().asked.is_none(), "not lost: asked another day");
         assert_eq!(pending_items(&config, None).len(), 1);
