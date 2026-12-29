@@ -428,6 +428,34 @@ fn search(config: &Config, agent: &str, arguments: &Dict, turn: &Turn, health: b
     Ok(tool_text(&out.join("\n"), false))
 }
 
+/// The pages around `text` (a routine's words), as an agent's search would read them: its first long words, whatever
+/// their ending, the three pages that hold the most of them.
+pub(crate) fn around(config: &Config, agent: &str, text: &str, turn: &Turn) -> String {
+    if !super::enabled(config, agent) {
+        return String::new();
+    }
+    let folded = super::fold(text);
+    let mut words: Vec<String> = Vec::new();
+    for word in folded.split(' ').filter(|w| w.chars().count() > 4) {
+        let start: String = word.chars().take(6).collect();
+        if !words.contains(&start) {
+            words.push(start);
+        }
+    }
+    if words.is_empty() {
+        return String::new();
+    }
+    let parts = readable(super::health_agent(config, agent));
+    let mut out = Vec::new();
+    for (part, path, page, _) in super::search(config, &parts, &words.join(" "), "").iter().filter(|hit| reachable(&hit.2)).take(3) {
+        reads::log(config, agent, turn, *part, &if page.id().is_empty() { path.clone() } else { page.id() }, None, "search");
+        out.push(format!("{}:", page.title));
+        out.extend(page.body.lines().filter(|l| l.starts_with("- ")).take(2 * LINES)
+            .map(|l| format!("  {}", super::split_attribution(l.trim_start_matches("- ")).0)));
+    }
+    out.join("\n")
+}
+
 // -- read ------------------------------------------------------------------------------------------------------------
 
 fn one_page(config: &Config, parts: &[Part], query: &str, kind: &str) -> Result<Option<super::Found>, String> {
@@ -1317,6 +1345,19 @@ mod tests {
             .map(|r| tk::str_or_empty(r.get("item")))
             .collect();
         assert_eq!(items, ["Casque de vélo"]);
+    }
+
+    #[test]
+    fn a_routines_words_find_what_the_carnet_says_around_them() {
+        let (_dir, config) = setup();
+        let t = turn("run_fill");
+        for (page, fact) in [("Appartement à trouver", "Trois pièces au moins"), ("Vélo", "Cadre 54")] {
+            run(&config, "quotidien", WRITE, json!({"page": page, "kind": "subject", "facts": [fact]}), &t);
+        }
+        // (whatever a word's ending, and the page's facts though none of them holds the word)
+        let asked = "Annonces Donne-moi les nouvelles annonces d'appartements.";
+        assert_eq!(around(&config, "quotidien", asked, &t), "Appartement à trouver:\n  Trois pièces au moins");
+        assert_eq!(around(&config, "quotidien", "Lis-le.", &t), "");
     }
 
     #[test]
