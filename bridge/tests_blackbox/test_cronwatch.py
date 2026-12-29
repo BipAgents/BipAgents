@@ -268,14 +268,15 @@ def the_report_comes(hermes, said="Three rabbit names: Noisette, Caramel, Pompon
 @pytest.mark.parametrize("session", ["api_task", "api_asked"])
 def test_a_sub_agent_that_only_says_where_its_report_is(bridges, fakes, session):
     """Review of 29/12: a sub-agent (a task's, or the conversation's own) wrote its report in a file and only said
-    where: the file goes with the message, as the one its `MEDIA:` line hands over. Its words come in Hermes' own
-    block (goal, context), longer than a short report: nothing here is measured against them."""
+    where: the file goes with the message, as the one its `MEDIA:` line hands over, never another agent's it reads.
+    Its words come in Hermes' own block (goal, context), longer than a short report."""
     bridge, hermes = a_tasks_sub_agent_scene(bridges, fakes)
     folder = bridge.state_dir / "shares" / "wellness"
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "lapins.md").write_text("# Lapins\n- Noisette\n- Caramel\n")
+    others = "".join(f"MEDIA:/lecture/vie/bilan{n}.pdf\n" for n in range(6))
     the_report_comes(hermes, f"Goal: {'three rabbit names. ' * 40}\n--- RESULT ---\nC'est écrit dans /partage/lapins.md.\n"
-                             "MEDIA:/partage/portrait.png", session)
+                             f"{others}MEDIA:/partage/portrait.png", session)
     assert wait_until(lambda: "r1" in hermes.started, timeout=20)
     turn = hermes.started["r1"]
     assert turn["session_id"] == "api_asked"

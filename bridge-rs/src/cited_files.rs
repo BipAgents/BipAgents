@@ -98,7 +98,7 @@ pub fn cited(config: &Config, agent: &AgentConfig, text: &str) -> Vec<String> {
 
 /// Whether `path` is another agent's file this one only reads (`/lecture/<agent>/…`, or its copy fetched into
 /// `/fichiers/partages/<agent>/…`): never handed to the person from a work's hand-back (its holder decides).
-fn others(path: &str) -> bool {
+pub(crate) fn others(path: &str) -> bool {
     path.starts_with("/lecture/") || path.starts_with("/fichiers/partages/")
 }
 

@@ -577,7 +577,9 @@ impl CronWatcher {
         let (given, cited) = crate::cited_files::of_work(&config, agent, report, &Default::default(), 0.0);
         links.extend(given.into_iter().chain(cited));
         let mut seen = std::collections::HashSet::new();
-        links.retain(|path| crate::jobs::file_link(path) && seen.insert(path.clone()));
+        links.retain(|path| {
+            crate::jobs::file_link(path) && !crate::cited_files::others(path) && seen.insert(path.clone())
+        });
         links.truncate(hb::LINKS_MAX);
         let end = hb::files_rule(&links, &[]);
         let finished = if count > 1 {
