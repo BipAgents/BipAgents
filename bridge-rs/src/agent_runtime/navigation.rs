@@ -29,7 +29,7 @@ pub(super) const PAGE_SERVERS: [&str; 4] = [
 /// A tool that opens a page or acts on the one open. The vault's contact details stay: read and kept in a conversation too.
 pub(super) fn on_page(name: &str) -> bool {
     let Some((server, tool)) = name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) else {
-        return name == "browser_vault";
+        return false;
     };
     PAGE_SERVERS.contains(&server)
         || (server == crate::vault_logins::SERVER_NAME
@@ -142,12 +142,12 @@ mod tests {
 
     #[test]
     fn what_acts_on_a_page_is_told_from_the_rest() {
-        for name in [NAVIGATE, "mcp__stealth__click_element", "browser_vault", "mcp__bipagents_vault__vault_login",
+        for name in [NAVIGATE, "mcp__stealth__click_element", "mcp__bipagents_vault__vault_login",
                      "mcp__bipagents_pay__pay_with_card",
                      "mcp__bipagents_checkout__hand_over_payment", "mcp__bipagents_link__pay_with_link"] {
             assert!(on_page(name), "{name}");
         }
-        for name in [START, "web_search", "web_extract", "mcp__bipagents_vault__vault_contact_details",
+        for name in [START, "browser_vault", "web_search", "web_extract", "mcp__bipagents_vault__vault_contact_details",
                      "mcp__bipagents_vault__vault_save_contact_details", "mcp__bipagents_connectors__ask_secret"] {
             assert!(!on_page(name), "{name}");
         }

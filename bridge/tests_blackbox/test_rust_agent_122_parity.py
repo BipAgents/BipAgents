@@ -27,8 +27,8 @@ from bbkit.mcp import TOKEN as MCP_TOKEN, give_token
 from bbkit.servers import wait_until
 
 
-BLOCKER_HINT = ("[System: If you cannot complete the request, reply ONLY with what blocks you and what you "
-                "need in one plain sentence under 20 words. No recap or extra details.]")
+BLOCKER_HINT = ("[System: First finish what doesn't depend on this. If you still cannot complete the request, say in a "
+                "few words what is ready, what blocks you and everything you need.]")
 
 
 def _persistent_messages(messages):

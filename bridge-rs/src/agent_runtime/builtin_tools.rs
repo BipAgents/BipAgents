@@ -403,6 +403,11 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
             untrusted: false,
             read_only_hint: false,
         });
+        // a conversation, whose browser works in tasks, only lists: a short text, paid on every call
+        if let Some(tool) = tools.last_mut().filter(|_| profile.vault_list_only) {
+            tool.description = "The accesses your person already keeps for you: their sites and names, never a secret. Look here before asking for one; a browser task logs in with it.".into();
+            tool.input_schema = json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["list"]}}, "required": ["action"]});
+        }
     }
 
     if allowed("vision") && (profile.model.supports_vision || profile.vision_model.is_some()) {

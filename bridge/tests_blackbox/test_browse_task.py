@@ -173,7 +173,7 @@ def test_a_page_asked_for_is_a_task_from_its_first_step_and_is_watched(web):
     assert wait_until(lambda: place.pages, timeout=20), place.why()
     # the conversation: one model call, no way to a page, its sentence at once, free again
     chat, = place.of("chat")
-    assert not [n for n in names(chat) if n.startswith(("mcp__stealth__", "mcp__bipagents_pay__")) or n == "browser_vault"]
+    assert not [n for n in names(chat) if n.startswith(("mcp__stealth__", "mcp__bipagents_pay__"))]
     assert "mcp__bipagents__start_task" in names(chat) and "web_search" in names(chat) and "web_extract" in names(chat)
     assert wait_until(lambda: page(place.bridge, place.thread)["pending"]["run"] is None, timeout=10)
     assert place.told("Je regarde les trains.") == ["Je regarde les trains."]
@@ -191,6 +191,28 @@ def test_a_page_asked_for_is_a_task_from_its_first_step_and_is_watched(web):
     assert not {"mcp__stealth__navigate", "mcp__stealth__get_page_content"} - names(task)
     assert wait_until(lambda: page(place.bridge, place.thread)["pending"]["background"] == [], timeout=10)
     assert place.watched()["task"] is False
+
+
+def test_a_conversation_sees_which_accesses_are_kept_and_nothing_more(web):
+    """29/12: before asking for an access, the agent looks at the ones it has; it logs in nowhere from there."""
+    calls = [("list", {"action": "list"}), ("code", {"action": "enter_code", "handle": "x"})]
+
+    def script(turn, n, whole):
+        if turn != "chat" or n > 1:
+            return {"content": "Tu as déjà un accès enregistré."}
+        return {"tool_calls": [{"index": i, "id": f"tc_{k}", "type": "function",
+                                "function": {"name": "browser_vault", "arguments": json.dumps(a)}}
+                               for i, (k, a) in enumerate(calls)]}
+
+    place = web(script)
+    # as setting an agent's browser up does (browsers.rs)
+    toolsets = place.bridge.data / "rust-toolsets" / "wellness.json"
+    toolsets.parent.mkdir(exist_ok=True)
+    toolsets.write_text(json.dumps({"enable": ["browser"], "disable": []}))
+    place.ask("m1", "Quels accès as-tu déjà pour mes papiers ?")
+    assert wait_until(lambda: place.told("Tu as déjà un accès enregistré."), timeout=30), place.why()
+    answers = {m["tool_call_id"]: m["content"] for m in place.of("chat")[-1]["messages"] if m["role"] == "tool"}
+    assert '"items": []' in answers["tc_list"] and "unsupported action" in answers["tc_code"], answers
 
 
 def test_what_follows_goes_on_in_the_same_task_on_its_page(web):

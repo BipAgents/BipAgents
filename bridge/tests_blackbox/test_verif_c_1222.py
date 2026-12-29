@@ -31,8 +31,8 @@ def test_9_a_failed_task_is_said_in_the_main_conversation(bridges, fakes):
     assert wait_until(lambda: said_in_main(bridge, fakes, job), timeout=30), \
         ("a failed task: nothing in the main conversation", agent_texts(bridge))
     said = said_in_main(bridge, fakes, job)
-    assert any("Terra Moka" in t and "failed on an error" in t and "one short sentence" in t
-               and "never guess or claim success" in t for t in said), said
+    assert any("Terra Moka" in t and "failed on an error" in t and "what is ready" in t
+               and "never claim success" in t for t in said), said
 
 
 def test_10_a_result_not_handed_back_before_a_restart_is_handed_back_after_it(bridges, fakes):

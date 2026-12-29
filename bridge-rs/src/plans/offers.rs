@@ -1587,14 +1587,13 @@ fn can_not_words(kind: &str) -> &'static str {
 pub fn tool(kinds: &[&str], learning: Option<&str>) -> Value {
     let lines: Vec<String> = kinds.iter().map(|k| format!("- {k}: {}", kind_line(k))).collect();
     let mut description = format!(
-        "Offer your person to do something for them, on ONE card they answer « Oui » or « Non merci »: when they speak \
-of something to come in their own life and a clear next step would help, or to end a routine's, a watcher's or a \
-trigger's turn when what you found calls for an action, rather than with a question. label: the question, short, in \
-their language (whether to make their packing list); about: what it is about, a few words. Nothing is \
+        "Offer your person to do something for them, on ONE card they answer « Oui » or « Non merci »: when, in your \
+person's own conversation, they speak of something to come in their own life and a clear next step would help. label: \
+the question, short, in their language (whether to make their packing list); about: what it is about, a few words. Nothing is \
 done before their yes; then the app does it itself, or you get your prompt to do, exactly as written: drafts only, never \
 book, pay or send (each of those keeps its own card later). What only informs (the weather, a travel time, a simple \
 search) is never an offer: do it now and say it in a line (« <the day>, for <their plan>: <the weather>, <n> °C. »). \
-Never for the past, a « maybe », someone else's life, or what they just refused; at most 2 offers per reply; \
+Never for the past, a « maybe », someone else's life, or what they just refused; at most one offer per reply; \
 don't ask them again in words. What you can offer here, now:\n{}",
         lines.join("\n")
     );

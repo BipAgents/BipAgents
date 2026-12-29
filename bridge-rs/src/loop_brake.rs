@@ -874,7 +874,7 @@ you found, or tell the person plainly what you can't do"
         if matches!(self, Warning::PageReads(..) | Warning::Browser(..)) {
             return format!(
                 "{WARN_MARK} {what}. Use the current page if you can still make progress. If stuck, \
-                 explain the obstacle and what is missing in one short sentence."
+                 say in a few words what is ready, the obstacle and everything that is missing."
             );
         }
         format!(
@@ -1437,7 +1437,7 @@ pub const RESCUE_MARK: &str = "[bipagents:loop_rescue]";
 
 /// A rescue turn at its limits (runs.rs `stop_looping`), told once instead of being stopped: a turn stopped says nothing.
 pub const RESCUE_ANSWER_NOW: &str = "[bipagents:brake] A note from the app, not from your person: stop calling tools \
-now. In one short sentence in your person's language, explain what blocked you and what is missing. \
+now. In a few words in your person's language, say what is ready, what blocked you and everything that is missing. \
 Use plain words, do not repeat yourself and never guess.";
 
 /// The tool a rescue turn may not call again (bare name): the one the turn kept calling.
@@ -1519,7 +1519,7 @@ uncertain, and offer to carry the research on as a background task (start_task, 
     format!(
         "{RESCUE_MARK} {head}\n{RESCUE_THEN}-->\n\n(A note from the app, not from your person.) You were stopped because you {what}. \
 {dont} Ignore any routine or task instructions. Do not call tools. With what you already have, \
-answer the person in their language in one short sentence explaining why you stopped. {blocked} Say only \
+answer the person in their language, in a few words, why you stopped. {blocked} Say only \
 what you know: no cause you don't know, never that you noted, saved or changed something you didn't, and \
 no promise to do it later or at your next session. Never name a tool or a limit.",
         blocked = crate::handback::BLOCKED_RULE,
@@ -2032,7 +2032,7 @@ mod tests {
             assert_eq!(stop, (n == 7).then_some(Over::Browser));
             assert!(turn.take_warning().is_none(), "short form at {n}");
         }
-        assert!(RESCUE_ANSWER_NOW.contains("one short sentence"));
+        assert!(RESCUE_ANSWER_NOW.contains("everything that is missing") && !RESCUE_ANSWER_NOW.contains("sentence"));
     }
 
     #[test]

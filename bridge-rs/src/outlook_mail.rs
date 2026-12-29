@@ -6,7 +6,8 @@
 //!     mail_read        one mail's text (Graph gives it as text), its headers, its attachments' names
 //!     mail_attachment  one attachment's bytes (`$value`), stored in the agent's files as an IMAP box's (25 MB at most)
 //!     mail_draft       a draft in Outlook's Drafts (`POST /me/messages`, a reply by `createReply` then `PATCH`), to
-//!                      the address mailbox.rs' `reply_address` allows; one draft per mail answered. Never sent: the
+//!                      the address mailbox.rs' `reply_address` allows, the agent's files on it (`attach`); one draft
+//!                      per mail answered, the agent's own made again as an IMAP box's (`replace`). Never sent: the
 //!                      bridge asks no `Mail.Send`
 //!     mail_overview    the newest headers counted by sender domain (mail_tidy.rs' overview)
 //!     mail_bulk        archive, mark_read, move:<folder>, trash (Deleted Items) by mail_tidy.rs' selectors, by the
@@ -22,7 +23,7 @@
 //! (outlook.rs): a call is for the account of the id it names, else the one its `mailbox` names (its address), else
 //! the agent's first one; the answers name each one when there are several.
 //!
-//!     <data>/outlook/drafts.json   the drafts made in answer to a mail (30 days)
+//!     <data>/outlook/drafts.json   the drafts made (30 days)
 //!     <data>/outlook/jobs.json     the tidyings done, for their undo (30 days)
 //!
 //! Not a Python module.
@@ -38,6 +39,7 @@ use crate::config::{AgentConfig, Config};
 use crate::drives::{Api, Fault};
 use crate::mail_tidy::{Action, Job, Row, Scan, Selector};
 use crate::outlook::{self, AccountId, LABEL, PREFER_IMMUTABLE};
+use crate::tools_knowledge::email::Attachment;
 use crate::tools_knowledge::{self as tk, tool_text};
 use crate::{py, Dict};
 
@@ -51,6 +53,9 @@ const UNDO_DAYS: f64 = 30.0;
 const DRAFTS_DAYS: f64 = 30.0;
 /// Graph calls at once when tidying.
 const AT_ONCE: usize = 4;
+/// A draft's file goes in one call under 3 MB, above by an upload session, in pieces under 4 MB (Graph's limits).
+const ATTACH_DIRECT: usize = 3 * 1024 * 1024 - 1024;
+const ATTACH_PIECE: usize = 12 * 320 * 1024;
 const PREFER_TEXT: &str = "outlook.body-content-type=\"text\"";
 
 /// Graph's names for its own folders, and what people call them.
@@ -364,7 +369,7 @@ async fn search(config: &Config, account: AccountId, api: &Api, arguments: &Dict
 /// One mail as mail_read gives it (`from`, `reply_to`, `to`, `cc`, … as header lines), for `reply_address` too.
 async fn message(api: &Api, id: &str) -> Result<Value, Fault> {
     let url = format!("{}/me/messages/{id}", outlook::base(api));
-    let select = "id,subject,from,toRecipients,ccRecipients,replyTo,receivedDateTime,internetMessageId,body,\
+    let select = "id,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,receivedDateTime,internetMessageId,body,\
 hasAttachments,isDraft,parentFolderId,flag";
     outlook::fetch(api, &url, &[("$select", select.to_string())], &[PREFER_IMMUTABLE, PREFER_TEXT]).await
 }
@@ -482,14 +487,14 @@ async fn save_attachment(config: &Config, account: AccountId, agent: &AgentConfi
     // written by the sender: defused (review R9)
     let from = defused(&person_of(v.get("from").unwrap_or(&Value::Null)), 200);
     let content_type = Some(defused(&text(chosen, "contentType"), 100)).filter(|t| !t.is_empty()).unwrap_or_else(|| "application/octet-stream".into());
-    let file = crate::tools_knowledge::email::Attachment { name: names[index].clone(), content_type, data };
+    let file = Attachment { name: names[index].clone(), content_type, data };
     tracing::info!(agent = %agent.name, "outlook: mail attachment saved");
     crate::mailbox::store_attachment(config, agent, file, &from)
 }
 
 // -- drafts ------------------------------------------------------------------------------------------------------------
 
-/// A draft made in answer to a mail (Graph's ids), to make only one per mail.
+/// A draft made (Graph's ids; `original` empty: a new mail), to make only one per mail.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Made {
     original: String,
@@ -497,6 +502,13 @@ struct Made {
     at: f64,
     #[serde(default = "first_account")]
     account: AccountId,
+    #[serde(default)]
+    to: String,
+    #[serde(default)]
+    subject: String,
+    /// mailbox.rs' `draft_print` as Outlook gives the draft back; empty: never replaced.
+    #[serde(default)]
+    print: String,
 }
 
 fn first_account() -> AccountId {
@@ -515,10 +527,13 @@ fn made_drafts(config: &Config) -> Vec<Made> {
         .collect()
 }
 
-fn keep_draft(config: &Config, made: Made) {
+/// `earlier`: the draft it takes the place of.
+fn keep_draft(config: &Config, made: Made, earlier: Option<&Made>) {
     let _guard = FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = made_drafts(config);
-    all.retain(|d| d.original != made.original);
+    all.retain(|d| {
+        earlier.is_none_or(|e| e.draft != d.draft) && (made.original.is_empty() || d.original != made.original)
+    });
     all.push(made);
     if let Err(e) = serde_json::to_vec(&all).map_err(anyhow::Error::from).and_then(|b| outlook::write_file(config, "drafts.json", &b)) {
         tracing::warn!(error = %e, "outlook: draft not noted");
@@ -529,12 +544,52 @@ fn recipients(to: &str) -> Vec<Value> {
     crate::mailbox::header_addresses(to).into_iter().map(|a| json!({"emailAddress": {"address": a}})).collect()
 }
 
+async fn print_of(api: &Api, agent: &str, id: &str) -> Result<String, Fault> {
+    let v = message(api, id).await?;
+    let files: Vec<_> =
+        attachments(api, id).await?.iter().map(|a| (text(a, "name"), a["size"].as_u64().unwrap_or(0))).collect();
+    let to = ["toRecipients", "ccRecipients", "bccRecipients"].map(|k| people_of(&v, k)).join(",");
+    let body = v.pointer("/body/content").and_then(Value::as_str).unwrap_or("");
+    Ok(crate::mailbox::draft_print(agent, &to, &text(&v, "subject"), body, &files))
+}
+
+/// Whether `agent`'s draft still says what it wrote.
+async fn unchanged(api: &Api, agent: &str, made: &Made) -> bool {
+    !made.print.is_empty() && print_of(api, agent, &made.draft).await.is_ok_and(|print| print == made.print)
+}
+
+/// `file` on the draft `id`.
+async fn attach(api: &Api, id: &str, file: &Attachment) -> Result<(), Fault> {
+    use base64::Engine;
+    let url = format!("{}/me/messages/{id}/attachments", outlook::base(api));
+    let size = file.data.len();
+    if size < ATTACH_DIRECT {
+        let body = json!({"@odata.type": "#microsoft.graph.fileAttachment", "name": file.name, "contentType": file.content_type,
+                          "contentBytes": base64::engine::general_purpose::STANDARD.encode(&file.data)});
+        return outlook::send(api, reqwest::Method::POST, &url, Some(body), None, &[PREFER_IMMUTABLE]).await.map(|_| ());
+    }
+    let item = json!({"AttachmentItem": {"attachmentType": "file", "name": file.name, "size": size}});
+    let session = outlook::send(api, reqwest::Method::POST, &format!("{url}/createUploadSession"), Some(item), None,
+                                &[PREFER_IMMUTABLE]).await?;
+    match crate::drives::put_session(&session, &file.data, ATTACH_PIECE).await? {
+        (200..=299, _) => Ok(()),
+        (status, body) => Err(crate::drives::fault_of(status, None, &body)),
+    }
+}
+
+/// The draft `id` in Deleted Items.
+async fn trash_draft(api: &Api, id: &str) -> bool {
+    let url = format!("{}/me/messages/{id}/move", outlook::base(api));
+    let to = json!({"destinationId": "deleteditems"});
+    outlook::send(api, reqwest::Method::POST, &url, Some(to), None, &[PREFER_IMMUTABLE]).await.is_ok()
+}
+
 async fn draft(config: &Config, account: AccountId, agent: &AgentConfig, api: &Api, arguments: &Dict) -> Dict {
     let label = outlook::label(config, account);
     let arg = |k: &str| tk::str_or_empty(arguments.get(k));
     let reply = arg("reply_to_id");
     let mut to = tk::strip(&arg("to")).to_string();
-    let mut original: Option<String> = None;
+    let mut original = String::new();
     let mut sent_by: Vec<String> = Vec::new();
     if !reply.is_empty() {
         let Some(graph) = graph_of(config, account, &reply) else { return unknown_id(&reply) };
@@ -548,21 +603,7 @@ async fn draft(config: &Config, account: AccountId, agent: &AgentConfig, api: &A
             Err(e) => return tool_text(&e.0, true),
         };
         sent_by = crate::mailbox::header_addresses(&person_of(v.get("from").unwrap_or(&Value::Null)));
-        // one draft per mail answered, while it waits in Drafts
-        if let Some(made) = made_drafts(config).into_iter().find(|d| d.original == graph) {
-            if let Ok(d) = message(api, &made.draft).await {
-                if d.get("isDraft").and_then(Value::as_bool).unwrap_or(false) {
-                    return tool_text(
-                        &format!(
-                            "Not made: a draft answering this e-mail is already in {label} › Drafts. The person reads \
-it and sends it; to change it, they edit that draft. Don't make another one."
-                        ),
-                        true,
-                    );
-                }
-            }
-        }
-        original = Some(graph);
+        original = graph;
     }
     if to.is_empty() || recipients(&to).is_empty() {
         return tool_text(
@@ -570,48 +611,71 @@ it and sends it; to change it, they edit that draft. Don't make another one."
             true,
         );
     }
+    let (c, a, args) = (config.clone(), agent.clone(), arguments.clone());
+    let read = crate::runs::blocking_with_call_session(move || crate::mailbox::draft_files(&c, &a, &args)).await;
+    let files = match read {
+        Ok(Ok(files)) => files,
+        Ok(Err(why)) => return tool_text(&why, true),
+        Err(_) => return tool_text("Not made: the files could not be read.", true),
+    };
+    let subject = arg("subject");
+    let replace = arguments.get("replace").is_some_and(py::truthy);
+    // one draft per mail answered, while it waits in Drafts
+    let made = made_drafts(config)
+        .into_iter()
+        .filter(|d| d.account == account && d.original == original && (replace || !original.is_empty()));
+    let mut earlier =
+        crate::mailbox::earlier_draft(made, !original.is_empty(), &to, &subject, |d| (&d.to, &d.subject, d.at));
+    if let Some(made) = &earlier {
+        let waits = message(api, &made.draft).await.is_ok_and(|d| d["isDraft"] == true);
+        let own = waits && unchanged(api, &agent.name, made).await;
+        if waits && !(own && replace) {
+            return tool_text(&crate::mailbox::draft_waits(&format!("{label} › Drafts"), own), true);
+        }
+        earlier = earlier.filter(|_| waits);
+    }
     let base = outlook::base(api);
     let mut body = json!({"body": {"contentType": "Text", "content": arg("body")}, "toRecipients": recipients(&to)});
-    let subject = arg("subject");
     if !subject.is_empty() {
         body["subject"] = json!(subject);
     }
-    let made = match &original {
-        Some(graph) => {
-            let created = outlook::send(api, reqwest::Method::POST, &format!("{base}/me/messages/{graph}/createReply"),
-                                        Some(json!({})), None, &[PREFER_IMMUTABLE]).await;
-            match created {
-                Ok(d) if !text(&d, "id").is_empty() => {
-                    let url = format!("{base}/me/messages/{}", text(&d, "id"));
-                    outlook::send(api, reqwest::Method::PATCH, &url, Some(body), None, &[PREFER_IMMUTABLE]).await
-                        .map(|_| d)
-                }
-                Ok(_) => Err(Fault::Unavailable),
-                Err(fault) => Err(fault),
-            }
-        }
-        None => outlook::send(api, reqwest::Method::POST, &format!("{base}/me/messages"), Some(body), None,
-                              &[PREFER_IMMUTABLE]).await,
+    let (url, first) = if original.is_empty() {
+        (format!("{base}/me/messages"), body.clone())
+    } else {
+        (format!("{base}/me/messages/{original}/createReply"), json!({}))
     };
-    let made = match made {
-        Ok(d) => d,
+    let created = outlook::send(api, reqwest::Method::POST, &url, Some(first), None, &[PREFER_IMMUTABLE]).await;
+    let id = match created.map(|d| text(&d, "id")) {
+        Ok(id) if !id.is_empty() => id,
+        Ok(_) => return outlook::fault_result(&Fault::Unavailable, "I can't save the draft in your Outlook just now."),
         Err(fault) => return outlook::fault_result(&fault, "I can't save the draft in your Outlook just now."),
     };
-    tracing::info!(agent = %agent.name, "outlook: mail draft");
-    if let Some(graph) = original {
-        keep_draft(config, Made { original: graph, draft: text(&made, "id"), at: py::time_time(), account });
-    }
-    let elsewhere = !sent_by.is_empty() && crate::mailbox::header_addresses(&to).iter().any(|a| !sent_by.contains(a));
-    let said = if elsewhere {
-        format!(
-            "Draft saved in {label} › Drafts, to {to} (its Reply-To; the e-mail came from {}). Tell the person both \
-addresses: they check them, read the draft and send it themselves.",
-            sent_by.join(", ")
-        )
-    } else {
-        format!("Draft saved in {label} › Drafts, to {to}. Tell the person: they read it and send it themselves.")
+    let filled = async {
+        if !original.is_empty() {
+            let url = format!("{base}/me/messages/{id}");
+            outlook::send(api, reqwest::Method::PATCH, &url, Some(body), None, &[PREFER_IMMUTABLE]).await?;
+        }
+        for file in &files {
+            attach(api, &id, file).await?;
+        }
+        Ok(())
     };
-    tool_text(&said, false)
+    if let Err(fault) = filled.await {
+        // never one half made left among the person's drafts
+        trash_draft(api, &id).await;
+        return outlook::fault_result(&fault, "I can't save the draft in your Outlook just now.");
+    }
+    tracing::info!(agent = %agent.name, files = files.len(), "outlook: mail draft");
+    // the new one is there: only then the earlier one leaves, looked at again (the person may have written in it since)
+    let gone = match &earlier {
+        Some(made) => Some(unchanged(api, &agent.name, made).await && trash_draft(api, &made.draft).await),
+        None => None,
+    };
+    let print = print_of(api, &agent.name, &id).await.unwrap_or_default();
+    keep_draft(config, Made { original, draft: id, at: py::time_time(), account, to: to.clone(), subject, print },
+               earlier.as_ref());
+    let files: Vec<_> = files.into_iter().map(|f| (f.name, f.data.len() as u64)).collect();
+    tool_text(&crate::mailbox::draft_saved(&format!("{label} › Drafts"), &to, &sent_by, &files, gone), false)
 }
 
 // -- tidying -----------------------------------------------------------------------------------------------------------

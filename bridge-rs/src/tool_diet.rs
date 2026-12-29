@@ -201,8 +201,9 @@ const MAIL_READ: &str = "mail_read";
 /// GLM-5.3 Flash, tool names constrained to the request's): after `tool_describe` on them the model still called the
 /// in-view `map_image` (`{"id": "<box>|INBOX|12"}`, `{"center": "Paris"}`: maps made), `knowledge_search` with
 /// mail_search's `sender`, then waited out the brake with `sleep`; the background task's triage never reached the box.
-/// `mail_attachment` stays behind the search.
-pub const MAIL_DIRECT: [&str; 5] = ["mail_overview", "mail_search", "mail_read", "mail_bulk", "mail_draft"];
+/// `mail_attachment` too since 29/12: the papers a mail asks for are often in other mails.
+pub const MAIL_DIRECT: [&str; 6] =
+    ["mail_overview", "mail_search", "mail_read", "mail_attachment", "mail_bulk", "mail_draft"];
 
 /// `defer` with the mail tools the agent has in view (`MAIL_DIRECT`), for an agent with a mailbox.
 pub fn with_mail_direct(defer: &mut Vec<String>, bridge_tools: &[String]) {
@@ -1155,7 +1156,7 @@ mod tests {
                 let entry = format!("!{BRIDGE_PREFIX}{name}");
                 assert_eq!(d.defer.iter().filter(|n| **n == entry).count(), 1, "{kind} {name}");
             }
-            assert!(!d.defer.iter().any(|n| n.ends_with("mail_attachment")) || *kind == "work", "{kind}");
+            assert!(d.defer.contains(&format!("!{BRIDGE_PREFIX}mail_attachment")), "{kind}");
         }
         // only the mail tools the agent has
         let mut defer = Vec::new();
