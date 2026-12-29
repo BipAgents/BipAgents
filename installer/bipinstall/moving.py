@@ -37,6 +37,7 @@ import tarfile
 import tempfile
 import time
 import zlib
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
@@ -115,42 +116,59 @@ def say(text: str = "") -> None:
 
 # -- what an install is made of ---------------------------------------------------------------------------------------
 
-def _sandbox_content(root: Path, parts: Tuple[str, ...], profile: str) -> bool:
-    """The private /root and /workspace of this profile only. Hermes uses
-    profile_<name>-<12 hex>, the native runtime can also create profile_<name>.
+SANDBOX_KEPT = ("home", "workspace")                          # of a task's folder: /root and /workspace
+SANDBOX_HOME_SKIP = (".cache", ".gnupg", ".hermes", ".ssh")    # of its /root
+
+
+def own_task(name: str, profile: str) -> bool:
+    """Hermes uses profile_<name>-<12 hex>, the native runtime can also create profile_<name>."""
+    return bool(re.fullmatch(r"profile_" + re.escape(profile) + r"(?:-[0-9a-fA-F]{12})?", name))
+
+
+def _sandbox_content(inv: Inventory, root: Path, parts: Tuple[str, ...], profile: str) -> bool:
+    """The private /root and /workspace of this profile only (a planned move: placemove.sandbox_rules).
     Leave probes, runtime files, other tasks and links out of the archive.
     Do not let an empty excluded sandbox create a new restored folder.
     """
-    def own_task(name: str) -> bool:
-        return bool(re.fullmatch(r"profile_" + re.escape(profile) + r"(?:-[0-9a-fA-F]{12})?", name))
-
     def folder(path: Path) -> bool:
-        return not path.is_symlink() and path.is_dir()
+        try:
+            return stat.S_ISDIR(path.lstat().st_mode)
+        except FileNotFoundError:
+            return False
 
     if parts and parts[0] != "docker":
         return False
-    if len(parts) >= 2 and not own_task(parts[1]):
+    if len(parts) >= 2 and not own_task(parts[1], profile):
         return False
-    if len(parts) >= 3 and parts[2] not in ("home", "workspace"):
+    if len(parts) >= 3 and parts[2] not in SANDBOX_KEPT:
         return False
-    if len(parts) >= 4 and parts[2] == "home" and parts[3] in (".hermes", ".cache", ".ssh", ".gnupg"):
+    if len(parts) >= 4 and parts[2] == "home" and parts[3] in SANDBOX_HOME_SKIP:
         return False
     path = root.joinpath(*parts)
     if len(parts) < 3:
         docker = root / "docker"
-        if not folder(root) or not folder(docker):
-            return False
         try:
+            if not folder(root) or not folder(docker):
+                return False
             tasks = [path] if len(parts) == 2 else docker.iterdir()
-            return any(own_task(t.name) and folder(t) and (folder(t / "home") or folder(t / "workspace"))
+            return any(own_task(t.name, profile) and folder(t) and any(folder(t / name) for name in SANDBOX_KEPT)
                        for t in tasks)
         except OSError:
-            return False
+            return True   # closed to this account: not left out in silence
     try:
         info = path.lstat()
-    except OSError:
+    except FileNotFoundError:
         return False
-    return stat.S_ISDIR(info.st_mode) or (len(parts) > 3 and stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+    except OSError:
+        return True   # its folder closed to this account: what copies it says it couldn't
+    if len(parts) == 3 or not stat.S_ISREG(info.st_mode):
+        return stat.S_ISDIR(info.st_mode)
+    # A hard link is the agent's own when all its names are in this mount, in what is skipped too (uv links an
+    # environment's files to its cache): the bridge's check_workspace_tree counts the same.
+    if info.st_nlink > 1 and inv.names_in(root.joinpath(*parts[:3]))[info.st_dev, info.st_ino] < info.st_nlink:
+        inv.foreign.add(path)
+        return False
+    return True
 
 
 @dataclass
@@ -159,6 +177,20 @@ class Inventory:
     config: Path
     toml: Dict[str, Any]
     home: Path
+    foreign: set = field(default_factory=set)   # what `skipped` left out for a hard link leading out of a sandbox
+
+    def names_in(self, folder: Path) -> Counter:
+        """How many names each hard-linked file has under `folder`. Read once per inventory."""
+        cache = self.__dict__.setdefault("_names_in", {})
+        if folder not in cache:
+            found = cache[folder] = Counter()
+            for at, _, names in os.walk(folder):
+                for name in names:
+                    with contextlib.suppress(OSError):
+                        info = os.lstat(os.path.join(at, name))
+                        if info.st_nlink > 1:
+                            found[info.st_dev, info.st_ino] += 1
+        return cache[folder]
 
     def spares(self) -> frozenset:
         """The ids of the spare agents the bridge keeps ready (`spare-agents.json` next to bridge.toml): never moved
@@ -262,9 +294,10 @@ class Inventory:
             if name.startswith(HERMES_SET_ASIDE) and (len(parts) == 1 or (len(parts) == 3 and parts[0] == "profiles")):
                 return True   # a Hermes copy set aside by a cut-off swap (its key in it): erased by the bridge
             if parts and parts[0] == "sandboxes":
-                return not _sandbox_content(home / "sandboxes", parts[1:], "default")
+                return not _sandbox_content(self, home / "sandboxes", parts[1:], "default")
             if len(parts) >= 3 and parts[0] == "profiles" and parts[2] == "sandboxes":
-                return parts[1] in self.spares() or not _sandbox_content(home.joinpath(*parts[:3]), parts[3:], parts[1])
+                return parts[1] in self.spares() or \
+                    not _sandbox_content(self, home.joinpath(*parts[:3]), parts[3:], parts[1])
             if parts and parts[0] in HERMES_SKIP_ROOT:
                 return True
             if len(parts) >= 3 and parts[0] == "profiles" and parts[2] in HERMES_SKIP_PROFILE:
@@ -272,7 +305,7 @@ class Inventory:
             if len(parts) >= 2 and parts[0] == "profiles" and parts[1] in self.spares():
                 return True   # blank agents the bridge keeps ready (bridge-rs/src/agent_pool.rs), made again
             if name == HERMES_VAULT and (len(parts) == 1 or (len(parts) == 3 and parts[0] == "profiles")) \
-                    and (path.is_symlink() or self.vault_in_memory()):
+                    and (os.path.islink(path) or self.vault_in_memory()):
                 return True   # an agent's Hermes vault in memory (or left on the disk of such a place): rebuilt
         parts = _relative(path, self.data_dir)
         if parts and parts[0] in DATA_SKIP:
