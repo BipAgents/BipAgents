@@ -970,8 +970,7 @@ async fn google_upload(
 }
 
 /// OneDrive's new file (review C5): an upload session whose item says `conflictBehavior: fail` (documented; the
-/// small `PUT …/content` replaces by default), then the bytes sent in one piece to the address it gives, WITHOUT the
-/// bearer (Microsoft's rule for that address). Only a 201 is a new file: a 200 is said as a failure (never a file
+/// small `PUT …/content` replaces by default), then the bytes sent in one piece to the address it gives. Only a 201 is a new file: a 200 is said as a failure (never a file
 /// counted as new, never one « Annuler » could put in the bin), a 409 as a file of that name there meanwhile.
 async fn onedrive_new(api: &Api, plan: &Plan, content: &Content) -> Result<Value, Fault> {
     let url = format!(
@@ -982,21 +981,7 @@ async fn onedrive_new(api: &Api, plan: &Plan, content: &Content) -> Result<Value
     );
     let session =
         api.post(&url, json!({"item": {"@microsoft.graph.conflictBehavior": "fail", "name": plan.name}})).await?;
-    let upload = session["uploadUrl"]
-        .as_str()
-        .filter(|u| u.starts_with("https://") || cfg!(test) || u.starts_with("http://127.0.0.1"));
-    let Some(upload) = upload else { return Err(Fault::Unavailable) };
-    let n = content.bytes.len();
-    let resp = drives::http()
-        .put(upload)
-        .header("content-length", n.to_string())
-        .header("content-range", format!("bytes 0-{}/{n}", n.saturating_sub(1)))
-        .body(content.bytes.clone())
-        .send()
-        .await
-        .map_err(|_| Fault::Unreachable)?;
-    let status = resp.status().as_u16();
-    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    let (status, body) = drives::put_session(&session, &content.bytes, usize::MAX).await?;
     match status {
         201 => Ok(body),
         200 => Err(Fault::Other(

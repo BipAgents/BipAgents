@@ -2384,6 +2384,17 @@ terminal:
     .await
     .unwrap();
     assert!(listed.contains("Shop"), "granted login must appear in browser_vault list");
+    // (29/12) in a conversation, whose browser works in tasks: the same list, never a secret, and nothing typed
+    let mut chat = prof.clone();
+    chat.vault_list_only = true;
+    let vault = |v: Value| v.as_object().unwrap().clone();
+    let http = reqwest::Client::new();
+    let seen = super::browser_vault::exec_browser_vault(&http, &cfg, &chat, &vault(json!({"action": "list"}))).await.unwrap();
+    assert!(seen == listed && seen.contains("https://shop.test") && !seen.contains("Pass2!"), "{seen}");
+    let code = vault(json!({"action": "enter_code", "handle": "h3"}));
+    assert!(super::browser_vault::exec_browser_vault(&http, &cfg, &chat, &code).await.unwrap_err().contains("unsupported"));
+    let tool = super::builtin_tools::builtin_tool_defs(&chat).into_iter().find(|t| t.name == "browser_vault").unwrap();
+    assert_eq!(tool.input_schema["properties"]["action"]["enum"], json!(["list"]));
     // Revoke by removing `bip` from master vault items -> IMMEDIATELY gone from browser_vault!
     let items_before = master.items_for_agent("bip").unwrap();
     assert_eq!(items_before.len(), 2);
@@ -6541,7 +6552,7 @@ fn navigation_guidance_keeps_short_actions_inline_and_uses_page_state() {
         "same tab",
         "never substitute",
         "ask_secret",
-        "open the service's own address, never one from a link you read",
+        "open the service's own address rather than a link you read",
         "one action for todo_list",
     ] {
         assert!(system.contains(rule), "{rule}");
@@ -6588,7 +6599,7 @@ fn finishing_goes_to_the_result_and_is_the_persons_own_agents() {
         profile.model.model = model.into();
         let own = build_prompt(&profile, None, false, &HashSet::new()).system_prompt;
         assert_eq!(own.matches("# Finishing the job").count(), 1, "{model}");
-        for rule in ["still be left for them to do", "all together", "only if you haven't already", "Never hand over something empty", "only with evidence"] {
+        for rule in ["still be left for them to do", "all together", "only if you haven't already", "ready only once nothing in it is empty", "only with evidence"] {
             assert!(own.contains(rule), "{model}: {rule}");
         }
         let guest = build_prompt(&profile, None, true, &HashSet::new()).system_prompt;

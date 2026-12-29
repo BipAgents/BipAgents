@@ -1889,7 +1889,7 @@ impl RustAgentRuntime {
         }
         if apart {
             profile.mcp_servers.retain(|s| !navigation::PAGE_SERVERS.contains(&s.name.as_str()));
-            profile.browser_vault_only = false;
+            profile.vault_list_only = true;
         }
         let closed_tools = ClosedTools::from_model_options(model_options.as_ref());
         if routine && (guest_turn || !crate::threads::lab::enabled() || profile.coexist_hermes
@@ -2906,6 +2906,7 @@ impl RustAgentRuntime {
             let calls = &resp.tool_calls;
             let kinds: Vec<_> = calls.iter().map(|tc| call_kind(&toolset, tc)).collect();
             let reads = kinds.iter().all(|k| matches!(k, CallKind::Read | CallKind::Todo));
+            // The accesses asked for in one message are asked together, a card each: every call waits for its own answer.
             let serial = kinds.contains(&CallKind::Clarify) || kinds.contains(&CallKind::Other);
             let width = if serial { 1 } else { calls.len() };
             let mut batches = calls.chunks(width).zip(kinds.chunks(width));
@@ -4086,7 +4087,7 @@ fn independent_read(tools: &tools::ResolvedToolset, name: &str) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CallKind { Read, Todo, Clarify, Delegate, Other }
+enum CallKind { Read, Todo, Clarify, Delegate, Ask, Other }
 
 fn call_kind(tools: &tools::ResolvedToolset, tc: &llm::ToolCall) -> CallKind {
     if tc.name == "tool_call" {
@@ -4105,6 +4106,7 @@ fn call_kind(tools: &tools::ResolvedToolset, tc: &llm::ToolCall) -> CallKind {
         "clarify" => CallKind::Clarify,
         "todo_list" => CallKind::Todo,
         "delegate_task" => CallKind::Delegate,
+        "mcp__bipagents_connectors__ask_secret" => CallKind::Ask,
         name if independent_read(tools, name) => CallKind::Read,
         _ => CallKind::Other,
     }
@@ -4189,7 +4191,7 @@ fn needs_blocker_hint(name: &str, is_error: bool, output: &str) -> bool {
 /// clock slot, never changes history or the cached prefix and never starts another turn.
 fn reply_hint(clock: Option<String>, may_be_blocked: bool) -> Option<String> {
     const BRIEF: &str = "[System: First finish what doesn't depend on this. If you still cannot complete the request, \
-        say only what blocks you and everything you need, a few words each. No recap.]";
+        say in a few words what is ready, what blocks you and everything you need.]";
     if !may_be_blocked {
         return clock;
     }

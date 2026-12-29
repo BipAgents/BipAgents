@@ -1063,7 +1063,7 @@ happens): BipAgents \
         json!({
             "name": ASK_SECRET,
             "description": format!("Ask the person for a password, an access token or a one-time code a connector \
-        needs. ONE card in the app asks for the identifier (for a password) and the secret together; it goes to the \
+        needs; several missing: all in one response. ONE card in the app asks for the identifier (for a password) and the secret together; it goes to the \
         vault, never to you nor the conversation. You get back only « saved as <name> ». A code (MFA) is used once by \
         the connector's next run and never kept; a sign-in code for your browser is not asked here: the person takes it \
         over (« Prendre la main ») and types it on the page. {SECRET_RULE}"),

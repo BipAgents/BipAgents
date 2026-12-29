@@ -205,16 +205,14 @@ def test_a_conversation_sees_which_accesses_are_kept_and_nothing_more(web):
                                for i, (k, a) in enumerate(calls)]}
 
     place = web(script)
-    kept = place.bridge.post("/v1/vault", headers=AUTH, json={
-        "label": "Trains", "site": "www.trains.fr", "identifier": "lea@example.org", "password": "motdepasse-secret-1",
-        "agents": ["wellness"]})
-    assert kept.status_code == 201, kept.text
+    # as setting an agent's browser up does (browsers.rs)
+    toolsets = place.bridge.data / "rust-toolsets" / "wellness.json"
+    toolsets.parent.mkdir(exist_ok=True)
+    toolsets.write_text(json.dumps({"enable": ["browser"], "disable": []}))
     place.ask("m1", "Quels accès as-tu déjà pour mes papiers ?")
     assert wait_until(lambda: place.told("Tu as déjà un accès enregistré."), timeout=30), place.why()
     answers = {m["tool_call_id"]: m["content"] for m in place.of("chat")[-1]["messages"] if m["role"] == "tool"}
-    assert "https://www.trains.fr" in answers["tc_list"] and "Trains" in answers["tc_list"], answers
-    assert "unsupported action" in answers["tc_code"], answers
-    assert "motdepasse-secret-1" not in json.dumps(place.bodies)
+    assert '"items": []' in answers["tc_list"] and "unsupported action" in answers["tc_code"], answers
 
 
 def test_what_follows_goes_on_in_the_same_task_on_its_page(web):

@@ -563,6 +563,16 @@ fn opened(opener: &Connect, account: &Dict) -> anyhow::Result<Connection> {
     Ok(opener(account)?)
 }
 
+/// `work` in the mailbox, logged out of whatever happens.
+fn in_box<T>(
+    opener: &Connect, account: &Dict, work: impl FnOnce(&mut Connection) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut conn = opened(opener, account)?;
+    let result = work(&mut conn);
+    logout_quietly(&mut conn);
+    result
+}
+
 /// A search result's snippet from its body's first bytes (`BODY[TEXT]<0.2000>`): a multipart's parts read — every
 /// message hydroxide serves is one, as is most mail with an attachment — instead of its MIME lines; else the text as
 /// it is, HTML stripped.
@@ -1009,17 +1019,14 @@ fn drafts_folder(conn: &mut Connection) -> anyhow::Result<String> {
 
 /// A draft (`email::draft_bytes`) in the Drafts folder; the folder's name.
 fn draft(account: &Dict, message: &[u8], opener: &Connect) -> anyhow::Result<String> {
-    let mut conn = opened(opener, account)?;
-    let result = (|| -> anyhow::Result<String> {
-        let folder = drafts_folder(&mut conn)?;
+    in_box(opener, account, |conn| {
+        let folder = drafts_folder(conn)?;
         let (status, _) = conn.append(&quote_box(&folder), "(\\Draft)", &email::internaldate_now(), message)?;
         if status != "OK" {
             return Err(MailError("the draft was refused".into()).into());
         }
         Ok(folder)
-    })();
-    logout_quietly(&mut conn);
-    result
+    })
 }
 
 // -- one draft per mail answered, to its Reply-To ---------------------------------------------------------------------
@@ -1054,6 +1061,16 @@ pub fn made_drafts(config: &Config) -> Vec<MadeDraft> {
         .into_iter()
         .filter(|d| now - d.at < DRAFTS_KEPT)
         .collect()
+}
+
+/// Of the drafts made (`of`: its recipients, subject and time), the one a new draft to `to` would replace: of those for
+/// the same e-mail (`answers`) the last; for a new mail, of those to the same people, this subject's first.
+pub(crate) fn earlier_draft<T>(
+    made: impl Iterator<Item = T>, answers: bool, to: &str, subject: &str, of: impl Fn(&T) -> (&str, &str, f64),
+) -> Option<T> {
+    let same = |d: &T| of(d).1 == subject;
+    made.filter(|d| answers || header_addresses(of(d).0) == header_addresses(to))
+        .max_by(|a, b| same(a).cmp(&same(b)).then(of(a).2.total_cmp(&of(b).2)))
 }
 
 /// `earlier`: the one it takes the place of.
@@ -1165,7 +1182,7 @@ pub(crate) fn draft_files(
     Ok(files)
 }
 
-/// What a draft of `agent` says to whoever opens it (its recipients, subject, text, files' names and sizes): it is still
+/// What a draft of `agent` says to whoever opens it (its recipients, subject, whole text, files' names and sizes): it is still
 /// the agent's own while this is what the agent wrote.
 pub(crate) fn draft_print(agent: &str, to: &str, subject: &str, text: &str, files: &[(String, u64)]) -> String {
     use sha2::{Digest, Sha256};
@@ -1175,10 +1192,11 @@ pub(crate) fn draft_print(agent: &str, to: &str, subject: &str, text: &str, file
 }
 
 fn print_of(agent: &str, raw: &[u8]) -> String {
-    let (head, text, _) = message_text(raw);
+    let (head, walked) = email::parse_message(raw);
+    let text: Vec<_> = walked.texts.iter().map(|(html, text)| if *html { html_text(text) } else { text.clone() }).collect();
     let to = ["To", "Cc", "Bcc"].map(|k| decode(head.get(k).as_deref())).join(",");
     let files: Vec<_> = email::attachments(raw).into_iter().map(|a| (a.name, a.data.len() as u64)).collect();
-    draft_print(agent, &to, &decode(head.get("Subject").as_deref()), &text, &files)
+    draft_print(agent, &to, &decode(head.get("Subject").as_deref()), &text.join("\n"), &files)
 }
 
 /// The Drafts folder selected, and in it the uids of the drafts answering `in_reply_to`, else those with the subject and
@@ -1227,15 +1245,17 @@ fn own_draft(conn: &mut Connection, agent: &str, found: &[String], made: Option<
 fn waiting_draft(
     account: &Dict, agent: &str, in_reply_to: &str, made: Option<&MadeDraft>, replace: bool, opener: &Connect,
 ) -> anyhow::Result<Result<bool, String>> {
-    let mut conn = opened(opener, account)?;
-    let result = (|| -> anyhow::Result<Result<bool, String>> {
-        let (folder, found) = drafts_like(&mut conn, in_reply_to, made, true)?;
+    in_box(opener, account, |conn| {
+        let (folder, found) = drafts_like(conn, in_reply_to, made, true)?;
         if found.is_empty() {
             return Ok(Ok(false));
         }
-        let own = own_draft(&mut conn, agent, &found, made)?.is_some();
+        let own = own_draft(conn, agent, &found, made)?.is_some();
         if own && replace {
-            return Ok(Ok(true));
+            // (known before the new one is made: never two left there for want of a trash)
+            return Ok(Folders::of(conn)?.trash().map(|_| true).ok_or_else(|| {
+                "Not made: this mailbox has no trash for your earlier draft. The person edits or deletes that one.".into()
+            }));
         }
         let what = match made {
             Some(d) => format!(
@@ -1249,9 +1269,7 @@ fn waiting_draft(
             None => String::new(),
         };
         Ok(Err(draft_waits(&format!("{} › {folder}{what}", shown_name(account)), own)))
-    })();
-    logout_quietly(&mut conn);
-    result
+    })
 }
 
 /// What the agent is told of the draft that already waits (Outlook's too: outlook_mail.rs).
@@ -1266,17 +1284,14 @@ pub(crate) fn draft_waits(place: &str, own: bool) -> String {
 
 /// `agent`'s draft `made` put in the trash, once the new one is there. False: it is still in Drafts.
 fn trash_draft(account: &Dict, agent: &str, in_reply_to: &str, made: &MadeDraft, opener: &Connect) -> anyhow::Result<bool> {
-    let mut conn = opened(opener, account)?;
-    let result = (|| -> anyhow::Result<bool> {
-        let Some(trash) = Folders::of(&mut conn)?.trash() else { return Ok(false) };
-        let (_, found) = drafts_like(&mut conn, in_reply_to, Some(made), false)?;
-        let Some(uid) = own_draft(&mut conn, agent, &found, Some(made))? else { return Ok(false) };
-        let moved = crate::mail_tidy::act(&mut conn, &crate::mail_tidy::Action::Trash, &uid, &trash)?.is_ok();
+    in_box(opener, account, |conn| {
+        let Some(trash) = Folders::of(conn)?.trash() else { return Ok(false) };
+        let (_, found) = drafts_like(conn, in_reply_to, Some(made), false)?;
+        let Some(uid) = own_draft(conn, agent, &found, Some(made))? else { return Ok(false) };
+        let moved = crate::mail_tidy::act(conn, &crate::mail_tidy::Action::Trash, &uid, &trash)?.is_ok();
         // (a server that only copies leaves it there)
-        Ok(moved && uids(&mut conn, &["UID".into(), uid], None)?.is_empty())
-    })();
-    logout_quietly(&mut conn);
-    result
+        Ok(moved && uids(conn, &["UID".into(), uid], None)?.is_empty())
+    })
 }
 
 /// What the agent is told of the draft made in `place` (Outlook's too): where it goes, the files enclosed, and whether
@@ -1292,10 +1307,11 @@ pub(crate) fn draft_saved(place: &str, to: &str, sent_by: &[String], files: &[(S
         Some(true) => " It is in place of your earlier one, now in the trash.",
         Some(false) => " Your earlier one could not be removed: tell them both are there and which to send.",
     };
+    let name = if files.is_empty() { "" } else { " and name each attached file" };
     let next = if elsewhere {
-        "Tell the person both addresses: they check them, read the draft and send it themselves."
+        format!("Tell the person both addresses{name}: they check them, read the draft and send it themselves.")
     } else {
-        "Tell the person: they read it and send it themselves."
+        format!("Tell the person{name}: they read it and send it themselves.")
     };
     format!("Draft saved in {place}, to {to}{from}. {enclosed}{earlier} {next}")
 }
@@ -1570,13 +1586,8 @@ subject, then the sender; some mailboxes (Proton through hydroxide) cannot searc
             };
             let (subject, id) = (arg("subject"), field(account, "id"));
             let replace = arguments.get("replace").is_some_and(py::truthy);
-            // the one made before for this e-mail; for a new mail, to the same people, this subject's first
-            let recipients = header_addresses(&to);
-            let earlier = made_drafts(config)
-                .into_iter()
-                .filter(|d| d.account == id && d.in_reply_to == in_reply_to)
-                .filter(|d| !in_reply_to.is_empty() || header_addresses(&d.to) == recipients)
-                .max_by(|a, b| (a.subject == subject).cmp(&(b.subject == subject)).then(a.at.total_cmp(&b.at)));
+            let made = made_drafts(config).into_iter().filter(|d| d.account == id && d.in_reply_to == in_reply_to);
+            let earlier = earlier_draft(made, !in_reply_to.is_empty(), &to, &subject, |d| (&d.to, &d.subject, d.at));
             let mut replaces = false;
             if !in_reply_to.is_empty() || (replace && earlier.is_some()) {
                 match waiting_draft(account, agent, &in_reply_to, earlier.as_ref(), replace, opener)? {

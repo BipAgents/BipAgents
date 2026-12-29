@@ -29,7 +29,7 @@ pub(super) const PAGE_SERVERS: [&str; 4] = [
 /// A tool that opens a page or acts on the one open. The vault's contact details stay: read and kept in a conversation too.
 pub(super) fn on_page(name: &str) -> bool {
     let Some((server, tool)) = name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) else {
-        return name == "browser_vault";
+        return false;
     };
     PAGE_SERVERS.contains(&server)
         || (server == crate::vault_logins::SERVER_NAME

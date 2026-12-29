@@ -66,7 +66,7 @@ pub const EDIT_TTL: f64 = 3600.0;
 /// A one-time code waits so long for the run that uses it.
 pub const CODE_TTL: Duration = Duration::from_secs(600);
 /// Cards waiting at once, per agent.
-pub const MAX_WAITING: usize = 2;
+pub const MAX_WAITING: usize = 4;
 /// Cards an agent may raise per hour.
 pub const MAX_PER_HOUR: usize = 10;
 pub const MAX_VALUE: usize = 4096;
@@ -666,6 +666,11 @@ pub fn open(agent: &str, request: Request) -> Result<String, String> {
     );
     drop(table);
     Ok(id)
+}
+
+/// Whether the card `run_id` still waits for the person.
+pub fn waits(run_id: &str) -> bool {
+    run_id.strip_prefix(RUN_PREFIX).is_some_and(|id| cards().get(id).is_some_and(|c| c.answer.is_none()))
 }
 
 /// The person's answer to card `id` (None: no answer in time). The card goes either way.

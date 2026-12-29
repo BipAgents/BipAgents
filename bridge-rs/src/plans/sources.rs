@@ -1865,10 +1865,10 @@ fn refusal(ids: &[String], tool: &str, arguments: &Dict) -> Option<String> {
     let listed = |id: &str| ids.iter().any(|i| i == id);
     match tool {
         "mail_read" if listed(&arg("id")) => None,
-        "mail_draft" if listed(&arg("reply_to_id")) => None,
+        "mail_draft" if listed(&arg("reply_to_id")) && crate::agent_files::paths_in(arguments).is_empty() => None,
         "mail_read" | "mail_draft" => Some(format!(
             "Not done: in this turn you only open and answer the e-mails your person said yes to ({}): a draft replying \
-             to one of them (reply_to_id), nothing else.",
+             to one of them (reply_to_id), no file with it, nothing else.",
             ids.join(", ")
         )),
         _ => Some(

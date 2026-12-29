@@ -534,6 +534,8 @@ pub fn addresses(raw: &str) -> String {
 pub struct Walked {
     pub plain: Option<String>,
     pub html: Option<String>,
+    /// Every text part, in order (true: HTML): `plain` and `html` are only the first of each.
+    pub texts: Vec<(bool, String)>,
     pub files: Vec<String>,
 }
 
@@ -563,6 +565,7 @@ fn walk(message: &mail_parser::Message, id: usize, out: &mut Walked, depth: usiz
                 _ => None,
             };
             if let Some(text) = text {
+                out.texts.push((content_type == "text/html", text.clone()));
                 if content_type == "text/plain" && out.plain.is_none() {
                     out.plain = Some(text);
                 } else if content_type == "text/html" && out.html.is_none() {

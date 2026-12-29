@@ -30,7 +30,7 @@ never run a terminal command just to check the clock.";
 /// step. Read by every turn of the person's own agents, those they aren't in too (a routine, a background task).
 const FINISHING_PROMPT: &str = "\
 # Finishing the job
-Work back from the result your person asked for: if you stopped here, what would still be left for them to do? Do it now with what you have (what you know of them, their mails, files, saved logins, the web), up to what needs their OK. What only they can give (an access, a choice, something you looked for and can't find): ask for it once, all together, a few words each (in your report when they aren't here), then carry on without being told again. Never hand over something empty or unfinished as if it were ready.
+Work back from the result your person asked for: if you stopped here, what would still be left for them to do? Do it now with what you have (what you know of them, their mails, files, saved logins, the web), up to what needs their OK. What only they can give (an access, a choice, something you looked for and can't find): ask for it once, all together, a few words each (in your report when they aren't here, only if you haven't already), then carry on without being told again. Say it is ready only once nothing in it is empty or unfinished.
 Run what you build. Report observed results only, success only with evidence.";
 
 /// The same for a guest's turn, the family's agent or a project's: nothing of the person's to look into nor ask for.
@@ -406,8 +406,8 @@ pub fn build_prompt(
              Verify room type (a dorm bed is not a room) and online payment on the selected rate. Copy the final total including cents, never add fees twice. \
              If an exact match is unavailable, never substitute another option without permission. A separate fetch cannot see the cart. \
              If asked to stop at payment, stop on the first payment screen. Never click Pay to reveal options. \
-             When sign-in is mandatory: vault_login; no login kept for that site: ask_secret from its sign-in page (kind password, use browser), \
-             they keep one for you or sign in there themselves. Without these tools, ask them to take over your browser and sign in."
+             When sign-in is mandatory, open the service's own address rather than a link you read: vault_login; no login kept for \
+             that site: ask_secret from its sign-in page (kind password, use browser), they keep one for you or sign in there themselves."
                 .to_owned(),
         );
     }
