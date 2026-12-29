@@ -178,6 +178,12 @@ fn the_demo_account_is_the_bridge_s() {
     let demo: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     let card = &demo["cards"]["lisbon_expenses"];
     let people = card["people"].clone();
+    // the friends' first names in that language (demo.json `names`)
+    let one = |n: &Value, lang: &str| demo["names"][n.as_str().unwrap()].get(lang).unwrap_or(n).clone();
+    let named = |v: &Value, lang: &str| match v.as_array() {
+        Some(list) => list.iter().map(|n| one(n, lang)).collect::<Value>(),
+        None => one(v, lang),
+    };
     let list: Vec<Value> = card["expenses"]
         .as_array()
         .unwrap()
@@ -196,10 +202,12 @@ fn the_demo_account_is_the_bridge_s() {
             .map(|e| {
                 let mut e = e.clone();
                 e["what"] = e["what"][lang].clone();
+                e["by"] = named(&e["by"], lang);
+                e["for"] = named(&e["for"], lang);
                 e
             })
             .collect();
-        let kept = json!({"type": "expenses", "currency": "EUR", "people": people, "expenses": expenses});
+        let kept = json!({"type": "expenses", "currency": "EUR", "people": named(&people, lang), "expenses": expenses});
         let mut view = shared_expenses::view_fields(&kept, lang);
         // as the owner's app gets it (friends_cards.rs `view`), the demo's card ids
         view.insert("id".into(), json!("demo"));

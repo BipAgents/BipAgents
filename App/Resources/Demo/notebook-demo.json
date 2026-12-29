@@ -1643,11 +1643,11 @@
   },
   "pages": [
    {
-    "path": "People/Marc Durand.md",
+    "path": "People/Mark Carter.md",
     "kind": "person",
-    "title": "Marc Durand",
+    "title": "Mark Carter",
     "aliases": [
-     "Marc"
+     "Mark"
     ],
     "close": true,
     "categories": [
@@ -1656,7 +1656,7 @@
     "link": "Brother-in-law",
     "group": "family",
     "contact": "demo-marc",
-    "summary": "Claire’s husband (your sister) and Inès and Tom’s dad. A carpenter: he’s quoting for your kitchen. Allergic to nuts.",
+    "summary": "Claire’s husband (your sister) and Ivy and Tom’s dad. A carpenter: he’s quoting for your kitchen. Allergic to nuts.",
     "summary_agent": "daily",
     "summary_days_ago": 0,
     "sections": [
@@ -1665,7 +1665,7 @@
       "title": "Who they are",
       "facts": [
        {
-        "text": "Your brother-in-law, married to [[Claire Durand]]",
+        "text": "Your brother-in-law, married to [[Claire Carter]]",
         "agent": "daily",
         "days_ago": 60
        }
@@ -1687,7 +1687,7 @@
       "title": "Family and close ones",
       "facts": [
        {
-        "text": "Children: Inès, 7, and Tom, 4",
+        "text": "Children: Ivy, 7, and Tom, 4",
         "agent": "daily",
         "days_ago": 60
        }
@@ -1782,9 +1782,9 @@
     ]
    },
    {
-    "path": "People/Claire Durand.md",
+    "path": "People/Claire Carter.md",
     "kind": "person",
-    "title": "Claire Durand",
+    "title": "Claire Carter",
     "aliases": [
      "Claire"
     ],
@@ -1795,7 +1795,7 @@
     "link": "Sister",
     "group": "family",
     "contact": null,
-    "summary": "Your sister. A nurse in Nantes, married to Marc.",
+    "summary": "Your sister. A nurse in Nantes, married to Mark.",
     "summary_agent": "daily",
     "summary_days_ago": 12,
     "sections": [
@@ -1826,7 +1826,7 @@
       "title": "Family and close ones",
       "facts": [
        {
-        "text": "Married to [[Marc Durand]], two children: Inès and Tom",
+        "text": "Married to [[Mark Carter]], two children: Ivy and Tom",
         "agent": "daily",
         "days_ago": 60
        }
@@ -1857,9 +1857,9 @@
     ]
    },
    {
-    "path": "People/Lucas Bernard.md",
+    "path": "People/Lucas Bennett.md",
     "kind": "person",
-    "title": "Lucas Bernard",
+    "title": "Lucas Bennett",
     "aliases": [
      "Lucas"
     ],
@@ -1921,9 +1921,9 @@
     ]
    },
    {
-    "path": "People/Sophie Laurent.md",
+    "path": "People/Sophie Lawson.md",
     "kind": "person",
-    "title": "Sophie Laurent",
+    "title": "Sophie Lawson",
     "aliases": [
      "Sophie"
     ],
@@ -1977,7 +1977,7 @@
      "home"
     ],
     "contact": null,
-    "summary": "Marc’s quote is in: €8,900. The worktop is still to choose and the work date to set.",
+    "summary": "Mark’s quote is in: €8,900. The worktop is still to choose and the work date to set.",
     "summary_agent": "home",
     "summary_days_ago": 1,
     "sections": [
@@ -1986,7 +1986,7 @@
       "title": "Where it stands",
       "facts": [
        {
-        "text": "Quote received, dates to set with Marc",
+        "text": "Quote received, dates to set with Mark",
         "agent": "home",
         "days_ago": 1
        }
@@ -1997,7 +1997,7 @@
       "title": "Decisions",
       "facts": [
        {
-        "text": "[[Marc Durand]]'s quote accepted",
+        "text": "[[Mark Carter]]'s quote accepted",
         "agent": "budget",
         "days_ago": 1
        },
@@ -2029,7 +2029,7 @@
       "title": "People",
       "facts": [
        {
-        "text": "[[Marc Durand]], carpenter",
+        "text": "[[Mark Carter]], carpenter",
         "agent": "home",
         "days_ago": 13
        },
@@ -2135,16 +2135,16 @@
     ]
    },
    {
-    "path": "Subjects/Inès’s birthday.md",
+    "path": "Subjects/Ivy’s birthday.md",
     "kind": "subject",
-    "title": "Inès’s birthday",
+    "title": "Ivy’s birthday",
     "aliases": [],
     "close": false,
     "categories": [
      "people"
     ],
     "contact": null,
-    "summary": "Inès turns 8 on Saturday {date+12}, at Claire’s. Theme: unicorns.",
+    "summary": "Ivy turns 8 on Saturday {date+12}, at Claire’s. Theme: unicorns.",
     "summary_agent": "daily",
     "summary_days_ago": 0,
     "sections": [
@@ -2175,7 +2175,7 @@
       "title": "People",
       "facts": [
        {
-        "text": "[[Claire Durand]] organises, [[Marc Durand]] runs the games",
+        "text": "[[Claire Carter]] organises, [[Mark Carter]] runs the games",
         "agent": "daily",
         "days_ago": 1
        }
@@ -2271,7 +2271,7 @@
     ],
     "group": "family",
     "contact": null,
-    "summary": "Your sister [[Claire Durand]], her husband [[Marc Durand]] and their children.",
+    "summary": "Your sister [[Claire Carter]], her husband [[Mark Carter]] and their children.",
     "summary_agent": "daily",
     "summary_days_ago": 12,
     "sections": [
@@ -2280,7 +2280,7 @@
       "title": "What matters",
       "facts": [
        {
-        "text": "Your sister [[Claire Durand]], her husband [[Marc Durand]] and their children",
+        "text": "Your sister [[Claire Carter]], her husband [[Mark Carter]] and their children",
         "agent": "daily",
         "days_ago": 12
        }
@@ -2345,12 +2345,12 @@
       "title": "Useful contacts",
       "facts": [
        {
-        "text": "A spare key with [[Sophie Laurent]]",
+        "text": "A spare key with [[Sophie Lawson]]",
         "agent": "you",
         "days_ago": 3
        },
        {
-        "text": "Building manager: Cabinet Moreau, 02 40 00 00 00",
+        "text": "Building manager: Miller Property, 02 40 00 00 00",
         "agent": "home",
         "days_ago": 25
        }
@@ -2500,7 +2500,7 @@
   "tasks": [
    {
     "id": "t0001",
-    "title": "Call Marc back about the quote",
+    "title": "Call Mark back about the quote",
     "due_in": 2,
     "links": [
      "Kitchen renovation"
@@ -2536,10 +2536,10 @@
    },
    {
     "id": "t0004",
-    "title": "Buy Marc’s present",
+    "title": "Buy Mark’s present",
     "due_in": 21,
     "links": [
-     "Marc Durand"
+     "Mark Carter"
     ],
     "agent": "daily",
     "days_ago": 0,
@@ -2607,7 +2607,7 @@
     "title": "Send the invitations",
     "due_in": 3,
     "links": [
-     "Inès’s birthday"
+     "Ivy’s birthday"
     ],
     "agent": "daily",
     "days_ago": 0,
@@ -2619,7 +2619,7 @@
     "title": "Order the cake",
     "due_in": 10,
     "links": [
-     "Inès’s birthday"
+     "Ivy’s birthday"
     ],
     "agent": "daily",
     "days_ago": 1,
@@ -2631,7 +2631,7 @@
     "title": "Buy the balloons",
     "due_in": null,
     "links": [
-     "Inès’s birthday"
+     "Ivy’s birthday"
     ],
     "agent": "you",
     "days_ago": 2,
@@ -2801,16 +2801,16 @@
   ],
   "recent": [
    {
-    "path": "People/Marc Durand.md",
-    "title": "Marc Durand",
+    "path": "People/Mark Carter.md",
+    "title": "Mark Carter",
     "action": "edit",
     "agent": "daily",
     "hours_ago": 2,
     "summary": "Birthday: {date+23}"
    },
    {
-    "path": "Subjects/Inès’s birthday.md",
-    "title": "Inès’s birthday",
+    "path": "Subjects/Ivy’s birthday.md",
+    "title": "Ivy’s birthday",
     "action": "create",
     "agent": "daily",
     "hours_ago": 5,
@@ -2822,7 +2822,7 @@
     "action": "edit",
     "agent": "budget",
     "hours_ago": 26,
-    "summary": "Marc’s quote accepted: €8,900"
+    "summary": "Mark’s quote accepted: €8,900"
    },
    {
     "path": "Subjects/Japan trip.md",
@@ -2833,16 +2833,16 @@
     "summary": "Flights to book before the end of the month"
    },
    {
-    "path": "People/Lucas Bernard.md",
-    "title": "Lucas Bernard",
+    "path": "People/Lucas Bennett.md",
+    "title": "Lucas Bennett",
     "action": "edit",
     "agent": "nightly:coach",
     "hours_ago": 40,
     "summary": "Running the Nantes half marathon in spring"
    },
    {
-    "path": "People/Sophie Laurent.md",
-    "title": "Sophie Laurent",
+    "path": "People/Sophie Lawson.md",
+    "title": "Sophie Lawson",
     "action": "edit",
     "agent": "you",
     "hours_ago": 75,
@@ -2905,12 +2905,12 @@
      "title": "Family",
      "facts": [
       {
-       "text": "Sister: [[Claire Durand]]",
+       "text": "Sister: [[Claire Carter]]",
        "agent": "daily",
        "days_ago": 60
       },
       {
-       "text": "Brother-in-law: [[Marc Durand]]",
+       "text": "Brother-in-law: [[Mark Carter]]",
        "agent": "daily",
        "days_ago": 60
       }
@@ -2932,7 +2932,7 @@
      "title": "Likes and habits",
      "facts": [
       {
-       "text": "Runs on Sunday mornings with [[Lucas Bernard]]",
+       "text": "Runs on Sunday mornings with [[Lucas Bennett]]",
        "agent": "coach",
        "days_ago": 40
       },
@@ -2974,11 +2974,11 @@
   },
   "more_pages": [
    {
-    "path": "People/Julien Moreau.md",
+    "path": "People/James Miller.md",
     "kind": "person",
-    "title": "Julien Moreau",
+    "title": "James Miller",
     "aliases": [
-     "Julien"
+     "James"
     ],
     "close": false,
     "categories": [
@@ -3092,11 +3092,11 @@
     ]
    },
    {
-    "path": "People/Jeanne Durand.md",
+    "path": "People/Jean Carter.md",
     "kind": "person",
-    "title": "Jeanne Durand",
+    "title": "Jean Carter",
     "aliases": [
-     "Mamie Jeanne"
+     "Grandma Jean"
     ],
     "close": true,
     "categories": [
@@ -3145,9 +3145,9 @@
     ]
    },
    {
-    "path": "People/Paul Garnier.md",
+    "path": "People/Paul Gardner.md",
     "kind": "person",
-    "title": "Paul Garnier",
+    "title": "Paul Gardner",
     "aliases": [
      "Paul"
     ],
@@ -3194,7 +3194,7 @@
      "home"
     ],
     "contact": null,
-    "summary": "The yearly service is booked, a contract with Paul Garnier.",
+    "summary": "The yearly service is booked, a contract with Paul Gardner.",
     "summary_agent": "home",
     "summary_days_ago": 3,
     "sections": [
@@ -3214,7 +3214,7 @@
       "title": "Decisions",
       "facts": [
        {
-        "text": "Service contract with [[Paul Garnier]]",
+        "text": "Service contract with [[Paul Gardner]]",
         "agent": "home",
         "days_ago": 60
        }
@@ -3276,11 +3276,11 @@
   },
   "pages": [
    {
-    "path": "Personen/Marc Durand.md",
+    "path": "Personen/Markus Weber.md",
     "kind": "person",
-    "title": "Marc Durand",
+    "title": "Markus Weber",
     "aliases": [
-     "Marc"
+     "Markus"
     ],
     "close": true,
     "categories": [
@@ -3289,7 +3289,7 @@
     "link": "Schwager",
     "group": "family",
     "contact": "demo-marc",
-    "summary": "Claires Mann (deine Schwester) und Papa von Inès und Tom. Schreiner: Er macht das Angebot für deine Küche. Nussallergie.",
+    "summary": "Claras Mann (deine Schwester) und Papa von Ines und Tom. Schreiner: Er macht das Angebot für deine Küche. Nussallergie.",
     "summary_agent": "daily",
     "summary_days_ago": 0,
     "sections": [
@@ -3298,7 +3298,7 @@
       "title": "Wer das ist",
       "facts": [
        {
-        "text": "Dein Schwager, verheiratet mit [[Claire Durand]]",
+        "text": "Dein Schwager, verheiratet mit [[Clara Weber]]",
         "agent": "daily",
         "days_ago": 60
        }
@@ -3320,7 +3320,7 @@
       "title": "Familie und Nahestehende",
       "facts": [
        {
-        "text": "Kinder: Inès, 7, und Tom, 4",
+        "text": "Kinder: Ines, 7, und Tom, 4",
         "agent": "daily",
         "days_ago": 60
        }
@@ -3395,7 +3395,7 @@
         "days_ago": 1
        },
        {
-        "text": "Abendessen bei Claire, er sprach von Urlaub in Portugal",
+        "text": "Abendessen bei Clara, er sprach von Urlaub in Portugal",
         "agent": "daily",
         "days_ago": 9
        }
@@ -3415,11 +3415,11 @@
     ]
    },
    {
-    "path": "Personen/Claire Durand.md",
+    "path": "Personen/Clara Weber.md",
     "kind": "person",
-    "title": "Claire Durand",
+    "title": "Clara Weber",
     "aliases": [
-     "Claire"
+     "Clara"
     ],
     "close": true,
     "categories": [
@@ -3428,7 +3428,7 @@
     "link": "Schwester",
     "group": "family",
     "contact": null,
-    "summary": "Deine Schwester. Krankenpflegerin in Nantes, mit Marc verheiratet.",
+    "summary": "Deine Schwester. Krankenpflegerin in Nantes, mit Markus verheiratet.",
     "summary_agent": "daily",
     "summary_days_ago": 12,
     "sections": [
@@ -3459,7 +3459,7 @@
       "title": "Familie und Nahestehende",
       "facts": [
        {
-        "text": "Verheiratet mit [[Marc Durand]], zwei Kinder: Inès und Tom",
+        "text": "Verheiratet mit [[Markus Weber]], zwei Kinder: Ines und Tom",
         "agent": "daily",
         "days_ago": 60
        }
@@ -3490,11 +3490,11 @@
     ]
    },
    {
-    "path": "Personen/Lucas Bernard.md",
+    "path": "Personen/Lukas Becker.md",
     "kind": "person",
-    "title": "Lucas Bernard",
+    "title": "Lukas Becker",
     "aliases": [
-     "Lucas"
+     "Lukas"
     ],
     "close": true,
     "categories": [
@@ -3554,9 +3554,9 @@
     ]
    },
    {
-    "path": "Personen/Sophie Laurent.md",
+    "path": "Personen/Sophie Lorenz.md",
     "kind": "person",
-    "title": "Sophie Laurent",
+    "title": "Sophie Lorenz",
     "aliases": [
      "Sophie"
     ],
@@ -3610,7 +3610,7 @@
      "home"
     ],
     "contact": null,
-    "summary": "Marcs Angebot ist da: 8.900 €. Arbeitsplatte und Termin fehlen noch.",
+    "summary": "Markus’ Angebot ist da: 8.900 €. Arbeitsplatte und Termin fehlen noch.",
     "summary_agent": "home",
     "summary_days_ago": 1,
     "sections": [
@@ -3619,7 +3619,7 @@
       "title": "Stand der Dinge",
       "facts": [
        {
-        "text": "Angebot erhalten, Termin mit Marc festlegen",
+        "text": "Angebot erhalten, Termin mit Markus festlegen",
         "agent": "home",
         "days_ago": 1
        }
@@ -3630,7 +3630,7 @@
       "title": "Entscheidungen",
       "facts": [
        {
-        "text": "Angebot von [[Marc Durand]] angenommen",
+        "text": "Angebot von [[Markus Weber]] angenommen",
         "agent": "budget",
         "days_ago": 1
        },
@@ -3662,7 +3662,7 @@
       "title": "Personen",
       "facts": [
        {
-        "text": "[[Marc Durand]], Schreiner",
+        "text": "[[Markus Weber]], Schreiner",
         "agent": "home",
         "days_ago": 13
        },
@@ -3768,16 +3768,16 @@
     ]
    },
    {
-    "path": "Themen/Inès’ Geburtstag.md",
+    "path": "Themen/Ines’ Geburtstag.md",
     "kind": "subject",
-    "title": "Inès’ Geburtstag",
+    "title": "Ines’ Geburtstag",
     "aliases": [],
     "close": false,
     "categories": [
      "people"
     ],
     "contact": null,
-    "summary": "Inès wird am Samstag, {date+12}, 8 Jahre alt, bei Claire. Motto: Einhörner.",
+    "summary": "Ines wird am Samstag, {date+12}, 8 Jahre alt, bei Clara. Motto: Einhörner.",
     "summary_agent": "daily",
     "summary_days_ago": 0,
     "sections": [
@@ -3808,7 +3808,7 @@
       "title": "Personen",
       "facts": [
        {
-        "text": "[[Claire Durand]] organisiert, [[Marc Durand]] macht die Spiele",
+        "text": "[[Clara Weber]] organisiert, [[Markus Weber]] macht die Spiele",
         "agent": "daily",
         "days_ago": 1
        }
@@ -3904,7 +3904,7 @@
     ],
     "group": "family",
     "contact": null,
-    "summary": "Deine Schwester [[Claire Durand]], ihr Mann [[Marc Durand]] und ihre Kinder.",
+    "summary": "Deine Schwester [[Clara Weber]], ihr Mann [[Markus Weber]] und ihre Kinder.",
     "summary_agent": "daily",
     "summary_days_ago": 12,
     "sections": [
@@ -3913,7 +3913,7 @@
       "title": "Was zählt",
       "facts": [
        {
-        "text": "Deine Schwester [[Claire Durand]], ihr Mann [[Marc Durand]] und die Kinder",
+        "text": "Deine Schwester [[Clara Weber]], ihr Mann [[Markus Weber]] und die Kinder",
         "agent": "daily",
         "days_ago": 12
        }
@@ -3978,12 +3978,12 @@
       "title": "Nützliche Kontakte",
       "facts": [
        {
-        "text": "Ein Zweitschlüssel bei [[Sophie Laurent]]",
+        "text": "Ein Zweitschlüssel bei [[Sophie Lorenz]]",
         "agent": "you",
         "days_ago": 3
        },
        {
-        "text": "Hausverwaltung: Cabinet Moreau, 02 40 00 00 00",
+        "text": "Hausverwaltung: Müller Immobilien, 02 40 00 00 00",
         "agent": "home",
         "days_ago": 25
        }
@@ -4133,7 +4133,7 @@
   "tasks": [
    {
     "id": "t0001",
-    "title": "Marc wegen des Angebots zurückrufen",
+    "title": "Markus wegen des Angebots zurückrufen",
     "due_in": 2,
     "links": [
      "Küchenrenovierung"
@@ -4169,10 +4169,10 @@
    },
    {
     "id": "t0004",
-    "title": "Geschenk für Marc kaufen",
+    "title": "Geschenk für Markus kaufen",
     "due_in": 21,
     "links": [
-     "Marc Durand"
+     "Markus Weber"
     ],
     "agent": "daily",
     "days_ago": 0,
@@ -4240,7 +4240,7 @@
     "title": "Die Einladungen verschicken",
     "due_in": 3,
     "links": [
-     "Inès’ Geburtstag"
+     "Ines’ Geburtstag"
     ],
     "agent": "daily",
     "days_ago": 0,
@@ -4252,7 +4252,7 @@
     "title": "Die Torte bestellen",
     "due_in": 10,
     "links": [
-     "Inès’ Geburtstag"
+     "Ines’ Geburtstag"
     ],
     "agent": "daily",
     "days_ago": 1,
@@ -4264,7 +4264,7 @@
     "title": "Luftballons kaufen",
     "due_in": null,
     "links": [
-     "Inès’ Geburtstag"
+     "Ines’ Geburtstag"
     ],
     "agent": "you",
     "days_ago": 2,
@@ -4434,20 +4434,20 @@
   ],
   "recent": [
    {
-    "path": "Personen/Marc Durand.md",
-    "title": "Marc Durand",
+    "path": "Personen/Markus Weber.md",
+    "title": "Markus Weber",
     "action": "edit",
     "agent": "daily",
     "hours_ago": 2,
     "summary": "Geburtstag: {date+23}"
    },
    {
-    "path": "Themen/Inès’ Geburtstag.md",
-    "title": "Inès’ Geburtstag",
+    "path": "Themen/Ines’ Geburtstag.md",
+    "title": "Ines’ Geburtstag",
     "action": "create",
     "agent": "daily",
     "hours_ago": 5,
-    "summary": "Feier am Samstag bei Claire, Motto Einhörner"
+    "summary": "Feier am Samstag bei Clara, Motto Einhörner"
    },
    {
     "path": "Themen/Küchenrenovierung.md",
@@ -4455,7 +4455,7 @@
     "action": "edit",
     "agent": "budget",
     "hours_ago": 26,
-    "summary": "Marcs Angebot angenommen: 8.900 €"
+    "summary": "Markus’ Angebot angenommen: 8.900 €"
    },
    {
     "path": "Themen/Japanreise.md",
@@ -4466,16 +4466,16 @@
     "summary": "Flüge vor Monatsende buchen"
    },
    {
-    "path": "Personen/Lucas Bernard.md",
-    "title": "Lucas Bernard",
+    "path": "Personen/Lukas Becker.md",
+    "title": "Lukas Becker",
     "action": "edit",
     "agent": "nightly:coach",
     "hours_ago": 40,
     "summary": "Läuft im Frühling den Halbmarathon in Nantes"
    },
    {
-    "path": "Personen/Sophie Laurent.md",
-    "title": "Sophie Laurent",
+    "path": "Personen/Sophie Lorenz.md",
+    "title": "Sophie Lorenz",
     "action": "edit",
     "agent": "you",
     "hours_ago": 75,
@@ -4538,12 +4538,12 @@
      "title": "Familie",
      "facts": [
       {
-       "text": "Schwester: [[Claire Durand]]",
+       "text": "Schwester: [[Clara Weber]]",
        "agent": "daily",
        "days_ago": 60
       },
       {
-       "text": "Schwager: [[Marc Durand]]",
+       "text": "Schwager: [[Markus Weber]]",
        "agent": "daily",
        "days_ago": 60
       }
@@ -4565,7 +4565,7 @@
      "title": "Vorlieben und Gewohnheiten",
      "facts": [
       {
-       "text": "Läuft sonntagmorgens mit [[Lucas Bernard]]",
+       "text": "Läuft sonntagmorgens mit [[Lukas Becker]]",
        "agent": "coach",
        "days_ago": 40
       },
@@ -4607,11 +4607,11 @@
   },
   "more_pages": [
    {
-    "path": "Personen/Julien Moreau.md",
+    "path": "Personen/Jonas Müller.md",
     "kind": "person",
-    "title": "Julien Moreau",
+    "title": "Jonas Müller",
     "aliases": [
-     "Julien"
+     "Jonas"
     ],
     "close": false,
     "categories": [
@@ -4725,11 +4725,11 @@
     ]
    },
    {
-    "path": "Personen/Jeanne Durand.md",
+    "path": "Personen/Johanna Weber.md",
     "kind": "person",
-    "title": "Jeanne Durand",
+    "title": "Johanna Weber",
     "aliases": [
-     "Mamie Jeanne"
+     "Oma Johanna"
     ],
     "close": true,
     "categories": [
@@ -4778,9 +4778,9 @@
     ]
    },
    {
-    "path": "Personen/Paul Garnier.md",
+    "path": "Personen/Paul Gärtner.md",
     "kind": "person",
-    "title": "Paul Garnier",
+    "title": "Paul Gärtner",
     "aliases": [
      "Paul"
     ],
@@ -4827,7 +4827,7 @@
      "home"
     ],
     "contact": null,
-    "summary": "Die jährliche Wartung ist geplant, Vertrag bei Paul Garnier.",
+    "summary": "Die jährliche Wartung ist geplant, Vertrag bei Paul Gärtner.",
     "summary_agent": "home",
     "summary_days_ago": 3,
     "sections": [
@@ -4847,7 +4847,7 @@
       "title": "Entscheidungen",
       "facts": [
        {
-        "text": "Wartungsvertrag mit [[Paul Garnier]]",
+        "text": "Wartungsvertrag mit [[Paul Gärtner]]",
         "agent": "home",
         "days_ago": 60
        }
@@ -4909,11 +4909,11 @@
   },
   "pages": [
    {
-    "path": "Personas/Marc Durand.md",
+    "path": "Personas/Marcos García.md",
     "kind": "person",
-    "title": "Marc Durand",
+    "title": "Marcos García",
     "aliases": [
-     "Marc"
+     "Marcos"
     ],
     "close": true,
     "categories": [
@@ -4922,7 +4922,7 @@
     "link": "Cuñado",
     "group": "family",
     "contact": "demo-marc",
-    "summary": "El marido de Claire, tu hermana, y el padre de Inès y Tom. Carpintero: prepara el presupuesto de tu cocina. Alérgico a los frutos secos.",
+    "summary": "El marido de Clara, tu hermana, y el padre de Inés y Tomás. Carpintero: prepara el presupuesto de tu cocina. Alérgico a los frutos secos.",
     "summary_agent": "daily",
     "summary_days_ago": 0,
     "sections": [
@@ -4931,7 +4931,7 @@
       "title": "Quién es",
       "facts": [
        {
-        "text": "Tu cuñado, casado con [[Claire Durand]]",
+        "text": "Tu cuñado, casado con [[Clara García]]",
         "agent": "daily",
         "days_ago": 60
        }
@@ -4953,7 +4953,7 @@
       "title": "Familia y allegados",
       "facts": [
        {
-        "text": "Hijos: Inès, 7 años, y Tom, 4",
+        "text": "Hijos: Inés, 7 años, y Tomás, 4",
         "agent": "daily",
         "days_ago": 60
        }
@@ -5028,7 +5028,7 @@
         "days_ago": 1
        },
        {
-        "text": "Cena en casa de Claire, habló de vacaciones en Portugal",
+        "text": "Cena en casa de Clara, habló de vacaciones en Portugal",
         "agent": "daily",
         "days_ago": 9
        }
@@ -5048,11 +5048,11 @@
     ]
    },
    {
-    "path": "Personas/Claire Durand.md",
+    "path": "Personas/Clara García.md",
     "kind": "person",
-    "title": "Claire Durand",
+    "title": "Clara García",
     "aliases": [
-     "Claire"
+     "Clara"
     ],
     "close": true,
     "categories": [
@@ -5061,7 +5061,7 @@
     "link": "Hermana",
     "group": "family",
     "contact": null,
-    "summary": "Tu hermana. Enfermera en Nantes, casada con Marc.",
+    "summary": "Tu hermana. Enfermera en Nantes, casada con Marcos.",
     "summary_agent": "daily",
     "summary_days_ago": 12,
     "sections": [
@@ -5092,7 +5092,7 @@
       "title": "Familia y allegados",
       "facts": [
        {
-        "text": "Casada con [[Marc Durand]], dos hijos: Inès y Tom",
+        "text": "Casada con [[Marcos García]], dos hijos: Inés y Tomás",
         "agent": "daily",
         "days_ago": 60
        }
@@ -5123,9 +5123,9 @@
     ]
    },
    {
-    "path": "Personas/Lucas Bernard.md",
+    "path": "Personas/Lucas Blanco.md",
     "kind": "person",
-    "title": "Lucas Bernard",
+    "title": "Lucas Blanco",
     "aliases": [
      "Lucas"
     ],
@@ -5187,11 +5187,11 @@
     ]
    },
    {
-    "path": "Personas/Sophie Laurent.md",
+    "path": "Personas/Sofía Lorenzo.md",
     "kind": "person",
-    "title": "Sophie Laurent",
+    "title": "Sofía Lorenzo",
     "aliases": [
-     "Sophie"
+     "Sofía"
     ],
     "close": false,
     "categories": [
@@ -5243,7 +5243,7 @@
      "home"
     ],
     "contact": null,
-    "summary": "Llegó el presupuesto de Marc: 8.900 €. Falta elegir la encimera y fijar la fecha de la obra.",
+    "summary": "Llegó el presupuesto de Marcos: 8.900 €. Falta elegir la encimera y fijar la fecha de la obra.",
     "summary_agent": "home",
     "summary_days_ago": 1,
     "sections": [
@@ -5252,7 +5252,7 @@
       "title": "Cómo va",
       "facts": [
        {
-        "text": "Presupuesto recibido, fechas por fijar con Marc",
+        "text": "Presupuesto recibido, fechas por fijar con Marcos",
         "agent": "home",
         "days_ago": 1
        }
@@ -5263,7 +5263,7 @@
       "title": "Decisiones",
       "facts": [
        {
-        "text": "Presupuesto de [[Marc Durand]] aceptado",
+        "text": "Presupuesto de [[Marcos García]] aceptado",
         "agent": "budget",
         "days_ago": 1
        },
@@ -5295,7 +5295,7 @@
       "title": "Personas",
       "facts": [
        {
-        "text": "[[Marc Durand]], carpintero",
+        "text": "[[Marcos García]], carpintero",
         "agent": "home",
         "days_ago": 13
        },
@@ -5401,16 +5401,16 @@
     ]
    },
    {
-    "path": "Temas/Cumpleaños de Inès.md",
+    "path": "Temas/Cumpleaños de Inés.md",
     "kind": "subject",
-    "title": "Cumpleaños de Inès",
+    "title": "Cumpleaños de Inés",
     "aliases": [],
     "close": false,
     "categories": [
      "people"
     ],
     "contact": null,
-    "summary": "Inès cumple 8 años el sábado {date+12}, en casa de Claire. Tema: unicornios.",
+    "summary": "Inés cumple 8 años el sábado {date+12}, en casa de Clara. Tema: unicornios.",
     "summary_agent": "daily",
     "summary_days_ago": 0,
     "sections": [
@@ -5441,7 +5441,7 @@
       "title": "Personas",
       "facts": [
        {
-        "text": "[[Claire Durand]] lo organiza, [[Marc Durand]] se ocupa de los juegos",
+        "text": "[[Clara García]] lo organiza, [[Marcos García]] se ocupa de los juegos",
         "agent": "daily",
         "days_ago": 1
        }
@@ -5537,7 +5537,7 @@
     ],
     "group": "family",
     "contact": null,
-    "summary": "Tu hermana [[Claire Durand]], su marido [[Marc Durand]] y sus hijos.",
+    "summary": "Tu hermana [[Clara García]], su marido [[Marcos García]] y sus hijos.",
     "summary_agent": "daily",
     "summary_days_ago": 12,
     "sections": [
@@ -5546,7 +5546,7 @@
       "title": "Lo que importa",
       "facts": [
        {
-        "text": "Tu hermana [[Claire Durand]], su marido [[Marc Durand]] y sus hijos",
+        "text": "Tu hermana [[Clara García]], su marido [[Marcos García]] y sus hijos",
         "agent": "daily",
         "days_ago": 12
        }
@@ -5611,12 +5611,12 @@
       "title": "Contactos útiles",
       "facts": [
        {
-        "text": "Un duplicado de llaves en casa de [[Sophie Laurent]]",
+        "text": "Un duplicado de llaves en casa de [[Sofía Lorenzo]]",
         "agent": "you",
         "days_ago": 3
        },
        {
-        "text": "Administrador: Cabinet Moreau, 02 40 00 00 00",
+        "text": "Administrador: Moreno Fincas, 02 40 00 00 00",
         "agent": "home",
         "days_ago": 25
        }
@@ -5766,7 +5766,7 @@
   "tasks": [
    {
     "id": "t0001",
-    "title": "Llamar a Marc por el presupuesto",
+    "title": "Llamar a Marcos por el presupuesto",
     "due_in": 2,
     "links": [
      "Reforma de la cocina"
@@ -5802,10 +5802,10 @@
    },
    {
     "id": "t0004",
-    "title": "Comprar el regalo de Marc",
+    "title": "Comprar el regalo de Marcos",
     "due_in": 21,
     "links": [
-     "Marc Durand"
+     "Marcos García"
     ],
     "agent": "daily",
     "days_ago": 0,
@@ -5873,7 +5873,7 @@
     "title": "Enviar las invitaciones",
     "due_in": 3,
     "links": [
-     "Cumpleaños de Inès"
+     "Cumpleaños de Inés"
     ],
     "agent": "daily",
     "days_ago": 0,
@@ -5885,7 +5885,7 @@
     "title": "Encargar la tarta",
     "due_in": 10,
     "links": [
-     "Cumpleaños de Inès"
+     "Cumpleaños de Inés"
     ],
     "agent": "daily",
     "days_ago": 1,
@@ -5897,7 +5897,7 @@
     "title": "Comprar los globos",
     "due_in": null,
     "links": [
-     "Cumpleaños de Inès"
+     "Cumpleaños de Inés"
     ],
     "agent": "you",
     "days_ago": 2,
@@ -6067,20 +6067,20 @@
   ],
   "recent": [
    {
-    "path": "Personas/Marc Durand.md",
-    "title": "Marc Durand",
+    "path": "Personas/Marcos García.md",
+    "title": "Marcos García",
     "action": "edit",
     "agent": "daily",
     "hours_ago": 2,
     "summary": "Cumpleaños: {date+23}"
    },
    {
-    "path": "Temas/Cumpleaños de Inès.md",
-    "title": "Cumpleaños de Inès",
+    "path": "Temas/Cumpleaños de Inés.md",
+    "title": "Cumpleaños de Inés",
     "action": "create",
     "agent": "daily",
     "hours_ago": 5,
-    "summary": "Fiesta el sábado en casa de Claire, tema unicornios"
+    "summary": "Fiesta el sábado en casa de Clara, tema unicornios"
    },
    {
     "path": "Temas/Reforma de la cocina.md",
@@ -6088,7 +6088,7 @@
     "action": "edit",
     "agent": "budget",
     "hours_ago": 26,
-    "summary": "Presupuesto de Marc aceptado: 8.900 €"
+    "summary": "Presupuesto de Marcos aceptado: 8.900 €"
    },
    {
     "path": "Temas/Viaje a Japón.md",
@@ -6099,16 +6099,16 @@
     "summary": "Reservar los vuelos antes de fin de mes"
    },
    {
-    "path": "Personas/Lucas Bernard.md",
-    "title": "Lucas Bernard",
+    "path": "Personas/Lucas Blanco.md",
+    "title": "Lucas Blanco",
     "action": "edit",
     "agent": "nightly:coach",
     "hours_ago": 40,
     "summary": "Corre la media maratón de Nantes en primavera"
    },
    {
-    "path": "Personas/Sophie Laurent.md",
-    "title": "Sophie Laurent",
+    "path": "Personas/Sofía Lorenzo.md",
+    "title": "Sofía Lorenzo",
     "action": "edit",
     "agent": "you",
     "hours_ago": 75,
@@ -6171,12 +6171,12 @@
      "title": "Familia",
      "facts": [
       {
-       "text": "Hermana: [[Claire Durand]]",
+       "text": "Hermana: [[Clara García]]",
        "agent": "daily",
        "days_ago": 60
       },
       {
-       "text": "Cuñado: [[Marc Durand]]",
+       "text": "Cuñado: [[Marcos García]]",
        "agent": "daily",
        "days_ago": 60
       }
@@ -6198,7 +6198,7 @@
      "title": "Gustos y hábitos",
      "facts": [
       {
-       "text": "Corre los domingos por la mañana con [[Lucas Bernard]]",
+       "text": "Corre los domingos por la mañana con [[Lucas Blanco]]",
        "agent": "coach",
        "days_ago": 40
       },
@@ -6240,11 +6240,11 @@
   },
   "more_pages": [
    {
-    "path": "Personas/Julien Moreau.md",
+    "path": "Personas/Javier Moreno.md",
     "kind": "person",
-    "title": "Julien Moreau",
+    "title": "Javier Moreno",
     "aliases": [
-     "Julien"
+     "Javier"
     ],
     "close": false,
     "categories": [
@@ -6358,11 +6358,11 @@
     ]
    },
    {
-    "path": "Personas/Jeanne Durand.md",
+    "path": "Personas/Juana García.md",
     "kind": "person",
-    "title": "Jeanne Durand",
+    "title": "Juana García",
     "aliases": [
-     "Mamie Jeanne"
+     "Abuela Juana"
     ],
     "close": true,
     "categories": [
@@ -6411,11 +6411,11 @@
     ]
    },
    {
-    "path": "Personas/Paul Garnier.md",
+    "path": "Personas/Pablo Garrido.md",
     "kind": "person",
-    "title": "Paul Garnier",
+    "title": "Pablo Garrido",
     "aliases": [
-     "Paul"
+     "Pablo"
     ],
     "close": false,
     "categories": [
@@ -6460,7 +6460,7 @@
      "home"
     ],
     "contact": null,
-    "summary": "La revisión anual está prevista, contrato con Paul Garnier.",
+    "summary": "La revisión anual está prevista, contrato con Pablo Garrido.",
     "summary_agent": "home",
     "summary_days_ago": 3,
     "sections": [
@@ -6480,7 +6480,7 @@
       "title": "Decisiones",
       "facts": [
        {
-        "text": "Contrato de mantenimiento con [[Paul Garnier]]",
+        "text": "Contrato de mantenimiento con [[Pablo Garrido]]",
         "agent": "home",
         "days_ago": 60
        }

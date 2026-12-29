@@ -51,7 +51,7 @@
       "categories": [
         "shopping"
       ],
-      "who": "Maison",
+      "who": "Famille",
       "noted": "2026-11-21",
       "open": {
         "list": "courses",
@@ -186,7 +186,7 @@
         "menus"
       ],
       "date": "2026-12-31",
-      "who": "Maison",
+      "who": "Famille",
       "noted": "2026-11-19",
       "open": {
         "list": "dates",
@@ -219,7 +219,7 @@
       "categories": [
         "holidays"
       ],
-      "who": "Maison",
+      "who": "Famille",
       "noted": "2026-11-22",
       "open": {
         "path": "p1"

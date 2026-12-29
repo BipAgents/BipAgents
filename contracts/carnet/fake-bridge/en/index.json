@@ -22,7 +22,7 @@
       "kind": "page",
       "path": "Areas/Family.md",
       "title": "Family",
-      "line": "Your sister [[Claire Durand]], her husband [[Marc Durand]] and their children.",
+      "line": "Your sister [[Claire Carter]], her husband [[Mark Carter]] and their children.",
       "categories": [
         "people"
       ],
@@ -30,7 +30,7 @@
       "open": {
         "path": "Areas/Family.md"
       },
-      "fold": "family your sister claire durand her husband marc durand and their children",
+      "fold": "family your sister claire carter her husband mark carter and their children",
       "page_kind": "area",
       "group": "family"
     },
@@ -39,7 +39,7 @@
       "kind": "line",
       "path": "Areas/Family.md",
       "title": "Family",
-      "line": "Your sister [[Claire Durand]], her husband [[Marc Durand]] and their children",
+      "line": "Your sister [[Claire Carter]], her husband [[Mark Carter]] and their children",
       "categories": [
         "people"
       ],
@@ -51,7 +51,7 @@
         "path": "Areas/Family.md",
         "section": "matters"
       },
-      "fold": "your sister claire durand her husband marc durand and their children"
+      "fold": "your sister claire carter her husband mark carter and their children"
     },
     {
       "id": "line:p000000000d:0000000030",
@@ -152,7 +152,7 @@
       "kind": "line",
       "path": "Areas/Home.md",
       "title": "Home",
-      "line": "A spare key with [[Sophie Laurent]]",
+      "line": "A spare key with [[Sophie Lawson]]",
       "categories": [
         "home"
       ],
@@ -164,14 +164,14 @@
         "path": "Areas/Home.md",
         "section": "contacts"
       },
-      "fold": "a spare key with sophie laurent"
+      "fold": "a spare key with sophie lawson"
     },
     {
       "id": "line:p0000000010:0000000035",
       "kind": "line",
       "path": "Areas/Home.md",
       "title": "Home",
-      "line": "Building manager: Cabinet Moreau, 02 40 00 00 00",
+      "line": "Building manager: Miller Property, 02 40 00 00 00",
       "categories": [
         "home"
       ],
@@ -179,13 +179,13 @@
       "who": "Home",
       "noted": "2026-10-28",
       "label": "Building manager",
-      "answer": "Cabinet Moreau, 02 40 00 00 00",
+      "answer": "Miller Property, 02 40 00 00 00",
       "page": "page:p0000000010",
       "open": {
         "path": "Areas/Home.md",
         "section": "contacts"
       },
-      "fold": "building manager cabinet moreau 02 40 00 00 00"
+      "fold": "building manager miller property 02 40 00 00 00"
     },
     {
       "id": "line:p0000000010:0000000036",
@@ -320,17 +320,17 @@
     {
       "id": "page:p0000000013",
       "kind": "page",
-      "path": "People/Claire Durand.md",
-      "title": "Claire Durand",
-      "line": "Your sister. A nurse in Nantes, married to Marc.",
+      "path": "People/Claire Carter.md",
+      "title": "Claire Carter",
+      "line": "Your sister. A nurse in Nantes, married to Mark.",
       "categories": [
         "people"
       ],
-      "source": "Claire Durand",
+      "source": "Claire Carter",
       "open": {
-        "path": "People/Claire Durand.md"
+        "path": "People/Claire Carter.md"
       },
-      "fold": "claire durand claire your sister a nurse in nantes married to marc",
+      "fold": "claire carter claire your sister a nurse in nantes married to mark",
       "aliases": [
         "Claire"
       ],
@@ -342,8 +342,8 @@
     {
       "id": "line:p0000000013:000000003b",
       "kind": "line",
-      "path": "People/Claire Durand.md",
-      "title": "Claire Durand",
+      "path": "People/Claire Carter.md",
+      "title": "Claire Carter",
       "line": "Your sister",
       "categories": [
         "people"
@@ -353,7 +353,7 @@
       "noted": "2026-09-23",
       "page": "page:p0000000013",
       "open": {
-        "path": "People/Claire Durand.md",
+        "path": "People/Claire Carter.md",
         "section": "who"
       },
       "fold": "your sister"
@@ -361,8 +361,8 @@
     {
       "id": "line:p0000000013:000000003c",
       "kind": "line",
-      "path": "People/Claire Durand.md",
-      "title": "Claire Durand",
+      "path": "People/Claire Carter.md",
+      "title": "Claire Carter",
       "line": "Birthday: January 2",
       "categories": [
         "people"
@@ -375,7 +375,7 @@
       "answer": "January 2",
       "page": "page:p0000000013",
       "open": {
-        "path": "People/Claire Durand.md",
+        "path": "People/Claire Carter.md",
         "section": "dates"
       },
       "fold": "birthday january 2"
@@ -383,9 +383,9 @@
     {
       "id": "line:p0000000013:000000003d",
       "kind": "line",
-      "path": "People/Claire Durand.md",
-      "title": "Claire Durand",
-      "line": "Married to [[Marc Durand]], two children: Inès and Tom",
+      "path": "People/Claire Carter.md",
+      "title": "Claire Carter",
+      "line": "Married to [[Mark Carter]], two children: Ivy and Tom",
       "categories": [
         "people"
       ],
@@ -394,16 +394,16 @@
       "noted": "2026-09-23",
       "page": "page:p0000000013",
       "open": {
-        "path": "People/Claire Durand.md",
+        "path": "People/Claire Carter.md",
         "section": "family"
       },
-      "fold": "married to marc durand two children ines and tom"
+      "fold": "married to mark carter two children ivy and tom"
     },
     {
       "id": "line:p0000000013:000000003e",
       "kind": "line",
-      "path": "People/Claire Durand.md",
-      "title": "Claire Durand",
+      "path": "People/Claire Carter.md",
+      "title": "Claire Carter",
       "line": "Night nurse in Nantes",
       "categories": [
         "people"
@@ -413,7 +413,7 @@
       "noted": "2026-11-10",
       "page": "page:p0000000013",
       "open": {
-        "path": "People/Claire Durand.md",
+        "path": "People/Claire Carter.md",
         "section": "work"
       },
       "fold": "night nurse in nantes"
@@ -421,8 +421,8 @@
     {
       "id": "line:p0000000013:000000003f",
       "kind": "line",
-      "path": "People/Claire Durand.md",
-      "title": "Claire Durand",
+      "path": "People/Claire Carter.md",
+      "title": "Claire Carter",
       "line": "Text: she'll bring a cake on Saturday",
       "categories": [
         "people"
@@ -434,7 +434,7 @@
       "answer": "she'll bring a cake on Saturday",
       "page": "page:p0000000013",
       "open": {
-        "path": "People/Claire Durand.md",
+        "path": "People/Claire Carter.md",
         "section": "exchanges"
       },
       "fold": "text she ll bring a cake on saturday"
@@ -442,17 +442,17 @@
     {
       "id": "page:p0000000014",
       "kind": "page",
-      "path": "People/Lucas Bernard.md",
-      "title": "Lucas Bernard",
+      "path": "People/Lucas Bennett.md",
+      "title": "Lucas Bennett",
       "line": "Your Sunday-morning running friend.",
       "categories": [
         "people"
       ],
-      "source": "Lucas Bernard",
+      "source": "Lucas Bennett",
       "open": {
-        "path": "People/Lucas Bernard.md"
+        "path": "People/Lucas Bennett.md"
       },
-      "fold": "lucas bernard lucas your sunday morning running friend",
+      "fold": "lucas bennett lucas your sunday morning running friend",
       "aliases": [
         "Lucas"
       ],
@@ -464,8 +464,8 @@
     {
       "id": "line:p0000000014:0000000040",
       "kind": "line",
-      "path": "People/Lucas Bernard.md",
-      "title": "Lucas Bernard",
+      "path": "People/Lucas Bennett.md",
+      "title": "Lucas Bennett",
       "line": "Your running friend, Sunday mornings",
       "categories": [
         "people"
@@ -475,7 +475,7 @@
       "noted": "2026-10-13",
       "page": "page:p0000000014",
       "open": {
-        "path": "People/Lucas Bernard.md",
+        "path": "People/Lucas Bennett.md",
         "section": "who"
       },
       "fold": "your running friend sunday mornings"
@@ -483,8 +483,8 @@
     {
       "id": "line:p0000000014:0000000041",
       "kind": "line",
-      "path": "People/Lucas Bernard.md",
-      "title": "Lucas Bernard",
+      "path": "People/Lucas Bennett.md",
+      "title": "Lucas Bennett",
       "line": "Birthday: December 1",
       "categories": [
         "people"
@@ -497,7 +497,7 @@
       "answer": "December 1",
       "page": "page:p0000000014",
       "open": {
-        "path": "People/Lucas Bernard.md",
+        "path": "People/Lucas Bennett.md",
         "section": "dates"
       },
       "fold": "birthday december 1"
@@ -505,8 +505,8 @@
     {
       "id": "line:p0000000014:0000000042",
       "kind": "line",
-      "path": "People/Lucas Bernard.md",
-      "title": "Lucas Bernard",
+      "path": "People/Lucas Bennett.md",
+      "title": "Lucas Bennett",
       "line": "Runs the Nantes half marathon in spring",
       "categories": [
         "people"
@@ -516,7 +516,7 @@
       "noted": "2026-11-20",
       "page": "page:p0000000014",
       "open": {
-        "path": "People/Lucas Bernard.md",
+        "path": "People/Lucas Bennett.md",
         "section": "tastes"
       },
       "fold": "runs the nantes half marathon in spring"
@@ -524,8 +524,8 @@
     {
       "id": "line:p0000000014:0000000043",
       "kind": "line",
-      "path": "People/Lucas Bernard.md",
-      "title": "Lucas Bernard",
+      "path": "People/Lucas Bennett.md",
+      "title": "Lucas Bennett",
       "line": "A running watch, he often mentions it",
       "categories": [
         "people"
@@ -535,7 +535,7 @@
       "noted": "2026-11-20",
       "page": "page:p0000000014",
       "open": {
-        "path": "People/Lucas Bernard.md",
+        "path": "People/Lucas Bennett.md",
         "section": "gifts"
       },
       "fold": "a running watch he often mentions it"
@@ -543,19 +543,19 @@
     {
       "id": "page:p0000000015",
       "kind": "page",
-      "path": "People/Marc Durand.md",
-      "title": "Marc Durand",
-      "line": "Claire’s husband (your sister) and Inès and Tom’s dad. A carpenter: he’s quoting for your kitchen. Allergic to nuts.",
+      "path": "People/Mark Carter.md",
+      "title": "Mark Carter",
+      "line": "Claire’s husband (your sister) and Ivy and Tom’s dad. A carpenter: he’s quoting for your kitchen. Allergic to nuts.",
       "categories": [
         "people"
       ],
-      "source": "Marc Durand",
+      "source": "Mark Carter",
       "open": {
-        "path": "People/Marc Durand.md"
+        "path": "People/Mark Carter.md"
       },
-      "fold": "marc durand marc claire s husband your sister and ines and tom s dad a carpenter he s quoting for your kitchen allergic to nuts",
+      "fold": "mark carter mark claire s husband your sister and ivy and tom s dad a carpenter he s quoting for your kitchen allergic to nuts",
       "aliases": [
-        "Marc"
+        "Mark"
       ],
       "page_kind": "person",
       "link": "Brother-in-law",
@@ -565,9 +565,9 @@
     {
       "id": "line:p0000000015:0000000044",
       "kind": "line",
-      "path": "People/Marc Durand.md",
-      "title": "Marc Durand",
-      "line": "Your brother-in-law, married to [[Claire Durand]]",
+      "path": "People/Mark Carter.md",
+      "title": "Mark Carter",
+      "line": "Your brother-in-law, married to [[Claire Carter]]",
       "categories": [
         "people"
       ],
@@ -576,16 +576,16 @@
       "noted": "2026-09-23",
       "page": "page:p0000000015",
       "open": {
-        "path": "People/Marc Durand.md",
+        "path": "People/Mark Carter.md",
         "section": "who"
       },
-      "fold": "your brother in law married to claire durand"
+      "fold": "your brother in law married to claire carter"
     },
     {
       "id": "line:p0000000015:0000000045",
       "kind": "line",
-      "path": "People/Marc Durand.md",
-      "title": "Marc Durand",
+      "path": "People/Mark Carter.md",
+      "title": "Mark Carter",
       "line": "Birthday: December 15",
       "categories": [
         "people"
@@ -598,7 +598,7 @@
       "answer": "December 15",
       "page": "page:p0000000015",
       "open": {
-        "path": "People/Marc Durand.md",
+        "path": "People/Mark Carter.md",
         "section": "dates"
       },
       "fold": "birthday december 15"
@@ -606,9 +606,9 @@
     {
       "id": "line:p0000000015:0000000046",
       "kind": "line",
-      "path": "People/Marc Durand.md",
-      "title": "Marc Durand",
-      "line": "Children: Inès, 7, and Tom, 4",
+      "path": "People/Mark Carter.md",
+      "title": "Mark Carter",
+      "line": "Children: Ivy, 7, and Tom, 4",
       "categories": [
         "people"
       ],
@@ -616,19 +616,19 @@
       "who": "Daily",
       "noted": "2026-09-23",
       "label": "Children",
-      "answer": "Inès, 7, and Tom, 4",
+      "answer": "Ivy, 7, and Tom, 4",
       "page": "page:p0000000015",
       "open": {
-        "path": "People/Marc Durand.md",
+        "path": "People/Mark Carter.md",
         "section": "family"
       },
-      "fold": "children ines 7 and tom 4"
+      "fold": "children ivy 7 and tom 4"
     },
     {
       "id": "line:p0000000015:0000000047",
       "kind": "line",
-      "path": "People/Marc Durand.md",
-      "title": "Marc Durand",
+      "path": "People/Mark Carter.md",
+      "title": "Mark Carter",
       "line": "Self-employed carpenter, quoting your [[Kitchen renovation]]",
       "categories": [
         "people"
@@ -638,7 +638,7 @@
       "noted": "2026-11-09",
       "page": "page:p0000000015",
       "open": {
-        "path": "People/Marc Durand.md",
+        "path": "People/Mark Carter.md",
         "section": "work"
       },
       "fold": "self employed carpenter quoting your kitchen renovation"
@@ -646,8 +646,8 @@
     {
       "id": "line:p0000000015:0000000048",
       "kind": "line",
-      "path": "People/Marc Durand.md",
-      "title": "Marc Durand",
+      "path": "People/Mark Carter.md",
+      "title": "Mark Carter",
       "line": "Loves jazz and natural wines",
       "categories": [
         "people"
@@ -657,7 +657,7 @@
       "noted": "2026-10-23",
       "page": "page:p0000000015",
       "open": {
-        "path": "People/Marc Durand.md",
+        "path": "People/Mark Carter.md",
         "section": "tastes"
       },
       "fold": "loves jazz and natural wines"
@@ -665,8 +665,8 @@
     {
       "id": "line:p0000000015:0000000049",
       "kind": "line",
-      "path": "People/Marc Durand.md",
-      "title": "Marc Durand",
+      "path": "People/Mark Carter.md",
+      "title": "Mark Carter",
       "line": "Allergic to nuts",
       "categories": [
         "people"
@@ -676,7 +676,7 @@
       "noted": "2026-10-04",
       "page": "page:p0000000015",
       "open": {
-        "path": "People/Marc Durand.md",
+        "path": "People/Mark Carter.md",
         "section": "tastes"
       },
       "fold": "allergic to nuts"
@@ -684,8 +684,8 @@
     {
       "id": "line:p0000000015:000000004a",
       "kind": "line",
-      "path": "People/Marc Durand.md",
-      "title": "Marc Durand",
+      "path": "People/Mark Carter.md",
+      "title": "Mark Carter",
       "line": "Prefers calls in the evening",
       "categories": [
         "people"
@@ -695,7 +695,7 @@
       "noted": "2026-11-02",
       "page": "page:p0000000015",
       "open": {
-        "path": "People/Marc Durand.md",
+        "path": "People/Mark Carter.md",
         "section": "tastes"
       },
       "fold": "prefers calls in the evening"
@@ -703,8 +703,8 @@
     {
       "id": "line:p0000000015:000000004b",
       "kind": "line",
-      "path": "People/Marc Durand.md",
-      "title": "Marc Durand",
+      "path": "People/Mark Carter.md",
+      "title": "Mark Carter",
       "line": "A Chet Baker record",
       "categories": [
         "people"
@@ -714,7 +714,7 @@
       "noted": "2026-11-17",
       "page": "page:p0000000015",
       "open": {
-        "path": "People/Marc Durand.md",
+        "path": "People/Mark Carter.md",
         "section": "gifts"
       },
       "fold": "a chet baker record"
@@ -722,8 +722,8 @@
     {
       "id": "line:p0000000015:000000004c",
       "kind": "line",
-      "path": "People/Marc Durand.md",
-      "title": "Marc Durand",
+      "path": "People/Mark Carter.md",
+      "title": "Mark Carter",
       "line": "Lends you his sander until the end of November",
       "categories": [
         "people"
@@ -733,7 +733,7 @@
       "noted": "2026-11-16",
       "page": "page:p0000000015",
       "open": {
-        "path": "People/Marc Durand.md",
+        "path": "People/Mark Carter.md",
         "section": "agreed"
       },
       "fold": "lends you his sander until the end of november"
@@ -741,8 +741,8 @@
     {
       "id": "line:p0000000015:000000004d",
       "kind": "line",
-      "path": "People/Marc Durand.md",
-      "title": "Marc Durand",
+      "path": "People/Mark Carter.md",
+      "title": "Mark Carter",
       "line": "Comes to measure the kitchen on Saturday",
       "categories": [
         "people"
@@ -752,7 +752,7 @@
       "noted": "2026-11-20",
       "page": "page:p0000000015",
       "open": {
-        "path": "People/Marc Durand.md",
+        "path": "People/Mark Carter.md",
         "section": "agreed"
       },
       "fold": "comes to measure the kitchen on saturday"
@@ -760,8 +760,8 @@
     {
       "id": "line:p0000000015:000000004e",
       "kind": "line",
-      "path": "People/Marc Durand.md",
-      "title": "Marc Durand",
+      "path": "People/Mark Carter.md",
+      "title": "Mark Carter",
       "line": "Call: the quote comes tonight",
       "categories": [
         "people"
@@ -773,7 +773,7 @@
       "answer": "the quote comes tonight",
       "page": "page:p0000000015",
       "open": {
-        "path": "People/Marc Durand.md",
+        "path": "People/Mark Carter.md",
         "section": "exchanges"
       },
       "fold": "call the quote comes tonight"
@@ -781,8 +781,8 @@
     {
       "id": "line:p0000000015:000000004f",
       "kind": "line",
-      "path": "People/Marc Durand.md",
-      "title": "Marc Durand",
+      "path": "People/Mark Carter.md",
+      "title": "Mark Carter",
       "line": "Dinner at Claire's, he talked about a holiday in Portugal",
       "categories": [
         "people"
@@ -792,7 +792,7 @@
       "noted": "2026-11-13",
       "page": "page:p0000000015",
       "open": {
-        "path": "People/Marc Durand.md",
+        "path": "People/Mark Carter.md",
         "section": "exchanges"
       },
       "fold": "dinner at claire s he talked about a holiday in portugal"
@@ -800,8 +800,8 @@
     {
       "id": "line:p0000000015:0000000050",
       "kind": "line",
-      "path": "People/Marc Durand.md",
-      "title": "Marc Durand",
+      "path": "People/Mark Carter.md",
+      "title": "Mark Carter",
       "line": "No nuts at dinner on the 2nd",
       "categories": [
         "people"
@@ -811,7 +811,7 @@
       "noted": "2026-11-18",
       "page": "page:p0000000015",
       "open": {
-        "path": "People/Marc Durand.md",
+        "path": "People/Mark Carter.md",
         "section": "remember"
       },
       "fold": "no nuts at dinner on the 2nd"
@@ -819,17 +819,17 @@
     {
       "id": "page:p0000000016",
       "kind": "page",
-      "path": "People/Sophie Laurent.md",
-      "title": "Sophie Laurent",
+      "path": "People/Sophie Lawson.md",
+      "title": "Sophie Lawson",
       "line": "Your neighbour on the 3rd floor. She has a spare set of your keys.",
       "categories": [
         "people"
       ],
-      "source": "Sophie Laurent",
+      "source": "Sophie Lawson",
       "open": {
-        "path": "People/Sophie Laurent.md"
+        "path": "People/Sophie Lawson.md"
       },
-      "fold": "sophie laurent sophie your neighbour on the 3rd floor she has a spare set of your keys",
+      "fold": "sophie lawson sophie your neighbour on the 3rd floor she has a spare set of your keys",
       "aliases": [
         "Sophie"
       ],
@@ -840,8 +840,8 @@
     {
       "id": "line:p0000000016:0000000051",
       "kind": "line",
-      "path": "People/Sophie Laurent.md",
-      "title": "Sophie Laurent",
+      "path": "People/Sophie Lawson.md",
+      "title": "Sophie Lawson",
       "line": "Your neighbour on the 3rd floor",
       "categories": [
         "people"
@@ -851,7 +851,7 @@
       "noted": "2026-10-23",
       "page": "page:p0000000016",
       "open": {
-        "path": "People/Sophie Laurent.md",
+        "path": "People/Sophie Lawson.md",
         "section": "who"
       },
       "fold": "your neighbour on the 3rd floor"
@@ -859,8 +859,8 @@
     {
       "id": "line:p0000000016:0000000052",
       "kind": "line",
-      "path": "People/Sophie Laurent.md",
-      "title": "Sophie Laurent",
+      "path": "People/Sophie Lawson.md",
+      "title": "Sophie Lawson",
       "line": "Looks after the cat during the holidays",
       "categories": [
         "people"
@@ -870,7 +870,7 @@
       "noted": "2026-11-19",
       "page": "page:p0000000016",
       "open": {
-        "path": "People/Sophie Laurent.md",
+        "path": "People/Sophie Lawson.md",
         "section": "agreed"
       },
       "fold": "looks after the cat during the holidays"
@@ -878,8 +878,8 @@
     {
       "id": "line:p0000000016:0000000053",
       "kind": "line",
-      "path": "People/Sophie Laurent.md",
-      "title": "Sophie Laurent",
+      "path": "People/Sophie Lawson.md",
+      "title": "Sophie Lawson",
       "line": "Has a spare set of your keys",
       "categories": [
         "people"
@@ -889,7 +889,7 @@
       "noted": "2026-10-23",
       "page": "page:p0000000016",
       "open": {
-        "path": "People/Sophie Laurent.md",
+        "path": "People/Sophie Lawson.md",
         "section": "agreed"
       },
       "fold": "has a spare set of your keys"
@@ -912,24 +912,24 @@
     {
       "id": "page:p0000000018",
       "kind": "page",
-      "path": "Subjects/Inès’s birthday.md",
-      "title": "Inès’s birthday",
-      "line": "Inès turns 8 on Saturday December 4, at Claire’s. Theme: unicorns.",
+      "path": "Subjects/Ivy’s birthday.md",
+      "title": "Ivy’s birthday",
+      "line": "Ivy turns 8 on Saturday December 4, at Claire’s. Theme: unicorns.",
       "categories": [
         "people"
       ],
-      "source": "Inès’s birthday",
+      "source": "Ivy’s birthday",
       "open": {
-        "path": "Subjects/Inès’s birthday.md"
+        "path": "Subjects/Ivy’s birthday.md"
       },
-      "fold": "ines s birthday ines turns 8 on saturday december 4 at claire s theme unicorns",
+      "fold": "ivy s birthday ivy turns 8 on saturday december 4 at claire s theme unicorns",
       "page_kind": "subject"
     },
     {
       "id": "line:p0000000018:0000000054",
       "kind": "line",
-      "path": "Subjects/Inès’s birthday.md",
-      "title": "Inès’s birthday",
+      "path": "Subjects/Ivy’s birthday.md",
+      "title": "Ivy’s birthday",
       "line": "Invitations to send this week",
       "categories": [
         "people"
@@ -939,7 +939,7 @@
       "noted": "2026-11-22",
       "page": "page:p0000000018",
       "open": {
-        "path": "Subjects/Inès’s birthday.md",
+        "path": "Subjects/Ivy’s birthday.md",
         "section": "status"
       },
       "fold": "invitations to send this week"
@@ -947,8 +947,8 @@
     {
       "id": "line:p0000000018:0000000055",
       "kind": "line",
-      "path": "Subjects/Inès’s birthday.md",
-      "title": "Inès’s birthday",
+      "path": "Subjects/Ivy’s birthday.md",
+      "title": "Ivy’s birthday",
       "line": "Order the cake from the bakery",
       "categories": [
         "people"
@@ -958,7 +958,7 @@
       "noted": "2026-11-22",
       "page": "page:p0000000018",
       "open": {
-        "path": "Subjects/Inès’s birthday.md",
+        "path": "Subjects/Ivy’s birthday.md",
         "section": "next"
       },
       "fold": "order the cake from the bakery"
@@ -966,9 +966,9 @@
     {
       "id": "line:p0000000018:0000000056",
       "kind": "line",
-      "path": "Subjects/Inès’s birthday.md",
-      "title": "Inès’s birthday",
-      "line": "[[Claire Durand]] organises, [[Marc Durand]] runs the games",
+      "path": "Subjects/Ivy’s birthday.md",
+      "title": "Ivy’s birthday",
+      "line": "[[Claire Carter]] organises, [[Mark Carter]] runs the games",
       "categories": [
         "people"
       ],
@@ -977,10 +977,10 @@
       "noted": "2026-11-21",
       "page": "page:p0000000018",
       "open": {
-        "path": "Subjects/Inès’s birthday.md",
+        "path": "Subjects/Ivy’s birthday.md",
         "section": "people"
       },
-      "fold": "claire durand organises marc durand runs the games"
+      "fold": "claire carter organises mark carter runs the games"
     },
     {
       "id": "page:p0000000019",
@@ -1081,7 +1081,7 @@
       "kind": "page",
       "path": "Subjects/Kitchen renovation.md",
       "title": "Kitchen renovation",
-      "line": "Marc’s quote is in: €8,900. The worktop is still to choose and the work date to set.",
+      "line": "Mark’s quote is in: €8,900. The worktop is still to choose and the work date to set.",
       "categories": [
         "home"
       ],
@@ -1089,7 +1089,7 @@
       "open": {
         "path": "Subjects/Kitchen renovation.md"
       },
-      "fold": "kitchen renovation marc s quote is in 8 900 the worktop is still to choose and the work date to set",
+      "fold": "kitchen renovation mark s quote is in 8 900 the worktop is still to choose and the work date to set",
       "page_kind": "subject"
     },
     {
@@ -1097,7 +1097,7 @@
       "kind": "line",
       "path": "Subjects/Kitchen renovation.md",
       "title": "Kitchen renovation",
-      "line": "Quote received, dates to set with Marc",
+      "line": "Quote received, dates to set with Mark",
       "categories": [
         "home"
       ],
@@ -1109,14 +1109,14 @@
         "path": "Subjects/Kitchen renovation.md",
         "section": "status"
       },
-      "fold": "quote received dates to set with marc"
+      "fold": "quote received dates to set with mark"
     },
     {
       "id": "line:p0000000001:000000005c",
       "kind": "line",
       "path": "Subjects/Kitchen renovation.md",
       "title": "Kitchen renovation",
-      "line": "[[Marc Durand]]'s quote accepted",
+      "line": "[[Mark Carter]]'s quote accepted",
       "categories": [
         "home"
       ],
@@ -1128,7 +1128,7 @@
         "path": "Subjects/Kitchen renovation.md",
         "section": "decisions"
       },
-      "fold": "marc durand s quote accepted"
+      "fold": "mark carter s quote accepted"
     },
     {
       "id": "line:p0000000001:000000005d",
@@ -1192,7 +1192,7 @@
       "kind": "line",
       "path": "Subjects/Kitchen renovation.md",
       "title": "Kitchen renovation",
-      "line": "[[Marc Durand]], carpenter",
+      "line": "[[Mark Carter]], carpenter",
       "categories": [
         "home"
       ],
@@ -1204,7 +1204,7 @@
         "path": "Subjects/Kitchen renovation.md",
         "section": "people"
       },
-      "fold": "marc durand carpenter"
+      "fold": "mark carter carpenter"
     },
     {
       "id": "line:p0000000001:0000000061",
@@ -1743,7 +1743,7 @@
       "kind": "line",
       "path": "You.md",
       "title": "You",
-      "line": "Sister: [[Claire Durand]]",
+      "line": "Sister: [[Claire Carter]]",
       "categories": [
         "people"
       ],
@@ -1751,20 +1751,20 @@
       "who": "Daily",
       "noted": "2026-09-23",
       "label": "Sister",
-      "answer": "[[Claire Durand]]",
+      "answer": "[[Claire Carter]]",
       "page": "page:p000000001c",
       "open": {
         "path": "You.md",
         "section": "family"
       },
-      "fold": "sister claire durand"
+      "fold": "sister claire carter"
     },
     {
       "id": "line:p000000001c:0000000078",
       "kind": "line",
       "path": "You.md",
       "title": "You",
-      "line": "Brother-in-law: [[Marc Durand]]",
+      "line": "Brother-in-law: [[Mark Carter]]",
       "categories": [
         "people"
       ],
@@ -1772,13 +1772,13 @@
       "who": "Daily",
       "noted": "2026-09-23",
       "label": "Brother-in-law",
-      "answer": "[[Marc Durand]]",
+      "answer": "[[Mark Carter]]",
       "page": "page:p000000001c",
       "open": {
         "path": "You.md",
         "section": "family"
       },
-      "fold": "brother in law marc durand"
+      "fold": "brother in law mark carter"
     },
     {
       "id": "line:p000000001c:0000000079",
@@ -1804,7 +1804,7 @@
       "kind": "line",
       "path": "You.md",
       "title": "You",
-      "line": "Runs on Sunday mornings with [[Lucas Bernard]]",
+      "line": "Runs on Sunday mornings with [[Lucas Bennett]]",
       "categories": [
         "people"
       ],
@@ -1816,7 +1816,7 @@
         "path": "You.md",
         "section": "habits"
       },
-      "fold": "runs on sunday mornings with lucas bernard"
+      "fold": "runs on sunday mornings with lucas bennett"
     },
     {
       "id": "line:p000000001c:000000007b",
@@ -1898,8 +1898,8 @@
       "id": "task:t00000e",
       "kind": "task",
       "path": "Tasks/Tasks.md",
-      "title": "Call Marc back about the quote",
-      "line": "Call Marc back about the quote",
+      "title": "Call Mark back about the quote",
+      "line": "Call Mark back about the quote",
       "categories": [
         "home"
       ],
@@ -1910,7 +1910,7 @@
       "open": {
         "task": "t00000e"
       },
-      "fold": "call marc back about the quote"
+      "fold": "call mark back about the quote"
     },
     {
       "id": "task:t00001d",
@@ -2061,8 +2061,8 @@
       "id": "task:t000024",
       "kind": "task",
       "path": "Tasks/Tasks.md",
-      "title": "Buy Marc’s present",
-      "line": "Buy Marc’s present",
+      "title": "Buy Mark’s present",
+      "line": "Buy Mark’s present",
       "categories": [
         "people"
       ],
@@ -2073,7 +2073,7 @@
       "open": {
         "task": "t000024"
       },
-      "fold": "buy marc s present"
+      "fold": "buy mark s present"
     },
     {
       "id": "task:t000025",

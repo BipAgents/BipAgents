@@ -19,7 +19,7 @@
       "categories": [
         "shopping"
       ],
-      "who": "Marie",
+      "who": "Sarah",
       "noted": "2026-11-22",
       "open": {
         "list": "courses",
@@ -35,7 +35,7 @@
       "categories": [
         "shopping"
       ],
-      "who": "Léa",
+      "who": "Leah",
       "noted": "2026-11-21",
       "open": {
         "list": "courses",
@@ -51,7 +51,7 @@
       "categories": [
         "shopping"
       ],
-      "who": "Maison",
+      "who": "Family",
       "noted": "2026-11-21",
       "open": {
         "list": "courses",
@@ -67,7 +67,7 @@
       "categories": [
         "shopping"
       ],
-      "who": "Marie",
+      "who": "Sarah",
       "noted": "2026-11-21",
       "open": {
         "list": "courses",
@@ -83,7 +83,7 @@
       "categories": [
         "shopping"
       ],
-      "who": "Léa",
+      "who": "Leah",
       "noted": "2026-11-22",
       "open": {
         "list": "courses",
@@ -101,7 +101,7 @@
         "home"
       ],
       "date": "2026-11-25",
-      "who": "Léa",
+      "who": "Leah",
       "noted": "2026-11-21",
       "open": {
         "list": "taches",
@@ -118,7 +118,7 @@
         "menus"
       ],
       "date": "2026-11-28",
-      "who": "Marie",
+      "who": "Sarah",
       "noted": "2026-11-20",
       "open": {
         "list": "taches",
@@ -134,7 +134,7 @@
       "categories": [
         "school"
       ],
-      "who": "Marie",
+      "who": "Sarah",
       "noted": "2026-11-21",
       "open": {
         "list": "taches",
@@ -151,7 +151,7 @@
         "other"
       ],
       "date": "2026-11-21",
-      "who": "Léa",
+      "who": "Leah",
       "noted": "2026-11-22",
       "open": {
         "list": "taches",
@@ -169,7 +169,7 @@
         "people"
       ],
       "yearly": "11-28",
-      "who": "Marie",
+      "who": "Sarah",
       "noted": "2026-11-14",
       "open": {
         "list": "dates",
@@ -181,18 +181,18 @@
       "id": "fam:list:dates/d2",
       "kind": "list_item",
       "title": "Dates",
-      "line": "Christmas dinner at Marie's",
+      "line": "Christmas dinner at Sarah's",
       "categories": [
         "menus"
       ],
       "date": "2026-12-31",
-      "who": "Maison",
+      "who": "Family",
       "noted": "2026-11-19",
       "open": {
         "list": "dates",
         "item": "d2"
       },
-      "fold": "christmas dinner at marie s"
+      "fold": "christmas dinner at sarah s"
     },
     {
       "id": "fam:list:dates/d3",
@@ -203,7 +203,7 @@
         "people"
       ],
       "yearly": "03-09",
-      "who": "Léa",
+      "who": "Leah",
       "noted": "2026-11-05",
       "open": {
         "list": "dates",
@@ -219,7 +219,7 @@
       "categories": [
         "holidays"
       ],
-      "who": "Maison",
+      "who": "Family",
       "noted": "2026-11-22",
       "open": {
         "path": "p1"
@@ -230,16 +230,16 @@
       "id": "fam:page:p2",
       "kind": "page",
       "title": "Useful codes and numbers",
-      "line": "Wifi: see the router.\nPlumber: Mr Garnier, 06 00 00 00 00.\nTom's school: 01 00 00 00 00.",
+      "line": "Wifi: see the router.\nPlumber: Mr Gardner, 06 00 00 00 00.\nTom's school: 01 00 00 00 00.",
       "categories": [
         "home"
       ],
-      "who": "Marie",
+      "who": "Sarah",
       "noted": "2026-11-21",
       "open": {
         "path": "p2"
       },
-      "fold": "useful codes and numbers wifi see the router plumber mr garnier 06 00 00 00 00 tom s school 01 00 00 00 00"
+      "fold": "useful codes and numbers wifi see the router plumber mr gardner 06 00 00 00 00 tom s school 01 00 00 00 00"
     },
     {
       "id": "fam:page:p3",
@@ -249,7 +249,7 @@
       "categories": [
         "menus"
       ],
-      "who": "Léa",
+      "who": "Leah",
       "noted": "2026-11-20",
       "open": {
         "path": "p3"
