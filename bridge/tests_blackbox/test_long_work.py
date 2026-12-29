@@ -823,7 +823,8 @@ def test_a_sub_agent_at_work_shows_its_agent_working_until_its_report_comes(brid
 
 def handed_back(bridges, fakes, files, report, told):
     """A task of Wellness's writes `files` ({name in /partage: text}) and ends with `report`; its agent's message is
-    `told`. The note that turn got, the message as the apps show it, and the bridge."""
+    `told` (nothing or [SILENT]: the bridge writes it, in the Boîte). The note that turn got, the message as the apps
+    show it, and the bridge."""
     bridge = bridges.new()
     bridge.config["jobs"] = {}
     bridge.config["agents"]["Wellness"]["shares"] = "external"
@@ -867,6 +868,9 @@ def handed_back(bridges, fakes, files, report, told):
     hermes.add_session("api_c", [ask, {"role": "assistant", "content": told}], title="Sommeil")
     gate.set()
     assert wait_until(lambda: jobs(bridge)[0].get("handed_back"), timeout=60)
+    if told in ("", "[SILENT]"):
+        [said] = boite_items(bridge)
+        return hermes.started["r2"]["input"], said, bridge
 
     def handed():
         rows = bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
@@ -917,3 +921,15 @@ def test_the_files_a_task_leaves_are_attached_only_when_its_agent_says_so(bridge
     if chosen:
         got = bridge.get("/v1/media", headers=AUTH, params={"agent": "wellness", "path": f"/partage/{chosen}"})
         assert got.status_code == 200 and got.text == f"relevé de {chosen}"
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("told", ["", "[SILENT]"], ids=["no-words", "silent"])
+def test_the_file_a_report_cites_comes_with_the_message_the_bridge_writes(bridges, fakes, told):
+    """Review of 29/12: the agent says nothing, so nobody reads which files the task left: the one its report cites
+    comes with the bridge's message (« Le résultat est prêt » came without it), never the ones it only wrote."""
+    _, said, _ = handed_back(bridges, fakes, {"budget.xlsx": "PK", "brut.json": "{}"},
+                             "Le budget est prêt dans /partage/budget.xlsx.", told)
+    files = [a["path"] for a in said.get("attachments") or [] if not a["path"].startswith("/bipagents/pages/")]
+    assert files == ["/partage/budget.xlsx"], said
+    assert "MEDIA:" not in said["text"]

@@ -2866,7 +2866,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
             files.extend(given);
             let mut seen = std::collections::HashSet::new();
             files.retain(|l| file_link(l) && seen.insert(l.clone()));
-            files.truncate(hb::LINKS_MAX - 1);
+            let left = [files.split_off(files.len().min(hb::LINKS_MAX)), left].concat();
             let text = crate::cited_files::report_text(&config, &owner, &said, &[&files[..], &left].concat(), hb::NOTE_CHARS);
             (files, left, text)
         })
@@ -2878,10 +2878,12 @@ tell them in one plain sentence that {} finished it and has its result for them;
             }
             Err(_) => {
                 links.dedup();
-                links.truncate(hb::LINKS_MAX - 1);
+                links.truncate(hb::LINKS_MAX);
                 (Vec::new(), None)
             }
         };
+        // in the message the bridge writes when the agent says nothing: what the report cites too (nobody reads `left`)
+        let shown = [&links[..], &crate::cited_files::cited_among(report, &left)].concat();
         // the report it wrote, its text given with its answer: an answer that only points to it or describes it (lab
         // 07/12: « écrit dans /partage/sieste.md… il contient 3 points ») leaves the message nothing to give; the
         // message gives the report's own words (handback.rs `INSTRUCTIONS`: the message is the result; the note is cut
@@ -2916,9 +2918,9 @@ tell them in one plain sentence that {} finished it and has its result for them;
             None => {
                 let mut request = hb::Request::new(agent, from, req_key, &title, crate::names::in_theirs(&hb::note("task", &title, report, &links, &left), &lang));
                 request.fallback = if silent {
-                    hb::stopped_template(&lang, SILENT_REASON, &links)
+                    hb::stopped_template(&lang, SILENT_REASON, &shown)
                 } else {
-                    hb::template(&lang, &title, &hb::report_body(report, &title, &lang, today), &links)
+                    hb::template(&lang, &title, &hb::report_body(report, &title, &lang, today), &shown)
                 };
                 request.recap = Some(hb::recap(&title, report));
                 request
@@ -2927,12 +2929,12 @@ tell them in one plain sentence that {} finished it and has its result for them;
                 let mut request =
                     hb::Request::new(agent, from, req_key, &title, crate::names::in_theirs(&hb::stopped_note(&title, why, report, &links, &left), &lang));
                 if why == "loop" {
-                    request.on_brake(&lang, brake_report(job), step, &links);
+                    request.on_brake(&lang, brake_report(job), step, &shown);
                 } else if why == LIMIT_REASON && job.get("used_browser") == Some(&Value::Bool(true)) {
                     request.template_only = true;
-                    request.fallback = hb::browser_stop(&lang, &title, why, step, &links);
+                    request.fallback = hb::browser_stop(&lang, &title, why, step, &shown);
                 } else {
-                    request.fallback = hb::stopped_template(&lang, why, &links);
+                    request.fallback = hb::stopped_template(&lang, why, &shown);
                 }
                 request
             }
@@ -2956,7 +2958,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         request.since = seen_until(job);
         // never fully silent: one line with its subject and files, should the agent's turn have nothing to add
         // A12 (#9): a failed/stopped task's brief must say it stopped/couldn't finish, never « C'est fait »
-        let mut brief_links = links.clone();
+        let mut brief_links = shown;
         brief_links.extend(report_page.clone());
         request.brief = Some(match why {
             None => hb::template(&lang, &title, "", &brief_links),
@@ -3971,7 +3973,7 @@ fn keep_told(latest: Option<&Dict>, job: &mut Dict) {
 
 /// A file or page a task's result may attach (a « MEDIA: » line of its hand-back's note): never a note of the bridge's
 /// (a vault chip `<!--bip:vault …-->`, anything with « --> » that would close the note early).
-fn file_link(link: &str) -> bool {
+pub(crate) fn file_link(link: &str) -> bool {
     !link.contains("<!--") && !link.contains("-->") && !link.trim().is_empty()
 }
 

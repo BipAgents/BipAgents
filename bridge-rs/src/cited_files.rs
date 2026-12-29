@@ -109,34 +109,42 @@ fn others(path: &str) -> bool {
 /// - the ones its tool calls name (`calls`: their arguments, a `write_file` path, a shell command) that changed since
 ///   the work started (`since`, seconds since the epoch): what it wrote, not what it only read.
 ///
-/// `given`: handed over with give_file, attached (with a name holding a space, which no `MEDIA:` line can say). `left`:
-/// told to the agent, which attaches the ones its person wants (handback.rs `files_rule`; Alex 29/12: five working
-/// files, notes and checks, under a message of Wellness's).
+/// `given`: `handed` over with give_file ([`call_texts`]), attached (with a name holding a space, which no `MEDIA:`
+/// line can say). `left`: told to the agent, which attaches the ones its person wants (handback.rs `files_rule`; Alex
+/// 29/12: five working files, notes and checks, under a message of Wellness's).
 pub fn of_work(
     config: &Config,
     agent: &AgentConfig,
     report: &str,
-    calls: &[String],
+    (handed, calls): &(Vec<String>, Vec<String>),
     since: f64,
 ) -> (Vec<String>, Vec<String>) {
-    let given: Vec<String> =
-        calls.iter().flat_map(|c| crate::media::extract_media(c).1).map(|p| as_seen(&p)).collect();
-    let split = |found: Vec<String>| found.into_iter().partition(|p| given.contains(p) || p.contains(' '));
     let carried: Vec<String> = crate::media::extract_media(report).1.iter().map(|p| as_seen(p)).collect();
-    let mut out: Vec<String> = cited(config, agent, report).into_iter().filter(|p| !others(p)).collect();
+    let mut given: Vec<String> = Vec::new();
+    for path in handed {
+        // where give_file found it, else the copy it kept (a file of its sandbox only)
+        let at = crate::sent_files::open_own(config, agent, path).map_or_else(|_| path.clone(), |(at, _)| at);
+        if !others(&at) && !carried.contains(&as_seen(&at)) && !given.contains(&at)
+            && crate::sent_files::for_media(config, agent, &at).is_ok()
+        {
+            given.push(at);
+        }
+    }
+    let mut out = cited(config, agent, report);
+    out.retain(|p| !others(p) && !given.contains(p));
     // a second of slack: a file system's times may be rounded
     let since = std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64((since - 1.0).max(0.0));
-    for call in calls.iter().filter(|c| may_cite(c)) {
+    'calls: for call in calls.iter().filter(|c| may_cite(c)) {
         for path in cited_paths(call) {
             if out.len() >= MAX_CARDS {
-                return split(out);
+                break 'calls;
             }
-            if others(&path) || carried.contains(&path) || out.contains(&path) {
+            if others(&path) || given.contains(&path) || carried.contains(&path) || out.contains(&path) {
                 continue;
             }
             let written = crate::sent_files::cited_file_meta(config, agent, &path)
                 .and_then(|meta| meta.modified().ok())
-                .is_some_and(|at| at >= since || given.contains(&path));
+                .is_some_and(|at| at >= since);
             if written {
                 tracing::info!(target: "bipbridge::media", agent = %agent.name, path = %path,
                     "a file the background work wrote");
@@ -144,12 +152,21 @@ pub fn of_work(
             }
         }
     }
-    split(out)
+    let (spaced, left): (Vec<_>, Vec<_>) = out.into_iter().partition(|p| p.contains(char::is_whitespace));
+    given.extend(spaced);
+    (given, left)
 }
 
-/// What the tool calls of a conversation (Hermes' rows, oldest first) were given: each call's arguments, their texts
-/// one per line (a `write_file`'s path and content, a shell command), for [`of_work`].
-pub fn call_texts(rows: &[crate::Dict]) -> Vec<String> {
+/// The files of `left` ([`of_work`]) the report itself cites: attached to the message the bridge writes when the agent
+/// says nothing, since nobody then reads its note.
+pub fn cited_among(report: &str, left: &[String]) -> Vec<String> {
+    let said = cited_paths(report);
+    left.iter().filter(|p| said.contains(p)).cloned().collect()
+}
+
+/// What the tool calls of a conversation (Hermes' rows, oldest first) were given, for [`of_work`]: the files handed to
+/// give_file, and each call's arguments, their texts one per line (a `write_file`'s path and content, a shell command).
+pub fn call_texts(rows: &[crate::Dict]) -> (Vec<String>, Vec<String>) {
     use serde_json::Value;
     /// Arguments as the model wrote them: a JSON text (else already an object).
     fn parsed(arguments: &Value) -> Value {
@@ -158,11 +175,11 @@ pub fn call_texts(rows: &[crate::Dict]) -> Vec<String> {
             other => other.clone(),
         }
     }
-    /// The bridge's `shared_files_write` names its file in the shared folder (`rapport.md`): said as `/partage/…`;
-    /// give_file's is said as the `MEDIA:` line it gives.
-    fn shared_write(name: &str, arguments: &Value) -> Option<String> {
+    /// The bridge's `shared_files_write` names its file in the shared folder (`rapport.md`): said as `/partage/…`.
+    /// give_file's goes in `handed`.
+    fn shared_write(name: &str, arguments: &Value, handed: &mut Vec<String>) -> Option<String> {
         if name.ends_with(crate::give_file::TOOL_NAME) {
-            return arguments.get("path").and_then(Value::as_str).map(|p| format!("MEDIA:{}", p.trim()));
+            handed.extend(arguments.as_object().map(|a| as_seen(&crate::give_file::path_of(a))));
         }
         if !name.ends_with(crate::sandbox::WRITE) {
             return None;
@@ -171,21 +188,21 @@ pub fn call_texts(rows: &[crate::Dict]) -> Vec<String> {
         let path = path.strip_prefix("/partage/").unwrap_or(path).trim_start_matches('/');
         (!path.is_empty()).then(|| format!("/partage/{path}"))
     }
-    fn texts(value: &Value, out: &mut Vec<String>) {
+    fn texts(value: &Value, out: &mut Vec<String>, handed: &mut Vec<String>) {
         match value {
             Value::String(s) => out.push(s.clone()),
-            Value::Array(items) => items.iter().for_each(|v| texts(v, out)),
+            Value::Array(items) => items.iter().for_each(|v| texts(v, out, handed)),
             Value::Object(map) => {
                 // a call inside a call (Hermes' `tool_call` batch: {"calls": [{"name", "arguments"}]})
                 if let (Some(name), Some(arguments)) = (map.get("name").and_then(Value::as_str), map.get("arguments")) {
-                    out.extend(shared_write(name, &parsed(arguments)));
+                    out.extend(shared_write(name, &parsed(arguments), handed));
                 }
-                map.values().for_each(|v| texts(v, out))
+                map.values().for_each(|v| texts(v, out, handed))
             }
             _ => {}
         }
     }
-    let mut out = Vec::new();
+    let (mut handed, mut out) = (Vec::new(), Vec::new());
     for row in rows {
         let Some(Value::Array(calls)) = row.get("tool_calls") else { continue };
         for call in calls {
@@ -194,14 +211,14 @@ pub fn call_texts(rows: &[crate::Dict]) -> Vec<String> {
             let parsed = parsed(arguments);
             let mut found = Vec::new();
             let name = function.get("name").and_then(Value::as_str).unwrap_or_default();
-            found.extend(shared_write(name, &parsed));
-            texts(&parsed, &mut found);
+            found.extend(shared_write(name, &parsed, &mut handed));
+            texts(&parsed, &mut found, &mut handed);
             if !found.is_empty() {
                 out.push(found.join("\n"));
             }
         }
     }
-    out
+    (handed, out)
 }
 
 /// A work's answer shorter than this may only say that its report is written somewhere.
@@ -209,12 +226,12 @@ const THIN_REPORT: usize = 400;
 
 /// The text of a written report among `files` (Markdown or plain text) after its path, at most `chars` characters: what
 /// the hand-back's message gives when the work's own answer (`said`) only points to it (« c'est dans
-/// /partage/rapport.md »): the file it names and is shorter than, else, for a thin answer, the first one.
+/// /partage/rapport.md »): the file it names and is shorter than, else, for a thin answer, the last one written.
 pub fn report_text(config: &Config, agent: &AgentConfig, said: &str, files: &[String], chars: usize) -> Option<String> {
     use std::io::Read;
     let length = said.trim().chars().count();
     let named = files.iter().filter(|p| said.contains(p.rsplit('/').next().unwrap_or(p)));
-    let (path, text) = named.chain(files.iter().filter(|_| length < THIN_REPORT)).find_map(|path| {
+    let (path, text) = named.chain(files.iter().rev().filter(|_| length < THIN_REPORT)).find_map(|path| {
         let lower = path.to_lowercase();
         if ![".md", ".markdown", ".txt"].iter().any(|ext| lower.ends_with(ext)) {
             return None;
@@ -327,34 +344,46 @@ mod tests {
             {"role": "tool", "content": "ok"},
         ]))
         .unwrap();
-        let calls = call_texts(&rows);
+        let read = call_texts(&rows);
+        let calls = &read.1;
         assert_eq!(calls.len(), 4, "{calls:?}");
         assert!(calls[3].starts_with("/partage/bilan.md\n"), "{calls:?}");
         assert!(calls[1].contains("/envoi/rapport.md") && calls[1].contains("# Sommeil\n"), "{calls:?}");
         let report = "Le rapport est prêt, dans le dossier partagé. Voir aussi /envoi/cite.pdf et /lecture/wellness/x.md.";
-        let files = of_work(&config, &agent, report, &calls, started);
+        let files = of_work(&config, &agent, report, &read, started);
         // cited first, then written; the file it only read (older than the work) and another agent's: never
         assert_eq!(files, (vec![], ["/envoi/cite.pdf", "/envoi/rapport.md", "/partage/bilan.md"].map(String::from).to_vec()));
         let files = files.1;
         let text = |said: &str, chars| report_text(&config, &agent, said, &files, chars);
-        assert_eq!(text(report, 6000).as_deref(), Some("/envoi/rapport.md:\n# Sommeil\n- 7 h 10 en moyenne"));
-        assert_eq!(text(report, 9).as_deref(), Some("/envoi/rapport.md:\n# Sommeil"));
-        // the one its answer names first; a full answer needs none, even when it names one (Alex 29/12)
-        assert_eq!(text("Tout est dans bilan.md.", 6000).as_deref(), Some("/partage/bilan.md:\n# Bilan"));
+        // the last one written, else the one its answer names; a full answer needs none, even when it names one
+        // (Alex 29/12)
+        assert_eq!(text(report, 6000).as_deref(), Some("/partage/bilan.md:\n# Bilan"));
+        assert_eq!(text("Tout est dans rapport.md.", 6000).as_deref(), Some("/envoi/rapport.md:\n# Sommeil\n- 7 h 10 en moyenne"));
+        assert_eq!(text("Tout est dans rapport.md.", 9).as_deref(), Some("/envoi/rapport.md:\n# Sommeil"));
+        assert_eq!(cited_among(report, &files), ["/envoi/cite.pdf"]);
         let full = format!("{} Contrôle dans /envoi/rapport.md.", "Séance de 45 minutes, allure facile. ".repeat(12));
         assert_eq!(text(&full, 6000), None);
         std::fs::write(outbox.join("rapport.md"), "Une nuit de 7 h 10. ".repeat(60)).unwrap();
         assert!(text(&full, 6000).is_some_and(|t| t.starts_with("/envoi/rapport.md:\nUne nuit")), "an answer that describes it");
         // a file it hands over already (`MEDIA:`): not twice
         let carried = format!("{report}\nMEDIA:/envoi/rapport.md");
-        assert_eq!(of_work(&config, &agent, &carried, &calls, started).1, ["/envoi/cite.pdf", "/partage/bilan.md"]);
-        // handed over with give_file, even one it did not write: attached (its line forgotten in the report)
+        assert_eq!(of_work(&config, &agent, &carried, &read, started).1, ["/envoi/cite.pdf", "/partage/bilan.md"]);
+        // handed over with give_file: attached first (its line forgotten in the report), even one it did not write, after
+        // ten others, with a space in its name or its `MEDIA:` already there
+        let mut written = String::new();
+        for n in 0..12 {
+            std::fs::write(outbox.join(format!("n{n}.txt")), "x").unwrap();
+            written += &format!("/envoi/n{n}.txt ");
+        }
+        std::fs::write(outbox.join("mon plan.pdf"), b"%PDF").unwrap();
+        let give = |path: &str| serde_json::json!({"function": {"name": "mcp__bipagents__give_file", "arguments": {"path": path}}});
         let rows: Vec<crate::Dict> = serde_json::from_value(serde_json::json!([{"role": "assistant", "tool_calls": [
-            {"function": {"name": "mcp__bipagents__give_file", "arguments": "{\"path\": \"/envoi/vieux.md\"}"}}]}]))
+            {"function": {"name": "terminal", "arguments": {"command": written}}},
+            give("/envoi/vieux.md"), give("MEDIA:/envoi/cite.pdf"), give("/envoi/mon plan.pdf"), give("/envoi/absent.pdf")]}]))
         .unwrap();
-        let given = of_work(&config, &agent, "Voilà : `/envoi/mon cite.pdf`.", &call_texts(&rows), started);
-        assert_eq!(given.0, ["/envoi/mon cite.pdf", "/envoi/vieux.md"]);
-        assert!(given.1.is_empty());
+        let (given, left) = of_work(&config, &agent, "Voilà : `/envoi/mon cite.pdf`.", &call_texts(&rows), started);
+        assert_eq!(given, ["/envoi/vieux.md", "/envoi/cite.pdf", "/envoi/mon plan.pdf", "/envoi/mon cite.pdf"]);
+        assert_eq!(left.len(), MAX_CARDS - 1);
         assert!(others("/lecture/wellness/x.md") && others("/fichiers/partages/wellness/x.md") && !others("/partage/x.md"));
     }
 }

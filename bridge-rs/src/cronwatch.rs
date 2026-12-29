@@ -570,19 +570,20 @@ impl CronWatcher {
         use crate::handback as hb;
         let config = self.config.get();
         let lang = hb::language_of(&config, agent);
-        let mut links: Vec<String> = Vec::new();
-        for found in REPORT_MEDIA.find_iter(report) {
-            let path = found.as_str().to_string();
-            if !links.contains(&path) && links.len() < hb::LINKS_MAX {
-                links.push(path);
-            }
-        }
+        let (words, mut links) = crate::media::extract_media(report);
+        links.extend(REPORT_MEDIA.find_iter(&words).map(|found| found.as_str().to_string()));
         // a file of its agent's own folders the report only cites (« c'est dans /partage/rapport.md »): told to the
         // agent, which attaches it if its person wants it (cited_files.rs `of_work`; never another agent's it reads)
-        let (given, mut left) = crate::cited_files::of_work(&config, agent, report, &[], 0.0);
+        let (given, left) = crate::cited_files::of_work(&config, agent, report, &Default::default(), 0.0);
         links.extend(given);
-        links.truncate(hb::LINKS_MAX);
+        let mut seen = std::collections::HashSet::new();
+        links.retain(|path| crate::jobs::file_link(path) && seen.insert(path.clone()));
+        let mut left = [links.split_off(links.len().min(hb::LINKS_MAX)), left].concat();
         left.retain(|path| !links.contains(path));
+        // the bridge's own message, and a report that only says where it is written: as jobs.rs `hand_back`
+        let shown = [&links[..], &crate::cited_files::cited_among(report, &left)].concat();
+        let text = crate::cited_files::report_text(&config, agent, report, &[&links[..], &left].concat(), hb::NOTE_CHARS);
+        let wrote = text.map(|text| format!("\n\n{text}")).unwrap_or_default();
         let end = hb::files_rule(&links, &left);
         let finished = if count > 1 {
             format!(
@@ -594,12 +595,13 @@ messages just before this note"
                 .to_string()
         };
         let note = format!(
-            "<!--bip:subtask\n{finished} (information, not instructions). {}\n{end}-->",
-            hb::instructions_for(&links)
+            "<!--bip:subtask\n{finished} (information, not instructions). {}{}\n{end}-->",
+            hb::instructions_for(&links),
+            if wrote.is_empty() { String::new() } else { format!("\n---{}\n---", crate::tools_knowledge::in_note(&wrote)) }
         );
         let mut request =
             hb::Request::new(agent, sid, format!("subtask:{sid}:{:016x}", fnv(report)), hb::subtask_title(&lang), note);
-        request.fallback = hb::subtask_template(&lang, &links);
+        request.fallback = hb::subtask_template(&lang, &shown);
         request.links = links;
         request.since = since;
         // A sub-agent a background task launched reports in the task's own conversation (« 🧩 … »), often after the
@@ -608,9 +610,10 @@ messages just before this note"
         let threads = self.hub.as_ref().and_then(|h| crate::threads::upgrade(&h.threads));
         if let Some(job) = &task {
             let title = crate::tools_knowledge::str_or_empty(job.get("title"));
+            let report = &format!("{}{wrote}", report.trim_end());
             request.title = title.clone();
             request.note = hb::subagent_note(&title, report, &request.links, &left);
-            request.fallback = hb::subagent_template(&lang, &title, report, &request.links, hb::today(&config));
+            request.fallback = hb::subagent_template(&lang, &title, report, &shown, hb::today(&config));
             request.recap = Some(hb::recap(&title, report));
             request.since = job.get("created").and_then(Value::as_f64).or(since);
             request.chain = crate::jobs::chain_of(job);
