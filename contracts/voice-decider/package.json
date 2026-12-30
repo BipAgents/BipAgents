@@ -1,9 +1,9 @@
 {
- "_doc": "The voice decider's package for the phones (9/11, phase 2): a GitHub release of the public repo, made by scripts/publish-voice-decider-phone.sh (with Alex's OK). The apps pin `manifest_sha256` (VoiceDeciderPackage.swift, VoiceDeciderPackage.kt: their tests check they match this file); decider.json lists each file's sha256 and size.",
- "version": "2026-11-10-ctx",
- "release": "voice-decider-phone-2026-11-10-ctx",
- "base_url": "https://github.com/BipAgents/BipAgents/releases/download/voice-decider-phone-2026-11-10-ctx/",
- "manifest_sha256": "9837ac158350bf77ae2a0463f8a099ae5a09c2d545a8544f5cb223eb46eef73d",
+ "_doc": "The voice decider's package for the phones (9/11, phase 2; 30/12, v5 Mistral 5 Flash): a GitHub release of the public repo, made by scripts/publish-voice-decider-phone.sh (with Alex's OK). The apps pin `manifest_sha256` (VoiceDeciderPackage.swift, VoiceDeciderPackage.kt: their tests check they match this file); decider.json lists each file's sha256 and size.",
+ "version": "2026-12-30-v5-mistral",
+ "release": "voice-decider-phone-2026-12-30-v5-mistral",
+ "base_url": "https://github.com/BipAgents/BipAgents/releases/download/voice-decider-phone-2026-12-30-v5-mistral/",
+ "manifest_sha256": "f1e05b4686aaecb8ecdc66268a7197b87e422e14ef5e2ffbe9830fe129af7540",
  "files": ["decider.json", "model.onnx", "tokenizer.json"],
- "build_server_folder": "voice-decider/phone/2026-11-10-ctx"
+ "build_server_folder": "voice-decider/v5-gemini/phone/2026-12-30-v5-mistral"
 }
