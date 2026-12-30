@@ -1759,7 +1759,7 @@ pub fn yes_note(config: &Config, offer: &Offer) -> Option<String> {
                 "{head}Your person said yes to your offer: « {} ». Do exactly that now: read their trip in the {} \
 (its page « {} », {} to {}) and propose ONE plan for it with plan_propose (its card asks them: nothing runs before). Never book, pay or send anything. Then say in one short sentence that the plan waits for their answer.\n-->",
                 tk::in_note_line(&offer.prompt),
-                crate::names::names(lang_of(config, &offer.agent)).notebook,
+                crate::names::notebook_of(config, &offer.agent),
                 s("page"),
                 s("start"),
                 s("end"),

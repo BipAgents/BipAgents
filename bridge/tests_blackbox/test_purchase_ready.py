@@ -307,8 +307,8 @@ def test_a_set_up_turn_the_brake_stops_still_tells_its_person(bridges, fakes):
     assert bridge.post(account, headers=AUTH).status_code == 202
     assert wait_until(lambda: purchase_turns(fakes), timeout=20)
     note = purchase_turns(fakes)[run]["input"]
-    assert "sign up with their e-mail camille@example.org, from their « Coordonnées » « Perso »" in note, note
-    assert "never look for their details in the Carnet, your memory or your files" in note
+    assert "sign up with their e-mail camille@example.org, from their « Contact details » « Perso »" in note, note
+    assert "never look for their details in the Notebook, your memory or your files" in note
     assert "tool_search" not in note
     assert wait_until(lambda: fakes.hermes.started[run]["status"] == "cancelled", timeout=30), "stopped by the brake"
     assert wait_until(lambda: said(bridge), timeout=30)

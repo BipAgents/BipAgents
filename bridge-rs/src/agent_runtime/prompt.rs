@@ -304,6 +304,7 @@ pub fn build_prompt(
     }
     let finishing =
         if guest_turn || profile.is_family_or_project { FINISHING_FOR_OTHERS_PROMPT } else { FINISHING_PROMPT };
+    let finishing = crate::names::localize(finishing, &profile.language);
     sections.push(format!("{finishing}\n\n{PARALLEL_PROMPT}\n\n{API_RENDERING_NOTE}\n\n{NOW_LINE_HINT}"));
 
     if !guest_turn && profile.mcp_servers.iter().any(|s| s.name == crate::tool_diet::BROWSER_SERVER) {

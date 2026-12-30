@@ -493,16 +493,17 @@ pub fn purchase_view(state: &AppState, config: &Config, agent: &str, conn: &Conn
 /// the agent, and that entry's label (13/11, the lab: without it the agent looked for their e-mail in the Carnet until
 /// the brake stopped it).
 pub fn account_note(purchase: &Purchase, email: Option<(&str, &str)>, lang: &str) -> String {
+    let (contact, carnet) = (crate::names::names(lang).contact_details, crate::names::names(lang).notebook);
     let email = match email {
-        Some((label, email)) if label.trim().is_empty() => format!("sign up with their e-mail {email}, from their « Coordonnées »"),
-        Some((label, email)) => format!("sign up with their e-mail {email}, from their « Coordonnées » « {label} »"),
-        None => "their « Coordonnées » have no e-mail: ask them for one in your last message".to_string(),
+        Some((label, email)) if label.trim().is_empty() => format!("sign up with their e-mail {email}, from their « {contact} »"),
+        Some((label, email)) => format!("sign up with their e-mail {email}, from their « {contact} » « {label} »"),
+        None => format!("their « {contact} » have no e-mail: ask them for one in your last message"),
     };
-    let note = format!(
+    format!(
         "<!--bip:purchase\nNot from a site: your person gets ready to buy « {} » on {} as soon as your watcher sees \
 it. Create their customer account on {} now with vault_create_login: open the shop's sign-up page in your own \
-browser and {email}. vault_contact_details reads the rest of their « Coordonnées »: never look for their details in \
-the Carnet, your memory or your files, and never make one up. Focus the password field, then call vault_create_login: \
+browser and {email}. vault_contact_details reads the rest of their « {contact} »: never look for their details in \
+the {carnet}, your memory or your files, and never make one up. Focus the password field, then call vault_create_login: \
 it makes and types the password; vault_confirm_login once the site took the account; tick its \
 terms box yourself. Never ask them for a password (no ask_secret) and never type one yourself. Fill the \
 profile and delivery address the shop needs from the same entry; ask only for what is missing, in your last message \
@@ -511,8 +512,7 @@ with one short sentence: what is ready, what is missing.\n-->",
         crate::tools_knowledge::in_note_line(&purchase.what),
         purchase.site,
         purchase.site
-    );
-    crate::names::localize(&note, lang)
+    )
 }
 
 /// The rehearsal's verdict, first line of its reply: a code word for the app, read by `read_rehearsal` and never shown.
@@ -529,18 +529,18 @@ pub fn rehearsal_note(purchase: &Purchase, lang: &str) -> String {
     } else {
         String::new()
     };
-    let note = format!(
+    let contact = crate::names::names(lang).contact_details;
+    format!(
         "<!--bip:purchase\nA rehearsal your person asked for: go once through {} as if buying « {} »{price}: log in \
 (vault_login), put it in the cart (or a similar item if it is not on sale yet), fill the delivery details from \
-their « Coordonnées », and go up to the payment page where the card form shows. NEVER pay: pay_with_card is refused \
+their « {contact} », and go up to the payment page where the card form shows. NEVER pay: pay_with_card is refused \
 during a rehearsal and you never press the final button. Then empty the cart. The first line of your reply is a code \
 word for the app, never translated, kept exactly as written (in English, in brackets), whatever the conversation's \
 language: {REHEARSAL_OK} when the card form showed, else {REHEARSAL_BLOCKED} followed by what blocked, in a few plain \
 words in your person's language. Then one short sentence for them (they never see the code word).\n-->",
         purchase.site,
         crate::tools_knowledge::in_note_line(&purchase.what),
-    );
-    crate::names::localize(&note, lang)
+    )
 }
 
 /// What a rehearsal is called, in the languages its verdict comes back translated in (13/11, the lab: GLM-5.3 Flash
