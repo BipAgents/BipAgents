@@ -325,3 +325,44 @@ async fn stop_in_the_sandbox_leaves_the_other_commands_alone() {
     assert_eq!(std::fs::read_to_string(work.join("fait.txt")).unwrap(), "debut\n");
     let _ = crate::agent_runtime::sandbox_exec::remove_container(&load_profile(&runtime.config.get(), &agent), None).await;
 }
+
+#[tokio::test]
+async fn an_answer_is_taken_as_soon_as_it_is_there() {
+    let app = Router::new().route("/{kind}", post(|axum::extract::Path(kind): axum::extract::Path<String>, axum::Json(body): axum::Json<Value>| async move {
+        let result = if body["method"] == "tools/list" { json!({"tools": [{"name": "search"}]}) }
+            else { json!({"content": [{"type": "text", "text": "trouvé"}]}) };
+        let answer = json!({"jsonrpc": "2.0", "id": body["id"], "result": result}).to_string();
+        let (left, right) = answer.split_at(answer.len() / 2);
+        // a note first, then the answer in two pieces, then nothing: the connection stays open
+        let (mime, parts) = if kind == "sse" {
+            let note = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n";
+            ("text/event-stream", vec![note.to_owned(), format!("event: message\ndata: {left}"), format!("{right}\n\n")])
+        } else {
+            ("application/json", vec![left.to_owned(), right.to_owned()])
+        };
+        let parts = futures::stream::iter(parts).then(|part| async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok::<_, std::io::Error>(part)
+        });
+        ([(header::CONTENT_TYPE, mime)], Body::from_stream(parts.chain(futures::stream::pending())))
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, mut p) = at_home(&tmp);
+    let http = reqwest::Client::new();
+    for kind in ["sse", "json"] {
+        let url = format!("{base}/{kind}");
+        let mut spec = p.mcp_servers[0].clone();
+        (spec.name, spec.url, spec.timeout_secs) = ("ouvert".into(), Some(url.clone()), 5);
+        p.mcp_servers = vec![spec];
+        let bridge = crate::agent_runtime::mcp_bridge::McpBridge::new();
+        let work = async {
+            assert_eq!(bridge.list_tools(&http, &p).await.len(), 1, "{kind}");
+            assert_eq!(bridge.call_external(&http, &p, "ouvert", &url, "search", json!({}), true).await.unwrap(), ("trouvé".into(), false));
+        };
+        tokio::time::timeout(Duration::from_secs(3), work).await.expect(kind);
+    }
+    server.abort();
+}

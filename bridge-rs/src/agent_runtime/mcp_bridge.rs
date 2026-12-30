@@ -740,8 +740,7 @@ impl McpBridge {
                     continue;
                 }
             }
-            let text = read_capped_http_text(resp, MAX_EXTERNAL_MCP_BYTES).await?;
-            return parse_json_or_sse_response(&text).ok_or_else(|| "external MCP: invalid response".into());
+            return read_answer(resp, MAX_EXTERNAL_MCP_BYTES).await;
         }
     }
 
@@ -891,7 +890,8 @@ fn with_headers(mut req: reqwest::RequestBuilder, spec: &McpServerSpec) -> reqwe
     }
 }
 
-async fn read_capped_http_text(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
+/// The answer, taken as soon as it is whole: a service may keep its connection open after it.
+async fn read_answer(resp: reqwest::Response, max_bytes: usize) -> Result<Value, String> {
     use futures::StreamExt;
     if let Some(len) = resp.content_length() {
         if len as usize > max_bytes {
@@ -902,17 +902,18 @@ async fn read_capped_http_text(resp: reqwest::Response, max_bytes: usize) -> Res
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("external MCP read failed: {e}"))?;
-        let rem = max_bytes.saturating_sub(out.len());
-        if bytes.len() > rem {
-            out.extend_from_slice(&bytes[..rem]);
-            break;
-        }
-        out.extend_from_slice(&bytes);
+        out.extend_from_slice(&bytes[..bytes.len().min(max_bytes - out.len())]);
         if out.len() >= max_bytes {
             break;
         }
+        if matches!(out.last(), Some(b'}' | b'\n')) {
+            let answer = parse_json_or_sse_response(&String::from_utf8_lossy(&out));
+            if let Some(answer) = answer.filter(|v| v.get("result").or(v.get("error")).is_some()) {
+                return Ok(answer);
+            }
+        }
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    parse_json_or_sse_response(&String::from_utf8_lossy(&out)).ok_or_else(|| "external MCP: invalid response".into())
 }
 
 fn parse_json_or_sse_response(raw: &str) -> Option<Value> {
