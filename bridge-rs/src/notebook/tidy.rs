@@ -160,6 +160,8 @@ pub fn turns(messages: &[Dict]) -> Vec<Turn> {
                 } else {
                     // without the app's note that it answered at once (instant_reply.rs)
                     match crate::threads::timeline::person_text(&crate::instant_reply::without_note(&raw)) {
+                        // (another agent's message, a new one's brief from Bip: not the person's either)
+                        Some(words) if crate::threads::timeline::peer_of(&words).is_some() => String::new(),
                         Some(words) => tk::squeeze(&words),
                         // the bridge's own words added during the answer: the turn goes on
                         None if raw.contains(crate::threads::timeline::STEER_OPEN) => continue,
@@ -1142,6 +1144,13 @@ mod tests {
         let mut kept = tidy(vec![]);
         kept.insert("read".into(), json!({"vie": now - 10.0}));
         assert_eq!((read_from(&kept, "vie", now), read_from(&kept, "new", now)), (now - 10.0, now - 60.0));
+    }
+
+    /// 30/12: a new agent's role, in Bip's brief to it, was filed on « You » as something the person had said.
+    #[test]
+    fn another_agents_message_is_no_turn_of_the_persons() {
+        let brief = format!("{}\nMessage from Bip (@agent): Welcome, Family! Your role: the kids' appointments.", crate::launch::note("Bip"));
+        assert!(keep(turns(&[message("user", &brief), message("assistant", "I start tomorrow.")])).is_empty());
     }
 
     /// 05/12: a sub-agent's report (one, or a batch behind Hermes' header) is no turn of the person's, and the agent's
