@@ -3,6 +3,7 @@
   {"icon": "checkmark.circle", "fr": "Tes agents vont jusqu’au bout", "en": "Your agents see things through", "de": "Deine Agenten bringen es zu Ende", "es": "Tus agentes llegan hasta el final"},
   {"icon": "questionmark.bubble", "fr": "Une question utile par routine", "en": "One useful question per routine", "de": "Eine gute Frage pro Routine", "es": "Una pregunta útil por rutina"},
   {"icon": "square.and.arrow.up", "fr": "Partage un fichier avec un agent", "en": "Share a file with an agent", "de": "Dateien mit Agenten teilen", "es": "Comparte un archivo con un agente"},
+  {"icon": "square.grid.2x2", "fr": "Réglages et Applis, plus clairs", "en": "Settings and Apps, clearer", "de": "Einstellungen und Apps, klarer", "es": "Ajustes y Apps, más claros"},
   {"icon": "wrench.adjustable", "fr": "Notion et GitHub répondent à nouveau", "en": "Notion and GitHub answer again", "de": "Notion und GitHub antworten wieder", "es": "Notion y GitHub vuelven a responder"},
   {"icon": "creditcard", "fr": "Les paiements passent mieux", "en": "Payments go through better", "de": "Zahlungen klappen besser", "es": "Los pagos funcionan mejor"},
   {"icon": "stop.circle", "fr": "« Arrêter » arrête tout de suite", "en": "“Stop” stops at once", "de": "„Stoppen“ hält sofort an", "es": "«Detener» detiene al momento"},
