@@ -2753,7 +2753,8 @@ impl RustAgentRuntime {
                         resp.finish_reason.as_deref(), reasoning).await;
                     self.record_real_turn_ok(&agent.name);
                     if told {
-                        self.one_question(&handle, &agent, endpoint, messages, &toolset, base_reasoning, &usage_tracker).await;
+                        let schemas = std::mem::take(&mut toolset.direct_schemas);
+                        self.one_question(handle, agent, endpoint.clone(), messages, schemas, base_reasoning, usage_tracker);
                     }
                     return;
                 }
@@ -2793,7 +2794,8 @@ impl RustAgentRuntime {
                 }
                 handle.finish_reply(stored, final_output, disposition);
                 if told {
-                    self.one_question(&handle, &agent, endpoint, messages, &toolset, base_reasoning, &usage_tracker).await;
+                    let schemas = std::mem::take(&mut toolset.direct_schemas);
+                        self.one_question(handle, agent, endpoint.clone(), messages, schemas, base_reasoning, usage_tracker);
                 }
                 return;
             }
@@ -3509,30 +3511,32 @@ impl RustAgentRuntime {
     }
 
     /// A routine's report told: its one question to the person (routines.rs `question_turn`), asked of its own run, whose
-    /// prompt is in the cache. One more model call: no tool runs, nothing of it is kept in the conversation.
+    /// prompt is in the cache. One more model call: no tool runs, nothing of it is kept in the conversation. The run is
+    /// over: this has its own lifetime, and holds neither its conversation nor a restart (lost, the next run asks).
     #[allow(clippy::too_many_arguments)]
-    async fn one_question(
-        &self, handle: &RunHandle, agent: &AgentConfig, endpoint: &profile::ModelEndpoint, mut messages: Vec<Value>,
-        toolset: &tools::ResolvedToolset, reasoning: Option<Value>, usage: &RunUsageTracker,
+    fn one_question(
+        self: Arc<Self>, handle: Arc<RunHandle>, agent: AgentConfig, endpoint: profile::ModelEndpoint, mut messages: Vec<Value>,
+        schemas: Vec<Value>, reasoning: Option<Value>, usage: Arc<RunUsageTracker>,
     ) {
-        let (run, session, done) = {
-            let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.run_id.clone(), st.session_id.clone(), st.status == "completed")
-        };
-        let Some(bridge) = self.bridge.get().and_then(std::sync::Weak::upgrade).filter(|_| done) else { return };
-        let state = crate::app::AppState(bridge);
-        let Some(routine) = crate::routines::of_session(&state, agent, &session).await else { return };
-        let Some(ask) = crate::routines::question_turn(&self.config.get(), &routine) else { return };
-        messages.push(json!({"role": "user", "content": ask}));
-        let options = llm::CallOptions { no_retry: true, reasoning, stream: true, ..Default::default() };
-        let none = HashSet::new();
-        let call = llm::chat_once(&self.http, endpoint, &messages, &toolset.direct_schemas, &options, &none, |_| {});
-        // (at home a model that thinks takes minutes; nobody waits)
-        let Ok(Ok(answer)) = tokio::time::timeout(Duration::from_secs(300), call).await else { return };
-        usage.record(&endpoint.model, &answer.usage);
-        let heard = messages[1..].iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
-        let agent = agent.clone();
-        tokio::spawn(async move { crate::routines::ask_once(&state, &agent, &routine, &run, &answer.content, &heard).await });
+        tokio::spawn(async move {
+            let (run, session, done) = {
+                let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+                (st.run_id.clone(), st.session_id.clone(), st.status == "completed")
+            };
+            let Some(bridge) = self.bridge.get().and_then(std::sync::Weak::upgrade).filter(|_| done) else { return };
+            let state = crate::app::AppState(bridge);
+            let Some(routine) = crate::routines::of_session(&state, &agent, &session).await else { return };
+            let Some(ask) = crate::routines::question_turn(&self.config.get(), &routine) else { return };
+            messages.push(json!({"role": "user", "content": ask}));
+            let options = llm::CallOptions { no_retry: true, reasoning, stream: true, ..Default::default() };
+            let none = HashSet::new();
+            let call = llm::chat_once(&self.http, &endpoint, &messages, &schemas, &options, &none, |_| {});
+            // (at home a model that thinks takes minutes; nobody waits)
+            let Ok(Ok(answer)) = tokio::time::timeout(Duration::from_secs(300), call).await else { return };
+            usage.record(&endpoint.model, &answer.usage);
+            let heard = messages[1..].iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
+            crate::routines::ask_once(&state, &agent, &routine, &run, &answer.content, &heard).await;
+        });
     }
 
     /// The browser's question before a press (second_look.rs): what the turn's own model says it does, or the person's yes.
