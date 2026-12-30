@@ -47,7 +47,9 @@ def podman(tmp_path_factory):
     call.env = env
     yield call
     call("rm", "--all", "--force", "--time", "0")
-    call("unshare", "sh", "-c", 'umount -l "$0/containers/storage/overlay"; rm -rf "$0"', f"{root}/store")
+    # (a removed container's own cleanup may still write there for a moment, seen red once on 30/12)
+    call("unshare", "sh", "-c", 'umount -l "$0/containers/storage/overlay"; for n in 1 2 3 4 5; do rm -rf "$0" && exit; sleep 1; done; exit 1',
+         f"{root}/store")
 
 
 @pytest.fixture

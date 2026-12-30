@@ -187,9 +187,9 @@ impl ModelStream {
     }
 }
 
-/// The provider's safety filter, in OpenAI's word or GLM's.
+/// The provider's safety filter, in OpenAI's word, GLM's or Claude's.
 fn refused(finish_reason: Option<&str>) -> bool {
-    matches!(finish_reason, Some("content_filter" | "sensitive"))
+    matches!(finish_reason, Some("content_filter" | "sensitive" | "refusal"))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -468,9 +468,12 @@ fn dsml_calls(mut text: &str, allowed: &HashSet<String>) -> Option<Vec<ToolCall>
 }
 
 static DEEPSEEK_CALL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)<[|｜]tool[▁_]call[▁_]begin[|｜]>\s*function<[|｜]tool[▁_]sep[|｜]>([A-Za-z0-9_.:-]+)\s*```(?:json)?\s*(\{.*?\})\s*```\s*<[|｜]tool[▁_]call[▁_]end[|｜]>")
+    Regex::new(r"(?is)<[|｜]tool[▁_]call[▁_]begin[|｜]>\s*(?:function<[|｜]tool[▁_]sep[|｜]>)?([A-Za-z0-9_.:-]+)\s*(?:<[|｜]tool[▁_]sep[|｜]>)?\s*(?:```(?:json)?)?\s*(\{.*?\})\s*(?:```)?\s*<[|｜]tool[▁_]call[▁_]end[|｜]>")
         .expect("valid regex")
 });
+/// What DeepSeek V3 and V3.1 write around their calls.
+static DEEPSEEK_CALLS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<[|｜]tool[▁_]calls[▁_](?:begin|end)[|｜]>").expect("valid regex"));
 static ANY_MARKUP_TAG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)</?(?:tool_call|arg_key|arg_value|function_call|[|｜]DSML|[|｜]tool)").expect("valid regex"));
 
@@ -516,7 +519,7 @@ pub fn recover_leaked_tool_calls(
         }
         let remainder = TOOL_CALL_TAG.replace_all(trimmed, "");
 
-        // DeepSeek V3 native <|tool_call_begin|>
+        // DeepSeek V3 native <|tool_call_begin|>, V3.1's without « function » nor a code block
         for cap in DEEPSEEK_CALL.captures_iter(trimmed) {
             let name = cap[1].trim();
             if allowed_tools.contains(name) {
@@ -528,6 +531,7 @@ pub fn recover_leaked_tool_calls(
             }
         }
         let remainder = DEEPSEEK_CALL.replace_all(&remainder, "");
+        let remainder = DEEPSEEK_CALLS.replace_all(&remainder, "");
 
         // Security audit invariant (patch 0010): if ANY non-markup prose remains alongside recovered calls, reject!
         if !recovered.is_empty() && !remainder.trim().is_empty() {
@@ -770,6 +774,7 @@ async fn chat<F>(
 where
     F: FnMut(&str),
 {
+    let messages = &*if endpoint.blind { Cow::Owned(without_photos(messages)) } else { Cow::Borrowed(messages) };
     // Each changed prompt for an empty reply has its own transport window.
     // The total number of requests is still shared, including those recoveries.
     let start = tokio::time::Instant::now();
@@ -806,6 +811,36 @@ fn user_text(message: &Value) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// A model that does not see refuses a request with a photo in it, and every one after: words in its place.
+fn without_photos(messages: &[Value]) -> Vec<Value> {
+    let mut messages = messages.to_vec();
+    let parts = messages.iter_mut().filter_map(|m| m.get_mut("content")?.as_array_mut()).flatten();
+    for part in parts.filter(|p| p["type"] == "image_url") {
+        *part = json!({"type": "text", "text": "[A photo is here: the model you run on can't see images.]"});
+    }
+    messages
+}
+
+/// A message with photos, in the provider's own parts: its words as `kind`, each photo's address through `photo`. None: words only.
+fn with_photos(message: &Value, kind: &str, photo: impl Fn(&str) -> Value) -> Option<Value> {
+    let parts = message["content"].as_array()?;
+    parts.iter().any(|p| p["type"] == "image_url").then(|| {
+        parts.iter().filter_map(|p| match p["image_url"]["url"].as_str() {
+            Some(url) => Some(photo(url)),
+            None => p["text"].as_str().filter(|t| !t.is_empty()).map(|t| json!({"type": kind, "text": t})),
+        }).collect()
+    })
+}
+
+/// A photo as Claude takes it: its type and its data apart, or its address.
+fn claude_photo(url: &str) -> Value {
+    let source = match url.strip_prefix("data:").and_then(|u| u.split_once(";base64,")) {
+        Some((mime, data)) => json!({"type": "base64", "media_type": mime, "data": data}),
+        None => json!({"type": "url", "url": url}),
+    };
+    json!({"type": "image", "source": source})
+}
+
 async fn chat_once_openai_responses<F>(
     call: &mut retry::Call<'_>,
     endpoint: &ModelEndpoint,
@@ -831,8 +866,9 @@ where
                 }
             }
             "user" => {
-                let text = user_text(m);
-                input.push(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}));
+                let content = with_photos(m, "input_text", |url| json!({"type": "input_image", "image_url": url}))
+                    .unwrap_or_else(|| json!([{"type": "input_text", "text": user_text(m)}]));
+                input.push(json!({"type": "message", "role": "user", "content": content}));
             }
             "assistant" => {
                 if let Some(s) = m.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -937,7 +973,7 @@ where
                 tool_calls,
                 finish_reason: val.get("status").and_then(Value::as_str).map(str::to_string),
                 usage,
-                content_filtered: false,
+                content_filtered: refused(val["incomplete_details"]["reason"].as_str()),
                 call_markup_only: false,
                 cut_calls: false,
                 interrupted_by_steer: false,
@@ -981,8 +1017,13 @@ where
                         }
                     }
                 }
-                "response.completed" => {
-                    finish_reason = Some("stop".into());
+                "response.failed" => retry::check_stream_error(&ev["response"], content.is_empty() && fc_by_item.is_empty())?,
+                "response.completed" | "response.incomplete" => {
+                    finish_reason = Some(match ev["response"]["incomplete_details"]["reason"].as_str() {
+                        None => "stop",
+                        Some("content_filter") => "content_filter",
+                        Some(_) => "incomplete",
+                    }.to_string());
                     if let Some(u) = ev.get("response").and_then(|r| r.get("usage")) {
                         usage = responses_usage(u);
                     }
@@ -1000,9 +1041,9 @@ where
         content,
         reasoning: String::new(),
         tool_calls,
+        content_filtered: refused(finish_reason.as_deref()),
         finish_reason,
         usage,
-        content_filtered: false,
         call_markup_only: false,
         cut_calls,
         interrupted_by_steer: stream.steered,
@@ -1035,8 +1076,8 @@ where
                 }
             }
             "user" => {
-                let text = user_text(m);
-                anthropic_msgs.push(json!({"role": "user", "content": text}));
+                let content = with_photos(m, "text", claude_photo).unwrap_or_else(|| json!(user_text(m)));
+                anthropic_msgs.push(json!({"role": "user", "content": content}));
             }
             "assistant" => {
                 let mut blocks: Vec<Value> = Vec::new();
@@ -1172,9 +1213,9 @@ where
                 content,
                 reasoning,
                 tool_calls,
+                content_filtered: refused(finish_reason.as_deref()),
                 finish_reason,
                 usage,
-                content_filtered: false,
                 call_markup_only: false,
                 cut_calls: false,
                 interrupted_by_steer: false,
@@ -1258,9 +1299,9 @@ where
         content,
         reasoning,
         tool_calls,
+        content_filtered: refused(finish_reason.as_deref()),
         finish_reason,
         usage,
-        content_filtered: false,
         call_markup_only: false,
         cut_calls,
         interrupted_by_steer: stream.steered,

@@ -45,6 +45,8 @@ pub struct ModelEndpoint {
     pub base_url: String,
     pub api_key: String,
     pub supports_vision: bool,
+    /// The settings say it does not see (`supports_vision: false`; nothing written: nobody knows, photos go).
+    pub blind: bool,
     pub default_reasoning_effort: Option<String>,
     pub provider_order: Vec<String>,
     /// Extra top-level request body fields from `providers.<name>.extra_body` (e.g. EUrouter `provider` routing + privacy!).
@@ -608,6 +610,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         base_url,
         api_key,
         supports_vision,
+        blind: !bool_at(&cfg, &["model", "supports_vision"], bool_at(&hub_cfg, &["model", "supports_vision"], true)),
         default_reasoning_effort,
         provider_order,
         extra_body,
@@ -650,6 +653,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
             base_url: u,
             api_key: if k.is_empty() { model.api_key.clone() } else { k },
             supports_vision: true,
+            blind: false,
             default_reasoning_effort: None,
             provider_order: Vec::new(),
             extra_body: eb,
@@ -678,6 +682,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
                 base_url: u,
                 api_key: k,
                 supports_vision: false,
+                blind: false,
                 default_reasoning_effort: None,
                 provider_order: Vec::new(),
                 extra_body: serde_json::Map::new(),

@@ -178,7 +178,8 @@ fn choose(config: &Config, calls: &[(String, Option<String>, String)], reply: &s
 /// The screens of `topic` whose label `text` names in whole words (in `lang`), each with where: the first named first
 /// (at one place the longest: « Google Calendar » before « Google »).
 fn named(config: &Config, topic: &str, lang: &str, text: &str) -> Vec<(usize, &'static str)> {
-    let text = text.to_lowercase();
+    let plain = |words: &str| words.to_lowercase().replace('’', "'");   // « l'agent », typed either way
+    let text = plain(text);
     let mut found: Vec<(usize, std::cmp::Reverse<usize>, &'static str)> = of_topic(config, topic)
         .into_iter()
         .filter_map(|id| {
@@ -189,7 +190,7 @@ fn named(config: &Config, topic: &str, lang: &str, text: &str) -> Vec<(usize, &'
             });
             let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
             [label(id, lang), android].into_iter().flatten().filter_map(|name| {
-                let name = name.to_lowercase();
+                let name = plain(name);
                 let whole = |at: usize| !word(text[..at].chars().next_back()) && !word(text[at + name.len()..].chars().next());
                 let at = text.match_indices(&name).map(|(at, _)| at).find(|at| whole(*at))?;
                 Some((at, std::cmp::Reverse(name.len()), id))
@@ -319,6 +320,8 @@ mod tests {
         assert_eq!(named("your e-mails and calendars"), Vec::<&str>::new());
         assert_eq!(named("Your mailboxes, then « iPhone calendar »"), ["tools.mail", "tools.calendar"]);
         assert_eq!(named("Contacts."), ["tools.contacts"]);
+        assert_eq!(named("Agent's email address"), named("Agent’s email address"));
+        assert_eq!(named("Agent's email address").len(), 1);
     }
 
     #[test]

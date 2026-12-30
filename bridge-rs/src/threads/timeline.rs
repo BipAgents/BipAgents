@@ -863,7 +863,9 @@ pub fn segment_part(
                     let called = called_tool(&name, &args, answered.and_then(|r| r.tool_name.as_deref()));
                     let status = match &result {
                         None => "running",
-                        Some(r) if failed_result(&called, r) => "failed",
+                        Some(r) if failed_result(&called, r) || answered.is_some_and(|a| {
+                            a.display_kind.as_deref() == Some(crate::agent_runtime::state_db::FAILED_TOOL)
+                        }) => "failed",
                         Some(_) => "done",
                     };
                     // erased after 30 days (old_results.rs): the step without its detail, as one that answered nothing

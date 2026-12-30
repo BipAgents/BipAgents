@@ -2462,9 +2462,9 @@ impl RunHub {
             }
         }
         if kind == MODEL_USAGE {
-            // the latest totals (a stream replayed after a reconnection repeats them)
+            // the latest totals (a stream replayed after a reconnection repeats them); none counted: the server never says
             let usage = RunUsage::of(&event.data);
-            if let Some(usage) = usage.filter(|u| st.usage.is_none_or(|seen| u.total() >= seen.total())) {
+            if let Some(usage) = usage.filter(|u| u.total() > 0 && st.usage.is_none_or(|seen| u.total() >= seen.total())) {
                 st.usage = Some(usage);
             }
         }
@@ -6688,6 +6688,9 @@ mod tests {
         let old = run("run_old");
         hub.limit_tokens("front", "run_old", 170_000);
         hub.dispatch(&old, started());
+        // nor a server that never says its tokens: the room estimates them itself (30/12: it read 0, and never stopped)
+        let unsaid = json!({"call": 1, "input_tokens": 0, "totals": {"input_tokens": 0, "output_tokens": 0}});
+        hub.dispatch(&old, SSEEvent::new(MODEL_USAGE, unsaid.as_object().cloned().unwrap(), "{}"));
         let progress = hub.run_progress("front", "run_old").unwrap();
         assert!(progress.usage.is_none() && !progress.capped);
         // Missing final usage on an interrupted stream. Estimate the next

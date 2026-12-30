@@ -435,6 +435,9 @@ impl std::ops::Deref for DbConnection<'_> {
     }
 }
 
+/// A tool's answer that says it failed or was refused: its words alone don't, once read again (threads/timeline.rs).
+pub(crate) const FAILED_TOOL: &str = "failed_tool";
+
 // The lab only tags rows it creates in a private, non-cohabiting profile.
 // No extra assistant message, tool history, or change to the Hermes schema.
 pub(crate) const ROUTINE_REPLY: &str = "bip_routine_reply_v1";

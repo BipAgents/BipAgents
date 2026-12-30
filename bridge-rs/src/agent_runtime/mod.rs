@@ -2811,6 +2811,19 @@ impl RustAgentRuntime {
                 if told {
                     messages.push(assistant_message(&final_output, reasoning.filter(|_| flash), None));
                 }
+                // Nothing said and nothing done: the person reads why, and the bridge counts it, as Hermes' own line.
+                if final_output.is_empty() && disposition.is_none() && !task && !live_notes && automation.is_none()
+                    && messages.len() == prefix_len
+                {
+                    let name = if agent.display_name.trim().is_empty() { &agent.name } else { &agent.display_name };
+                    let line = crate::no_reply::plain(name, &crate::handback::language_for_text(&cfg, &agent, &display_user_text));
+                    if let Err(error) = db.append_message(
+                        &session_id, "assistant", Some(&line), None, None, None, None, None, None, Some("failed_turn"),
+                    ) {
+                        tracing::warn!(%error, "could not store the line of a mute turn");
+                    }
+                    final_output = crate::no_reply::HERMES_PREFIXES[0].into();
+                }
                 handle.finish_reply(stored, final_output, disposition);
                 if told {
                     let schemas = std::mem::take(&mut toolset.direct_schemas);
@@ -2976,7 +2989,7 @@ impl RustAgentRuntime {
                         Some(&tc.name),
                         None,
                         None,
-                        None,
+                        (is_err || refused).then_some(state_db::FAILED_TOOL),
                     );
                     if !handle.tool_stored(stored, "tool_result_storage_failed") {
                         return;
