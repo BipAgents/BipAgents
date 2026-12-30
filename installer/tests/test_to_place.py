@@ -564,7 +564,7 @@ def test_a_computer_that_restarted_after_the_send_follows_it_to_its_end(computer
 
 def test_what_follows_a_send_starts_with_the_computer_and_goes_with_its_end(tmp_path, monkeypatch):
     ran = []
-    runner = SimpleNamespace(dry=False, run=lambda args, **k: ran.append(args[2:]))
+    runner = SimpleNamespace(run=lambda args, **k: ran.append(args[2:]))
     for system, path in (("linux", ".config/systemd/user/bipagents-send.service"),
                          ("darwin", "Library/LaunchAgents/io.github.bipagents.send.plist")):
         monkeypatch.setattr(to_place.sys, "platform", system)
@@ -574,7 +574,7 @@ def test_what_follows_a_send_starts_with_the_computer_and_goes_with_its_end(tmp_
         assert "WantedBy=default.target" in text if system == "linux" else "<key>RunAtLoad</key><true/>" in text
         to_place.at_boot(runner, tmp_path, False)
         assert not (tmp_path / path).exists()
-    assert ran == [["enable", "bipagents-send"], ["disable", "bipagents-send"]]
+    assert ran == [["enable", "bipagents-send.service"], ["disable", "bipagents-send.service"]]
 
 
 SENT = ["copy", "stop", "copy", "upload", "follow", "stop for good"]

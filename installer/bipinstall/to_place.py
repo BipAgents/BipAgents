@@ -73,8 +73,7 @@ PLACE_DATA = {"sleep.json", "bridge", "voices", "search", "device-keys.json", "r
 
 SEND_STATE = Path(".local/state/bipagents/send.json")   # and send.lock, held while a send the app asked for runs
 SILENCE = 3600   # a place that has the export and says nothing for that long: the agents run on the computer again
-FOLLOWER = "bipagents-send"   # what asks it again after this computer restarted (a Mac's: MAC_FOLLOWER)
-MAC_FOLLOWER = "io.github.bipagents.send"
+FOLLOWER = ".config/systemd/user/bipagents-send.service"   # what asks it again after this computer restarted
 
 
 class PlaceError(Exception):
@@ -361,45 +360,38 @@ def weight(inv: moving.Inventory) -> int:
 
 
 def at_boot(runner: hermes.Runner, home: Path, on: bool) -> None:
-    """A place still has to say how it went: if this computer restarts meanwhile, `send --follow` asks it (`settle`)."""
+    """`send --follow` when this computer starts, for as long as the place still has to say how it went (`settle`)."""
     from . import stack
     from .__main__ import INSTALLER_PYTHON
-    program, env = [str(INSTALLER_PYTHON), "-m", "bipinstall", "send", "--follow"], {"PYTHONPATH": str(moving.REPO / "installer")}
-    mac = sys.platform == "darwin"
-    if mac:   # read at the next login
-        path = home / "Library" / "LaunchAgents" / f"{MAC_FOLLOWER}.plist"
-        text = stack.launchd_plist(MAC_FOLLOWER, program, moving.REPO, env, Path("/dev/null"), keep_alive=False)
-    else:
-        path = home / ".config" / "systemd" / "user" / f"{FOLLOWER}.service"
-        text = stack.systemd_unit("BipAgents: a send to a place followed to its end", program, moving.REPO, env)
-    if on and not runner.dry:
+    mac, name = sys.platform == "darwin", "io.github.bipagents.send"
+    path = home / (f"Library/LaunchAgents/{name}.plist" if mac else FOLLOWER)
+    run = ([str(INSTALLER_PYTHON), "-m", "bipinstall", "send", "--follow"], moving.REPO,
+           {"PYTHONPATH": str(moving.REPO / "installer")})
+    if on:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        path.write_text(stack.launchd_plist(name, *run, Path("/dev/null"), keep_alive=False) if mac
+                        else stack.systemd_unit("BipAgents: a send to a place followed to its end", *run))
     if not mac:
-        runner.run(["systemctl", "--user", "enable" if on else "disable", FOLLOWER], check=False)
-    if not on and not runner.dry:
+        runner.run(["systemctl", "--user", "enable" if on else "disable", path.name], check=False)
+    if not on:
         path.unlink(missing_ok=True)
 
 
 def settle(runner: hermes.Runner, home: Path) -> None:
     """The end of a send the place has whole, here or after this computer restarted: the agents stay stopped here once
-    the place has put them in; anything else, they start again here."""
+    the place says they are in; anything else, they start again here."""
     record = home / ".config" / "bipagents" / moving.MOVED
-    try:
-        noted = json.loads(record.read_text(encoding="utf-8"))
-        there = noted.pop("follow")
-    except (OSError, ValueError, KeyError):   # settled already, or started again by hand
-        noted = there = None
+    noted = json.loads(record.read_text(encoding="utf-8")) if record.exists() else {}   # (none: started again by hand)
+    there = noted.pop("follow", None)
     state = outcome(*there, SILENCE) if there else "done"
     if state != "done":
         moving.resume(runner, home)
-    elif there and record.exists():
-        record.write_text(json.dumps(noted, indent=2) + "\n", encoding="utf-8")
+    elif record.exists():
+        record.write_text(json.dumps(noted) + "\n", encoding="utf-8")
     at_boot(runner, home, False)
-    if state == "failed":
-        raise PlaceError("your place couldn't put them in and is as it was: your agents run here again", "place_failed")
     if state != "done":
-        raise PlaceError("your place didn't say it has them: your agents run here again")
+        raise PlaceError("your place couldn't put them in: your agents run here again", "place_failed") \
+            if state == "failed" else PlaceError("your place didn't say it has them: your agents run here again")
 
 
 def deliver(inv: moving.Inventory, host: str, port: int, code: str, runner: hermes.Runner, home: Path, keep: bool,
@@ -478,13 +470,11 @@ def send_main(argv: List[str]) -> int:
         if not (home / ".config" / "bipagents" / moving.MOVED).exists():
             from .detect import detect
             moving.resume(runner, home, moving.services(home, detect().system))
-        elif (home / ".config" / "systemd" / "user" / f"{FOLLOWER}.service").exists():   # killed later: still followed
-            runner.run(["systemctl", "--user", "start", FOLLOWER], check=False)
+        elif (home / FOLLOWER).exists():   # killed later: still followed
+            runner.run(["systemctl", "--user", "start", Path(FOLLOWER).name], check=False)
         return 0
-    if args.follow:
-        with contextlib.suppress(OSError, ValueError):
-            going = json.loads((home / SEND_STATE).read_text(encoding="utf-8"))
-            args.from_app = going["id"] if going.get("state") in ("sending", "importing") else None
+    if args.follow and (home / SEND_STATE).exists():   # the app asked for it
+        args.from_app = json.loads((home / SEND_STATE).read_text(encoding="utf-8")).get("id")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))   # stopped: `deliver` puts back what it stopped
     app = FromApp(home, args.from_app) if args.from_app else None
     code = normalize_code(sys.stdin.readline() if app and not args.follow else args.code)
