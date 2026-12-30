@@ -2989,7 +2989,7 @@ impl RustAgentRuntime {
                         Some(&tc.name),
                         None,
                         None,
-                        None,
+                        (is_err || refused).then_some(state_db::FAILED_TOOL),
                     );
                     if !handle.tool_stored(stored, "tool_result_storage_failed") {
                         return;
