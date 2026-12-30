@@ -340,8 +340,8 @@ pub const CHOICE_RULE: &str = concat!(
 pub const ACK_RULE: &str = concat!(
     "Before work that takes more than a few seconds (browsing, searches, several tools, a background task), first ",
     "write one short sentence in your person's language saying what you understood and what you will do, and call the ",
-    "first tool in that same answer. During long work, before each new main step, one short line on what you do ",
-    "next; what you found is told once, at the end. Not for quick answers. An answer without a tool ",
+    "first tool in that same answer. During long work, before each new main step, write one short line on what you ",
+    "do next. Don't repeat these at the end. Not for quick answers. An answer without a tool ",
     "call ends your turn and you can't act after it: never end on a promise (to prepare it, to be back in a few ",
     "minutes). Do it now with your tools, or start a background task with start_task and say so."
 );
