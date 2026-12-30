@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><title>Paiement</title></head>
+<body>
+<!-- A card form without autocomplete tokens; its expiry as `?dates=[[id, label, placeholder], …]` says. -->
+<p>Total à payer : 12,50 €</p>
+<form onsubmit="event.preventDefault(); location.href='done.html'">
+  <p><label for="numero">Numéro de carte</label> <input id="numero"></p>
+  <div id="dates"></div>
+  <p><label for="crypto">Cryptogramme</label> <input id="crypto"></p>
+  <button type="submit">Payer 12,50 €</button>
+</form>
+<script>
+  for (const [id, label, placeholder] of JSON.parse(new URLSearchParams(location.search).get("dates"))) {
+    const said = document.createElement("label"), input = document.createElement("input");
+    said.htmlFor = input.id = input.name = id;
+    said.textContent = label;
+    input.placeholder = placeholder;
+    document.getElementById("dates").append(said, input);
+  }
+</script>
+</body></html>
