@@ -199,7 +199,8 @@ def test_the_agent_searches_reads_and_drafts_in_its_mailboxes_only(bridges, fake
                                                   "body": "Oui, avec plaisir !", "reply_to_id": f"{account}|INBOX|102"},
                            token=TOKEN))
     assert drafted == ("Draft saved in Proton (Proton Mail Bridge / hydroxide) › Brouillons, to sam@example.com. No "
-                       "file attached. Tell the person: they read it and send it themselves.")
+                       "file attached. If its text says one is, write it again without that (`replace`): they may send "
+                       "it as it stands. Tell the person: they read it and send it themselves.")
     folder, flags, raw = fakes.imap.appended[-1]
     sent = email.message_from_bytes(raw, policy=email.policy.default)
     assert folder == "Brouillons" and flags == "(\\Draft)" and sent["In-Reply-To"] == "<s1@example.com>"

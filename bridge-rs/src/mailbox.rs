@@ -1301,7 +1301,11 @@ pub(crate) fn draft_saved(place: &str, to: &str, sent_by: &[String], files: &[(S
     let elsewhere = !sent_by.is_empty() && header_addresses(to).iter().any(|a| !sent_by.contains(a));
     let from = if elsewhere { format!(" (its Reply-To; the e-mail came from {})", sent_by.join(", ")) } else { String::new() };
     let enclosed = files.iter().map(|(name, size)| format!("{name} ({} KB)", size.div_ceil(1024))).collect::<Vec<_>>();
-    let enclosed = if files.is_empty() { "No file attached.".into() } else { format!("Attached: {}.", enclosed.join(", ")) };
+    let enclosed = if files.is_empty() {
+        "No file attached. If its text says one is, write it again without that (`replace`): they may send it as it stands.".into()
+    } else {
+        format!("Attached: {}.", enclosed.join(", "))
+    };
     let earlier = match earlier {
         None => "",
         Some(true) => " It is in place of your earlier one, now in the trash.",
