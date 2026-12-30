@@ -46,11 +46,14 @@ pub const UPLOAD_CONTEXT: &str = "bipagents-import-upload-v1";
 pub const ALPHABET: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub const CODE_LENGTH: usize = 16;
 pub const CODE_SECONDS: f64 = 3600.0;
-/// An import still « running » after that stopped half-way (the server restarted).
-pub const STALE_SECONDS: f64 = 2.0 * 3600.0;
+/// The installer takes its lock within that long: an import nothing holds after that stopped half-way (the server
+/// restarted).
+pub const START_SECONDS: f64 = 60.0;
 pub const MAX_BYTES: u64 = 10 * (1 << 30);
 /// Left free on the server beyond the export unpacked (about three times its size).
 pub const SPARE_BYTES: u64 = 2 * (1 << 30);
+/// A sending that says nothing for that long is over (the computer gives up after two minutes: to_place.py `upload`).
+const QUIET: std::time::Duration = std::time::Duration::from_secs(180);
 pub const FOLDER: &str = ".local/state/bipagents/import";
 pub const UNIT: &str = "bipagents-import";
 pub const INSTALLER: &str = "https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.sh";
@@ -224,10 +227,11 @@ impl Imports {
     pub fn importing(&self) -> bool {
         let step = self.progress();
         let truthy = |k: &str| step.get(k).map(crate::py::truthy).unwrap_or(false);
+        // (« done » is written as soon as the agents are in: told once the bridge came back with them, and settled)
         !step.is_empty()
-            && !truthy("done")
             && !truthy("error")
-            && (self.clock)() - float_of(step.get("at")) < STALE_SECONDS
+            && (held(&self.folder().join("import.lock"))
+                || (!truthy("done") && (self.clock)() - float_of(step.get("at")) < START_SECONDS))
     }
 
     pub fn new_code(&self, config: &Config) -> ApiResult<Value> {
@@ -280,6 +284,9 @@ impl Imports {
             if truthy("error") {
                 return with("failed", step.get("error").cloned());
             }
+            if self.importing() {
+                return with("importing", None);
+            }
             if truthy("done") {
                 // what of the agents stayed on the computer (installer/bipinstall/profile_guard.py labels: `mcp:<name>`,
                 // `hooks`, `plugins`, `sandbox`…), for the app to say once
@@ -289,10 +296,7 @@ impl Imports {
                 }
                 return done;
             }
-            if (self.clock)() - float_of(step.get("at")) >= STALE_SECONDS {
-                return with("failed", Some(json!("the import stopped half-way")));
-            }
-            return with("importing", None);
+            return with("failed", Some(json!("the import stopped half-way")));
         }
         let replaces: Vec<&str> = config.agents.values().map(|a| a.display_name.as_str()).collect();
         let Some(code) = self.code() else {
@@ -377,7 +381,8 @@ impl Imports {
         let mut out = tokio::fs::File::from_std(file);
         let mut stream = body.into_data_stream();
         let mut received: u64 = 0;
-        while let Some(chunk) = stream.next().await {
+        // (a network gone without a word: else « receiving » for good, and no new code)
+        while let Ok(Some(chunk)) = tokio::time::timeout(QUIET, stream.next()).await {
             let Ok(chunk) = chunk else {
                 return Err(HttpError::new(400, "the sending stopped: start it again"));
             };
@@ -409,6 +414,11 @@ impl Imports {
             .map_err(anyhow::Error::from)?;
         Ok(())
     }
+}
+
+/// Whether the installer's run that took this lock still goes on.
+pub fn held(lock: &Path) -> bool {
+    std::fs::File::open(lock).is_ok_and(|f| f.try_lock().is_err())
 }
 
 /// `shutil.disk_usage(path).free`.
@@ -534,12 +544,24 @@ mod tests {
         .unwrap();
         assert_eq!(imports.status(&config)["state"], "importing");
         assert!(imports.importing());
-        *now.lock().unwrap() += STALE_SECONDS;
+        *now.lock().unwrap() += START_SECONDS;
+        let lock = std::fs::File::create(dir.path().join(FOLDER).join("import.lock")).unwrap();
+        lock.lock().unwrap(); // the installer's: a long one goes on
+        assert_eq!(imports.status(&config)["state"], "importing");
+        drop(lock); // the server restarted
         assert_eq!(
             imports.status(&config),
             json!({"state": "failed", "error": "the import stopped half-way", "step": 2, "total": 4, "label": null})
         );
         assert!(!imports.importing());
+        // the agents in, the installer still settling them: told at its end
+        std::fs::write(dir.path().join(FOLDER).join("progress.json"), r#"{"step": 4, "total": 4, "done": true}"#).unwrap();
+        let lock = std::fs::File::create(dir.path().join(FOLDER).join("import.lock")).unwrap();
+        lock.lock().unwrap();
+        assert_eq!(imports.status(&config)["state"], "importing");
+        assert!(imports.importing());
+        drop(lock);
+        assert_eq!(imports.status(&config)["state"], "done");
         // done: what stayed on the computer comes with it (profile_guard's labels), nothing when nothing did
         std::fs::write(
             dir.path().join(FOLDER).join("progress.json"),
