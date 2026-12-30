@@ -66,6 +66,12 @@
   {"text": "Je te laisse, bonne soirée", "goodbye": true},
   {"text": "Merci, c'est tout pour aujourd'hui", "goodbye": true},
   {"text": "I'll let you go, take care", "goodbye": true},
-  {"text": "bye", "goodbye": true}
+  {"text": "bye", "goodbye": true},
+  {"text": "Merci, c'est bon", "goodbye": false},
+  {"text": "C'est bon, merci", "goodbye": false},
+  {"text": "Lovely, night night", "goodbye": true},
+  {"text": "Estupendo, que descanses", "goodbye": true},
+  {"text": "Fijn, slaap lekker", "goodbye": true},
+  {"text": "Gute Nacht, schlaf gut", "goodbye": true}
  ]
 }
