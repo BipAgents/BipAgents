@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::Value;
 
 use crate::agents_admin::pyyaml;
@@ -50,11 +52,13 @@ pub struct ModelEndpoint {
     pub max_turns: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct McpServerSpec {
     pub name: String,
     pub url: Option<String>,
     pub headers: BTreeMap<String, String>,
+    /// `auth: oauth` (« Se connecter avec… »): where its access token is, renewed there by connections.rs.
+    pub token_file: Option<PathBuf>,
     pub command: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
@@ -252,12 +256,10 @@ pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<M
         name: crate::agent_tools::SERVER_NAME.to_string(),
         url: Some(crate::agent_tools::tools_url(config)),
         headers: auth.clone(),
-        command: None,
-        args: Vec::new(),
-        env: BTreeMap::new(),
         timeout_secs: 1800,
         call_context: true,
         untrusted: false,
+        ..Default::default()
     }];
 
     if crate::card_pay::offered(config, agent) {
@@ -265,12 +267,10 @@ pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<M
             name: crate::card_pay::SERVER_NAME.to_string(),
             url: Some(crate::card_pay::tools_url(config)),
             headers: auth.clone(),
-            command: None,
-            args: Vec::new(),
-            env: BTreeMap::new(),
             timeout_secs: 180,
             call_context: true,
             untrusted: false,
+            ..Default::default()
         });
     }
     if crate::vault_logins::offered(config, agent) {
@@ -278,12 +278,10 @@ pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<M
             name: crate::vault_logins::SERVER_NAME.to_string(),
             url: Some(crate::vault_logins::tools_url(config)),
             headers: auth.clone(),
-            command: None,
-            args: Vec::new(),
-            env: BTreeMap::new(),
             timeout_secs: 180,
             call_context: false,
             untrusted: false,
+            ..Default::default()
         });
     }
     if crate::connectors::offered(config, agent) {
@@ -291,12 +289,10 @@ pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<M
             name: crate::connectors::SERVER_NAME.to_string(),
             url: Some(crate::connectors::tools_url(config)),
             headers: auth.clone(),
-            command: None,
-            args: Vec::new(),
-            env: BTreeMap::new(),
             timeout_secs: 180,
             call_context: false,
             untrusted: false,
+            ..Default::default()
         });
     }
     if crate::handover::offered(config, agent) {
@@ -304,12 +300,10 @@ pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<M
             name: crate::handover::SERVER_NAME.to_string(),
             url: Some(crate::handover::tools_url(config)),
             headers: auth.clone(),
-            command: None,
-            args: Vec::new(),
-            env: BTreeMap::new(),
             timeout_secs: 180,
             call_context: true,
             untrusted: false,
+            ..Default::default()
         });
     }
     if crate::link_wallet::offered(config, agent) {
@@ -317,12 +311,10 @@ pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<M
             name: crate::link_wallet::SERVER_NAME.to_string(),
             url: Some(crate::link_wallet::tools_url(config)),
             headers: auth.clone(),
-            command: None,
-            args: Vec::new(),
-            env: BTreeMap::new(),
             timeout_secs: 180,
             call_context: false,
             untrusted: false,
+            ..Default::default()
         });
     }
 
@@ -331,12 +323,10 @@ pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<M
             name: crate::sandbox::SERVER_NAME.to_string(),
             url: Some(crate::sandbox::tools_url(config)),
             headers: auth,
-            command: None,
-            args: Vec::new(),
-            env: BTreeMap::new(),
             timeout_secs: 180,
             call_context: false,
             untrusted: true,
+            ..Default::default()
         });
     }
 
@@ -355,14 +345,12 @@ pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<M
             let call_context = spec_val.get("call_context").and_then(Value::as_bool).unwrap_or(true);
             servers.push(McpServerSpec {
                 name: crate::tool_diet::BROWSER_SERVER.to_string(),
-                url: None,
-                headers: BTreeMap::new(),
                 command: Some(cmd.to_string()),
                 args,
-                env: BTreeMap::new(),
                 timeout_secs,
                 call_context,
                 untrusted: true,
+                ..Default::default()
             });
         }
     }
@@ -396,7 +384,8 @@ pub fn parse_dotenv(path: &Path) -> HashMap<String, String> {
     out
 }
 
-/// Expands `${VAR}` or `$VAR` strictly from the agent's own merged `.env` (NEVER falling back to the bridge
+/// Expands `${VAR}` or `$VAR`, and a known `${VAR}` inside a value (« Bearer ${KEY} », how a service's key is written:
+/// services.rs), strictly from the agent's own merged `.env` (NEVER falling back to the bridge
 /// process's environment, preventing host secret leakage via a profile's `config.yaml`).
 fn expand_env(raw: &str, env: &HashMap<String, String>) -> String {
     if let Some(var) = raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
@@ -407,7 +396,8 @@ fn expand_env(raw: &str, env: &HashMap<String, String>) -> String {
             return env.get(var).cloned().unwrap_or_default();
         }
     }
-    raw.to_string()
+    static VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{([^{}]+)\}").unwrap());
+    VAR.replace_all(raw, |found: &regex::Captures| env.get(&found[1]).cloned().unwrap_or_else(|| found[0].to_owned())).into_owned()
 }
 
 fn load_yaml_json(path: &Path) -> Value {
@@ -819,6 +809,8 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
                         }
                     }
                 }
+                let token_file = (obj.get("auth").and_then(Value::as_str) == Some("oauth"))
+                    .then(|| profile_dir.join("mcp-tokens").join(format!("{name}.json")));
                 let timeout_secs = obj.get("timeout").and_then(Value::as_u64).unwrap_or(180);
                 let call_context = obj.get("call_context").and_then(Value::as_bool).unwrap_or(false);
                 let untrusted = obj.get("trust").and_then(Value::as_str) == Some("untrusted");
@@ -826,6 +818,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
                     name: name.clone(),
                     url,
                     headers,
+                    token_file,
                     command,
                     args,
                     env: senv,

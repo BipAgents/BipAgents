@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><title>Offrir une carte cadeau</title></head>
+<body>
+<!-- A shop that SELLS gift cards: its bank card form is a real one. `?label=`: the number's label. -->
+<h1>Carte cadeau</h1>
+<p>Total à payer : 12,50 €</p>
+<form id="gift-card-checkout" onsubmit="event.preventDefault(); location.href='done.html'">
+  <p><label for="pour">Nom sur la carte cadeau</label> <input id="pour"></p>
+  <p><label for="numero">Numéro de carte</label> <input id="numero" name="card_number"></p>
+  <p><label for="date">Date d'expiration</label> <input id="date" placeholder="MM/AA"></p>
+  <p><label for="crypto">Cryptogramme</label> <input id="crypto"></p>
+  <p><label for="titulaire">Titulaire de la carte</label> <input id="titulaire"></p>
+  <button type="submit">Payer 12,50 €</button>
+</form>
+<script>
+  const label = new URLSearchParams(location.search).get("label");
+  if (label) document.querySelector("label[for=numero]").textContent = label;
+</script>
+</body></html>

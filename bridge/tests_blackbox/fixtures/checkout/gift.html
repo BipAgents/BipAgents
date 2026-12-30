@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><title>Paiement</title></head>
+<body>
+<!-- A shop that takes gift and loyalty cards above the bank card. `?psp=` : the bank card's fields are in that
+     provider's frame; else in the page. -->
+<p>Total à payer : 12,50 €</p>
+<section>
+  <p><label for="gift">Numéro de carte cadeau</label> <input id="gift" name="card_number"></p>
+  <p><label for="giftcode">Code de sécurité</label> <input id="giftcode" name="security_code"></p>
+  <p><label for="loyal">Numéro de carte de fidélité</label> <input id="loyal"></p>
+  <p><label for="plain">Numéro de carte</label> <input id="plain" name="gift_card_number"></p>
+  <p><input id="token" aria-label="Gift card number" autocomplete="cc-number"></p>
+  <p><input id="bon" placeholder="Numéro de carte ou bon d'achat"> <input id="promo" name="promo" placeholder="Code promo"></p>
+</section>
+<form onsubmit="event.preventDefault(); location.href='done.html'">
+  <div id="card">
+    <p><label for="numero">Numéro de carte bancaire</label> <input id="numero" name="numero"></p>
+    <p><label for="date">Date d'expiration</label> <input id="date" placeholder="MM/AA"></p>
+    <p><label for="crypto">Cryptogramme</label> <input id="crypto"></p>
+  </div>
+  <button type="submit">Payer 12,50 €</button>
+</form>
+<script>
+  const psp = new URLSearchParams(location.search).get("psp");
+  if (psp) {
+    const frame = document.createElement("iframe");
+    frame.width = 600; frame.height = 200; frame.src = psp;
+    document.getElementById("card").replaceChildren(frame);
+  }
+</script>
+</body></html>

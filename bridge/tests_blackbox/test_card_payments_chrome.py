@@ -222,6 +222,51 @@ def test_a_french_form_with_selects(bridges, fakes):
         shop.shutdown()
 
 
+@pytest.mark.parametrize("where", ["page", "frame"])
+def test_the_card_never_goes_into_a_gift_or_loyalty_card_s_field(bridges, fakes, where):
+    # Hermes comparison, 30/12: « Numéro de carte cadeau » read as a card number, and the first field found won: the
+    # shop got the number, and the provider's frame stayed empty.
+    shop, provider = site(), site()
+    psp = f"?psp=http://localhost:{provider.server_port}/provider.html" if where == "frame" else ""
+    browser = Browser(f"http://127.0.0.1:{shop.server_port}/gift.html{psp}")
+    try:
+        bridge = pay_bridge(bridges, fakes, browser, change=test_providers("localhost"))
+        turn_on(bridge)
+        bridge.post("/v1/vault", headers=AUTH, json={**CARD, "sites": ["127.0.0.1"]})
+        result, _ = pay(bridge, ARGS)
+        values = browser.values()
+        page = values["gift.html"]
+        others = {k: page[k] for k in ("gift", "giftcode", "loyal", "plain", "token", "bon", "promo")}
+        assert set(others.values()) == {""}, others
+        assert result["isError"] is False, result
+        if where == "page":
+            assert (page["numero"], page["date"], page["crypto"]) == (NUMBER, EXPIRY, CODE)
+        else:
+            assert values["provider.html"]["number"] == "4242 4242 4242 4242" and values["provider.html"]["cvc"] == CODE
+        assert "moved on" in tool(bridge, "confirm_payment", {"button": "Payer 12,50 €"})["content"][0]["text"]
+    finally:
+        browser.stop()
+        shop.shutdown()
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("label", ["", "Numéro de carte bancaire pour payer votre carte cadeau", "Credit card number (gift card order)"])
+def test_a_shop_that_sells_gift_cards_is_paid_as_any_other(bridges, fakes, label):
+    shop = site()
+    browser = Browser(f"http://127.0.0.1:{shop.server_port}/gift-shop.html?" + urllib.parse.urlencode({"label": label}))
+    try:
+        bridge = pay_bridge(bridges, fakes, browser)
+        turn_on(bridge)
+        bridge.post("/v1/vault", headers=AUTH, json={**CARD, "sites": ["127.0.0.1"]})
+        result, _ = pay(bridge, ARGS)
+        assert result["isError"] is False, result
+        assert browser.values()["gift-shop.html"] == {"pour": "", "numero": NUMBER, "date": EXPIRY, "crypto": CODE,
+                                                      "titulaire": "Alex Martin"}
+    finally:
+        browser.stop()
+        shop.shutdown()
+
+
 def back_finds_nothing(browser, shown):
     """The tab on `shown` has no history before it: « back » (the agent's go_back) stays there, and no document the
     browser shows holds the card."""

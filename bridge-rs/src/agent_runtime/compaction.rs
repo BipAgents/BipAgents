@@ -7,9 +7,21 @@ use serde_json::Value;
 
 use super::state_db::{StateDb, StoredMessage};
 
+/// What a photo in a message costs the model, whatever its file weighs: about 1,500 tokens.
+const PHOTO_BYTES: usize = 5_000;
+
+/// A message's length for the model: its text, each photo (a `data:` address) at its fixed price.
+fn sent_bytes(m: &StoredMessage) -> usize {
+    let mut parts = m.api_content.as_ref().or(m.content.as_ref()).map_or("", String::as_str).split("data:image/");
+    parts.next().map_or(0, str::len) + parts.map(|part| {
+        let photo = part.find(|c: char| !c.is_ascii_alphanumeric() && !";,+/=.-".contains(c)).unwrap_or(part.len());
+        photo.min(PHOTO_BYTES) + part.len() - photo
+    }).sum::<usize>()
+}
+
 fn history_bytes(rows: &[StoredMessage]) -> usize {
     rows.iter().map(|m| {
-        m.api_content.as_ref().or(m.content.as_ref()).map_or(0, String::len)
+        sent_bytes(m)
             + m.tool_calls.as_ref().map_or(0, |calls| calls.to_string().len())
     }).sum()
 }
@@ -47,7 +59,7 @@ pub(super) fn compact_history_if_needed(
         if excess == 0 {
             break;
         }
-        let len = row.api_content.as_ref().or(row.content.as_ref()).map_or(0, String::len);
+        let len = sent_bytes(row);
         if len > OMITTED.len() {
             excess = excess.saturating_sub(len - OMITTED.len());
             row.api_content = None;
@@ -364,6 +376,32 @@ mod tests {
             db.append_message(&sid, "assistant", Some("Bilan complet."), None, None, None, None, None, None, None).unwrap();
         }
         assert!(sizes[10..].iter().sum::<usize>() / 20 < 111_534);
+    }
+
+    #[test]
+    fn a_photo_never_pushes_out_what_the_agent_read() {
+        let home = tempfile::tempdir().unwrap();
+        let db = StateDb::open(home.path()).unwrap();
+        let sid = db.create_session_for("Test", "bip", None, false).unwrap();
+        let read = "Le devis est de 1 240 €. ".repeat(200);
+        let photo = |bytes: usize| json!([{"type":"text","text":"Et ça ?"},
+            {"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{}", "Qk0+/9".repeat(bytes / 6))}}]).to_string();
+        for (words, photo) in [("Lis ce devis", None), ("Et ça ?", Some(photo(900_000))), ("Et là ?", Some(photo(400_000)))] {
+            db.append_message(&sid, "user", Some(words), photo.as_deref(), None, None, None, None, None, None).unwrap();
+            let calls = json!([{"id":words,"type":"function","function":{"name":"read_file","arguments":"{}"}}]);
+            db.append_message(&sid, "assistant", None, None, None, Some(&calls), None, None, None, None).unwrap();
+            db.append_message(&sid, "tool", Some(&read), None, Some(words), None, None, None, None, None).unwrap();
+            db.append_message(&sid, "assistant", Some("Vu."), None, None, None, None, None, None, None).unwrap();
+        }
+        let rows = db.load_active_messages(&sid).unwrap();
+        let sent = compact_history_if_needed(&db, &sid, rows.clone(), 153_000, 1);
+        assert_eq!(json!(sent), json!(rows));
+        // a photo still weighs something, and words around it all their length
+        let size = history_bytes(&rows);
+        assert!(size > 3 * read.len() + 2 * 1_000 && size < 40_000, "{size}");
+        // many of them, or a long text, are still made to fit
+        let sent = compact_history_if_needed(&db, &sid, rows, 12_000, 1);
+        assert!(sent[0].is_summary && history_bytes(&sent) < 12_000);
     }
 
     #[test]

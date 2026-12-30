@@ -1608,6 +1608,30 @@ async fn claude_review_finding2_4_5_8_sandbox_uploads_ssrf_and_memory_skills() {
     assert!(prof.profile_dir.join("memories/MEMORY.md.lock").exists());
 }
 
+#[test]
+fn a_note_is_removed_or_replaced_only_when_the_words_point_at_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://localhost/v1", "test");
+    let prof = load_profile(&cfg, &agent);
+    let file = prof.profile_dir.join("memories/MEMORY.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let notes = "Aime le thé\n§\nAime le thé vert\n§\nPrend le train de 8 h";
+    let run = |op: Value| super::builtin_tools::exec_memory(&prof, json!({"operations": [op]}).as_object().unwrap(), false);
+    for action in ["remove", "replace", "patch"] {
+        for (old, why) in [(json!(""), "missing `old_text`"), (json!("  "), "missing `old_text`"), (json!("le"), "multiple"),
+                           (Value::Null, "missing `old_text`"), (json!("le vélo"), "not found")] {
+            std::fs::write(&file, notes).unwrap();
+            let said = run(json!({"action": action, "old_text": old, "content": if action == "remove" { Value::Null } else { json!("Autre") }}));
+            assert!(said.as_ref().is_err_and(|e| e.contains(why)), "{action} {old}: {said:?}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), notes, "{action} {old}");
+        }
+    }
+    // the words of one whole note point at it, even when another one holds them
+    run(json!({"action": "remove", "old_text": "Aime le thé"})).unwrap();
+    run(json!({"action": "replace", "old_text": "train", "content": "Prend le bus"})).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "Aime le thé vert\n§\nPrend le bus");
+}
+
 #[tokio::test]
 async fn claude_review_finding3_and_7_untrusted_internal_mcp_and_real_approval_level() {
     // Verifies TWO critical Claude findings end-to-end against `crate::approval_level`:
@@ -2066,6 +2090,7 @@ async fn claude_remeasurement_2_to_10_catalog_stealth_taming_untrusted_glm_skill
         command: Some("/usr/bin/true".into()),
         args: vec![cfg_json_path.to_string_lossy().into_owned()],
         headers: std::collections::BTreeMap::new(),
+        token_file: None,
         env: std::collections::BTreeMap::new(),
         timeout_secs: 60,
         call_context: true,

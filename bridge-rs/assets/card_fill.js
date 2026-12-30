@@ -18,6 +18,11 @@
     ["name", /card.?holder|cardholder|name.?on.?(the.?)?card|nameoncard|cc.?name|holder.?name|titulaire|porteur|nom.?sur.?la.?carte|karteninhaber|titular/],
     ["number", /card.?num|cardnum|cc.?num|ccnum|card.?no\b|kartennummer|num[ée]ro.?de.?(la.?)?carte|num.?(de.?)?carte|n[uú]mero.?de.?(la.?)?tarjeta|\bpan\b/],
   ];
+  // A gift, loyalty or voucher card is not the bank's: nothing of the card goes into its fields, unless the field names
+  // the bank card too (« carte bancaire, pour votre carte cadeau »).
+  const OTHER_CARD = /gift|cadeau|fid[ée]li|loyalty|voucher|coupon|promo|(?<![a-zà-ÿ])bons?(?![a-zà-ÿ])|geschenk|gutschein|treue|regalo/;
+  const BANK_CARD = /bancaire|bancaria|([ck]redit|debit|bank).?(card|karte)|(carte|tarjeta).?de.?(cr|d)[ée][db]it/;
+  const notTheBanks = (text) => OTHER_CARD.test(text) && !BANK_CARD.test(text);
   const LOOSE = [
     ["exp_month", /\b(month|mois|monat|mes|mm)\b/],
     ["exp_year", /\b(year|ann[ée]e|jahr|a[nñ]o|yy|yyyy|aa|aaaa)\b/],
@@ -43,9 +48,10 @@
     }
     return parts.join(" ");
   };
+  const shown = (el) => [el.getAttribute("placeholder"), el.getAttribute("aria-label"), el.getAttribute("title"),
+                         labelOf(el)].filter(Boolean).join(" ").toLowerCase();
   const haystack = (el) => {
-    const parts = [el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label"), el.getAttribute("title"),
-                   labelOf(el)];
+    const parts = [el.name, el.id, shown(el)];
     for (const a of el.attributes) if (a.name.startsWith("data-")) parts.push(a.value);
     // Keep in sync with card_details.rs FULL_DATE_SRC. Keep explicit expiry labels.
     return parts.filter(Boolean).join(" ").toLowerCase().slice(0, 600)
@@ -69,19 +75,23 @@
       const found = [];
       const all = elements(document, []).filter(usable);
       const strict = all.map((el) => {
-        const t = tokens(el);
-        for (const k of t) if (AUTOCOMPLETE[k]) return AUTOCOMPLETE[k];
-        if (t.includes("postal-code") && t.includes("billing")) return "postal";
-        const hay = haystack(el);
-        for (const [kind, rule] of RULES) if (rule.test(hay)) return kind;
-        return null;
+        const t = tokens(el), hay = haystack(el);
+        const token = t.map((k) => AUTOCOMPLETE[k]).find(Boolean)
+          || (t.includes("postal-code") && t.includes("billing") ? "postal" : null);
+        const kind = token || (RULES.find(([, rule]) => rule.test(hay)) || [null])[0];
+        return kind && notTheBanks(token ? shown(el) : hay) ? "other" : kind;
+      });
+      // Beside such a card, a code or a date is the bank card's only after the bank card's own number.
+      if (strict.includes("other")) strict.forEach((kind, i) => {
+        if (/^(csc|exp)/.test(kind) && !strict.slice(0, i).includes("number")) strict[i] = "other";
       });
       // A frame with a card number or code: its other fields are the card's (the expiry's month and year, a postcode).
       const cardFrame = strict.includes("number") || strict.includes("csc");
       all.forEach((el, i) => {
         let kind = strict[i];
-        if (!kind && cardFrame) {
-          const hay = haystack(el);
+        if (kind === "other") return;
+        const hay = haystack(el);
+        if (!kind && cardFrame && !notTheBanks(hay)) {
           for (const [k, rule] of LOOSE) if (rule.test(hay)) { kind = k; break; }
           if (!kind && el.tagName === "SELECT") {
             const n = optionNumbers(el);

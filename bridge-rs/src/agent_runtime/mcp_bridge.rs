@@ -707,19 +707,12 @@ impl McpBridge {
         if let Some(s) = &sid {
             req = req.header("mcp-session-id", s);
         }
-        for (k, v) in &spec.headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let resp = with_headers(req, spec).send().await.map_err(|e| e.to_string())?;
         let text = read_capped_http_text(resp, MAX_EXTERNAL_MCP_BYTES).await?;
-        let val = parse_json_or_sse_response(&text).ok_or("external MCP tools/list: invalid response")?;
-        let arr = val
-            .get("result")
-            .and_then(|r| r.get("tools"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let parsed = Self::parse_tool_list(&arr, spec, None, false);
+        // (a refusal is no list: never kept as « this service has no tools »)
+        let val = parse_json_or_sse_response(&text).filter(|v| v["result"]["tools"].is_array())
+            .ok_or("external MCP tools/list: invalid response")?;
+        let parsed = Self::parse_tool_list(val["result"]["tools"].as_array().unwrap(), spec, None, false);
         let mut cache = self.external_tools_cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= 64 {
             cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(300));
@@ -736,7 +729,7 @@ impl McpBridge {
         if let Some(cached) = self.external_sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
             return Some(cached);
         }
-        let mut init_req = http
+        let init_req = http
             .post(url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
@@ -751,10 +744,7 @@ impl McpBridge {
                     "clientInfo": {"name": "bipbridge-agent", "version": crate::VERSION}
                 }
             }));
-        for (k, v) in &spec.headers {
-            init_req = init_req.header(k.as_str(), v.as_str());
-        }
-        let sid = match init_req.send().await {
+        let sid = match with_headers(init_req, spec).send().await {
             Ok(resp) => resp
                 .headers()
                 .get("mcp-session-id")
@@ -869,14 +859,24 @@ impl McpBridge {
             req = req.header("mcp-session-id", s);
         }
         if let Some(s) = spec {
-            for (k, v) in &s.headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
+            req = with_headers(req, s);
         }
         let resp = req.send().await.map_err(|e| e.to_string())?;
         let text = read_capped_http_text(resp, MAX_EXTERNAL_MCP_BYTES).await?;
         let val = parse_json_or_sse_response(&text).ok_or("external MCP tools/call: invalid response")?;
         Ok(extract_mcp_tool_result(&val))
+    }
+}
+
+/// The service's own headers, and its access token as it is now (a long turn goes on after a renewal).
+fn with_headers(mut req: reqwest::RequestBuilder, spec: &McpServerSpec) -> reqwest::RequestBuilder {
+    for (k, v) in &spec.headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let kept = spec.token_file.as_ref().and_then(|file| std::fs::read(file).ok());
+    match kept.and_then(|raw| serde_json::from_slice::<Value>(&raw).ok()?["access_token"].as_str().map(str::to_owned)) {
+        Some(token) => req.bearer_auth(token),
+        None => req,
     }
 }
 
@@ -1048,6 +1048,7 @@ read -r cancel
 case "$cancel" in *'notifications/cancelled'*'"requestId":3'*) echo '{"id":2,"result":"ready"}';; esac"#;
         let spec = McpServerSpec {
             name: "stealth".into(),
+            token_file: None,
             command: Some("sh".into()),
             args: vec!["-c".into(), script.into()],
             url: None,
