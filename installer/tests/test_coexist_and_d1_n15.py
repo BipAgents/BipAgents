@@ -503,8 +503,6 @@ def _async_val(v):
 HERMES_BENCH = ROOT / "scripts" / "release-battery" / "hermes_bench.py"
 
 
-# scripts/ stays private (scripts/public-paths.txt): the public repository has no release battery to check
-@pytest.mark.skipif(not HERMES_BENCH.is_file(), reason="scripts/release-battery/ is private, not in this export")
 def test_a_hermes_the_installer_did_not_see_keeps_a_copy_of_its_files(tmp_path, monkeypatch, capsys):
     """Installed by root, by Nix or opened from its disk image: no ~/.local/bin/hermes, so its config.yaml was replaced
     without a copy (30/12)."""
@@ -534,6 +532,8 @@ def test_a_hermes_the_installer_did_not_see_keeps_a_copy_of_its_files(tmp_path, 
         assert str(copy) in said
 
 
+# scripts/ stays private (scripts/public-paths.txt): the public repository has no release battery to check
+@pytest.mark.skipif(not HERMES_BENCH.is_file(), reason="scripts/release-battery/ is private, not in this export")
 def test_hermes_bench_version_only_detects_rust_when_engine_is_rust():
     """Battery fix: `hermes_bench.py` `version()` must NOT treat `engine='hermes', engine_ready=True` as Rust!"""
     bench_src = HERMES_BENCH.read_text(encoding="utf-8")
