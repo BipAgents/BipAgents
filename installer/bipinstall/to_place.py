@@ -463,7 +463,8 @@ def send_main(argv: List[str]) -> int:
         say(ui.fail(text))
         if app:
             with contextlib.suppress(PlaceError):
-                app.step("failed", error=text, reason="no_room" if full else getattr(exc, "reason", "failed"))
+                reason = "no_room" if full else exc.reason if isinstance(exc, PlaceError) else "failed"
+                app.step("failed", error=text, reason=reason)
         return 1
     if app:
         app.step("done")
