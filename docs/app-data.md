@@ -202,7 +202,7 @@ This is the all-included offer's service, with accounts and family links (`App/F
 
 | When | Call | What is sent |
 |---|---|---|
-| When the person opens the offer (not on the welcome screen, not in demo mode) | `GET /v1/where?country=` | the store country code (App Store storefront, Play billing config) |
+| When the person opens the offer (not in demo mode; on the welcome screen only in test versions, until 5 January 2027) | `GET /v1/where?country=` | the store country code (App Store storefront, Play billing config) |
 | Offer screens, and choosing a model for an agent on a server of the offer | `GET /v1/models?region=` | the region only |
 | Before buying | `POST /v1/offer` | plan, region; for the free week: iOS a **DeviceCheck token**, Android a **Play Integrity token + SHA-256 of `"bipagents-trial:"` + ANDROID_ID** (the raw ID is not sent) |
 | Purchase, restore, plan change | `POST /v1/activate` | iOS: the App Store's **signed transaction (JWS)** + a DeviceCheck token; Android: the Play **purchase token**; region, ticket |
