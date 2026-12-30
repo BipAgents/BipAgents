@@ -76,6 +76,7 @@ pub mod summary;
 #[cfg(test)]
 mod summary_tests;
 pub mod tidy;
+pub mod told;
 pub mod tools;
 pub mod trip;
 pub mod trip_auto;

@@ -1244,7 +1244,7 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
                 // its background tasks under way from here: it routes the person's words (tell_task / stop_task)
                 crate::jobs::under_way_note(&config, &agent.name, &sessions, main, now, &asked),
                 // what the Carnet has near these words (notebook/tools.rs `near_note`), in the person's own conversation only
-                private.then(|| crate::notebook::tools::near_note(&config, &agent.name, &text)).flatten(),
+                private.then(|| crate::notebook::tools::near_note(&config, &agent.name, &session, &text)).flatten(),
                 // a voice message: its reply will be listened to (spoken.rs, the radio rules)
                 kinds.iter().any(|k| k == "voice").then(|| crate::spoken::voice_note(&lang)),
                 // a new agent asked for: Bip's questions, or the card to Bip (agent_create.rs)

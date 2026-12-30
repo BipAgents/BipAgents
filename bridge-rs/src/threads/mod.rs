@@ -1152,6 +1152,8 @@ impl Threads {
         crate::hermes_halts::fold(&mut items, &lang);
         // a turn that read the app's help: the card opening its screen, right under the reply (open_screen.rs)
         crate::open_screen::with_open_screens(&self.config.get(), &mut items);
+        // … and one that told a page of the Carnet: the card opening it (notebook/told.rs)
+        crate::open_screen::with_pages(&self.config.get(), &agent.name, &lang, &mut items);
         self.with_vault_lines(agent, &mut items);
         with_pay_lines(&self.config.get(), agent, &mut items);
         with_carnet_lines(&self.config.get(), agent, &mut items);
@@ -2438,6 +2440,25 @@ fn with_pay_lines(config: &crate::config::Config, agent: &AgentConfig, items: &m
 
 /// A connector's calls with their connector's name (`tool.service`, connectors::service_in): the apps and the
 /// automatic « Étapes » say it instead of the tool's own name. A call through the tool search by the call it wraps.
+/// Each turn of `items`, for the Carnet's journals: its session, its first time, the next one's.
+pub(crate) fn spans(items: &[Item]) -> Vec<crate::notebook::reads::Span> {
+    let mut spans: Vec<crate::notebook::reads::Span> = Vec::new();
+    for item in items.iter().filter(|i| !i.turn.is_empty()) {
+        if !spans.iter().any(|s| s.turn == item.turn) {
+            if let Some(before) = spans.last_mut() {
+                before.to = item.at;
+            }
+            spans.push(crate::notebook::reads::Span {
+                turn: item.turn.clone(),
+                session: item.segment.clone(),
+                from: item.at,
+                to: f64::MAX,
+            });
+        }
+    }
+    spans
+}
+
 /// Under each turn that read or wrote in the Carnet, after its last item, one `carnet_line` item: « A consulté 2 pages
 /// · Noté dans Léa » (notebook/reads.rs `lines`, contract.md §4), then its `carnet_card` items (an « Oublie ça »
 /// to confirm, the question of the day: notebook/forget.rs `cards`); a follow-up's card at the head of its turn
@@ -2453,7 +2474,7 @@ fn with_carnet_lines(config: &crate::config::Config, agent: &AgentConfig, items:
         return;
     }
     // each turn: its session, its first time, its last item
-    let mut spans: Vec<crate::notebook::reads::Span> = Vec::new();
+    let spans = spans(items);
     let mut last: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut first: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (i, item) in items.iter().enumerate() {
@@ -2461,18 +2482,7 @@ fn with_carnet_lines(config: &crate::config::Config, agent: &AgentConfig, items:
             continue;
         }
         first.entry(item.turn.clone()).or_insert(i);
-        if !spans.iter().any(|s| s.turn == item.turn) {
-            spans.push(crate::notebook::reads::Span {
-                turn: item.turn.clone(),
-                session: item.segment.clone(),
-                from: item.at,
-                to: f64::MAX,
-            });
-        }
         last.insert(item.turn.clone(), i);
-    }
-    for i in 1..spans.len() {
-        spans[i - 1].to = spans[i].from;
     }
     let lang = crate::handback::language_of(config, agent);
     let lines = crate::notebook::reads::lines(config, &agent.name, &lang, &spans);
