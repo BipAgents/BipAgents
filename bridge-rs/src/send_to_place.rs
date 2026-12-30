@@ -58,7 +58,7 @@ fn now(home: &Path) -> ApiResult<Dict> {
     let old = crate::py::wall_clock()() - at.get("at").and_then(Value::as_f64).unwrap_or(0.0) > START_SECONDS;
     let runs = || std::fs::File::open(path.with_extension("lock")).is_ok_and(|f| f.try_lock().is_err());
     if !ended(&state) && old && !runs() {
-        let gone = json!({"state": "failed", "reason": "interrupted", "error": "This computer restarted meanwhile."});
+        let gone = json!({"state": "failed", "reason": "interrupted", "error": "It stopped half-way (this computer restarted?)."});
         write(&path, &gone)?;
         for entry in std::fs::read_dir(home).into_iter().flatten().flatten() {
             if entry.file_name().to_string_lossy().starts_with(".bipagents-send-") {
