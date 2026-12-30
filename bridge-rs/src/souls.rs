@@ -755,7 +755,7 @@ pub const CARD_RULE: &str = concat!(
 );
 pub const SET_UP_RULE: &str = concat!(
     "No card lets you pay yet. The first time they want to buy something, say it in one sentence before handing ",
-    "over: you can pay yourself if they add a card for you (Réglages › Coffre › + › Carte, « Paiements par tes agents » at the top), and they approve ",
+    "over: you can pay yourself if they add a card for you (Réglages › Coffre › « + », « Paiements par tes agents » at the top), and they approve ",
     "each payment; then, once the cart is ready, hand the payment over with hand_over_payment (they get ",
     "« Panier prêt » and pay on their phone). "
 );
@@ -1451,7 +1451,7 @@ mod tests {
         assert!(card.contains("you can pay with « Petits achats », they approve the amount first"));
         assert!(card.contains("once they agree, pay_with_card (delivery: the « Coordonnées » entry used)"));
         let set_up = with_payments(&soul, &Shopping::SetUp);
-        assert!(set_up.contains("you can pay yourself if they add a card for you (Réglages › Coffre › + › Carte, « Paiements par tes agents » at the top)"));
+        assert!(set_up.contains("you can pay yourself if they add a card for you (Réglages › Coffre › « + », « Paiements par tes agents » at the top)"));
         assert!(set_up.contains("hand_over_payment") && set_up.contains("The first time they want to buy"));
         let hand_over = with_payments(&soul, &Shopping::HandOver);
         assert!(hand_over.contains("Here the person pays") && hand_over.contains("without explaining who may pay"));
