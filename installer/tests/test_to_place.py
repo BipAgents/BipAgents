@@ -1,6 +1,7 @@
 """One's own Hermes into a place of the offer: a computer's export (BipAgents, or a Hermes alone) replaces the place's
 agents; the place keeps its door, keys, model and sandbox; a failure leaves the place as it was."""
 import datetime
+import fcntl
 import hashlib
 import io
 import json
@@ -265,6 +266,33 @@ def test_a_bipagents_computer_s_agents_replace_the_place_s(computer, place, tmp_
     assert not (new / to_place.FOLDER / "aside").exists() and not (new / to_place.FOLDER / "in").exists()
 
 
+def test_beside_ones_own_hermes_the_main_agent_keeps_its_conversation_and_every_agent_its_work(computer, place, tmp_path):
+    home, config = computer
+    data = home / ".local" / "share" / "bipagents"
+    with sqlite3.connect(data / "bridge.db") as db:
+        db.execute("CREATE TABLE threads (id TEXT, agent TEXT)")
+        db.executemany("INSERT INTO threads VALUES (?, ?)", [("t1", "default"), ("t2", "coach")])
+    write(data / "device-keys.json", "the computer's")
+    write(place[0] / ".local" / "share" / "bipagents" / "device-keys.json", "the place's")
+    write(data / "routines.json", json.dumps({"routines": [{"agent": "default", "name": "default"}, {"agent": "coach"}]}))
+    write(data / "agent_groups.json", json.dumps({"agents": {"default": "Pro", "coach": "Perso"}}))
+    write(data / "agent-rules.json", json.dumps({"isolated": ["default"], "model": {"default": "glm"}}))
+    for agent in ("default", "coach"):
+        write(data / "workspaces" / agent.encode().hex() / "plan.md", agent)
+    _, out = export(to_place.what_to_send(str(config), home), tmp_path)
+    new, _ = place
+    to_place.bring_in(out, CODE, hermes.Runner(dry=True), base=new, repo=tmp_path / "repo")
+    here = new / ".local" / "share" / "bipagents"
+    assert (here / "device-keys.json").read_text() == "the place's"   # a second phone still comes in
+    assert sqlite3.connect(here / "bridge.db").execute("SELECT * FROM threads").fetchall() == [("t1", "perso"), ("t2", "coach")]
+    assert json.loads((here / "routines.json").read_text()) == {
+        "routines": [{"agent": "perso", "name": "default"}, {"agent": "coach"}]}
+    assert json.loads((here / "agent_groups.json").read_text()) == {"agents": {"perso": "Pro", "coach": "Perso"}}
+    assert json.loads((here / "agent-rules.json").read_text()) == {"isolated": ["perso"], "model": {"default": "glm"}}
+    for agent, was in (("perso", "default"), ("coach", "coach")):
+        assert (new / ".hermes" / "profiles" / agent / "workspace" / "plan.md").read_text() == was
+
+
 def test_a_failure_leaves_the_place_as_it_was(computer, place, tmp_path, monkeypatch):
     home, config = computer
     _, out = export(to_place.what_to_send(str(config), home), tmp_path)
@@ -437,7 +465,7 @@ def test_meeting_a_place_checks_its_proof_and_certificate(tmp_path):
             if status != 200:
                 return httpx.Response(status)
             nonce = request.url.params["nonce"]
-            return httpx.Response(200, json={"fingerprint": fingerprint, "challenge": "c1",
+            return httpx.Response(200, json={"fingerprint": fingerprint, "challenge": "c1", "room": 1,
                                              "proof": to_place.proof(code, to_place.IMPORT_CONTEXT, nonce, fingerprint, "c1")})
         return httpx.Client(transport=httpx.MockTransport(answer))
 
@@ -464,6 +492,212 @@ def test_meeting_a_place_checks_its_proof_and_certificate(tmp_path):
     assert answer == {"started": True} and sent["body"] == archive.read_bytes()
     assert sent["headers"]["content-length"] == "3000000" and "transfer-encoding" not in sent["headers"]
     assert sent["headers"]["x-import-proof"] == to_place.proof(CODE, to_place.UPLOAD_CONTEXT, "c2", "3000000")
+
+
+class Sent:
+    """A send with the network and the services played: `log` says in which order things happened."""
+
+    def __init__(self, monkeypatch, computer, room=10**10, **over):
+        self.home, self.config = computer
+        self.log, self.states = [], ["done"]
+        monkeypatch.setenv("HOME", str(self.home))
+        monkeypatch.setattr(moving, "services", lambda home, system: [("systemd", "bipagents-bridge")])
+        self.record = self.home / ".config" / "bipagents" / moving.MOVED
+
+        def stop(runner, found, home, for_good=True, **more):
+            self.log.append("stop for good" if for_good else "stop")
+            if for_good:
+                self.record.write_text(json.dumps({"stopped": found, **more}))
+        monkeypatch.setattr(moving, "stop", stop)
+        monkeypatch.setattr(to_place, "at_boot", lambda runner, home, on: self.log.append("follow" if on else "followed"))
+        monkeypatch.setattr(moving, "resume", lambda runner, home=None, found=None: self.log.append("resume"))
+        export = moving.export
+        monkeypatch.setattr(moving, "export", lambda *a, **k: self.log.append("copy") or export(*a, **k))
+        monkeypatch.setattr(to_place, "hello", lambda *a, **k: {"room": room})
+        monkeypatch.setattr(to_place, "meet", lambda *a, **k: ("fp", "c", "pem"))
+        monkeypatch.setattr(to_place, "upload", lambda *a, **k: self.log.append("upload"))
+        monkeypatch.setattr(to_place, "outcome", lambda *a, **k: self.states.pop(0))
+        monkeypatch.setattr(to_place.drain, "until_quiet", lambda *a, **k: "")
+        for name, value in over.items():
+            monkeypatch.setattr(to_place, name, value)
+
+    def run(self, monkeypatch, code=CODE, run="r1"):
+        """As the bridge starts it; returns what the app then reads."""
+        state = self.home / to_place.SEND_STATE
+        state.parent.mkdir(parents=True, exist_ok=True)
+        if not state.exists():
+            state.write_text(json.dumps({"id": "r1", "state": "preparing", "at": 0}))
+        monkeypatch.setattr("sys.stdin", io.StringIO(code + "\n"))
+        self.exit = to_place.send_main(["203.0.113.7:8701", "--from-app", run, "--config", str(self.config)])
+        assert not list(self.home.glob(".bipagents-send-*"))
+        return {k: v for k, v in json.loads(state.read_text()).items() if k in ("state", "reason")} if state.exists() else None
+
+
+def test_the_agents_stop_only_once_a_first_copy_went_well_and_for_good_only_once_sent(computer, monkeypatch):
+    sent = Sent(monkeypatch, computer)
+    assert sent.run(monkeypatch) == {"state": "done"} and sent.exit == 0
+    assert sent.log == ["copy", "stop", "copy", "upload", "follow", "stop for good", "followed"]
+    assert json.loads(sent.record.read_text()) == {"stopped": [["systemd", "bipagents-bridge"]]}   # `bipagents resume`
+
+
+@pytest.mark.parametrize("state, log, app", [
+    ("done", ["followed"], {"state": "done"}),
+    ("failed", ["resume", "followed"], {"state": "failed", "reason": "place_failed"}),
+    ("", ["resume", "followed"], {"state": "failed", "reason": "failed"}),
+])
+def test_a_computer_that_restarted_after_the_send_follows_it_to_its_end(computer, monkeypatch, state, log, app):
+    sent = Sent(monkeypatch, computer)
+    asked = []
+    monkeypatch.setattr(to_place, "outcome", lambda *a, **k: asked.append(a[:3]) or state)
+    sent.record.write_text(json.dumps({"stopped": [], "follow": ["203.0.113.7", 8701, CODE]}))
+    file = sent.home / to_place.SEND_STATE
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(json.dumps({"id": "r1", "state": "importing", "at": 0}))
+    assert to_place.send_main(["--follow"]) == 0   # (else systemd starts it again)
+    assert asked == [("203.0.113.7", 8701, CODE)] and sent.log == log
+    assert {k: v for k, v in json.loads(file.read_text()).items() if k in ("state", "reason")} == app
+    if state == "done":
+        assert json.loads(sent.record.read_text()) == {"stopped": []}   # the code goes
+    sent.record.unlink()   # started again by hand meanwhile: nothing to ask, nothing stopped
+    assert to_place.send_main(["--follow"]) == 0 and len(asked) == 1 and sent.log == log + ["followed"]
+
+
+def test_what_follows_a_send_starts_with_the_computer_and_goes_with_its_end(tmp_path, monkeypatch):
+    ran = []
+    runner = SimpleNamespace(run=lambda args, **k: ran.append(args[2:]))
+    for system, path in (("linux", ".config/systemd/user/bipagents-send.service"),
+                         ("darwin", "Library/LaunchAgents/io.github.bipagents.send.plist")):
+        monkeypatch.setattr(to_place.sys, "platform", system)
+        to_place.at_boot(runner, tmp_path, True)
+        text = (tmp_path / path).read_text()
+        assert "--follow" in text and CODE not in text
+        assert "WantedBy=default.target" in text if system == "linux" else "<key>RunAtLoad</key><true/>" in text
+        to_place.at_boot(runner, tmp_path, False)
+        assert not (tmp_path / path).exists()
+    assert ran == [["enable", "bipagents-send.service"], ["disable", "bipagents-send.service"]]
+
+
+SENT = ["copy", "stop", "copy", "upload", "follow", "stop for good"]
+
+
+def raises(error):
+    def fail(*args, **kwargs):
+        raise error
+    return fail
+
+
+@pytest.mark.parametrize("over, log, reason", [
+    ({"meet": raises(to_place.PlaceError("no", "code"))}, [], "code"),
+    ({"room": 10}, ["copy"], "place_full"),
+    ({"upload": raises(to_place.PlaceError("cut", "cut"))}, ["copy", "stop", "copy", "resume"], "cut"),
+    ({"upload": raises(SystemExit(1))}, ["copy", "stop", "copy", "resume"], "failed"),   # this computer shuts down
+    ({"upload": raises(OSError(28, "No space left on device"))}, ["copy", "stop", "copy", "resume"], "no_room"),
+    ({"states": ["failed"]}, SENT + ["resume", "followed"], "place_failed"),
+    ({"states": [""]}, SENT + ["resume", "followed"], "failed"),   # it doesn't say: never taken for done
+])
+def test_whatever_fails_the_agents_run_here_again(computer, monkeypatch, over, log, reason):
+    states = over.pop("states", None)
+    sent = Sent(monkeypatch, computer, **over)
+    sent.states = states or sent.states
+    assert sent.run(monkeypatch) == {"state": "failed", "reason": reason} and sent.exit == 1
+    assert sent.log == log
+
+
+def test_a_send_called_off_stops_nothing(computer, monkeypatch):
+    sent = Sent(monkeypatch, computer)
+    state = sent.home / to_place.SEND_STATE
+    monkeypatch.setattr(to_place, "hello", lambda *a, **k: state.unlink() or {"room": 10**10})
+    assert sent.run(monkeypatch) is None and sent.log == ["copy"]
+    state.write_text(json.dumps({"id": "another", "state": "preparing", "at": 0}))   # asked again since
+    assert sent.run(monkeypatch) == {"state": "preparing"} and "stop" not in sent.log
+
+
+def test_the_code_that_served_tells_the_computer_how_it_went(monkeypatch):
+    said = iter([503, "importing", 503, "failed"])
+    monkeypatch.setattr(to_place.time, "sleep", lambda seconds: None)
+
+    def answer(request):
+        if (state := next(said)) == 503:   # its bridge restarts
+            return httpx.Response(503)
+        nonce = request.url.params["nonce"]
+        return httpx.Response(200, json={"fingerprint": "fp", "state": state, "proof": to_place.proof(
+            CODE, to_place.IMPORT_CONTEXT, nonce, "fp", "", state)})
+    client = httpx.Client(transport=httpx.MockTransport(answer))
+    assert to_place.outcome("203.0.113.7", 8701, CODE, 60, client=client) == "failed"
+    said = iter(["importing"])
+    with pytest.raises(to_place.PlaceError, match="already served"):
+        to_place.meet("203.0.113.7", 8701, CODE, client=client)
+    said = iter([503])
+    assert to_place.outcome("203.0.113.7", 8701, CODE, 0, client=client) == ""   # silent for too long: nothing known
+    said = iter(["importing", "done"])
+    assert to_place.outcome("203.0.113.7", 8701, "0" * 16, 60, client=client) == ""   # another code since: at once
+
+
+def test_a_place_that_never_says_how_it_went_is_refused_first():
+    def answer(request):   # 1.3.2: no `room`
+        proof = to_place.proof(CODE, to_place.IMPORT_CONTEXT, request.url.params["nonce"], "fp", "c")
+        return httpx.Response(200, json={"fingerprint": "fp", "challenge": "c", "proof": proof})
+    with pytest.raises(to_place.PlaceError) as refused:
+        to_place.meet("203.0.113.7", 8701, CODE, client=httpx.Client(transport=httpx.MockTransport(answer)))
+    assert refused.value.reason == "old_place"
+
+
+def put_in(computer, place, tmp_path, monkeypatch):
+    """The place's `import-place` on the computer's export: (its exit code, what it says)."""
+    _, out = export(to_place.what_to_send(str(computer[1]), computer[0]), tmp_path)
+    work = place[0] / to_place.FOLDER
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "passphrase").write_text(CODE)
+    real = hermes.Runner
+    monkeypatch.setattr(hermes, "Runner", lambda *a, **k: real(dry=True))
+    monkeypatch.setattr(moving, "REPO", tmp_path / "repo")
+    code = to_place.import_place_main(["--archive", str(out), "--passphrase-file", str(work / "passphrase")])
+    return code, json.loads((work / "progress.json").read_text())
+
+
+def test_an_error_nobody_expected_is_said_and_the_place_is_as_it_was(computer, place, tmp_path, monkeypatch):
+    monkeypatch.setattr(to_place, "under_new_id", raises(sqlite3.OperationalError("disk I/O error")))
+    code, said = put_in(computer, place, tmp_path, monkeypatch)
+    assert code == 1 and said["error"] == "the export couldn't be put in" and not said["done"]
+    assert [p.name for p in (place[0] / ".hermes" / "profiles").iterdir()] == ["assistant"]
+
+
+def test_the_agents_in_are_said_in_at_once_and_nothing_after_undoes_it(computer, place, tmp_path, monkeypatch):
+    from bipinstall import conversations
+    seen = []
+
+    def settling(*args, **kwargs):   # a server stopped here: what the computer reads once it is back
+        file = place[0] / to_place.FOLDER / "progress.json"
+        seen.append(json.loads(file.read_text())["done"])
+        with pytest.raises(BlockingIOError):   # the bridge sees this run goes on; no update starts
+            fcntl.flock(open(file.with_name("import.lock")), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(open(place[0] / migrations.UPDATE_LOCK_PATH), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        raise sqlite3.OperationalError("locked")
+    monkeypatch.setattr(conversations, "activate_if_managed", settling)
+    code, said = put_in(computer, place, tmp_path, monkeypatch)
+    assert seen == [True] and code == 0 and said["done"] and not said["error"]
+    fcntl.flock(open(place[0] / to_place.FOLDER / "import.lock"), fcntl.LOCK_EX | fcntl.LOCK_NB)   # free again
+
+
+def test_an_export_whose_answer_alone_was_lost_is_sent(tmp_path, monkeypatch):
+    archive = tmp_path / "export.bipagents"
+    archive.write_bytes(b"x")
+    client = httpx.Client(transport=httpx.MockTransport(raises(httpx.ReadError("cut"))))
+    for state, sent in (("importing", True), ("waiting", False), ("", False)):
+        monkeypatch.setattr(to_place, "outcome", lambda *a, **k: state)
+        if sent:
+            assert to_place.upload("203.0.113.7", 8701, "pem", CODE, "c", archive, client=client) == {}
+        else:
+            with pytest.raises(to_place.PlaceError, match="stopped half-way"):
+                to_place.upload("203.0.113.7", 8701, "pem", CODE, "c", archive, client=client)
+
+
+def test_stopped_for_a_copy_nothing_keeps_it_from_starting_at_boot(tmp_path):
+    runner, found = hermes.Runner(dry=True), [("systemd", "bipagents-bridge"), ("systemd", "bipagents-update.timer")]
+    moving.stop(runner, found, tmp_path, for_good=False)
+    assert [line.split(" ", 2)[2] for line in runner.log] == ["stop bipagents-bridge", "stop bipagents-update.timer"]
+    assert moving.resume(runner, tmp_path, found) == [name for _, name in found]
 
 
 def test_a_send_leaves_the_place_its_own_bridge_programs(computer, place, tmp_path):

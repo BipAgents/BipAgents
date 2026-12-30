@@ -55,6 +55,7 @@ async fn a_computer_proves_the_code_then_sends_its_export_once() {
     let hello = send(&router, "GET", &hello_path, &[], None).await.json();
     let print = bipbridge::lan::fingerprint(&state.config()).unwrap();
     assert_eq!(hello["fingerprint"], print);
+    assert!(hello["room"].as_u64().is_some());
     let challenge = hello["challenge"].as_str().unwrap().to_string();
     assert_eq!(hello["proof"], mac(code.as_bytes(), &[IMPORT_CONTEXT, &nonce, &print, &challenge]));
 
@@ -97,8 +98,13 @@ async fn a_computer_proves_the_code_then_sends_its_export_once() {
     assert_eq!(std::fs::metadata(&archive).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(send(&router, "GET", "/v1/import", &key, None).await.json()["state"], "importing");
-    // Used: no second sending with it, and nothing to say hello to.
-    assert_eq!(send(&router, "GET", &hello_path, &[], None).await.status, 404);
+    // Used: no second sending with it; the computer that sent learns how it goes, proved with the code.
+    let after = send(&router, "GET", &hello_path, &[], None).await.json();
+    assert_eq!(
+        after,
+        json!({"fingerprint": print, "state": "importing",
+               "proof": mac(code.as_bytes(), &[IMPORT_CONTEXT, &nonce, &print, "", "importing"])})
+    );
     assert_eq!(send(&router, "PUT", "/v1/import/archive", &headers, Some(body.clone())).await.status, 403);
     assert_eq!(send(&router, "POST", "/v1/import", &key, None).await.status, 409); // not while it is put in
 
@@ -106,10 +112,14 @@ async fn a_computer_proves_the_code_then_sends_its_export_once() {
     std::fs::write(&progress, r#"{"step": 4, "total": 4, "label": "Ready", "done": true, "at": 1}"#).unwrap();
     assert_eq!(
         send(&router, "GET", "/v1/import", &key, None).await.json(),
-        json!({"state": "done", "step": 4, "total": 4, "label": "Ready"})
+        json!({"state": "done", "step": 4, "total": 4, "label": "Ready", "percent": 100})
     );
     assert_eq!(send(&router, "DELETE", "/v1/import", &key, None).await.status, 204);
-    assert_eq!(send(&router, "GET", "/v1/import", &key, None).await.json(), json!({"state": "none"}));
+    let none = send(&router, "GET", "/v1/import", &key, None).await.json();
+    assert_eq!(none["state"], "none");
+    // the agents an import would replace, for the app to say first
+    let agents: Vec<_> = state.config().agents.values().map(|a| a.display_name.clone()).collect();
+    assert!(!agents.is_empty() && none["replaces"] == json!(agents));
 }
 
 #[tokio::test]
