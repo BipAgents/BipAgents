@@ -806,6 +806,26 @@ fn user_text(message: &Value) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// A message with photos, in the provider's own parts: its words as `kind`, each photo's address through `photo`. None: words only.
+fn with_photos(message: &Value, kind: &str, photo: impl Fn(&str) -> Value) -> Option<Value> {
+    let parts = message["content"].as_array()?;
+    parts.iter().any(|p| p["type"] == "image_url").then(|| {
+        parts.iter().filter_map(|p| match p["image_url"]["url"].as_str() {
+            Some(url) => Some(photo(url)),
+            None => p["text"].as_str().filter(|t| !t.is_empty()).map(|t| json!({"type": kind, "text": t})),
+        }).collect()
+    })
+}
+
+/// A photo as Claude takes it: its type and its data apart, or its address.
+fn claude_photo(url: &str) -> Value {
+    let source = match url.strip_prefix("data:").and_then(|u| u.split_once(";base64,")) {
+        Some((mime, data)) => json!({"type": "base64", "media_type": mime, "data": data}),
+        None => json!({"type": "url", "url": url}),
+    };
+    json!({"type": "image", "source": source})
+}
+
 async fn chat_once_openai_responses<F>(
     call: &mut retry::Call<'_>,
     endpoint: &ModelEndpoint,
@@ -831,8 +851,9 @@ where
                 }
             }
             "user" => {
-                let text = user_text(m);
-                input.push(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}));
+                let content = with_photos(m, "input_text", |url| json!({"type": "input_image", "image_url": url}))
+                    .unwrap_or_else(|| json!([{"type": "input_text", "text": user_text(m)}]));
+                input.push(json!({"type": "message", "role": "user", "content": content}));
             }
             "assistant" => {
                 if let Some(s) = m.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -1035,8 +1056,8 @@ where
                 }
             }
             "user" => {
-                let text = user_text(m);
-                anthropic_msgs.push(json!({"role": "user", "content": text}));
+                let content = with_photos(m, "text", claude_photo).unwrap_or_else(|| json!(user_text(m)));
+                anthropic_msgs.push(json!({"role": "user", "content": content}));
             }
             "assistant" => {
                 let mut blocks: Vec<Value> = Vec::new();

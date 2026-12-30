@@ -6087,6 +6087,7 @@ mod local_time;
 mod long_memory;
 mod mistral;
 mod partial;
+mod restored;
 mod sse_utf8;
 
 #[tokio::test]
