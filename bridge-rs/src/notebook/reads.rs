@@ -4,7 +4,7 @@
 //! dans Léa »), instead of the agent saying it.
 //!
 //!     notebook/history/reads.jsonl   one line per page and per turn: {at, agent, session, run, page_id, section?,
-//!                                    how: read|search|record|news, part?}: never the page's content; kept 90 days
+//!                                    how: read|search|record|news|told, part?}: never the page's content; kept 90 days
 //!                                    (the nightly pass, `purge`)
 //!
 //! The turn a tool call belongs to (`Turn`: its run, its Hermes session, its cap) comes from the MCP handler
@@ -125,6 +125,22 @@ pub fn touched(agent: &str, turn: &Turn, id: &str) -> bool {
     seen(agent, turn, py::time_time(), |s| s.read.contains(id) || s.logged.contains(id) || s.written.contains(id))
 }
 
+/// The pages the bridge put beside the person's message in `session` (tools.rs `near_note`), for its turn: in place of
+/// the message before's.
+pub fn beside(agent: &str, session: &str, ids: Vec<String>) {
+    let turn = Turn { run: Some(format!("beside {session}")), ..Default::default() };
+    seen(agent, &turn, py::time_time(), |s| s.read = ids.into_iter().collect());
+}
+
+/// The pages the turn `run` of `session` read, found, or was given beside its message (told.rs).
+pub fn pages_of(agent: &str, session: &str, run: &str) -> HashSet<String> {
+    let of = |run: String| {
+        let turn = Turn { run: Some(run), ..Default::default() };
+        seen(agent, &turn, py::time_time(), |s| s.read.union(&s.logged).cloned().collect::<Vec<_>>())
+    };
+    of(run.to_string()).into_iter().chain(of(format!("beside {session}"))).collect()
+}
+
 /// Unix seconds to the millisecond: a read made just after the person's message stays in its turn.
 fn at_ms(now: f64) -> f64 {
     (now * 1000.0).round() / 1000.0
@@ -200,16 +216,36 @@ pub fn log_news(config: &Config, agent: &str, pages: &[(Part, String)]) {
     }
 }
 
-/// The journal's lines, oldest first.
-pub fn entries(config: &Config) -> Vec<Dict> {
-    tk::read_text(&path(config))
-        .unwrap_or_default()
-        .lines()
+/// `how` of the page a reply told (told.rs): no read, the line of the turn's card.
+pub const TOLD: &str = "told";
+const TOLD_LINE: &str = "\"how\": \"told\"";
+
+fn parsed(text: &str, told: bool) -> Vec<Dict> {
+    text.lines()
+        .filter(|l| l.contains(TOLD_LINE) == told)
         .filter_map(|l| match serde_json::from_str::<Value>(l) {
             Ok(Value::Object(m)) => Some(m),
             _ => None,
         })
         .collect()
+}
+
+/// The journal's reads, oldest first.
+pub fn entries(config: &Config) -> Vec<Dict> {
+    parsed(&tk::read_text(&path(config)).unwrap_or_default(), false)
+}
+
+/// The pages `agent`'s replies told (`log_told`), oldest first.
+pub fn told(config: &Config, agent: &str) -> Vec<Dict> {
+    let mut told = parsed(&tk::read_text(&path(config)).unwrap_or_default(), true);
+    told.retain(|e| tk::str_or_empty(e.get("agent")) == agent);
+    told
+}
+
+pub fn log_told(config: &Config, entry: Value) {
+    if let Value::Object(entry) = entry {
+        append(config, &entry);
+    }
 }
 
 /// The nightly pass: lines older than 90 days dropped. Returns how many.
@@ -302,6 +338,13 @@ fn at_of(entry: &Dict) -> f64 {
     }
 }
 
+/// The turn of `spans` a journal's line belongs to: the latest of its session that started before it (a second of slack
+/// for the time the message's row was written).
+pub(super) fn owner(spans: &[Span], e: &Dict) -> Option<usize> {
+    let (at, session) = (at_of(e), tk::str_or_empty(e.get("session")));
+    spans.iter().rposition(|s| s.session == session && at >= s.from - 1.0 && at < s.to)
+}
+
 /// The actions of `log.jsonl` that are an agent's own writing (not a move, a merge or the nightly pass).
 const NOTED: [&str; 9] = ["create", "note", "correct", "section", "brief", "trip", "task_add", "record_add", "record_update"];
 
@@ -334,14 +377,8 @@ pub fn lines(config: &Config, agent: &str, lang: &str, spans: &[Span]) -> HashMa
         .collect();
     let health_word = super::words(lang).health;
     let show_noted = super::mentions(config);
-    // each line in one turn: the latest of its session that started before it (a second of slack for the time the
-    // message's row was written)
-    let owner = |e: &Dict| -> Option<usize> {
-        let (at, session) = (at_of(e), tk::str_or_empty(e.get("session")));
-        spans.iter().rposition(|s| s.session == session && at >= s.from - 1.0 && at < s.to)
-    };
     for (index, span) in spans.iter().enumerate() {
-        let inside = |e: &Dict| owner(e) == Some(index);
+        let inside = |e: &Dict| owner(spans, e) == Some(index);
         let mut pages: Vec<Value> = Vec::new();
         let mut ids: Vec<String> = Vec::new();
         for e in reads.iter().filter(|e| inside(e)) {

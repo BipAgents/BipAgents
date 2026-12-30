@@ -17,6 +17,9 @@
 //! - Never beside « Vie demande un outil » (Alex 24/12): a question on connecting or opening something is the help's,
 //!   this card; a task that needs a tool the agent has off is `ask_for_tool`'s (tool_asks.rs), and a turn that raised
 //!   that card gets none here.
+//! - A reply that tells what a page of the Carnet holds gets the same card on that page (`with_pages`; notebook/told.rs
+//!   says when): `screen` « carnet.page », `text` its title, `page` {id, path, kind, icon, section (null: its top)}.
+//!   One card a turn: the help's or the agent's ask for a tool first.
 //!
 //! Rust bridge only (owner group: tools-knowledge).
 
@@ -132,23 +135,41 @@ pub fn with_open_screens(config: &Config, items: &mut Vec<Item>) {
         }
     }
     let mut cards: Vec<(usize, Item)> = Vec::new();
-    for (id, turn) in turns {
+    for (_, turn) in turns {
         if turn.asks || turn.calls.is_empty() || turn.reply.trim().is_empty() {
             continue;
         }
         let Some((screen, lang)) = choose(config, &turn.calls, &turn.reply) else { continue };
         let Some(text) = label(screen, &lang) else { continue };
-        let at = &items[turn.last];
-        let Value::Object(body) = json!({"kind": KIND, "screen": screen, "text": text}) else { continue };
-        let pos = (at.pos.0, at.pos.1, at.pos.2 + 1);
-        let item = Item { id: format!("{id}.open"), pos, at: at.at, turn: id, segment: at.segment.clone(), row: at.row, body };
-        cards.push((turn.last, item));
+        cards.push((turn.last, card(&items[turn.last], json!({"kind": KIND, "screen": screen, "text": text}))));
     }
+    insert(items, cards);
+}
+
+/// The card `body` of the turn whose last item is `last`.
+fn card(last: &Item, body: Value) -> Item {
+    let body = body.as_object().cloned().unwrap_or_default();
+    Item { id: format!("{}.open", last.turn), pos: (last.pos.0, last.pos.1, last.pos.2 + 1), body, ..last.clone() }
+}
+
+fn insert(items: &mut Vec<Item>, mut cards: Vec<(usize, Item)>) {
     // from the end, so each index still points at its turn's last item
     cards.sort_by_key(|b| std::cmp::Reverse(b.0));
     for (index, item) in cards {
         items.insert(index + 1, item);
     }
+}
+
+/// Under each turn whose reply told a page of the Carnet (notebook/told.rs), the card opening it.
+pub fn with_pages(config: &Config, agent: &str, lang: &str, items: &mut Vec<Item>) {
+    let pages = crate::notebook::told::cards(config, agent, lang, &crate::threads::spans(items));
+    let taken = |turn: &str| items.iter().any(|i| i.turn == turn && (i.kind() == KIND || call_of(i, crate::tool_asks::TOOL_NAME).is_some()));
+    let cards = pages
+        .into_iter()
+        .filter(|(turn, _)| !taken(turn))
+        .filter_map(|(turn, body)| items.iter().rposition(|i| i.turn == turn).map(|last| (last, card(&items[last], body))))
+        .collect();
+    insert(items, cards);
 }
 
 /// The turn's screen from its calls of the help (topic, screen asked, lang) and its reply: the first call whose
@@ -311,6 +332,33 @@ mod tests {
                                  ask(status), says("m1", "m", "agent", "Oui, dans Tes boîtes mail.")];
             with_open_screens(&Config::with_key("k"), &mut items);
             assert_eq!(items.iter().filter(|i| i.kind() == KIND).count(), cards, "{status}");
+        }
+    }
+
+    /// One card a turn: the help's, or the agent's ask for a tool, before the Carnet's page.
+    #[test]
+    fn a_page_of_the_carnet_gets_the_card_the_tools_left_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::notebook::tests_config(dir.path());
+        let who = crate::notebook::Who::you(&config);
+        let main = crate::notebook::Part::Main;
+        crate::notebook::note(&config, main, "person", "Marc", "dates", &["Anniversaire : 14 mars".into()], &[], "", "", &who).unwrap();
+        let id = crate::notebook::all_pages(&config, main)[0].1.id();
+        crate::notebook::reads::beside("vie", "s", vec![id.clone()]);
+        crate::notebook::told::keep(&config, "vie", "s", "run-card", "C'est le 14 mars.", 1.0);
+        let ask = item("m.t0", "m", json!({"kind": "tool", "tool": {"name": "mcp_bipagents_ask_for_tool", "arguments": "{}", "status": "done"}}));
+        let help = help("m.t0", "m", json!({"topic": "vault", "lang": "fr"}), "done");
+        for (before, screens) in [(None, vec!["carnet.page"]), (Some(ask), vec![]), (Some(help), vec!["settings.vault"])] {
+            let mut items = vec![says("m", "m", "person", "C'est quand, l'anniversaire de Marc ?")];
+            items.extend(before);
+            items.extend([says("m1", "m", "agent", "C'est le 14 mars."), item("m1.x", "m", json!({"kind": "notice"}))]);
+            with_open_screens(&config, &mut items);
+            with_pages(&config, "vie", "fr", &mut items);
+            let cards: Vec<&Item> = items.iter().filter(|i| i.kind() == KIND).collect();
+            assert_eq!(cards.iter().map(|c| c.body["screen"].as_str().unwrap()).collect::<Vec<_>>(), screens);
+            if let Some(card) = cards.first() {
+                assert_eq!((card.id.as_str(), items.last().unwrap().id.as_str()), ("m.open", "m.open"), "after the turn's last item");
+            }
         }
     }
 

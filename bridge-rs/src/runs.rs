@@ -2439,6 +2439,10 @@ impl RunHub {
                 }
             }
         }
+        // a turn that only looked things up and tells a page of the Carnet: the card opening it (notebook/told.rs)
+        let told = shown.iter().find(|e| e.r#type == "run.completed").filter(|_| direct_turn(&st) && !st.braked && !st.stop_asked
+            && tools_called(&st.backlog).iter().all(|t| crate::loop_brake::bare(t) == "tool_call" || crate::turn_restart::read_only(t)))
+            .map(SSEEvent::final_text);
         if delta || shown.is_empty() {
             return; // its words and files passed on: nothing else to do with a delta
         }
@@ -2568,7 +2572,16 @@ impl RunHub {
             }
             if let Some(threads) = crate::threads::upgrade(&self.threads) {
                 let (agent, session) = (sub.agent.name.clone(), st.session_id.clone());
-                self.spawn(async move { threads.touch(&agent, session.as_deref(), "run").await });
+                let keep = told.zip(self.config.as_ref()).zip(session.clone()).map(|((reply, shared), session)| {
+                    let (config, agent, run, at) = (shared.get(), agent.clone(), sub.run_id.clone(), crate::py::time_time());
+                    move || crate::notebook::told::keep(&config, &agent, &session, &run, &reply, at)
+                });
+                self.spawn(async move {
+                    if let Some(keep) = keep {
+                        let _ = tokio::task::spawn_blocking(keep).await;
+                    }
+                    threads.touch(&agent, session.as_deref(), "run").await
+                });
             }
             // not idle yet for a restart (agent_restart.rs): its person reads the answer and may write again at once
             crate::agent_restart::note_turn_end(&sub.agent.name);
