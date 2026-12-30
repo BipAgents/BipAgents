@@ -49,8 +49,11 @@ def workbook(rows, columns, sheets=1, start=1, extra=None):
                                                 (2000, 12, 12), (2000, 130, 1)])
 def test_spreadsheet_returns_the_prefix(rows, columns, sheets):
     text = worker("xlsx", workbook(rows, columns, sheets))
-    lines = [line for line in text.splitlines() if line and not line.startswith("---")]
-    assert sum(len(line.split("\t")) for line in lines) == min(250_000, sheets * min(rows, 2000) * columns)
+    lines = [line for line in text.splitlines() if line and not line.startswith(("---", "["))]
+    cells = sheets * min(rows, 2000) * columns
+    assert sum(len(line.split("\t")) for line in lines) == min(250_000, cells)
+    # read in part: it says so (30/12: a total made from the first 2000 rows passed for the sheet's)
+    assert ("[This sheet goes on" in text) == (rows > 2000 or cells > 250_000)
     assert all(int(line.split("\t")[0]) == i % 2000 + 1 for i, line in enumerate(lines))
 
 
