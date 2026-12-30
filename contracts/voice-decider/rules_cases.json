@@ -60,7 +60,16 @@
   {"utterance": "vas-y", "agent": "Vie", "rule": "lancer"},
   {"utterance": "ne réponds pas", "agent": "Vie", "rule": "ecouter"},
   {"utterance": "Note que le dentiste est jeudi", "agent": "Vie", "rule": "noter"},
-  {"utterance": "lass uns hier aufhören", "agent": "Vie", "rule": "raccrocher"}
+  {"utterance": "lass uns hier aufhören", "agent": "Vie", "rule": "raccrocher"},
+  {"utterance": "écris-lui je te laisse", "agent": "Vie", "rule": null},
+  {"utterance": "envoie-le et je te laisse", "agent": "Vie", "rule": null},
+  {"utterance": "allez maman je te laisse", "agent": "Vie", "rule": null},
+  {"utterance": "réponds-lui c'est bon pour moi", "agent": "Vie", "rule": null},
+  {"utterance": "non c'est tout", "agent": "Vie", "rule": null},
+  {"utterance": "no, déjalo", "agent": "Vie", "rule": null},
+  {"utterance": "laat maar", "agent": "Vie", "rule": null},
+  {"utterance": "c'est tout", "agent": "Vie", "holding": true, "rule": "lancer"},
+  {"utterance": "on va arrêter là", "agent": "Vie", "holding": true, "rule": null}
  ],
  "closed_short": [
   {"utterance": "Hello, ça va ?", "agent": "Vie", "closed": true},
