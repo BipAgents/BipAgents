@@ -114,7 +114,7 @@ def test_j60_mails_oui_connecter_waits_for_the_mailbox_then_vie_goes_on(journey,
     reply_in(journey.bridge, journey.thread, AGENT, "C’est fait", timeout=60)
     assert not tool_cards(journey)
     rows = answered_rows(journey)
-    assert rows and rows[-1]["approval"]["description"] == "Mails activé pour Vie", rows
+    assert rows and rows[-1]["approval"]["description"] == "Tes boîtes mail activées pour Vie", rows
 
 
 def test_j61_non_vie_does_without_and_asks_no_more_here(journey):
@@ -124,7 +124,7 @@ def test_j61_non_vie_does_without_and_asks_no_more_here(journey):
     assert refused.status_code == 200 and refused.json()["state"] == "refused", refused.text
     reply_in(journey.bridge, journey.thread, AGENT, "je fais sans", timeout=60)
     rows = answered_rows(journey)
-    assert rows and rows[-1]["approval"]["choice"] == "deny" and rows[-1]["approval"]["description"] == "Calendrier", rows
+    assert rows and rows[-1]["approval"]["choice"] == "deny" and rows[-1]["approval"]["description"] == "Calendrier du téléphone", rows
     # asked again in the same conversation: no second card
     journey.send(cid(61, 1), "Et pour demain ? #demande-outil calendrier")
     page = reply_in(journey.bridge, journey.thread, AGENT, "je fais sans", timeout=60)

@@ -205,9 +205,9 @@ pub const REGISTRY: &[Entry] = &[
     e("web", Server, "Recherche web", "web search", ("magnifyingglass", "Search"), Internet, true, NextTurn),
     e("browser", Server, "Navigateur", "a browser of your own (book, fill in, compare)", ("safari", "Explore"), Check, true, NextTurn),
     e("weather", Server, "Météo", "", ("cloud.sun.fill", "WbSunny"), Harmless, true, Now),
-    e("mail", Account, "Mails", "their mailboxes (search, read, drafts)", ("envelope.fill", "Email"), Check, true, Now),
-    e("calendar", Phone, "Calendrier", "their phone's calendar", ("calendar", "CalendarMonth"), Check, true, Now),
-    e("email_address", Screen, "Adresse e-mail", "an e-mail address of your own", ("at", "AlternateEmail"), Check, false, Calm),
+    e("mail", Account, "Tes boîtes mail", "their mailboxes (search, read, drafts)", ("envelope.fill", "Email"), Check, true, Now),
+    e("calendar", Phone, crate::names::PHONE_CALENDAR[0], "their phone's calendar", ("calendar", "CalendarMonth"), Check, true, Now),
+    e("email_address", Screen, "Adresse mail de l’agent", "an e-mail address of your own", ("at", "AlternateEmail"), Check, false, Calm),
     e("reminders", Phone, "Rappels", "their phone's reminders", ("checklist", "Checklist"), Check, true, Now),
     e("contacts", Phone, "Contacts", "their address book", ("person.crop.circle", "Contacts"), Check, true, Now),
     e("health", Phone, "Santé", "their health data", ("heart.fill", "Favorite"), Check, false, Now),
@@ -872,9 +872,9 @@ const WORDS: [[&str; 4]; 24] = [
     ["Recherche web", "Web search", "Websuche", "Búsqueda web"],
     ["Navigateur", "Browser", "Browser", "Navegador"],
     ["Météo", "Weather", "Wetter", "Tiempo"],
-    ["Mails", "Mail", "Mails", "Correo"],
-    ["Calendrier", "Calendar", "Kalender", "Calendario"],
-    ["Adresse e-mail", "E-mail address", "E-Mail-Adresse", "Dirección de correo"],
+    ["Tes boîtes mail", "Your mailboxes", "Deine Postfächer", "Tus buzones"],
+    crate::names::PHONE_CALENDAR,
+    ["Adresse mail de l’agent", "Agent’s email address", "E-Mail des Agenten", "Correo del agente"],
     ["Rappels", "Reminders", "Erinnerungen", "Recordatorios"],
     ["Contacts", "Contacts", "Kontakte", "Contactos"],
     ["Santé", "Health", "Gesundheit", "Salud"],
@@ -992,7 +992,9 @@ fn answered_line(config: &Config, ask: &Ask) -> String {
             match lang {
                 "en" => format!("{} on for {names}", ask.label),
                 "de" => format!("{} eingeschaltet für {names}", ask.label),
+                "es" if ask.tool == "mail" => format!("{} activados para {names}", ask.label),
                 "es" => format!("{} activado para {names}", ask.label),
+                "fr" if ask.tool == "mail" => format!("{} activées pour {names}", ask.label),
                 _ => format!("{} activé pour {names}", ask.label),
             }
         }
@@ -1824,7 +1826,7 @@ mod tests {
     fn the_cards_words_speak_the_persons_language() {
         assert_eq!(summary_in("en", "Vie", &word_in("en", "Rappels")), "Vie asks for the Reminders tool");
         assert_eq!(push_line_in("en", "Vie", &word_in("en", "Santé")), "Vie asks for Health");
-        assert_eq!(turn_on_words_in("en", "Calendar"), "Turn on “Calendar” in Apps and tools, or update the app.");
+        assert_eq!(turn_on_words_in("en", "Phone calendar"), "Turn on “Phone calendar” in Apps and tools, or update the app.");
         assert_eq!(turn_on_words_in("fr", "Rappels"), "Active « Rappels » dans Applis et outils, ou mets l'app à jour.");
         assert!(description_in("de", "Vie", "Erinnerungen", "Für das Brot", true).contains("Apps und Werkzeuge"));
         assert_eq!(description_in("es", "Vie", "Tiempo", "Para la lluvia", false), "Vie pide Tiempo: «Para la lluvia»");

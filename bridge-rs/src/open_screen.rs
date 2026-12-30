@@ -182,11 +182,18 @@ fn named(config: &Config, topic: &str, lang: &str, text: &str) -> Vec<(usize, &'
     let mut found: Vec<(usize, std::cmp::Reverse<usize>, &'static str)> = of_topic(config, topic)
         .into_iter()
         .filter_map(|id| {
-            let label = label(id, lang)?.to_lowercase();
+            // The help names the phone calendar differently on Android and iPhone.
+            let android = (id == "tools.calendar").then(|| {
+                let [fr, en, de, es] = crate::names::PHONE_CALENDAR;
+                crate::approval_text::pick(lang, fr, en, de, es)
+            });
             let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-            let whole = |at: usize| !word(text[..at].chars().next_back()) && !word(text[at + label.len()..].chars().next());
-            let at = text.match_indices(&label).map(|(at, _)| at).find(|at| whole(*at))?;
-            Some((at, std::cmp::Reverse(label.len()), id))
+            [label(id, lang), android].into_iter().flatten().filter_map(|name| {
+                let name = name.to_lowercase();
+                let whole = |at: usize| !word(text[..at].chars().next_back()) && !word(text[at + name.len()..].chars().next());
+                let at = text.match_indices(&name).map(|(at, _)| at).find(|at| whole(*at))?;
+                Some((at, std::cmp::Reverse(name.len()), id))
+            }).min()
         })
         .collect();
     found.sort();
@@ -255,7 +262,7 @@ mod tests {
         }
         assert_eq!(label("settings.vault.contact", "fr").unwrap(), "Coordonnées");
         assert_eq!(label("settings.language_voice", "de").unwrap(), "Sprache und Stimme");
-        assert_eq!(label("tools.mail", "nl").unwrap(), "Mail");
+        assert_eq!(label("tools.mail", "nl").unwrap(), "Your mailboxes");
     }
 
     #[test]
@@ -300,7 +307,7 @@ mod tests {
                                                            "arguments": "{\"tool\":\"mail\"}", "status": status}}));
         for (status, cards) in [("done", 0), ("running", 0), ("failed", 1)] {
             let mut items = vec![help("m.t0", "m", json!({"topic": "apps_tools", "lang": "fr", "screen": "tools.mail"}), "done"),
-                                 ask(status), says("m1", "m", "agent", "Oui, dans Mails.")];
+                                 ask(status), says("m1", "m", "agent", "Oui, dans Tes boîtes mail.")];
             with_open_screens(&Config::with_key("k"), &mut items);
             assert_eq!(items.iter().filter(|i| i.kind() == KIND).count(), cards, "{status}");
         }
@@ -310,7 +317,7 @@ mod tests {
     fn a_label_is_named_in_whole_words() {
         let named = |text: &str| named(&Config::with_key("k"), "apps_tools", "en", text).into_iter().map(|(_, id)| id).collect::<Vec<_>>();
         assert_eq!(named("your e-mails and calendars"), Vec::<&str>::new());
-        assert_eq!(named("Mail, then « Calendar »"), ["tools.mail", "tools.calendar"]);
+        assert_eq!(named("Your mailboxes, then « iPhone calendar »"), ["tools.mail", "tools.calendar"]);
         assert_eq!(named("Contacts."), ["tools.contacts"]);
     }
 
@@ -326,7 +333,7 @@ mod tests {
         ];
         with_open_screens(&Config::with_key("k"), &mut items);
         assert_eq!(items.last().unwrap().body["screen"], "tools.mail");
-        assert_eq!(items.last().unwrap().body["text"], "Correo");
+        assert_eq!(items.last().unwrap().body["text"], "Tus buzones");
     }
 
     #[test]
@@ -360,13 +367,13 @@ mod tests {
         assert_eq!(run(vault.clone(), "Réglages › Coffre › « Coordonnées »."), "settings.vault.contact");
         assert_eq!(run(vault.clone(), "Réglages › Coffre."), "settings.vault");
         // another topic's label changes nothing; a screen asked stays
-        assert_eq!(run(vault, "Va dans Mails puis Coffre"), "settings.vault");
+        assert_eq!(run(vault, "Va dans Tes boîtes mail puis Coffre"), "settings.vault");
         // a screen asked stays, unless the reply names one below it
         assert_eq!(run(json!({"topic": "vault", "lang": "fr", "screen": "settings.vault"}), "Coffre › Coordonnées"), "settings.vault.contact");
         assert_eq!(run(json!({"topic": "apps_tools", "lang": "fr", "screen": "tools.mail"}), "Applis et outils"), "tools.mail");
         assert_eq!(run(json!({"topic": "start_over", "lang": "fr", "screen": "settings.account"}), "Sa mémoire"), "settings.account");
         assert_eq!(run(json!({"topic": "start_over", "lang": "fr"}), "ouvre « Sa mémoire »"), "agent.memory");
-        assert_eq!(run(json!({"topic": "apps_tools", "lang": "en"}), "Apps and tools › Calendar"), "tools.calendar");
+        assert_eq!(run(json!({"topic": "apps_tools", "lang": "en"}), "Apps and tools › Phone calendar"), "tools.calendar");
     }
 
     /// Alex, 24/12: « On peut se connecter à Gmail ? » opened the calendar, the longer id of the two the reply named.
@@ -375,7 +382,7 @@ mod tests {
         for args in [json!({"topic": "apps_tools", "lang": "fr"}), json!({"topic": "apps_tools", "lang": "fr", "screen": "tools"})] {
             let mut items = vec![
                 help("m.t0", "m", args, "done"),
-                says("m1", "m", "agent", "Oui ! « Mails et agenda » › « Mails ». Tu y trouveras aussi « Calendrier »."),
+                says("m1", "m", "agent", "Oui ! « Mails et agenda » › « Tes boîtes mail ». Tu y trouveras aussi « Calendrier iPhone »."),
             ];
             with_open_screens(&Config::with_key("k"), &mut items);
             assert_eq!(items.last().unwrap().body["screen"], "tools.mail");

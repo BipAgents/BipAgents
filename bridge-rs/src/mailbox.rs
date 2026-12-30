@@ -1458,7 +1458,7 @@ pub fn call(config: &Config, agent: &str, name: &str, arguments: &Dict, opener: 
             return Ok(crate::tool_answers::lifted_in_the_app(tool_text(&format!("No mailbox is connected for you. {ask}"), true)));
         }
         return Ok(crate::tool_answers::lifted_in_the_app(tool_text(
-            "No mailbox is connected for you: the person connects one in the BipAgents app (Applis et outils › « Mails »).",
+            "No mailbox is connected for you: the person connects one in the BipAgents app (Applis et outils › « Tes boîtes mail »).",
             true,
         )));
     }
