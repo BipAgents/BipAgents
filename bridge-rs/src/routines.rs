@@ -692,11 +692,19 @@ pub fn next_after(schedule: &Schedule, after: f64, zone: Tz) -> Option<f64> {
         Schedule::Interval { minutes } => Some(after + f64::from(*minutes.max(&1)) * 60.0),
         Schedule::Cron { expr } => {
             let start = (after / 60.0).floor() as i64 * 60 + 60;
+            let wall = |t| zone.timestamp_opt(t, 0).single().map(|d| d.naive_local());
+            // As cron does the nights the clocks change: a fixed time comes once, in the first of the two hours alike, and
+            // just after the hour that is skipped (our #146444 for Hermes, 29/10). « Every 15 minutes » goes on as it is.
+            let fixed = !expr.split_whitespace().take(2).any(|field| field.starts_with('*'));
+            let mut before = wall(start - 60)?;
             // a year of minutes at most (« 0 0 29 2 * » waits for a leap year: none then)
             (0..366 * 24 * 60).find_map(|i| {
                 let t = start + i * 60;
-                let local = zone.timestamp_opt(t, 0).single()?.naive_local();
-                cron_matches(expr, &local)?.then_some(t as f64)
+                let local = wall(t)?;
+                let skipped = if fixed { (local - std::mem::replace(&mut before, local)).num_minutes() - 1 } else { 0 };
+                let due = (0..=skipped.max(0)).any(|m| cron_matches(expr, &(local - chrono::TimeDelta::minutes(m))) == Some(true));
+                let again = || fixed && zone.from_local_datetime(&local).earliest().is_some_and(|first| first.timestamp() < t);
+                (due && !again()).then_some(t as f64)
             })
         }
     }
@@ -4482,6 +4490,34 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         // with both day fields given, either one (as cron)
         let both = Schedule::Cron { expr: "0 9 1 * 1".into() };
         assert_eq!(next_after(&both, at("2026-11-01 10:00"), z), Some(at("2026-11-02 09:00")));
+    }
+
+    /// Alex and Hermes' #146444 (29/10), lost when the engine became ours: found again on 30/12.
+    #[test]
+    fn a_fixed_time_comes_once_the_nights_the_clocks_change() {
+        let utc = |text: &str| DateTime::parse_from_rfc3339(text).unwrap().timestamp() as f64;
+        let runs = |expr: &str, zone: Tz, from: &str, to: &str| {
+            let (schedule, mut at, mut found) = (Schedule::Cron { expr: expr.into() }, utc(from), Vec::new());
+            while let Some(next) = next_after(&schedule, at, zone).filter(|t| *t < utc(to)) {
+                found.push(DateTime::from_timestamp(next as i64, 0).unwrap().format("%d %H:%M").to_string());
+                at = next;
+            }
+            found
+        };
+        let paris = Tz::Europe__Paris;
+        // 28/03/2027: 2:00 becomes 3:00 (01:00 UTC); 31/10/2027: 3:00 becomes 2:00 again (01:00 UTC)
+        let (spring, summer) = (("2027-03-27T12:00:00Z", "2027-03-29T12:00:00Z"), ("2027-10-30T12:00:00Z", "2027-11-01T12:00:00Z"));
+        assert_eq!(runs("30 2 * * *", paris, spring.0, spring.1), ["28 01:00", "29 00:30"]);
+        assert_eq!(runs("30 2 * * *", paris, summer.0, summer.1), ["31 00:30", "01 01:30"]);
+        // both times fall together, and an hour the change leaves alone
+        assert_eq!(runs("0 2,3 * * *", paris, spring.0, "2027-03-28T12:00:00Z"), ["28 01:00"]);
+        assert_eq!(runs("30 7 * * *", paris, spring.0, spring.1), ["28 05:30", "29 05:30"]);
+        assert_eq!(runs("30 7 * * *", paris, summer.0, summer.1), ["31 06:30", "01 06:30"]);
+        // another country's night
+        assert_eq!(runs("30 1 * * *", Tz::America__New_York, "2027-11-06T12:00:00Z", "2027-11-08T12:00:00Z"), ["07 05:30", "08 06:30"]);
+        // a rhythm keeps going through both hours, and is not caught up
+        assert_eq!(runs("*/30 * * * *", paris, "2027-10-31T00:00:00Z", "2027-10-31T02:01:00Z"), ["31 00:30", "31 01:00", "31 01:30", "31 02:00"]);
+        assert_eq!(runs("*/30 * * * *", paris, "2027-03-28T00:00:00Z", "2027-03-28T01:31:00Z"), ["28 00:30", "28 01:00", "28 01:30"]);
     }
 
     #[test]
