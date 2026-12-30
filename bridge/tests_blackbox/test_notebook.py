@@ -498,6 +498,18 @@ def test_the_nightly_pass_files_what_the_agents_missed_and_counts_its_cost(bridg
     assert bridge.get("/v1/notebook/settings", headers=AUTH).json()["spent_this_month"] == 0.00195
 
 
+@pytest.mark.parametrize("lang, named", [("en", "English"), ("de", "German"), ("es", "Spanish")])
+def test_the_nightly_pass_is_told_the_language_it_writes_in(bridges, fakes, lang, named):
+    """Alex 30/12, his phone and his words in English: « Périmètre familial déclaré à l'agent » on « You »."""
+    bridge = nightly(bridges, fakes)
+    bridge.patch("/v1/notebook/settings", json={"language": lang}, headers=AUTH)
+    fakes.hermes.add_session("s1", [{"role": "user", "content": "Paul & Zoé: 14/11, 15/11"}, {"role": "assistant", "content": "OK."}],
+                             last_active=time.time())
+    tidy(bridge)
+    rules, sent = [m["content"] for m in fakes.model.chats[-1]["body"]["messages"]]
+    assert f"in {named} (or the language of their message, if it is another)" in rules and "Carnet" not in rules + sent
+
+
 def test_the_monthly_cap_stops_the_nightly_pass(bridges, fakes):
     bridge = nightly(bridges, fakes, monthly_cap=0.00001)
     fakes.hermes.add_session("s1", [{"role": "user", "content": "Ma sœur Léa se marie le 12 juin"},

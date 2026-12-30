@@ -41,7 +41,7 @@ fn the_line_says_the_language_the_words_are_in() {
         said.hear(&format!("<!--bip:listen Une note pour toi, avec des mots-->\n{words}"));
         said
     };
-    let said = |words: &str| after(&[], words).stamp(line);
+    let said = |words: &str| after(&[], words).stamp(line, "fr");
     assert!(said("Look up flights from Bordeaux to Da Nang").ends_with("(UTC+01:00), your person writes in English: write to them in it unless asked otherwise.-->"));
     assert!(said("Trouve les vols pour Da Nang, merci").contains(", your person writes in French: "));
     for english in ["Show me how to get to the Place des Vosges, I can't find it", "Is next Friday a public holiday here?"] {
@@ -59,6 +59,11 @@ fn the_line_says_the_language_the_words_are_in() {
         "regarde https://example.com/how-to-find-your-place", "Find my iPhone marche pas",
         "Você pode procurar voos para Lisboa amanhã com uma mala?", "Mi puoi cercare una pizzeria con tavoli fuori, grazie", &long] {
         assert_eq!(said(unclear), line, "{unclear}");
+    }
+    // nothing of theirs tells it: the agent's own (Alex 30/12, his phone in English: French under a tapped starter)
+    for (words, lang, named) in [("My family: homework, appointments, groceries.", "en", "English"), ("", "de", "German")] {
+        let ends = format!("(UTC+01:00), write in {named} unless your person writes in another language.-->");
+        assert!(after(&[], words).stamp(line, lang).ends_with(&ends), "{words}");
     }
     // the last message says it, not the first (Alex 27/12: a question in French, a call and messages in English), through
     // the bridge's notes, words added during a turn, a short or pasted one; nothing when a long one is in another

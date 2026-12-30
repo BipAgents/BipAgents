@@ -59,7 +59,7 @@ commitment with a deadline (origin own); never invent one. Skip small talk, one-
 anything the person asked not to keep. Each turn says the day it was said: \
 tomorrow or Saturday count from that day, never from today; write the date itself, and add no task whose day is \
 past. Use an existing page's exact name when the fact is about it. Write each fact \
-short (one fact an item), in the person's language. Never file health facts. Each turn and line is tagged with its \
+short (one fact an item), in the language of their message. Never file health facts. Each turn and line is tagged with its \
 agent and the agent's group (professional, personal, family… or work): a Pro or work agent's facts go on the project's \
 subject page or their work area, never on a family page (the family's, the wider family's, the self page's family). \
 Every page has fixed sections, named by \
@@ -626,7 +626,7 @@ async fn run_inner(
         })
         .collect();
     let mut index = format!(
-        "Today: {}. Pages of the Carnet:\n{}",
+        "Today: {}. Its pages:\n{}",
         Local::now().format("%Y-%m-%d"),
         if pages.is_empty() { "(none yet)".into() } else { pages.join("\n") }
     );
@@ -726,8 +726,10 @@ async fn run_inner(
         return Ok(());
     };
     record.insert("model".into(), json!(model));
+    // (its language named: left to guess, GLM filed an English person's facts in French, Alex 30/12)
+    let rules = crate::names::localize(INSTRUCTIONS, &super::language(config));
     let mut body = json!({"model": model, "max_tokens": MAX_OUTPUT_TOKENS,
-                          "messages": [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": user}]});
+                          "messages": [{"role": "system", "content": rules}, {"role": "user", "content": user}]});
     if crate::model_route::routes_effort(&base) || crate::archives::records_fill::is_local(&base) {
         crate::model_route::no_thinking(&base, &mut body);
     }
