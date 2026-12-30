@@ -54,3 +54,59 @@ async fn a_photo_goes_to_claude_and_chatgpt_in_their_own_form() {
         {"type": "input_image", "image_url": "https://example.org/a.png"}]));
     assert_eq!(body["input"][1]["content"], json!([{"type": "input_text", "text": "Et\nlà ?"}]));
 }
+
+/// An agent on a model that says (`Some`) or not (`None`) whether it sees; a model that does not see refuses photos.
+async fn with_vision(vision: Option<bool>) -> (Vec<String>, String) {
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let log = bodies.clone();
+    let app = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+        let blind = body["messages"].to_string().contains("image_url") && vision == Some(false);
+        log.lock().unwrap().push(body["messages"].clone());
+        async move {
+            let frame = json!({"choices": [{"index": 0, "delta": {"content": "Vu."}, "finish_reason": "stop"}]});
+            Response::builder().status(if blind { 400 } else { 200 }).header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(format!("data: {frame}\n\ndata: [DONE]\n\n"))).unwrap()
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &url, "test-model");
+    let settings = load_profile(&cfg, &agent).profile_dir.join("config.yaml");
+    if let Some(sees) = vision {
+        let text = std::fs::read_to_string(&settings).unwrap();
+        std::fs::write(&settings, text.replacen("  provider: custom\n", &format!("  provider: custom\n  supports_vision: {sees}\n"), 1)).unwrap();
+    }
+    let runtime = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    let photo = json!([{"role": "user", "content": [{"type": "text", "text": "Que vois-tu ?"},
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}}]}]);
+    let mut ended = Vec::new();
+    for input in [photo, json!("Laisse tomber, quel temps fait-il ?")] {
+        let run = runtime.start_run(&agent, input, "sess_photo", None, None, None).unwrap();
+        let mut events = runtime.run_events(&run).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(Ok(event)) = events.next().await {
+                if crate::hermes::is_terminal(&event.r#type) {
+                    return ended.push(event.r#type);
+                }
+            }
+        }).await.unwrap();
+    }
+    server.abort();
+    let last = bodies.lock().unwrap().last().unwrap().to_string();
+    (ended, last)
+}
+
+#[tokio::test]
+async fn a_photo_never_blocks_the_conversation_of_a_model_that_does_not_see() {
+    let done = ["run.completed", "run.completed"];
+    let (ended, sent) = with_vision(Some(false)).await;
+    assert_eq!(ended, done);
+    assert!(!sent.contains("QUJD") && sent.contains("can't see images") && sent.contains("Que vois-tu ?"), "{sent}");
+    for vision in [None, Some(true)] {   // nobody said it does not see: sent, as before
+        let (ended, sent) = with_vision(vision).await;
+        assert_eq!(ended, done);
+        assert!(sent.contains("QUJD") && !sent.contains("can't see images"), "{sent}");
+    }
+}

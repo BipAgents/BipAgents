@@ -770,6 +770,7 @@ async fn chat<F>(
 where
     F: FnMut(&str),
 {
+    let messages = &*if endpoint.blind { Cow::Owned(without_photos(messages)) } else { Cow::Borrowed(messages) };
     // Each changed prompt for an empty reply has its own transport window.
     // The total number of requests is still shared, including those recoveries.
     let start = tokio::time::Instant::now();
@@ -804,6 +805,16 @@ fn user_text(message: &Value) -> std::borrow::Cow<'_, str> {
         }
         _ => "".into(),
     }
+}
+
+/// A model that does not see refuses a request with a photo in it, and every one after: words in its place.
+fn without_photos(messages: &[Value]) -> Vec<Value> {
+    let mut messages = messages.to_vec();
+    let parts = messages.iter_mut().filter_map(|m| m.get_mut("content")?.as_array_mut()).flatten();
+    for part in parts.filter(|p| p["type"] == "image_url") {
+        *part = json!({"type": "text", "text": "[A photo is here: the model you run on can't see images.]"});
+    }
+    messages
 }
 
 /// A message with photos, in the provider's own parts: its words as `kind`, each photo's address through `photo`. None: words only.
