@@ -66,15 +66,16 @@ impl Said {
         true
     }
 
-    /// The clock's line with the language.
-    pub fn stamp(&self, line: &str) -> String {
-        match self.lang {
-            Some(lang) => {
-                let (lang, familiar) = (language_name(lang), familiar_rule(language_name(lang)));
-                line.replace("-->", &format!(", your person writes in {lang}: write to them in it unless asked otherwise.{familiar}-->"))
-            }
-            None => line.to_string(),
-        }
+    /// The clock's line with the language; the agent's own (`first`) while no words of theirs tell it (a starter tapped, a
+    /// new agent's launch): left to guess, GLM greeted and noted in French on an English phone (Alex 30/12).
+    pub fn stamp(&self, line: &str, first: &str) -> String {
+        let lang = language_name(self.lang.unwrap_or(first));
+        let said = match self.lang {
+            Some(_) => format!("your person writes in {lang}: write to them in it unless asked otherwise.{}", familiar_rule(lang)),
+            None if first == "fr" => return line.to_string(), // what they write left to guess
+            None => format!("write in {lang} unless your person writes in another language."),
+        };
+        line.replace("-->", &format!(", {said}-->"))
     }
 
     /// The request's last line in a conversation that changed language, once after each of their messages (« write in it »

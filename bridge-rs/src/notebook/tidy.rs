@@ -59,7 +59,7 @@ commitment with a deadline (origin own); never invent one. Skip small talk, one-
 anything the person asked not to keep. Each turn says the day it was said: \
 tomorrow or Saturday count from that day, never from today; write the date itself, and add no task whose day is \
 past. Use an existing page's exact name when the fact is about it. Write each fact \
-short (one fact an item), in the person's language. Never file health facts. Each turn and line is tagged with its \
+short (one fact an item), in the language of their message. Never file health facts. Each turn and line is tagged with its \
 agent and the agent's group (professional, personal, family… or work): a Pro or work agent's facts go on the project's \
 subject page or their work area, never on a family page (the family's, the wider family's, the self page's family). \
 Every page has fixed sections, named by \
@@ -160,6 +160,8 @@ pub fn turns(messages: &[Dict]) -> Vec<Turn> {
                 } else {
                     // without the app's note that it answered at once (instant_reply.rs)
                     match crate::threads::timeline::person_text(&crate::instant_reply::without_note(&raw)) {
+                        // (another agent's message, a new one's brief from Bip: not the person's either)
+                        Some(words) if crate::threads::timeline::peer_of(&words).is_some() => String::new(),
                         Some(words) => tk::squeeze(&words),
                         // the bridge's own words added during the answer: the turn goes on
                         None if raw.contains(crate::threads::timeline::STEER_OPEN) => continue,
@@ -626,7 +628,7 @@ async fn run_inner(
         })
         .collect();
     let mut index = format!(
-        "Today: {}. Pages of the Carnet:\n{}",
+        "Today: {}. Its pages:\n{}",
         Local::now().format("%Y-%m-%d"),
         if pages.is_empty() { "(none yet)".into() } else { pages.join("\n") }
     );
@@ -726,8 +728,10 @@ async fn run_inner(
         return Ok(());
     };
     record.insert("model".into(), json!(model));
+    // (its language named: left to guess, GLM filed an English person's facts in French, Alex 30/12)
+    let rules = crate::names::localize(INSTRUCTIONS, &super::language(config));
     let mut body = json!({"model": model, "max_tokens": MAX_OUTPUT_TOKENS,
-                          "messages": [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": user}]});
+                          "messages": [{"role": "system", "content": rules}, {"role": "user", "content": user}]});
     if crate::model_route::routes_effort(&base) || crate::archives::records_fill::is_local(&base) {
         crate::model_route::no_thinking(&base, &mut body);
     }
@@ -1140,6 +1144,13 @@ mod tests {
         let mut kept = tidy(vec![]);
         kept.insert("read".into(), json!({"vie": now - 10.0}));
         assert_eq!((read_from(&kept, "vie", now), read_from(&kept, "new", now)), (now - 10.0, now - 60.0));
+    }
+
+    /// 30/12: a new agent's role, in Bip's brief to it, was filed on « You » as something the person had said.
+    #[test]
+    fn another_agents_message_is_no_turn_of_the_persons() {
+        let brief = format!("{}\nMessage from Bip (@agent): Welcome, Family! Your role: the kids' appointments.", crate::launch::note("Bip"));
+        assert!(keep(turns(&[message("user", &brief), message("assistant", "I start tomorrow.")])).is_empty());
     }
 
     /// 05/12: a sub-agent's report (one, or a batch behind Hermes' header) is no turn of the person's, and the agent's
