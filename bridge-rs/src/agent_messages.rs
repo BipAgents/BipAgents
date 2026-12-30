@@ -741,7 +741,7 @@ pub(crate) fn capped(lang: &str) -> Dict {
         &format!(
             "{}\n({} messages between agents since your person last spoke: the most there may be.) Don't write \
 to another agent now and don't retry: answer your person with what you have, or ask them whether to go on. A \
-« Continuer » card is in their conversation; once they tap it, you may write again.",
+card in their conversation asks them too; once they say yes, you may write again.",
             capped_label(lang),
             crate::agent_hops::MAX_HOPS
         ),
@@ -873,6 +873,6 @@ mod tests {
         assert_eq!(refused["isError"], json!(true));
         let text = refused["content"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("Limite d'échanges entre agents atteinte : réponds à la personne"), "{text}");
-        assert!(text.contains("4 messages between agents") && text.contains("« Continuer »"), "{text}");
+        assert!(text.contains("4 messages between agents") && text.contains("once they say yes"), "{text}");
     }
 }

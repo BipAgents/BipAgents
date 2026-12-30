@@ -864,7 +864,8 @@ pub fn take_note(config: &Config, agent: &str, session: &str) -> Option<String> 
         if h.source == TRIP {
             let (start, end) = (day_of(h.start, zone), day_of(h.end, zone));
             trips.push(format!(
-                "Trip in the Carnet: « {} », {} to {}, its page « {} ».",
+                "Trip in the {}: « {} », {} to {}, its page « {} ».",
+                crate::names::names(lang).notebook,
                 tk::in_note_line(&h.title),
                 start.map(|d| d.to_string()).unwrap_or_default(),
                 end.map(|d| d.to_string()).unwrap_or_default(),
@@ -1745,7 +1746,7 @@ pub fn use_grant(config: &Config, agent: &str) {
 }
 
 /// What the agent reads at a trip's or a replies card's « Oui » (plans/offers.rs `yes_note`; None: the offers' own).
-pub fn yes_note(_config: &Config, offer: &Offer) -> Option<String> {
+pub fn yes_note(config: &Config, offer: &Offer) -> Option<String> {
     let head = format!(
         "<!--bip:offer\nNot from the person's words: they said yes in the app to your offer « {} ».\n",
         tk::in_note_line(&offer.label)
@@ -1755,9 +1756,10 @@ pub fn yes_note(_config: &Config, offer: &Offer) -> Option<String> {
             let p = offer.params.clone().unwrap_or(Value::Null);
             let s = |k: &str| tk::in_note_line(p.get(k).and_then(Value::as_str).unwrap_or(""));
             Some(format!(
-                "{head}Your person said yes to your offer: « {} ». Do exactly that now: read their trip in the Carnet \
+                "{head}Your person said yes to your offer: « {} ». Do exactly that now: read their trip in the {} \
 (its page « {} », {} to {}) and propose ONE plan for it with plan_propose (its card asks them: nothing runs before). Never book, pay or send anything. Then say in one short sentence that the plan waits for their answer.\n-->",
                 tk::in_note_line(&offer.prompt),
+                crate::names::notebook_of(config, &offer.agent),
                 s("page"),
                 s("start"),
                 s("end"),

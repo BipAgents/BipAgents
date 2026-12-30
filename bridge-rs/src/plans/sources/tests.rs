@@ -645,6 +645,7 @@ fn the_bridge_s_cards_are_offers_of_its_own_kinds() {
     assert!(offer.label.starts_with("Lisbonne, ") && offer.prompt == t.trip_prompt, "{}", offer.label);
     let note = yes_note(&config, &offer).unwrap();
     assert!(note.contains("plan_propose") && note.contains("Voyages/Lisbonne.md") && note.contains(t.trip_prompt));
+    assert!(note.contains("read their trip in the Notebook"), "{note}"); // no language told: English
 }
 
 /// The learning counts the bridge's cards by their source: two « Non merci » in a row to the replies cards quiet them,

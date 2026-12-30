@@ -660,7 +660,7 @@ pub fn note_of(mut entries: Vec<Entry>) -> Option<String> {
     }
     let rest = entries.len() - lines.len();
     if rest > 0 {
-        lines.push(format!("- and {rest} other change(s) in the Carnet"));
+        lines.push(format!("- and {rest} other change(s)"));
     }
     Some(format!("{OPEN}{HEADER}\n{}\n-->", lines.join("\n")))
 }
@@ -943,7 +943,7 @@ mod tests {
             note.contains("Domaines/Budget 8)") && !note.contains("Domaines/Budget 2)"),
             "the newest first: {note}"
         );
-        assert!(note.contains("\n- and 3 other change(s) in the Carnet\n-->"), "{note}");
+        assert!(note.contains("\n- and 3 other change(s)\n-->"), "{note}");
         // and 600 characters of lines
         for i in 0..4 {
             queue(
@@ -960,7 +960,7 @@ mod tests {
         let note = take(&config, "budget", 600.0).unwrap();
         let body: usize = note.lines().filter(|l| l.starts_with("- learnt by Coach")).map(|l| l.chars().count()).sum();
         assert!(body <= NOTE_CHARS_MAX, "{body}");
-        assert!(note.contains("\n- and 1 other change(s) in the Carnet"), "{note}");
+        assert!(note.contains("\n- and 1 other change(s)"), "{note}");
         // 14 days at most
         argent("Vieux", 1000.0);
         assert_eq!(take(&config, "budget", 1000.0 + KEPT_SECONDS + 1.0), None);

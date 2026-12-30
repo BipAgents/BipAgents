@@ -3215,6 +3215,9 @@ mod tests {
                 ("fill", crate::names::localize(crate::notebook::fill::PROMPT, lang)),
                 ("family", crate::family_agent::with_family(&soul, true)),
                 ("member", crate::names::localize(&crate::family_agent::member_instructions("Léa"), lang)),
+                ("filing", crate::names::localize(crate::notebook::tidy::INSTRUCTIONS, lang)),
+                ("account", crate::urgent_pay::account_note(&Default::default(), None, lang)),
+                ("rehearsal", crate::urgent_pay::rehearsal_note(&Default::default(), lang)),
             ];
             assert_eq!(family.as_deref(), Some(lang));
             // the Carnet's answers: an empty search, then a fact filed

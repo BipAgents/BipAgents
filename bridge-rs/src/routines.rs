@@ -1980,7 +1980,8 @@ fn may_ask(config: &Config, r: &Routine) -> bool {
 pub(crate) fn question_turn(config: &Config, r: &Routine) -> Option<String> {
     let r = get(config, &r.id).filter(|x| x.prompt == r.prompt && may_ask(config, x))?;
     let carnet = crate::notebook::tools::near(config, &r.agent, &format!("{} {}", r.name, r.prompt), 400);
-    let carnet = if carnet.is_empty() { carnet } else { format!("Their Carnet, around it:\n{carnet}\n") };
+    let named = crate::names::notebook_of(config, &r.agent);
+    let carnet = if carnet.is_empty() { carnet } else { format!("Their {named}, around it:\n{carnet}\n") };
     Some(format!(
         "<!--bip:ask\nYour report is sent. This routine was asked: « {} »\n{carnet}Answer line by line, nothing else:
 asked: <the verbs of those words, copied>

@@ -400,6 +400,11 @@ pub fn agent_language(config: &crate::config::Config, agent: &str) -> String {
     }
 }
 
+/// « Carnet » as `agent` calls it, for a note that also carries people's words (`localize` would change theirs).
+pub fn notebook_of(config: &crate::config::Config, agent: &str) -> &'static str {
+    names(&agent_language(config, agent)).notebook
+}
+
 #[cfg(test)]
 pub(crate) use tests::english_lines;
 

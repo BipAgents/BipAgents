@@ -43,7 +43,7 @@ def test_a_ping_pong_stops_at_the_cap_and_continuer_starts_it_over(bridges, fake
     text, failed = ask(bridge, "quotidien", target="bip/coach", message="Et encore ?")
     assert time.monotonic() - since < 3
     assert failed and text.startswith(CAPPED), text
-    assert "« Continuer »" in text and "Tell your person simply" in text
+    assert "once they say yes" in text and "Tell your person simply" in text
     assert len(fakes.hermes.started) == runs, "nothing sent"
     # the person's card, once, in Quotidien's conversation
     cards = hop_cards(bridge)

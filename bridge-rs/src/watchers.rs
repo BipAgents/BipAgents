@@ -660,8 +660,8 @@ hand_over_payment. Then your message says what you did.\n",
 /// The note when it is « en panne » (once), with the person's next message to its agent (`take_broken_note`).
 pub fn broken_note(conn: &Connector, failures: u32, message: &str) -> String {
     format!(
-        "<!--bip:watch\nYour watcher « {} » failed {failures} times in a row (its last error: {}). It is shown « en \
-panne » in your person's list and keeps trying, less often; they were already told it stopped working for now: \
+        "<!--bip:watch\nYour watcher « {} » failed {failures} times in a row (its last error: {}). Your \
+person's list shows it isn't working and it keeps trying, less often; they were already told it stopped working for now: \
 don't tell them again unless you need something from them. Fix it when it fits this conversation: if a password or \
 an access is refused, ask for it again with ask_secret; if the site changed, fix its program and call \
 connector_update (they approve the change). Never write the error's technical words, file names or tool names.\n-->",
