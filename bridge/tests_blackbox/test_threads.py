@@ -331,3 +331,22 @@ def test_the_list_reads_every_page_of_the_sessions_hermes_keeps(bridges, fakes):
     listed = get(bridge, "/v1/threads", agent="wellness")["threads"]
     assert [t["kind"] for t in listed][0] == "main"
     assert sorted(t["title"] for t in listed[1:]) == ["Sujet 0", "Sujet 1", "Sujet 2", "Sujet 3", "Sujet 4", "Vacances"]
+
+
+def test_a_phone_reaches_the_end_from_its_oldest_message(bridges, fakes):
+    """30/12: an iPhone read further up, then back, joins its oldest message to the end (`around=`, none before, « all »
+    after). It got 20 messages and refused the conversation at each look. Within 500: all of them; further: the latest page."""
+    fakes.hermes.v0225 = True
+    said = [who(f"n{i}") for i in range(300) for who in (user, agent)]
+    fakes.hermes.add_session("api_long", said, title="Bot Chat", last_active=20, started_at=1)
+    bridge = bridges.new().start()
+    main = get(bridge, "/v1/threads/main", agent="wellness")
+    ask = dict(agent="wellness", reply_react=1, before_count=0, after_count="all")
+    end = get(bridge, f"/v1/threads/{main['id']}/timeline", agent="wellness", reply_react=1)["items"]
+    near = get(bridge, f"/v1/threads/{main['id']}/timeline", around=uid("api_long", 201), **ask)
+    assert near["items"][0]["id"] == uid("api_long", 201) and near["items"][-1]["id"] == end[-1]["id"] and not near["more_after"]
+    assert len(near["items"]) == 399
+    far = get(bridge, f"/v1/threads/{main['id']}/timeline", around=uid("api_long", 11), **ask)
+    assert far["items"] == end and far["reset"] and not far["more_after"]
+    short = get(bridge, f"/v1/threads/{main['id']}/timeline", around=uid("api_long", 11), **{**ask, "after_count": 20})
+    assert len(short["items"]) == 21 and short["more_after"]

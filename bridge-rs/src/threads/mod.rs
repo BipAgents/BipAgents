@@ -1991,10 +1991,23 @@ async fn local_page(
     let compact = q.get("compact") == Some("1");
     let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
     let thread = threads.get(&thread.id).await?.unwrap_or(thread);
-    let Read { mut items, before, after, .. } = threads
-        .read_page(&agent, &thread, &segments, Projection::OwnerPage, capable && modern, &want, f64::NEG_INFINITY, |_| true)
-        .await
-        .map_err(unavailable)?;
+    let read = |want: Want| {
+        let (threads, agent, thread, segments) = (&threads, &agent, &thread, &segments);
+        async move {
+            let page = threads
+                .read_page(agent, thread, segments, Projection::OwnerPage, capable && modern, &want, f64::NEG_INFINITY, |_| true)
+                .await;
+            page.map(|page| (page, want)).map_err(unavailable)
+        }
+    };
+    let (mut page, mut want) = read(want).await?;
+    // A phone joining its oldest messages to the end (« all », none before): a page that stops before the end joins
+    // nothing, and the iPhones out on 30/12 then refused the whole conversation at each look. The latest page, then.
+    let rejoins = want.around.is_some() && want.before_count == 0 && matches!(q.get("after_count"), None | Some("" | "all"));
+    if rejoins && (page.after || timeline::range(&page.items, &want).end < page.items.len()) {
+        (page, want) = read(Want { chosen: true, limit: LIMIT_DEFAULT, before_count: 20, ..Default::default() }).await?;
+    }
+    let Read { mut items, before, after, .. } = page;
     if thread.kind == "main" && crate::family_thread::is_common(&state.config(), &agent.name) {
         // who wrote each message of the family's conversation, the frames taken off (family_thread.rs)
         let former = crate::family_thread::Former::of(&state.config(), &agent.name);
