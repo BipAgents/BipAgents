@@ -126,7 +126,8 @@ pub(crate) fn browser_reasoning(agent: &str, auto: Option<crate::agents_admin::A
     if (auto.glm && !GLM_HIGH_NAVIGATION) || paused(agent) {
         return Some(options(false, floor)["reasoning"].clone());
     }
-    Some(json!({"enabled":true, "effort":"high"}))
+    // (at home « medium »: Mistral 5 Flash, 30/12, finds as well as at « high », in fewer steps)
+    Some(json!({"enabled":true, "effort": if floor { "high" } else { THINKING_TURN }}))
 }
 
 /// The run's `model_options` for a turn of `agent` whose person wrote `words` (`phone`: the phone's decision), or
@@ -192,6 +193,8 @@ mod tests {
         assert_eq!(browser_reasoning("glm-paused", glm).unwrap()["effort"], "low");
         assert_eq!(options(false, true)["reasoning"]["effort"], "low");
         assert_eq!(browser_reasoning("chosen", None), None);
+        let home = Some(crate::agents_admin::AutoThinking { floor: false, glm: false });
+        assert_eq!(browser_reasoning("home", home).unwrap()["effort"], "medium");
     }
 
     #[test]

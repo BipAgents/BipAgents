@@ -2432,9 +2432,8 @@ impl RustAgentRuntime {
             let reasoning = navigation::step_reasoning(
                 &mut browsing, !apart && navigation::browser_step(&messages[prefix_len..]), model_options.as_ref(), base_reasoning.as_ref(),
             );
-            if browsing && reasoning.is_some_and(|r| r["effort"] == "high")
-                && model_options.as_ref().is_some_and(|o| o["browser_reasoning"]["effort"] == "high")
-            {
+            let thinks = |o: &Value| crate::turn_thinking::thought(Some(&json!({"reasoning": o["browser_reasoning"]})));
+            if browsing && model_options.as_ref().is_some_and(thinks) {
                 let run = handle.state.lock().unwrap_or_else(|e| e.into_inner()).run_id.clone();
                 crate::turn_thinking::thinking_run(&run);
             }
