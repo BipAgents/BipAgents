@@ -5425,10 +5425,10 @@ esac
         eprintln!("forced timeout: {err}");
         let after_timeout = terminal().await.unwrap();
         assert!(after_timeout.starts_with("exit_code: 0"));
-        let oom = json!({"command":"exit 137"});
-        let note = sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, oom.as_object().unwrap(), None).await.unwrap();
-        assert!(note.contains("ran out of memory"));
-        assert_ne!(terminal().await.unwrap(), after_timeout);
+        let killed = json!({"command":"exit 137"});
+        let note = sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, killed.as_object().unwrap(), None).await.unwrap();
+        assert!(!note.contains("ran out of memory"));
+        assert_eq!(terminal().await.unwrap(), after_timeout);
     } else {
         // a removal killed half way: only its name is left, and `run` refuses it
         for said in [

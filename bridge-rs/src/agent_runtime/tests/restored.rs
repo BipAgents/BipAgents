@@ -180,3 +180,63 @@ async fn a_conversation_goes_on_after_a_message_claude_refused() {
     assert_eq!(said[0], ("run.completed".into(), "Ce message a été refusé par le filtre de sécurité du modèle.".into()));
     assert_eq!(said[1], ("run.completed".into(), "Il fait beau.".into()));
 }
+
+/// An agent whose sandbox is a script answering as Podman does: each command ends with 137, `oom` is the container's
+/// count of processes killed for memory. What the agent reads, what the engine was asked.
+#[cfg(unix)]
+async fn killed_with_137(oom: &str) -> (String, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    let mut p = load_profile(&cfg, &agent);
+    let (engine, log) = (tmp.path().join("podman"), tmp.path().join("log"));
+    std::fs::write(&engine, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\ncase \"$*\" in\n  'container inspect'*) exit 1;;\n  \
+        run*) echo id;;\n  *memory.events*) {oom};;\n  exec*) exit 137;;\nesac\n", log.display())).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+    p.terminal.backend = "podman".into();
+    p.terminal.docker_binary = engine.display().to_string();
+    let call = json!({"command": "pkill -9 -f serveur"});
+    let said = crate::agent_runtime::sandbox_exec::exec_sandboxed_terminal(&cfg, &p, call.as_object().unwrap(), None).await.unwrap();
+    (said, std::fs::read_to_string(&log).unwrap())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_killed_is_out_of_memory_only_when_the_container_says_so() {
+    for quiet in ["printf 'oom 0\\noom_kill 0\\noom_group_kill 0\\n'", "exit 1"] {
+        let (said, asked) = killed_with_137(quiet).await;
+        assert!(said.starts_with("exit_code: 137") && !said.contains("memory"), "{said}");
+        assert!(!asked.contains("\nrm -f"), "its sandbox stays: {asked}");
+    }
+    let (said, asked) = killed_with_137("printf 'oom 2\\noom_kill 1\\n'").await;
+    assert!(said.contains("ran out of memory") && asked.contains("\nrm -f"), "{said}\n{asked}");
+}
+
+/// The same with a real engine: a command over the sandbox's memory, then one killed by itself.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires rootless Podman and tests/guard/image.sh in an isolated temporary HOME"]
+async fn out_of_memory_is_told_apart_from_a_kill_in_a_real_container() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    let mut p = load_profile(&cfg, &agent);
+    p.terminal.backend = "podman".into();
+    p.terminal.docker_binary = "podman".into();
+    p.terminal.docker_image = "localhost/bip-guard:test".into();
+    p.terminal.docker_network = Some("none".into());
+    p.terminal.docker_memory = Some("96m".into());
+    let run = |command: &'static str| {
+        let (cfg, p) = (&cfg, &p);
+        async move {
+            let call = json!({"command": command});
+            crate::agent_runtime::sandbox_exec::exec_sandboxed_terminal(cfg, p, call.as_object().unwrap(), None).await.unwrap()
+        }
+    };
+    let heavy = "exec python3 -c 'b = bytearray(400 * 1024 * 1024); print(len(b))'";
+    assert!(run("sh -c 'kill -9 $$'").await.starts_with("exit_code: 137\n"));
+    assert!(!run("sh -c 'kill -9 $$'").await.contains("memory"));
+    let said = run(heavy).await;
+    assert!(said.contains("ran out of memory"), "{said}");
+    assert!(!run("sh -c 'kill -9 $$'").await.contains("memory"), "a new container counts from zero");
+    let _ = crate::agent_runtime::sandbox_exec::remove_container(&p, None).await;
+}
