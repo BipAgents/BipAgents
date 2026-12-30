@@ -1,4 +1,13 @@
 [
+ {"version": "1.3.3", "news": [
+  {"icon": "checkmark.circle", "fr": "Tes agents vont jusqu’au bout", "en": "Your agents see things through", "de": "Deine Agenten bringen es zu Ende", "es": "Tus agentes llegan hasta el final"},
+  {"icon": "questionmark.bubble", "fr": "Une question utile par routine", "en": "One useful question per routine", "de": "Eine gute Frage pro Routine", "es": "Una pregunta útil por rutina"},
+  {"icon": "square.and.arrow.up", "fr": "Partage un fichier avec un agent", "en": "Share a file with an agent", "de": "Dateien mit Agenten teilen", "es": "Comparte un archivo con un agente"},
+  {"icon": "wrench.adjustable", "fr": "Notion et GitHub répondent à nouveau", "en": "Notion and GitHub answer again", "de": "Notion und GitHub antworten wieder", "es": "Notion y GitHub vuelven a responder"},
+  {"icon": "creditcard", "fr": "Les paiements passent mieux", "en": "Payments go through better", "de": "Zahlungen klappen besser", "es": "Los pagos funcionan mejor"},
+  {"icon": "stop.circle", "fr": "« Arrêter » arrête tout de suite", "en": "“Stop” stops at once", "de": "„Stoppen“ hält sofort an", "es": "«Detener» detiene al momento"},
+  {"icon": "list.bullet", "fr": "Tes agents dans le même ordre partout", "en": "Your agents in the same order everywhere", "de": "Deine Agenten überall gleich sortiert", "es": "Tus agentes en el mismo orden siempre"},
+  {"icon": "figure.strengthtraining.traditional", "fr": "Les exercices en 3D sont plus justes", "en": "3D exercises move more accurately", "de": "3D-Übungen sind genauer", "es": "Los ejercicios en 3D son más precisos"}]},
  {"version": "1.3.2", "news": [
   {"icon": "safari", "fr": "Tes agents naviguent bien mieux", "en": "Your agents browse much better", "de": "Deine Agenten surfen viel besser", "es": "Tus agentes navegan mucho mejor"},
   {"icon": "arrowshape.turn.up.left", "fr": "Réponds ou réagis à un message", "en": "Reply or react to a message", "de": "Direkt antworten oder reagieren", "es": "Responde o reacciona a mensajes"},

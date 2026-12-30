@@ -142,6 +142,7 @@ fn filtered(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     lower.contains("content_policy_violation")
         || lower.contains("data_inspection_failed")
+        || lower.contains("content filtering policy")
         || serde_json::from_str::<Value>(&lower).is_ok_and(|v| {
             let error = v.get("error").unwrap_or(&v);
             error["code"] == "content_filter" || error["type"] == "content_filter"
@@ -243,7 +244,7 @@ async fn attempt(
         // A stalled error body must not turn a known 4xx into a retryable timeout.
         let body =
             timeout_at(Instant::now() + ERROR_BODY, response.text()).await.ok().and_then(Result::ok).unwrap_or_default();
-        if provider == "model" && (status == 400 || transient(status)) && filtered(&body) {
+        if (status == 400 || transient(status)) && filtered(&body) {
             return Ok(Reply::Finished(LlmResponse {
                 finish_reason: Some("content_filter".into()),
                 content_filtered: true,

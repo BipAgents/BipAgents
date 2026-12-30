@@ -6,7 +6,7 @@
 
 /// `explainer.no_reply_prefix` in every language of Hermes 517b5e10f, v0.22.5 and v0.23.1 (`locales/*.yaml`, the same
 /// in all three), spaces trimmed: every explanation of a turn without an answer starts with one of them.
-const HERMES_PREFIXES: [&str; 17] = [
+pub(crate) const HERMES_PREFIXES: [&str; 17] = [
     "⚠️ No reply:",
     "⚠️ Pas de réponse :",
     "⚠️ Keine Antwort:",

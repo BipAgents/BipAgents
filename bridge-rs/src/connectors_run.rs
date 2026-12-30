@@ -288,7 +288,9 @@ pub fn when_text(lang: &str, when: &When) -> String {
 }
 
 fn local(zone: Tz, date: chrono::NaiveDate, h: u32, m: u32) -> Option<chrono::DateTime<Tz>> {
-    zone.from_local_datetime(&date.and_hms_opt(h, m, 0)?).earliest()
+    let at = date.and_hms_opt(h, m, 0)?;
+    // (an hour later when that one is skipped, the night the clocks change)
+    zone.from_local_datetime(&at).earliest().or_else(|| zone.from_local_datetime(&(at + chrono::Duration::hours(1))).earliest())
 }
 
 /// The first time after `after` it runs.
@@ -1114,6 +1116,8 @@ mod tests {
         assert_eq!(next_after(&parse_when("weekly mon 07:00").unwrap(), at), zone.with_ymd_and_hms(2026, 11, 2, 7, 0, 0).unwrap());
         assert_eq!(next_after(&parse_when("hourly").unwrap(), at), zone.with_ymd_and_hms(2026, 10, 28, 9, 0, 0).unwrap());
         assert_eq!(next_after(&parse_when("every 30 minutes").unwrap(), at), zone.with_ymd_and_hms(2026, 10, 28, 8, 30, 0).unwrap());
+        let spring = zone.with_ymd_and_hms(2027, 3, 27, 12, 0, 0).unwrap();
+        assert_eq!(next_after(&parse_when("daily 02:30").unwrap(), spring), zone.with_ymd_and_hms(2027, 3, 28, 3, 30, 0).unwrap());
         assert!(parse_when("every 5 minutes").is_err() && parse_when("daily 25:00").is_err() && parse_when("tomorrow").is_err());
         assert_eq!(when_text("fr", &parse_when("daily 07:00").unwrap()), "Chaque jour à 7\u{a0}h");
         assert_eq!(when_text("fr", &parse_when("weekly mon 18:05").unwrap()), "Le lundi à 18\u{a0}h\u{a0}05");

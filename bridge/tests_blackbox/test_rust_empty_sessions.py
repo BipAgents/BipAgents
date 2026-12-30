@@ -11,6 +11,8 @@ from test_empty_sessions import idle
 from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
 from test_threads_send import page, send
 
+MUTE = "Wellness couldn't answer this time. Try again, or write “continue”."
+
 
 @pytest.mark.parametrize("queued,always_empty", [(False, False), (True, False), (False, True), (True, True)])
 def test_exhausted_custom_model_keeps_the_thread_and_memory(bridges, queued, always_empty):
@@ -57,7 +59,7 @@ def test_exhausted_custom_model_keeps_the_thread_and_memory(bridges, queued, alw
                 events = list(read_sse(resp))
             assert not [k for k, _ in events if k in ("approval.request", "clarify.request", "bridge.notice")]
             assert not [v for k, v in events if k == "message.delta" and v.get("delta")]
-            assert [v.get("output") for k, v in events if k == "run.completed"] == [""]
+            assert [v.get("output") for k, v in events if k == "run.completed"] == [MUTE]
             idle(bridge, thread)
 
         first = one(0)
@@ -85,9 +87,10 @@ def test_exhausted_custom_model_keeps_the_thread_and_memory(bridges, queued, alw
         assert all(m not in third for m in marks[:2]) and memory in third
         items = page(bridge, thread)["items"]
         assert [i["id"] for i in items if i.get("instant")] == (["i_custom-test-2"] if queued else [])
-        expected = marks if always_empty else [*marks, "Réponse claire."]
-        assert [i.get("text") for i in items if not i.get("instant")] == expected, items
-        assert all(i["kind"] == "message" for i in items)
+        said = [i["notice"]["text"] if i["kind"] == "notice" else i.get("text") for i in items if not i.get("instant")]
+        assert said == [marks[0], MUTE, marks[1], MUTE, marks[2], MUTE if always_empty else "Réponse claire."], items
+        assert {i["kind"] for i in items} == {"message", "notice"}
+        assert MUTE not in third, "the model never reads the bridge's line"
     finally:
         release.set()
         fake.stop()
@@ -111,5 +114,25 @@ def test_only_prose_stays_visible_once(bridges, parts, expected):
         assert [v.get("output") for k, v in events if k == "run.completed"] == [expected]
         idle(bridge, thread)
         assert [i["text"] for i in page(bridge, thread)["items"]][1:] == [expected.strip()]
+    finally:
+        fake.stop()
+
+
+def test_a_model_that_answers_nothing_is_said_and_stays_said(bridges):
+    """« Bonjour », three empty replies: the screen stayed as it was, with no word (30/12)."""
+    fake = MockOpenAI(lambda body: {"content": ""}).start()
+    try:
+        bridge = _setup_rust_bridge(bridges, fake.url)
+        thread = bridge.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
+        turn = send(bridge, thread, "mute-test-1", "Bonjour, tu vas bien ?").json()
+        with bridge.stream("GET", f"/v1/runs/{turn['run_id']}/events?agent=wellness", headers=AUTH) as resp:
+            [end] = [v for k, v in read_sse(resp) if k == "run.completed"]
+        line = "Wellness n'a pas réussi à répondre cette fois. Réessaie, ou écris « continue »."
+        assert (end["output"], end.get("bip_no_reply")) == (line, True), end
+        idle(bridge, thread)
+        for _ in range(2):
+            assert [i["notice"]["text"] for i in page(bridge, thread)["items"] if i["kind"] == "notice"] == [line]
+            bridge.stop()
+            bridge.start()
     finally:
         fake.stop()

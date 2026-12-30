@@ -288,6 +288,7 @@ fn leaked_tool_call_recovery_and_glm_floor() {
         base_url: "http://127.0.0.1:1/v1".into(),
         api_key: String::new(),
         supports_vision: false,
+        blind: false,
         default_reasoning_effort: None,
         provider_order: Vec::new(),
         extra_body: serde_json::Map::new(),
@@ -621,6 +622,7 @@ async fn empty_reply_triggers_changed_retries_and_never_finishes_empty() {
         base_url: format!("http://{addr}/v1"),
         api_key: String::new(),
         supports_vision: false,
+        blind: false,
         default_reasoning_effort: None,
         provider_order: Vec::new(),
         extra_body: serde_json::Map::new(),
@@ -742,6 +744,7 @@ async fn anthropic_native_messages_supports_api_key_and_oauth_bearer_streaming()
         base_url: format!("http://{addr}/v1"),
         api_key: "sk-ant-oat01-demo".into(),
         supports_vision: true,
+        blind: false,
         default_reasoning_effort: None,
         provider_order: Vec::new(),
         extra_body: serde_json::Map::new(),
@@ -995,6 +998,7 @@ async fn openai_codex_responses_api_streams_text_and_usage() {
         base_url: format!("http://{addr}/codex"),
         api_key: "codex-oauth-tok".into(),
         supports_vision: true,
+        blind: false,
         default_reasoning_effort: None,
         provider_order: Vec::new(),
         extra_body: serde_json::Map::new(),
@@ -5421,10 +5425,10 @@ esac
         eprintln!("forced timeout: {err}");
         let after_timeout = terminal().await.unwrap();
         assert!(after_timeout.starts_with("exit_code: 0"));
-        let oom = json!({"command":"exit 137"});
-        let note = sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, oom.as_object().unwrap(), None).await.unwrap();
-        assert!(note.contains("ran out of memory"));
-        assert_ne!(terminal().await.unwrap(), after_timeout);
+        let killed = json!({"command":"exit 137"});
+        let note = sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, killed.as_object().unwrap(), None).await.unwrap();
+        assert!(!note.contains("ran out of memory"));
+        assert_eq!(terminal().await.unwrap(), after_timeout);
     } else {
         // a removal killed half way: only its name is left, and `run` refuses it
         for said in [
@@ -6087,6 +6091,7 @@ mod local_time;
 mod long_memory;
 mod mistral;
 mod partial;
+mod restored;
 mod sse_utf8;
 
 #[tokio::test]
