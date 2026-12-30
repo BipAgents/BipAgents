@@ -51,6 +51,8 @@ pub const STALE_SECONDS: f64 = 2.0 * 3600.0;
 pub const MAX_BYTES: u64 = 10 * (1 << 30);
 /// Left free on the server beyond the export unpacked (about three times its size).
 pub const SPARE_BYTES: u64 = 2 * (1 << 30);
+/// A sending that says nothing for that long is over (the computer gives up after two minutes: to_place.py `upload`).
+const QUIET: std::time::Duration = std::time::Duration::from_secs(180);
 pub const FOLDER: &str = ".local/state/bipagents/import";
 pub const UNIT: &str = "bipagents-import";
 pub const INSTALLER: &str = "https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.sh";
@@ -377,7 +379,8 @@ impl Imports {
         let mut out = tokio::fs::File::from_std(file);
         let mut stream = body.into_data_stream();
         let mut received: u64 = 0;
-        while let Some(chunk) = stream.next().await {
+        // (a network gone without a word: else « receiving » for good, and no new code)
+        while let Ok(Some(chunk)) = tokio::time::timeout(QUIET, stream.next()).await {
             let Ok(chunk) = chunk else {
                 return Err(HttpError::new(400, "the sending stopped: start it again"));
             };

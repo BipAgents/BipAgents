@@ -265,6 +265,30 @@ def test_a_bipagents_computer_s_agents_replace_the_place_s(computer, place, tmp_
     assert not (new / to_place.FOLDER / "aside").exists() and not (new / to_place.FOLDER / "in").exists()
 
 
+def test_beside_ones_own_hermes_the_main_agent_keeps_its_conversation_and_every_agent_its_work(computer, place, tmp_path):
+    home, config = computer
+    data = home / ".local" / "share" / "bipagents"
+    with sqlite3.connect(data / "bridge.db") as db:
+        db.execute("CREATE TABLE threads (id TEXT, agent TEXT)")
+        db.executemany("INSERT INTO threads VALUES (?, ?)", [("t1", "default"), ("t2", "coach")])
+    write(data / "routines.json", json.dumps({"routines": [{"agent": "default", "name": "default"}, {"agent": "coach"}]}))
+    write(data / "agent_groups.json", json.dumps({"agents": {"default": "Pro", "coach": "Perso"}}))
+    write(data / "agent-rules.json", json.dumps({"isolated": ["default"], "model": {"default": "glm"}}))
+    for agent in ("default", "coach"):
+        write(data / "workspaces" / agent.encode().hex() / "plan.md", agent)
+    _, out = export(to_place.what_to_send(str(config), home), tmp_path)
+    new, _ = place
+    to_place.bring_in(out, CODE, hermes.Runner(dry=True), base=new, repo=tmp_path / "repo")
+    here = new / ".local" / "share" / "bipagents"
+    assert sqlite3.connect(here / "bridge.db").execute("SELECT * FROM threads").fetchall() == [("t1", "perso"), ("t2", "coach")]
+    assert json.loads((here / "routines.json").read_text()) == {
+        "routines": [{"agent": "perso", "name": "default"}, {"agent": "coach"}]}
+    assert json.loads((here / "agent_groups.json").read_text()) == {"agents": {"perso": "Pro", "coach": "Perso"}}
+    assert json.loads((here / "agent-rules.json").read_text()) == {"isolated": ["perso"], "model": {"default": "glm"}}
+    for agent, was in (("perso", "default"), ("coach", "coach")):
+        assert (new / ".hermes" / "profiles" / agent / "workspace" / "plan.md").read_text() == was
+
+
 def test_a_failure_leaves_the_place_as_it_was(computer, place, tmp_path, monkeypatch):
     home, config = computer
     _, out = export(to_place.what_to_send(str(config), home), tmp_path)

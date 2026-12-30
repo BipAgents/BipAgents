@@ -34,6 +34,7 @@ import re
 import secrets
 import shutil
 import signal
+import sqlite3
 import ssl
 import stat
 import sys
@@ -773,6 +774,30 @@ def root_name(profiles: Path, main: Optional[str]) -> str:
     return _free_name(profiles, ROOT_AGENT)
 
 
+def under_new_id(data: Path, old: str, new: str) -> None:
+    """What the computer's bridge kept under its main profile's agent id (« default », which no place can keep), under
+    the id it has here: its conversation, routines, notices, groups and choices. (Not which vault items it had.)"""
+    if (data / "bridge.db").is_file():
+        with contextlib.closing(sqlite3.connect(data / "bridge.db")) as db, db:
+            for (table,) in db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'").fetchall():
+                if any(column[1] == "agent" for column in db.execute(f'PRAGMA table_info("{table}")')):
+                    db.execute(f'UPDATE OR IGNORE "{table}" SET agent = ? WHERE agent = ?', (new, old))
+
+    def renamed(value: Any, key: str = "") -> Any:
+        if isinstance(value, dict):   # (`default` is also the name of other things: a list's default model)
+            return {new if k == old and (key == "agents" or not isinstance(v, str)) else k: renamed(v, k)
+                    for k, v in value.items()}
+        if isinstance(value, list):
+            return [new if v == old else renamed(v) for v in value]
+        return new if value == old and key == "agent" else value
+
+    for path in [*data.glob("*.json"), data / "notebook" / "state.json"]:
+        with contextlib.suppress(OSError, ValueError):
+            before = json.loads(path.read_text(encoding="utf-8"))
+            if (after := renamed(before)) != before:
+                path.write_text(json.dumps(after, ensure_ascii=False), encoding="utf-8")
+
+
 def _step(runner: hermes.Runner, args: List[str], cause: str, **kwargs: Any) -> str:
     """A command the import needs: its failure is the import's (never « done » with agents missing). `cause`: what
     the app shows under its own « L'import n'a pas abouti : tes agents sont restés comme avant. », in plain words."""
@@ -887,6 +912,8 @@ def bring_in(archive: Path, passphrase: str, runner: hermes.Runner, base: Option
             # The main profile's own (its memory, conversations, skills, routines) becomes a profile of its own,
             # served by the place's hub under /p/<root>/ with its key.
             _move_children(source_hub, profiles / root, skip=tuple(moving.HERMES_SKIP_ROOT | {"profiles"}))
+            if main and root != main:
+                under_new_id(scratch / "data", main, root)
         elif (source_hub / "media").is_dir():
             _move_children(source_hub / "media", hub_home / "media")
         # Keep older media aliases only when they refer to a tree actually brought here.
@@ -899,6 +926,12 @@ def bring_in(archive: Path, passphrase: str, runner: hermes.Runner, base: Option
                 if rel and rel[0] in ("media", "profiles") and ".." not in rel:
                     dest = profiles if rel[0] == "profiles" else media_home
                     media.setdefault(str(old), str(dest.joinpath(*rel[1:])))
+        # Beside a Hermes of one's own, an agent's work files are the bridge's, not its profile's (as here).
+        for name in keep:
+            url = str(imported["agents"][name].get("hermes_url") or "").rstrip("/")
+            profile = root if root and name == main else url.rsplit("/", 1)[-1]
+            if profile_ok(profile):
+                _move_children(scratch / "data" / "workspaces" / name.encode().hex(), profiles / profile / "workspace")
         reseal = False
         if not lone:
             _move_children(scratch / "data", place.data_dir, skip=data_skip)
