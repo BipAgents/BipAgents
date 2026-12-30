@@ -1402,6 +1402,24 @@ fn walk_search_beneath(dir: &crate::beneath::Dir, prefix: &str, mounts: &[(PathB
     }
 }
 
+/// The one note an operation's `old_text` points at: the note it is word for word, else the only one that holds it.
+fn note_at(entries: &[String], op: &Map<String, Value>, file: &str) -> Result<usize, String> {
+    let text = |key: &str| op.get(key).and_then(Value::as_str).map(str::trim);
+    let action = text("action").unwrap_or_default();
+    let old = text("old_text").or_else(|| text("content").filter(|_| action == "remove")).filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("memory {action}: missing `old_text`"))?;
+    if let Some(whole) = entries.iter().position(|e| e == old) {
+        return Ok(whole);
+    }
+    let mut held = (0..entries.len()).filter(|i| entries[*i].contains(old));
+    match (held.next(), held.next()) {
+        (Some(one), None) => Ok(one),
+        (None, _) => Err(format!("memory {action}: entry not found in {file}, nothing changed. Don't say it is done: \
+the other target or their notebook may hold it.")),
+        _ => Err(format!("memory {action}: `old_text` matches multiple entries, nothing changed; give more of the one you mean")),
+    }
+}
+
 pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_turn: bool) -> Result<String, String> {
     if guest_turn {
         return Err("Memory modification is disabled during guest turns.".into());
@@ -1454,7 +1472,8 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
                     applied += 1;
                 }
                 "patch" => {
-                    let old = op.get("old_text").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("memory patch: missing `old_text`")?;
+                    let idx = note_at(entries, op, file)?;
+                    let old = op.get("old_text").and_then(Value::as_str).unwrap_or_default();
                     let content = op
                         .get("content")
                         .and_then(Value::as_str)
@@ -1462,18 +1481,6 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
                         .filter(|s| !s.is_empty())
                         .ok_or("memory patch: missing `content`")?;
                     scan_untrusted_memory_or_skill(content)?;
-                    let matches: Vec<usize> = entries
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, e)| e.contains(old).then_some(i))
-                        .collect();
-                    if matches.is_empty() {
-                        return Err(format!("memory patch: `old_text` not found in {file}"));
-                    }
-                    if matches.len() > 1 {
-                        return Err("memory patch: `old_text` matches multiple entries; provide a more specific span".into());
-                    }
-                    let idx = matches[0];
                     if entries[idx].matches(old).count() != 1 {
                         return Err("memory patch: `old_text` must occur once in the target entry".into());
                     }
@@ -1482,7 +1489,7 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
                     applied += 1;
                 }
                 "replace" => {
-                    let old = op.get("old_text").and_then(Value::as_str).ok_or("memory replace: missing `old_text`")?;
+                    let idx = note_at(entries, op, file)?;
                     let content = op
                         .get("content")
                         .and_then(Value::as_str)
@@ -1490,25 +1497,13 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
                         .filter(|s| !s.is_empty())
                         .ok_or("memory replace: missing `content`")?;
                     scan_untrusted_memory_or_skill(content)?;
-                    let pos = entries.iter().position(|e| e.contains(old)).ok_or("memory replace: entry not found")?;
-                    entries[pos] = content.to_string();
+                    entries[idx] = content.to_string();
                     written_clone.lock().unwrap_or_else(|e| e.into_inner()).push(content.to_string());
                     applied += 1;
                 }
                 "remove" => {
-                    let old = op
-                        .get("old_text")
-                        .or_else(|| op.get("content"))
-                        .and_then(Value::as_str)
-                        .ok_or("memory remove: missing `old_text`")?;
-                    let before = entries.len();
-                    entries.retain(|e| !e.contains(old));
-                    if entries.len() == before {
-                        return Err(format!(
-                            "memory remove: entry not found in {file}, nothing removed. Don't say it is gone: the \
-other target or their notebook may hold it."
-                        ));
-                    }
+                    let note = entries[note_at(entries, op, file)?].clone();
+                    entries.retain(|e| *e != note);
                     applied += 1;
                 }
                 other => return Err(format!("memory: unknown action `{other}`")),
