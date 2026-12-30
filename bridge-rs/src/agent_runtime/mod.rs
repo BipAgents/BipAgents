@@ -2432,9 +2432,8 @@ impl RustAgentRuntime {
             let reasoning = navigation::step_reasoning(
                 &mut browsing, !apart && navigation::browser_step(&messages[prefix_len..]), model_options.as_ref(), base_reasoning.as_ref(),
             );
-            if browsing && reasoning.is_some_and(|r| r["effort"] == "high")
-                && model_options.as_ref().is_some_and(|o| o["browser_reasoning"]["effort"] == "high")
-            {
+            let thinks = |o: &Value| crate::turn_thinking::thought(Some(&json!({"reasoning": o["browser_reasoning"]})));
+            if browsing && model_options.as_ref().is_some_and(thinks) {
                 let run = handle.state.lock().unwrap_or_else(|e| e.into_inner()).run_id.clone();
                 crate::turn_thinking::thinking_run(&run);
             }
@@ -3523,8 +3522,7 @@ impl RustAgentRuntime {
         let Some(bridge) = self.bridge.get().and_then(std::sync::Weak::upgrade).filter(|_| done) else { return };
         let state = crate::app::AppState(bridge);
         let Some(routine) = crate::routines::of_session(&state, agent, &session).await else { return };
-        let turn = crate::notebook::reads::Turn { run: Some(run.clone()), session: Some(session), busy: true, ..Default::default() };
-        let Some(ask) = crate::routines::question_turn(&self.config.get(), &routine, &turn) else { return };
+        let Some(ask) = crate::routines::question_turn(&self.config.get(), &routine) else { return };
         messages.push(json!({"role": "user", "content": ask}));
         let options = llm::CallOptions { no_retry: true, reasoning, stream: true, ..Default::default() };
         let none = HashSet::new();
@@ -3630,8 +3628,11 @@ impl RustAgentRuntime {
         let mut turn = TurnCount::default();
         let mut refusals = None;
         let mut last_page = None;
-        let settings = self.config.get().brake.clone();
-        let limits = settings.limits(true);
+        let config = self.config.get();
+        let limits = config.brake.limits(true);
+        let level = config.agents.get(&profile.agent_name)
+            .and_then(|agent| crate::turn_thinking::level(&config, agent, true))
+            .or_else(|| (flash && profile.model.default_reasoning_effort.is_none()).then(|| json!({"effort":"high"})));
         for _ in 0..max_steps {
             if handle.cancelled.load(Ordering::SeqCst) {
                 return Ok("Sub-agent cancelled by parent.".into());
@@ -3648,8 +3649,7 @@ impl RustAgentRuntime {
                 &msgs,
                 &child_schemas,
                 &child_schemas,
-                (flash && profile.model.default_reasoning_effort.is_none())
-                    .then(|| json!({"effort":"high"})),
+                level.clone(),
                 false,
                 &child_allowed,
                 Some((dump_dir.as_path(), session_id)),
@@ -3694,7 +3694,7 @@ impl RustAgentRuntime {
                 let mut signatures = Vec::new();
                 for tc in batch {
                     let start = tool_start_data(tc, &key, &[]);
-                    if settings.enabled && note_native_call(&mut turn, &start, limits, true) {
+                    if config.brake.enabled && note_native_call(&mut turn, &start, limits, true) {
                         return Err(NativeStop::looping(tc));
                     }
                     signatures.push(loop_brake::event_signature(&start));
@@ -3717,7 +3717,7 @@ impl RustAgentRuntime {
                     if loop_brake::third_task_refusal(&mut refusals, refused) {
                         return Err(NativeStop::looping(tc));
                     }
-                    if settings.enabled {
+                    if config.brake.enabled {
                         if let Some(stop) = completed_native_call(&mut turn, tc, &data, &limits, true) {
                             return Err(stop);
                         }

@@ -669,11 +669,11 @@ impl Pipeline {
             return Ok((run, session));
         }
         let mut options = turn.options.clone();
-        if (turn.kind.long() || turn.kind == Kind::Watcher)
-            && options.as_ref().is_none_or(|o| o.is_object() && o.get("reasoning").is_none())
-        {
-            if let Some(extra) = crate::agents_admin::flash_background_options(&self.config.get(), agent) {
-                options.get_or_insert_with(|| serde_json::json!({}))["reasoning"] = extra["reasoning"].clone();
+        if options.as_ref().is_none_or(|o| o.is_object() && o.get("reasoning").is_none()) {
+            let (config, alone) = (self.config.get(), turn.kind.long() || turn.kind == Kind::Watcher);
+            let flash = || crate::agents_admin::flash_background_options(&config, agent).map(|o| o["reasoning"].clone());
+            if let Some(level) = crate::turn_thinking::level(&config, agent, alone).or_else(|| flash().filter(|_| alone)) {
+                options.get_or_insert_with(|| serde_json::json!({}))["reasoning"] = level;
             }
         }
         if turn.kind == Kind::AfterCall {

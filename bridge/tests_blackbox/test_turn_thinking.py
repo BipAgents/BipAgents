@@ -1,7 +1,7 @@
-"""Automatic thinking (turn_thinking.rs, Alex 9/11): an agent whose level the person never chose thinks only on the
-turns that need it (a calculation, a plan, a comparison), answers at once on the others; the phone's own decision wins
-over the rule; a thinking turn that ends without an answer makes the next turns answer without thinking; a level the
-person chose stays every turn's. The run's `model_options` is what Hermes reads (`_request_reasoning_config`)."""
+"""Automatic thinking (turn_thinking.rs, Alex 9/11, 30/12), for an agent whose level the person never chose: at home a
+conversation answers at once, however hard the message, and what the agent does alone (a routine) thinks at « medium »;
+a browsing turn that ends without an answer makes the next ones think at the floor; a level the person chose stays every
+turn's. The run's `model_options` is what Hermes reads (`_request_reasoning_config`)."""
 import yaml
 
 from bbkit.common import AUTH, read_sse, sse
@@ -47,15 +47,17 @@ def options(bridge, fakes, n, text, **extra):
     return turn(bridge, fakes, n, text, **extra)[0]
 
 
-def test_calculations_think_and_plain_chat_answers_at_once(bridges, fakes):
+def test_a_conversation_answers_at_once_and_a_routine_thinks(bridges, fakes):
     bridge, folder = start(bridges, fakes, SPARK)
     split = "Alex a payé 240 €, John 90 €, Fabien rien. On partage à trois : qui doit combien à qui ?"
-    assert options(bridge, fakes, 1, split) == THINK
+    assert options(bridge, fakes, 1, split) == OFF
     assert options(bridge, fakes, 2, "Salut ! Ça va ?") == OFF
-    assert options(bridge, fakes, 3, "Fais-moi un plan en 3 étapes pour le week-end") == THINK
-    # the phone's decision wins over the rule (an on-phone decider)
-    assert options(bridge, fakes, 4, "Salut", thinking=True) == THINK
-    assert options(bridge, fakes, 5, "Combien font 12 x 7 ?", thinking=False) == OFF
+    made = bridge.post("/v1/agents/coach/routines", headers=AUTH,
+                       json={"name": "Le point", "schedule": "every day at 7:00", "prompt": "Fais le point"})
+    before = len(fakes.hermes.started)
+    assert bridge.post(f"/v1/routines/{made.json()['job']['id']}/run", headers=AUTH).status_code == 200
+    wait_until(lambda: len(fakes.hermes.started) > before, timeout=30)
+    assert list(fakes.hermes.started.values())[-1]["model_options"]["reasoning"] == THINK["reasoning"]
     # a level the person chose: every turn's, as before (Hermes reads it from the profile)
     assert bridge.put("/v1/agents/coach/thinking", headers=AUTH, json={"level": "high"}).status_code == 200
     assert yaml.safe_load((folder / "config.yaml").read_text())["agent"]["reasoning_effort"] == "high"
@@ -68,7 +70,7 @@ def test_calculations_think_and_plain_chat_answers_at_once(bridges, fakes):
     assert bridge.get("/v1/agents/coach/thinking", headers=AUTH).json()["thinking"] == "auto"
     assert bridge.get("/v1/agents/coach/settings", headers=AUTH).json()["thinking"] == "auto"
     assert yaml.safe_load((folder / "config.yaml").read_text())["agent"]["reasoning_effort"] == "medium"
-    assert options(bridge, fakes, 8, split) == THINK
+    assert options(bridge, fakes, 8, split) == OFF
     assert options(bridge, fakes, 9, "Salut") == OFF
 
 
@@ -82,7 +84,7 @@ def test_a_group_s_simple_message_is_answered_at_once(bridges, fakes):
     bridge.start()
     wait_registered(bridge, ["coach", "cuisine"])
     room = bridge.post("/v1/rooms", headers=AUTH, json={"participants": ["coach", "cuisine"]}).json()["id"]
-    for n, (text, level) in enumerate([("@coach Salut !", OFF), ("@coach Combien font 12 x 7 ?", THINK)], 1):
+    for n, (text, level) in enumerate([("@coach Salut !", OFF), ("@coach Combien font 12 x 7 ?", OFF)], 1):
         sent = bridge.post(f"/v1/threads/room:{room}/messages", headers=AUTH,
                            json={"text": text, "client_id": f"C1D00000-0000-4000-8000-00000000001{n}"})
         assert sent.status_code == 200, sent.text
@@ -110,12 +112,10 @@ def test_glm_through_eurouter_keeps_its_floor_outside_navigation(bridges, fakes)
     assert options(bridge, fakes, 4, "Merci beaucoup") == GLM_FLOOR
 
 
-def test_a_thinking_turn_without_an_answer_stops_thinking_for_the_next_turns(bridges, fakes):
-    bridge, _ = start(bridges, fakes, SPARK)
-    sent, said = turn(bridge, fakes, 1, "137/3 au centime ?", output=NO_REPLY)
-    assert sent == THINK
+def test_a_browsing_turn_without_an_answer_stops_thinking_for_the_next_turns(bridges, fakes):
+    bridge, _ = start(bridges, fakes, EUROUTER)
+    trip = "Trouve-moi un bus Grenoble–Lyon demain"
+    sent, said = turn(bridge, fakes, 1, trip, output=NO_REPLY)
+    assert sent == {"reasoning": {"enabled": True, "effort": "high"}}
     assert said.strip() and not said.startswith("⚠️")   # never an empty turn: a plain line instead of Hermes' own
-    # the next calculations answer without thinking (Hermes' own ladder had already asked again without it)
-    assert options(bridge, fakes, 2, "Et 245/7 ?") == OFF
-    assert options(bridge, fakes, 3, "Et 12 x 9 ?", thinking=True) == OFF
-    assert options(bridge, fakes, 4, "Merci") == OFF
+    assert options(bridge, fakes, 2, trip) == GLM_FLOOR
