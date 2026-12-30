@@ -252,12 +252,11 @@ pub const LABELS: [[&str; 4]; 29] = [
     ["Modifier le mot de passe", "Change the password", "Passwort ändern", "Cambiar la contraseña"],
     ["Payer dans le navigateur de l'agent", "Pay in the agent’s browser", "Im Browser des Agenten bezahlen",
         "Pagar en el navegador del agente"],
-    // the tiles and rows the tools' refusals point to (Applis et outils › « Mails »…; Réglages › Coffre › « Paiements »)
+    // the tiles and rows the tools' refusals point to (Applis et outils › « Mails »…; Réglages › Coffre › « Paiements par tes agents »)
     ["Mails", "Mail", "Mails", "Correo"],
     ["Calendrier", "Calendar", "Kalender", "Calendario"],
     ["Contacts", "Contacts", "Kontakte", "Contactos"],
     ["Routines", "Routines", "Routinen", "Rutinas"],
-    ["Paiements", "Payments", "Zahlungen", "Pagos"],
     ["Ajouter des fichiers", "Add files", "Dateien hinzufügen", "Añadir archivos"],
     // the cards' answers (Alex 24/12, his phone in English: « it's waiting for your « Oui » in the app »)
     ["Oui", "Yes", "Ja", "Sí"],
@@ -494,13 +493,13 @@ mod tests {
         assert_eq!(names("Español").notebook, "Cuaderno");
         assert_eq!(names("fr").notebook, "Carnet");
         assert_eq!(names("nl").notebook, "Notebook", "another language: English");
-        let text = "Filed in the Carnet. The person turns it on in the app (Réglages › Coffre › « Paiements »); \
+        let text = "Filed in the Carnet. The person turns it on in the app (Réglages › Coffre › « Paiements par tes agents »); \
                     they follow it in « Tâches de fond », in their Boîte, or « Archives ». See Applis et outils › \
                     « Mails », Documents en ligne and Réglages › Coffre › « Coordonnées ». Their Rappels. \
                     [[archive:r1|voir le document]] Google Agenda";
         assert_eq!(
             localize(text, "en"),
-            "Filed in the Notebook. The person turns it on in the app (Settings › Vault › « Payments »); they follow it \
+            "Filed in the Notebook. The person turns it on in the app (Settings › Vault › « Payments by your agents »); they follow it \
              in « Background tasks », in their Inbox, or « Archives ». See Apps and tools › « Mail », Online documents \
              and Settings › Vault › « Contact details ». Their Reminders. [[archive:r1|see the \
              document]] Google Calendar"
