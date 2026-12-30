@@ -1230,7 +1230,7 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
                     crate::watchers::take_broken_note(&agent.name)
                 },
                 crate::family_news::take_notes(&config, &agent.name),
-                named(crate::notebook::news::take_now(&config, &agent.name)), // the Carnet's news (notebook/news.rs)
+                crate::notebook::news::take_now(&config, &agent.name), // the Carnet's news (notebook/news.rs)
                 crate::rooms_memory::take_note(&config, &agent.name), // what's new in its rooms (rooms_memory.rs)
                 crate::friends_cards::take_note(&config, &agent.name), // friends' taps on its cards (friends_cards.rs)
                 named(crate::storage_watch::take_note(&config, &agent.name)), // the place's space (storage_watch.rs)
