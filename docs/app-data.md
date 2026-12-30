@@ -329,7 +329,7 @@ Used only when the build sets a relay host (`BIPPushRelayHost` / `push.relayHost
   apps and of the people in their Carnet (at most 100, cached on the phone), plus a fixed list of common English words
   and brands (`DictationVocabulary`, `DictationWords`; Android `voice/DictationVocabulary.kt`). They go only where the
   voice already goes: nowhere with on-device recognition, with the voice to Apple or Google with online dictation.
-  The accurate dictation (Parakeet) takes no hints; the phone puts the person's names right in its text afterwards.
+  The accurate dictation (Cohere, Parakeet) takes no hints; the phone puts the person's names right in its text afterwards.
 - **Android ML Kit document scanner** (Play services): the scan is done on the phone, and the PDF is attached like any
   file; for a Carnet paper or a PDF sent to a family agent, its text is read on the phone with ML Kit text recognition
   (`ui/NotebookPapers.kt`, `model/ScanText.kt`; for a PDF only once the person accepted the scanner). Google
