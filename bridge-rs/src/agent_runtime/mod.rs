@@ -3529,7 +3529,8 @@ impl RustAgentRuntime {
         let options = llm::CallOptions { no_retry: true, reasoning, stream: true, ..Default::default() };
         let none = HashSet::new();
         let call = llm::chat_once(&self.http, endpoint, &messages, &toolset.direct_schemas, &options, &none, |_| {});
-        let Ok(Ok(answer)) = tokio::time::timeout(Duration::from_secs(60), call).await else { return };
+        // (at home a model that thinks takes minutes; nobody waits)
+        let Ok(Ok(answer)) = tokio::time::timeout(Duration::from_secs(300), call).await else { return };
         usage.record(&endpoint.model, &answer.usage);
         let heard = messages[1..].iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
         let agent = agent.clone();
