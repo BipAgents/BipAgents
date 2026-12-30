@@ -125,6 +125,11 @@ def test_mail_moves_and_rules_go_alone_and_a_trash_is_asked(bridges, fakes):
     assert wait_until(lambda: [r for r in bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
                                if r["type"] == "mail_card"], timeout=10)
     assert "<p1@shop.example>" in fakes.imap.message_ids("INBOX")
+    # an older app setting « Tout valider » for the agent: ignored, its archive goes alone (before the rule below, which files the same mail)
+    level(bridge, "all", agent="coach")
+    archived = call(bridge, "mail_bulk", {"action": "archive", "from": "sam@example.com"}, token=MAIL_TOKEN)
+    assert "Approved at once" in text_of(archived), archived
+    assert [c["bip_mail"]["action"] for c in cards(bridge, "bip-mail-", "coach")] == ["trash"]
     # a sort rule: on at once
     rule = call(bridge, "mail_bulk", {"action": "archive", "domain": "example.com", "rule": True}, token=MAIL_TOKEN)
     assert not rule.get("isError") and "Approved at once" in text_of(rule), rule
@@ -134,11 +139,6 @@ def test_mail_moves_and_rules_go_alone_and_a_trash_is_asked(bridges, fakes):
     # a trash rule: asked
     call(bridge, "mail_bulk", {"action": "trash", "domain": "banque.example", "rule": True}, token=MAIL_TOKEN)
     assert len(cards(bridge, "bip-mailrule-", "coach")) == 1
-    # an older app setting « Tout valider » for the agent: ignored, its archive goes alone
-    level(bridge, "all", agent="coach")
-    archived = call(bridge, "mail_bulk", {"action": "archive", "from": "sam@example.com"}, token=MAIL_TOKEN)
-    assert "Approved at once" in text_of(archived), archived
-    assert [c["bip_mail"]["action"] for c in cards(bridge, "bip-mail-", "coach")] == ["trash"]
 
 
 def test_a_background_task_is_started_by_the_agent_whatever_the_level(bridges, fakes):
