@@ -271,6 +271,8 @@ def test_beside_ones_own_hermes_the_main_agent_keeps_its_conversation_and_every_
     with sqlite3.connect(data / "bridge.db") as db:
         db.execute("CREATE TABLE threads (id TEXT, agent TEXT)")
         db.executemany("INSERT INTO threads VALUES (?, ?)", [("t1", "default"), ("t2", "coach")])
+    write(data / "device-keys.json", "the computer's")
+    write(place[0] / ".local" / "share" / "bipagents" / "device-keys.json", "the place's")
     write(data / "routines.json", json.dumps({"routines": [{"agent": "default", "name": "default"}, {"agent": "coach"}]}))
     write(data / "agent_groups.json", json.dumps({"agents": {"default": "Pro", "coach": "Perso"}}))
     write(data / "agent-rules.json", json.dumps({"isolated": ["default"], "model": {"default": "glm"}}))
@@ -280,6 +282,7 @@ def test_beside_ones_own_hermes_the_main_agent_keeps_its_conversation_and_every_
     new, _ = place
     to_place.bring_in(out, CODE, hermes.Runner(dry=True), base=new, repo=tmp_path / "repo")
     here = new / ".local" / "share" / "bipagents"
+    assert (here / "device-keys.json").read_text() == "the place's"   # a second phone still comes in
     assert sqlite3.connect(here / "bridge.db").execute("SELECT * FROM threads").fetchall() == [("t1", "perso"), ("t2", "coach")]
     assert json.loads((here / "routines.json").read_text()) == {
         "routines": [{"agent": "perso", "name": "default"}, {"agent": "coach"}]}

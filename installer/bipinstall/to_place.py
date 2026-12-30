@@ -63,10 +63,12 @@ MODEL_KEYS = ("OPENROUTER_API_KEY", "CUSTOM_MODEL_API_KEY")   # the offer's mode
 HUB_SERVER = ("API_SERVER_ENABLED", "API_SERVER_HOST", "API_SERVER_PORT")
 # The place's own in its data folder (with its door's certificate), never the export's: its bridge's programs
 # (rustbridge.py BINARIES, bridge/<key>/: the running bridge's, for this server's processor; exports don't carry them),
-# its voices (fetched for its own voice engine: voices.py, pocketunit.py), its web search (search.py) and
+# its voices (fetched for its own voice engine: voices.py, pocketunit.py), its web search (search.py), the keys of the
+# person's devices for this door and its link to their account (device_keys.rs, home_link.rs), the offer's models and
 # migrations.json (what its installer did to its own settings, the hub and bridge.toml's machine part, which the send
 # keeps: every migration's target). Never sent either (`ForPlace.skipped`).
-PLACE_DATA = {"sleep.json", "bridge", "voices", "search", "migrations.json"}
+PLACE_DATA = {"sleep.json", "bridge", "voices", "search", "device-keys.json", "retired-keys.json", "home-link",
+              "offer-catalogue.json", "migrations.json"}
 
 
 SEND_STATE = Path(".local/state/bipagents/send.json")   # and send.lock, held while a send the app asked for runs
@@ -1040,8 +1042,13 @@ def import_place_main(argv: List[str]) -> int:
         runner.run(bridge_restart(base), check=False)
         return 1
     archive.unlink(missing_ok=True)
-    progress(base, len(STEPS), done=True, left_out=info.get("left_out_code") or None)
+    from . import conversations, migrations
     from .family import bridge_restart
-    runner.run(bridge_restart(base), check=False)   # last: it comes back with its agents
+    runner.run(bridge_restart(base), check=False)   # it comes back with its agents
+    try:   # their conversations as a place keeps them, now rather than at its next update
+        conversations.activate_if_managed(runner, base, base / ".config" / "bipagents" / "bridge.toml")
+    except migrations.NotYet as exc:
+        print(f"The conversations stay as the computer had them until the next update: {exc}", flush=True)
+    progress(base, len(STEPS), done=True, left_out=info.get("left_out_code") or None)
     print("Imported.", flush=True)
     return 0
