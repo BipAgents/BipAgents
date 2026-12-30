@@ -28,6 +28,7 @@ const MAX_FILE_READ_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB cap for write_file / 
 const READ_WHOLE_BYTES: u64 = 10 * 1024 * 1024; // a text or a photo
 const READ_PAGE_BYTES: usize = 100_000; // one answer of read_file
 const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB cap per file in search_files
+const SEARCH_HITS: usize = 100;
 const MAX_WEB_EXTRACT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB cap per page in web_extract
 const MAX_REDIRECTS: usize = 5;
 
@@ -940,12 +941,18 @@ where
     F: std::future::Future<Output = Result<(u16, String, String), String>>,
 {
     let fetch = &fetch;
-    let pages = urls.into_iter().take(3).map(|raw_url| async move {
+    let pages = urls.into_iter().enumerate().map(|(n, raw_url)| async move {
+        if n >= 3 {
+            return json!({"url": raw_url, "error": "not read: three pages at most in one call"});
+        }
         match fetch(raw_url.clone()).await {
             Ok((status, final_url, body)) => {
                 let clean = strip_html(&body);
-                let clipped: String = clean.chars().take(16_000).collect();
-                json!({"url": final_url, "status": status, "text": clipped})
+                if clean.is_empty() {
+                    return json!({"url": final_url, "status": status,
+                        "error": "not read: the page came without any text. Open it in the browser, or say you could not read it."});
+                }
+                json!({"url": final_url, "status": status, "text": super::tools::cut(&clean, 16_000, 0, 0)})
             }
             Err(why) => json!({"url": raw_url, "error": why}),
         }
@@ -1274,8 +1281,9 @@ pub async fn exec_write_file(profile: &LoadedProfile, args: &Map<String, Value>)
         }
         // `beneath::Dir::write_file` creates a private temp file via `O_CREAT|O_EXCL|O_NOFOLLOW` and `renameat`s it
         // inside the open folder fd — NEVER follows symlinks to overwrite any host file (closes Probe P4!).
+        let mode = parent_dir.stat(fname).map_or(0o644, |st| st.mode & 0o777);   // a script stays one
         parent_dir
-            .write_file(fname, 0o644, None, |f| f.write_all(content.as_bytes()))
+            .write_file(fname, mode, None, |f| f.write_all(content.as_bytes()))
             .map_err(|e| format!("write_file failed: {e}"))?;
         Ok(format!("Wrote {} bytes to {raw}", content.len()))
     })
@@ -1290,6 +1298,7 @@ pub async fn exec_patch_file(profile: &LoadedProfile, args: &Map<String, Value>)
     let prof = profile.clone();
     tokio::task::spawn_blocking(move || {
         use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
         let (root, rel) = placed(&prof, &raw, true)?;
         let file = root.open_file(&rel).map_err(|e| format!("patch read failed: {e}"))?;
         let meta = file.metadata().map_err(|e| format!("patch stat failed: {e}"))?;
@@ -1301,13 +1310,15 @@ pub async fn exec_patch_file(profile: &LoadedProfile, args: &Map<String, Value>)
             .read_to_end(&mut buf)
             .map_err(|e| format!("patch read failed: {e}"))?;
         let text = String::from_utf8(buf).map_err(|_| "patch: file is not UTF-8".to_string())?;
-        if !text.contains(&old_s) {
-            return Err("patch: `old_string` not found in file".into());
+        match text.matches(&old_s).count() {
+            0 => return Err("patch: `old_string` not found in file".into()),
+            1 => {}
+            n => return Err(format!("patch: `old_string` is there {n} times, nothing changed; give more of the lines around it")),
         }
         let updated = text.replacen(&old_s, &new_s, 1);
         let (parent_dir, fname) = root.parent_of(&rel).map_err(|e| format!("patch parent failed: {e}"))?;
         parent_dir
-            .write_file(&fname, 0o644, None, |f| f.write_all(updated.as_bytes()))
+            .write_file(&fname, meta.permissions().mode() & 0o777, None, |f| f.write_all(updated.as_bytes()))
             .map_err(|e| format!("patch write failed: {e}"))?;
         Ok(format!("Patched {raw}"))
     })
@@ -1340,31 +1351,39 @@ pub async fn exec_search_files(profile: &LoadedProfile, args: &Map<String, Value
             }
             found.ok_or_else(|| escapes(&prof, &sub, false))?
         };
-        let mut hits = Vec::new();
+        let (mut hits, mut skipped) = (Vec::new(), Vec::new());
         // The folders mounted below, by their name from there: searched in place of what they hide.
         let start = Path::new("/workspace").join(workspace_relative(&prof, &sub).unwrap_or_else(|| sub.trim().into()));
         let mounts: Vec<_> = prof.terminal.docker_volumes.iter().filter_map(|spec| {
             let target = super::volume::Volume::parse(spec).ok()?.target;
             Some((target.strip_prefix(&start).ok()?.to_owned(), placed(&prof, target.to_str()?, false).ok()?.0))
         }).collect();
-        walk_search_beneath(&start_dir, "", &mounts, &re, &mut hits, 0);
+        walk_search_beneath(&start_dir, "", &mounts, &re, &mut hits, &mut skipped, 0);
         if hits.is_empty() {
-            Ok("No matches found.".into())
-        } else {
-            Ok(hits.join("\n"))
+            hits.push("No matches found.".into());
+        } else if hits.len() >= SEARCH_HITS {
+            hits.push(format!("[Stopped at {SEARCH_HITS} lines: there may be more.]"));
         }
+        if !skipped.is_empty() {
+            let more = if skipped.len() > 5 { ", …" } else { "" };
+            hits.push(format!("[Not searched, too big ({}): {}{more}]", skipped.len(), skipped[..skipped.len().min(5)].join(", ")));
+        }
+        Ok(hits.join("\n"))
     })
     .await
     .map_err(|e| format!("search_files join failed: {e}"))?
 }
 
 fn walk_search_beneath(dir: &crate::beneath::Dir, prefix: &str, mounts: &[(PathBuf, crate::beneath::Dir)], re: &Regex,
-                       hits: &mut Vec<String>, depth: usize) {
+                       hits: &mut Vec<String>, skipped: &mut Vec<String>, depth: usize) {
     use std::io::Read;
-    if hits.len() >= 100 || depth > 24 {
+    if hits.len() >= SEARCH_HITS || depth > 24 {
         return;
     }
-    let Ok((entries, _)) = dir.entries_at_most(1000) else { return };
+    let Ok((entries, more)) = dir.entries_at_most(1000) else { return };
+    if more {
+        skipped.push(format!("{}/ after its first 1000 names", if prefix.is_empty() { "." } else { prefix }));
+    }
     for (name, st) in entries {
         // NEVER follow symlinks (`Kind::Link` skipped, `sub_one`/`open_file` use `O_NOFOLLOW`!).
         let rel = if prefix.is_empty() {
@@ -1375,9 +1394,9 @@ fn walk_search_beneath(dir: &crate::beneath::Dir, prefix: &str, mounts: &[(PathB
         match st.kind {
             crate::beneath::Kind::Dir => {
                 if let Some((_, mount)) = mounts.iter().find(|(at, _)| at == Path::new(&rel)) {
-                    walk_search_beneath(mount, &rel, mounts, re, hits, depth + 1);
+                    walk_search_beneath(mount, &rel, mounts, re, hits, skipped, depth + 1);
                 } else if let Ok(sub) = dir.sub_one(&name) {
-                    walk_search_beneath(&sub, &rel, mounts, re, hits, depth + 1);
+                    walk_search_beneath(&sub, &rel, mounts, re, hits, skipped, depth + 1);
                 }
             }
             crate::beneath::Kind::File if st.size <= MAX_SEARCH_FILE_BYTES => {
@@ -1386,9 +1405,13 @@ fn walk_search_beneath(dir: &crate::beneath::Dir, prefix: &str, mounts: &[(PathB
                     if file.take(MAX_SEARCH_FILE_BYTES).read_to_end(&mut buf).is_ok() {
                         if let Ok(text) = String::from_utf8(buf) {
                             for (idx, line) in text.lines().enumerate() {
-                                if re.is_match(line) {
-                                    hits.push(format!("{rel}:{}: {}", idx + 1, line.chars().take(160).collect::<String>()));
-                                    if hits.len() >= 100 {
+                                if let Some(found) = re.find(line) {
+                                    // a long line is shown around what was found
+                                    let from = line[..found.start()].char_indices().nth_back(59).map_or(0, |(i, _)| i);
+                                    let open = if from > 0 { "…" } else { "" };
+                                    let shown: String = line[from..].chars().take(160).collect();
+                                    hits.push(format!("{rel}:{}: {open}{shown}", idx + 1));
+                                    if hits.len() >= SEARCH_HITS {
                                         return;
                                     }
                                 }
@@ -1397,6 +1420,7 @@ fn walk_search_beneath(dir: &crate::beneath::Dir, prefix: &str, mounts: &[(PathB
                     }
                 }
             }
+            crate::beneath::Kind::File => skipped.push(rel),
             _ => {}
         }
     }

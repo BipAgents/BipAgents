@@ -187,6 +187,11 @@ impl ModelStream {
     }
 }
 
+/// The provider's safety filter, in OpenAI's word or GLM's.
+fn refused(finish_reason: Option<&str>) -> bool {
+    matches!(finish_reason, Some("content_filter" | "sensitive"))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LlmResponse {
     // Verified on the wire, before default arguments/IDs, markup recovery or text stripping.
@@ -216,6 +221,12 @@ impl LlmResponse {
                     call.name.trim().is_empty() || !(call.arguments.trim().is_empty()
                         || serde_json::from_str::<Value>(&call.arguments).is_ok_and(|v| v.is_object()))
                 }))
+    }
+
+    /// Words that stop before their end: the length limit, a full context.
+    pub(super) fn cut_short(&self) -> bool {
+        self.tool_calls.is_empty() && !self.content.trim().is_empty() && matches!(self.finish_reason.as_deref(),
+            Some("length" | "max_tokens" | "incomplete" | "model_context_window_exceeded" | "network_error"))
     }
 
     /// Something to show or to do, or a reason to stop here.
@@ -1433,7 +1444,7 @@ where
             if !final_content.is_empty() && tool_calls.is_empty() {
                 on_delta(&final_content);
             }
-            let content_filtered = finish_reason.as_deref() == Some("content_filter");
+            let content_filtered = refused(finish_reason.as_deref());
             let native_silence = offered
                 && finish_reason.as_deref() == Some("tool_calls")
                 && val["error"].is_null()
@@ -1499,6 +1510,10 @@ where
                 && (choice["index"].is_null() || choice["index"] == 0)
                 && (choice["finish_reason"].is_null() || choice["finish_reason"].is_string());
             if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                // the provider lost it on the way: a failed call, as a cut connection (with a tool call, asked again below)
+                if fr == "network_error" && tc_acc.is_empty() {
+                    retry::check_stream_error(&json!({"error": {"code": 503, "message": fr}}), raw_content.is_empty())?;
+                }
                 finish_reason = Some(fr.to_string());
             }
             let Some(delta) = choice.get("delta") else { continue };
@@ -1640,7 +1655,7 @@ where
     if held_markup && !final_content.is_empty() && tool_calls.is_empty() {
         on_delta(&final_content);
     }
-    let content_filtered = finish_reason.as_deref() == Some("content_filter");
+    let content_filtered = refused(finish_reason.as_deref());
     Ok(LlmResponse {
         native_silence,
         content: final_content,

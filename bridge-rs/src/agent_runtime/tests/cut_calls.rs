@@ -262,3 +262,33 @@ async fn a_batch_wrapped_in_tool_call_runs_only_with_arguments_as_objects() {
         assert!(last.starts_with("Retry") && last.contains("object"), "{last}");
     }
 }
+
+#[tokio::test]
+async fn an_answer_cut_refused_or_lost_never_passes_for_a_whole_one() {
+    // words cut by the length limit or a full context: kept, and said to be cut
+    for finish in ["length", "model_context_window_exceeded"] {
+        let turn = Turn::start(vec![reply("Voici la liste des", &[], finish)], None).await;
+        let end = turn.end().await;
+        assert_eq!(end.status, "run.completed", "{finish}");
+        assert_eq!(end.shown, "Voici la liste des\n\n(Réponse coupée ici.)", "{finish}");
+        assert_eq!(turn.replies_kept(), [end.shown], "{finish}");
+        assert_eq!(turn.requests().len(), 1, "{finish}");
+    }
+    // the safety filter, in GLM's word
+    let turn = Turn::start(vec![reply("", &[], "sensitive")], None).await;
+    assert_eq!(turn.end().await.status, "run.completed");
+    assert_eq!((turn.requests().len(), turn.replies_kept()), (1, vec!["Ce message a été refusé par le filtre de sécurité du modèle.".into()]));
+    // lost on the provider's side: words already shown are never written twice, nothing shown is asked again
+    let shown = r#"data: {"choices":[{"delta":{"content":"Je regarde"}}]}"#;
+    let turn = Turn::start(vec![format!("{shown}\n\n{}", reply("", &[], "network_error"))], None).await;
+    assert_eq!((turn.end().await.status.as_str(), turn.requests().len()), ("run.failed", 1));
+    let turn = Turn::start(vec![reply("", &[], "network_error"), reply("Oui.", &[], "stop")], None).await;
+    let end = turn.end().await;
+    assert_eq!((end.status.as_str(), end.shown.as_str(), turn.requests().len()), ("run.completed", "Oui.", 2));
+    // what ran before the loss stays done once
+    let turn = Turn::start(vec![
+        reply("", &[("write_file", &write("a.html"))], "tool_calls"), reply("", &[], "network_error"), reply("Fait.", &[], "stop"),
+    ], None).await;
+    let end = turn.end().await;
+    assert_eq!((end.status.as_str(), end.tools, turn.requests().len()), ("run.completed", 1, 3));
+}

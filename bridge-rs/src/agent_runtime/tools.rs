@@ -503,6 +503,20 @@ fn run_tool_search_limited(toolset: &ResolvedToolset, query: &str, limit: usize)
     out
 }
 
+/// Said when a call that may write ended without its answer.
+pub(super) const MAYBE_DONE: &str = "Part of it may be done already: check before you do it again.";
+
+/// `text`, at most `most` characters of it, `end` of them its last ones, and how many are missing (`lost`: those dropped
+/// before) said where they were.
+pub(super) fn cut(text: &str, most: usize, end: usize, lost: usize) -> String {
+    let count = text.chars().count();
+    if count <= most {
+        return text.to_owned();
+    }
+    let at = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    format!("{}\n[{} characters cut here]\n{}", &text[..at(most - end)], count - most + lost, &text[at(count - end)..])
+}
+
 /// Wraps external/MCP/browser/web tool outputs in Hermes' exact `<untrusted_tool_result>` fence
 /// (`vault_line.rs:420` / `agent/tool_dispatch_helpers.py`, Claude Re-measurement #4).
 pub fn wrap_untrusted_tool_result(source: &str, content: &str) -> String {

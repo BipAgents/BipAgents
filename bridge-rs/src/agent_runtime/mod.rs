@@ -2688,6 +2688,17 @@ impl RustAgentRuntime {
                     return;
                 }
                 final_output = resp.content.trim().to_string();
+                if resp.cut_short() {
+                    let note = match crate::handback::language_for_text(&cfg, &agent, &final_output).as_str() {
+                        "fr" => "\n\n(Réponse coupée ici.)",
+                        "de" => "\n\n(Antwort hier abgeschnitten.)",
+                        "es" => "\n\n(Respuesta cortada aquí.)",
+                        "nl" => "\n\n(Antwoord hier afgebroken.)",
+                        _ => "\n\n(Answer cut off here.)",
+                    };
+                    handle.say(note.into());
+                    final_output.push_str(note);
+                }
                 let reasoning = (!resp.reasoning.is_empty()).then_some(resp.reasoning.as_str());
                 let fragment = |finish: &str| {
                     if !final_output.is_empty() {
@@ -3504,6 +3515,8 @@ impl RustAgentRuntime {
                     .await
                 {
                     Ok((txt, err)) => (txt, err, None),
+                    // no answer is no proof that nothing was done
+                    Err(e) if !def.read_only_hint => (format!("{e}. {}", tools::MAYBE_DONE), true, None),
                     Err(e) => (e, true, None),
                 }
             }

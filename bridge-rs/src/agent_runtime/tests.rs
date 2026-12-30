@@ -6086,6 +6086,7 @@ mod cut_calls;
 mod local_time;
 mod long_memory;
 mod mistral;
+mod partial;
 mod sse_utf8;
 
 #[tokio::test]
@@ -6427,7 +6428,8 @@ async fn web_extract_starts_three_pages_together_and_keeps_errors_in_place() {
         }
     });
     let results = tokio::time::timeout(Duration::from_secs(3), pages).await.unwrap();
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 4);
+    assert!(results[3]["error"].as_str().unwrap().starts_with("not read"));
     assert_eq!(results[0], json!({"url":"one","status":200,"text":"hello"}));
     assert_eq!(results[1], json!({"url":"two","error":"unavailable"}));
     assert_eq!(results[2]["url"], "three");
