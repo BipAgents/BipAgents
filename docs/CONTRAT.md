@@ -47,7 +47,7 @@ Une seule bulle locale avec son extrait. Réconcilier par client_id, y compris s
 
 Si la cible est locale ou s_…, attendre l'id définitif par client_id avant de transmettre. Garder le brouillon en cas d'échec. Ne jamais deviner par texte ou heure. Cibles après lecture de leur page avec la capacité, kind message ou carnet_card. Exclure les commandes, les approbations et les questions interactives. Le champ turn du salon reste indépendant.
 
-Toucher la citation ouvre GET /v1/threads/t_a/timeline?agent=vie&reply_react=1&around=m_b&before_count=20&after_count=20. Encoder les valeurs. Vérifier la présence de l'id exact, éclairer la bulle, proposer « Revenir ». Exemple partiel `{"anchor":"m_b","items":[{"id":"m_b"}]}`. Si la source manque dans la réponse, si le réseau manque ou pour unavailable, montrer « Message indisponible » et permettre de réessayer. Pour deleted, « Message supprimé ». Effacer extrait et signes du cache dès disparition ou perte d'accès. Aucun saut vers une autre bulle.
+Toucher la citation ouvre GET /v1/threads/t_a/timeline?agent=vie&reply_react=1&around=m_b&before_count=20&after_count=20. Encoder les valeurs. Vérifier la présence de l'id exact, éclairer la bulle, proposer « Revenir ». Exemple partiel `{"anchor":"m_b","items":[{"id":"m_b"}]}`. Si la source manque dans la réponse, si le réseau manque ou pour unavailable, montrer « Message indisponible » et permettre de réessayer. Pour deleted, « Message supprimé ». La copie du téléphone garde extraits et signes, sauf le 👀 d'un agent. Les en effacer dès disparition ou perte d'accès. Aucun saut vers une autre bulle.
 
 ## Réaction publique
 
