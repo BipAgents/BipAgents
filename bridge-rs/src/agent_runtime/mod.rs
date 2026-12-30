@@ -3531,8 +3531,9 @@ impl RustAgentRuntime {
         let call = llm::chat_once(&self.http, endpoint, &messages, &toolset.direct_schemas, &options, &none, |_| {});
         let Ok(Ok(answer)) = tokio::time::timeout(Duration::from_secs(60), call).await else { return };
         usage.record(&endpoint.model, &answer.usage);
+        let heard = messages[1..].iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
         let agent = agent.clone();
-        tokio::spawn(async move { crate::routines::ask_once(&state, &agent, &routine, &run, &answer.content).await });
+        tokio::spawn(async move { crate::routines::ask_once(&state, &agent, &routine, &run, &answer.content, &heard).await });
     }
 
     /// The browser's question before a press (second_look.rs): what the turn's own model says it does, or the person's yes.
