@@ -1893,7 +1893,9 @@ pub fn want_of(q: &QueryMap) -> ApiResult<Want> {
         around: q.get("around").filter(|v| !v.is_empty()).map(str::to_string),
         before_count: number(q, "before_count", 20)?.min(LIMIT_MAX),
         after_count: match q.get("after_count") {
-            None | Some("") | Some("all") if q.get("reply_react") == Some("1") => Some(20),
+            // never more than the bridge gives at once; never less either: the iPhone joins it to the end of the
+            // conversation, and 20 messages (21/12) left it on an old last message (30/12)
+            None | Some("") | Some("all") if q.get("reply_react") == Some("1") => Some(LIMIT_MAX),
             None | Some("") | Some("all") => None,
             Some(_) if q.get("reply_react") == Some("1") => Some(number(q, "after_count", 0)?.min(LIMIT_MAX)),
             Some(_) => Some(number(q, "after_count", 0)?),
@@ -2977,6 +2979,23 @@ pub type Link = std::sync::OnceLock<Weak<Threads>>;
 
 pub fn upgrade(link: &Link) -> Option<Arc<Threads>> {
     link.get().and_then(Weak::upgrade)
+}
+
+#[cfg(test)]
+mod around_tests {
+    use super::*;
+
+    /// The apps join a page around their oldest message to the end of the conversation: 20 messages after it (« all » from
+    /// 21/12 to 30/12) left an iPhone on its old last message, under an error, at each look.
+    #[test]
+    fn everything_after_is_the_most_a_page_holds() {
+        for asked in ["", "&after_count=all", "&after_count=500", "&after_count=9999"] {
+            let want = want_of(&QueryMap::parse(Some(&format!("reply_react=1&around=m_1&before_count=0{asked}")))).unwrap();
+            assert_eq!(want.after_count, Some(LIMIT_MAX), "{asked}");
+        }
+        assert_eq!(want_of(&QueryMap::parse(Some("reply_react=1&around=m_1&after_count=20"))).unwrap().after_count, Some(20));
+        assert_eq!(want_of(&QueryMap::parse(Some("around=m_1"))).unwrap().after_count, None);
+    }
 }
 
 #[cfg(test)]
