@@ -352,7 +352,7 @@ Il n’est utilisé que si la version de l’app définit un hôte de relais (`B
   ses applis connectées et des personnes de son Carnet (100 au plus, gardés sur le téléphone), plus une liste fixe de
   mots anglais courants et de marques (`DictationVocabulary`, `DictationWords` ; Android `voice/DictationVocabulary.kt`).
   Ils ne vont que là où va déjà la voix : nulle part avec la reconnaissance sur le téléphone, avec la voix chez Apple ou
-  Google avec la dictée en ligne. La dictée précise (Parakeet) ne prend pas d’indices : le téléphone remet ensuite les
+  Google avec la dictée en ligne. La dictée précise (Cohere, Parakeet) ne prend pas d’indices : le téléphone remet ensuite les
   noms de la personne dans son texte.
 - **Scanner de documents ML Kit sur Android** (services Play) : la numérisation se fait sur le téléphone, et le PDF est
   joint comme n’importe quel fichier ; pour un papier du Carnet ou un PDF envoyé à un agent de la famille, son texte
