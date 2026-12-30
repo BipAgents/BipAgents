@@ -492,13 +492,13 @@ pub fn purchase_view(state: &AppState, config: &Config, agent: &str, conn: &Conn
 /// The note of an account set-up (hidden in the apps). `email`: the first e-mail of the person's « Coordonnées » given to
 /// the agent, and that entry's label (13/11, the lab: without it the agent looked for their e-mail in the Carnet until
 /// the brake stopped it).
-pub fn account_note(purchase: &Purchase, email: Option<(&str, &str)>) -> String {
+pub fn account_note(purchase: &Purchase, email: Option<(&str, &str)>, lang: &str) -> String {
     let email = match email {
         Some((label, email)) if label.trim().is_empty() => format!("sign up with their e-mail {email}, from their « Coordonnées »"),
         Some((label, email)) => format!("sign up with their e-mail {email}, from their « Coordonnées » « {label} »"),
         None => "their « Coordonnées » have no e-mail: ask them for one in your last message".to_string(),
     };
-    format!(
+    let note = format!(
         "<!--bip:purchase\nNot from a site: your person gets ready to buy « {} » on {} as soon as your watcher sees \
 it. Create their customer account on {} now with vault_create_login: open the shop's sign-up page in your own \
 browser and {email}. vault_contact_details reads the rest of their « Coordonnées »: never look for their details in \
@@ -511,7 +511,8 @@ with one short sentence: what is ready, what is missing.\n-->",
         crate::tools_knowledge::in_note_line(&purchase.what),
         purchase.site,
         purchase.site
-    )
+    );
+    crate::names::localize(&note, lang)
 }
 
 /// The rehearsal's verdict, first line of its reply: a code word for the app, read by `read_rehearsal` and never shown.
@@ -528,7 +529,7 @@ pub fn rehearsal_note(purchase: &Purchase, lang: &str) -> String {
     } else {
         String::new()
     };
-    format!(
+    let note = format!(
         "<!--bip:purchase\nA rehearsal your person asked for: go once through {} as if buying « {} »{price}: log in \
 (vault_login), put it in the cart (or a similar item if it is not on sale yet), fill the delivery details from \
 their « Coordonnées », and go up to the payment page where the card form shows. NEVER pay: pay_with_card is refused \
@@ -538,7 +539,8 @@ language: {REHEARSAL_OK} when the card form showed, else {REHEARSAL_BLOCKED} fol
 words in your person's language. Then one short sentence for them (they never see the code word).\n-->",
         purchase.site,
         crate::tools_knowledge::in_note_line(&purchase.what),
-    )
+    );
+    crate::names::localize(&note, lang)
 }
 
 /// What a rehearsal is called, in the languages its verdict comes back translated in (13/11, the lab: GLM-5.3 Flash
@@ -981,8 +983,8 @@ async fn account_route(State(state): State<AppState>, Path((agent, id)): Path<(S
         return Err(crate::sealed_keys::http_locked(crate::sealed_keys::Locked::now(&config)));
     }
     let email = signup_email(&state, &config, &agent.name);
-    let note = account_note(&purchase, email.as_ref().map(|(l, m)| (l.as_str(), m.as_str())));
     let lang = crate::handback::language_of(&config, &agent);
+    let note = account_note(&purchase, email.as_ref().map(|(l, m)| (l.as_str(), m.as_str())), &lang);
     tokio::spawn(async move {
         let Some((session, came)) = setup_turn(&state, &agent, &conn, note, |_| {}).await else { return };
         // never silence: its words, the brake's line, or that it could not finish (pushed: they tapped and wait)
@@ -1208,7 +1210,7 @@ mod tests {
         let note = rehearsal_note(&Purchase { site: "ticketmaster.fr".into(), what: "Billet".into(), cents: 4500, currency: "EUR".into() }, "fr");
         assert!(note.contains("NEVER pay") && note.contains("45,00 €") && note.contains(REHEARSAL_OK));
         assert!(rehearsal_note_in(&format!("<!--bip:now samedi-->\n{note}")), "the timeline knows its turn");
-        assert!(!rehearsal_note_in(&account_note(&Purchase::default(), None)));
+        assert!(!rehearsal_note_in(&account_note(&Purchase::default(), None, "en")));
         assert!(note.contains(REHEARSAL_BLOCKED) && note.contains("never translated"));
     }
 
@@ -1275,11 +1277,11 @@ mod tests {
     #[test]
     fn the_account_note_names_the_email_and_keeps_out_of_the_carnet() {
         let purchase = Purchase { site: "shop.example".into(), what: "T-shirt".into(), cents: 0, currency: "EUR".into() };
-        let note = account_note(&purchase, Some(("Maison", "camille@example.org")));
+        let note = account_note(&purchase, Some(("Maison", "camille@example.org")), "fr");
         assert!(note.contains("sign up with their e-mail camille@example.org, from their « Coordonnées » « Maison »"), "{note}");
         assert!(note.contains("never look for their details in the Carnet") && note.contains("vault_contact_details"));
         assert!(note.contains("vault_create_login") && note.contains("no ask_secret") && !note.contains("tool_search"));
-        let note = account_note(&purchase, None);
+        let note = account_note(&purchase, None, "fr");
         assert!(note.contains("have no e-mail: ask them for one"), "{note}");
         assert_eq!(unfinished_line("fr", "shop.example"), "Je n'ai pas pu finir sur shop.example. Réessaie dans un moment.");
     }
