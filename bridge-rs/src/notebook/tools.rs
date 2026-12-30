@@ -429,8 +429,8 @@ fn search(config: &Config, agent: &str, arguments: &Dict, turn: &Turn, health: b
 }
 
 /// What the Carnet has near `text` (the person's message, a routine's words): the pages an agent's own search may show it,
-/// three at most, each with its nearest facts (`chars` letters). Nothing clear: empty. Not a read: the journal
-/// (« A consulté… ») has only the pages it opens.
+/// three at most, each with its nearest facts (`chars` letters). Nothing clear: empty. Their facts go to the model: « Lu
+/// récemment » has them, one row a day (a run of no conversation: « A consulté… » has only what the agent opens).
 pub(crate) fn near(config: &Config, agent: &str, text: &str, chars: usize) -> String {
     if !super::enabled(config, agent) {
         return String::new();
@@ -441,6 +441,7 @@ pub(crate) fn near(config: &Config, agent: &str, text: &str, chars: usize) -> St
         finders.push(std::sync::Arc::new(super::index::health_finder(config, &langs)));
     }
     let today = chrono::Local::now().date_naive();
+    let day = Turn { run: Some(format!("near-{today}")), ..Default::default() };
     let mut out: Vec<String> = Vec::new();
     for f in &finders {
         for (page, mut lines) in f.near(text, today) {
@@ -458,10 +459,14 @@ pub(crate) fn near(config: &Config, agent: &str, text: &str, chars: usize) -> St
                     more = "; …";
                 }
             }
-            out.push(tk::in_note_line(&format!("« {} »: {said}{more}", f.items[page].title)));
+            if out.len() < 3 {
+                let item = &f.items[page];
+                let part = if item.part.is_some() { Part::Health } else { Part::Main };
+                reads::log(config, agent, &day, part, item.id.trim_start_matches("page:"), None, "near");
+                out.push(tk::in_note_line(&format!("« {} »: {said}{more}", item.title)));
+            }
         }
     }
-    out.truncate(3);
     out.join("\n")
 }
 
@@ -1488,10 +1493,16 @@ mod tests {
         for text in ["merci", "Il fait quel temps ?", "Raconte une blague", "J'ai 4 invités", "Rappelle-moi mardi à 20 h le pain", ""] {
             assert_eq!(near(text), "", "{text}");
         }
-        // the page's number finds it among longer words; what was only shown is not read
+        // the page's number finds it among longer words; what was shown is in « Lu récemment », once
         let (found, _) = run(&config, "quotidien", SEARCH, json!({"words": "salaire 4/5e"}), &turn("s"));
         assert!(found.contains("Passer à 4/5"), "{found}");
-        assert!(reads::entries(&config).iter().all(|e| e["run"] != json!("run_w")));
+        near("Et Karim, il aime quoi ?");
+        let known = super::super::known::view(&config, "quotidien", "fr", crate::py::time_time());
+        let rows = known["reads"]["days"][0]["rows"].as_array().unwrap();
+        let shown: Vec<&Value> = rows.iter().filter(|r| r["text"].as_str().unwrap().contains("Karim")).collect();
+        assert_eq!(shown.len(), 1, "one row a day: {rows:?}");
+        let turns = [reads::Span { turn: "m1".into(), session: "s1".into(), from: 0.0, to: f64::MAX }];
+        assert!(reads::lines(&config, "quotidien", "fr", &turns).is_empty(), "nothing opened in the conversation");
         // Santé: only for the agent it is given to; the Carnet turned off: nothing
         crate::health::set_enabled(&config, "sante", true).unwrap();
         run(&config, "sante", WRITE, json!({"page": "Genou", "kind": "subject", "private": true, "facts": ["Douleur au genou gauche"]}), &turn("h"));
