@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::Value;
 
 use crate::agents_admin::pyyaml;
@@ -396,7 +398,8 @@ pub fn parse_dotenv(path: &Path) -> HashMap<String, String> {
     out
 }
 
-/// Expands `${VAR}` or `$VAR` strictly from the agent's own merged `.env` (NEVER falling back to the bridge
+/// Expands `${VAR}` or `$VAR`, and a known `${VAR}` inside a value (« Bearer ${KEY} », how a service's key is written:
+/// services.rs), strictly from the agent's own merged `.env` (NEVER falling back to the bridge
 /// process's environment, preventing host secret leakage via a profile's `config.yaml`).
 fn expand_env(raw: &str, env: &HashMap<String, String>) -> String {
     if let Some(var) = raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
@@ -407,7 +410,8 @@ fn expand_env(raw: &str, env: &HashMap<String, String>) -> String {
             return env.get(var).cloned().unwrap_or_default();
         }
     }
-    raw.to_string()
+    static VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{([^{}]+)\}").unwrap());
+    VAR.replace_all(raw, |found: &regex::Captures| env.get(&found[1]).cloned().unwrap_or_else(|| found[0].to_owned())).into_owned()
 }
 
 fn load_yaml_json(path: &Path) -> Value {
