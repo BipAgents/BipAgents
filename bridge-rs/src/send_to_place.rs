@@ -56,8 +56,7 @@ fn now(home: &Path) -> ApiResult<Dict> {
     let mut at: Dict = std::fs::read(&path).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
     let state = at.get("state").and_then(Value::as_str).unwrap_or("none").to_string();
     let old = crate::py::wall_clock()() - at.get("at").and_then(Value::as_f64).unwrap_or(0.0) > START_SECONDS;
-    let runs = || std::fs::File::open(path.with_extension("lock")).is_ok_and(|f| f.try_lock().is_err());
-    if !ended(&state) && old && !runs() {
+    if !ended(&state) && old && !place_import::held(&path.with_extension("lock")) {
         let gone = json!({"state": "failed", "reason": "interrupted", "error": "It stopped half-way (this computer restarted?)."});
         write(&path, &gone)?;
         for entry in std::fs::read_dir(home).into_iter().flatten().flatten() {

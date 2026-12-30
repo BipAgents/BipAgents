@@ -827,16 +827,17 @@ def services(home: Path, system: str) -> List[Tuple[str, str]]:
     return found
 
 
-def stop(runner: hermes.Runner, found: List[Tuple[str, str]], home: Path, for_good: bool = True) -> None:
-    """Stopped and kept from starting again (at boot or login), each one noted for `resume` first. Not `for_good`:
-    stopped for a copy only, nothing noted, all of it starts by itself if this computer restarts meanwhile."""
+def stop(runner: hermes.Runner, found: List[Tuple[str, str]], home: Path, for_good: bool = True, **more: Any) -> None:
+    """Stopped and kept from starting again (at boot or login), each one noted for `resume` first (`more`: noted too).
+    Not `for_good`: stopped for a copy only, nothing noted, all of it starts by itself if this computer restarts."""
     parked = home / ".config" / "bipagents" / "moved"
     record = home / ".config" / "bipagents" / MOVED
     if for_good:
         runner.log.append(f"write {record}")
         if not runner.dry:
             record.parent.mkdir(parents=True, exist_ok=True)
-            record.write_text(json.dumps({"stopped": found}, indent=2) + "\n", encoding="utf-8")
+            record.touch(mode=0o600)
+            record.write_text(json.dumps({"stopped": found, **more}, indent=2) + "\n", encoding="utf-8")
     for how, name in found:
         if how == "systemd":
             runner.run(["systemctl", "--user", *(["disable", "--now"] if for_good else ["stop"]), name], check=False)

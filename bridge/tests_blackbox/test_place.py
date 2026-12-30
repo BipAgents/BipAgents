@@ -169,7 +169,7 @@ def test_a_computer_proves_the_code_then_sends_its_export_once(bridges):
                                                              "percent": 100}
     assert bridge.delete("/v1/import", headers=AUTH).status_code == 204
     assert bridge.get("/v1/import", headers=AUTH).json() == {"state": "none", "replaces": ["Wellness"]}
-    (folder / "progress.json").write_text(json.dumps({"step": 2, "total": 4, "label": "Agents", "at": time.time() - 3 * 3600}))
+    (folder / "progress.json").write_text(json.dumps({"step": 2, "total": 4, "label": "Agents", "at": time.time() - 61}))
     assert bridge.get("/v1/import", headers=AUTH).json() == {"state": "failed", "error": "the import stopped half-way",
                                                              "step": 2, "total": 4, "label": "Agents"}
 

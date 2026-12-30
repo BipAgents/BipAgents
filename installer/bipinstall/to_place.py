@@ -41,7 +41,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import bridgeconf, drain, hermes, moving, safe_archive, ui, vault_keys
 from .existing import profile_label, read_env, read_yaml
@@ -72,7 +72,9 @@ PLACE_DATA = {"sleep.json", "bridge", "voices", "search", "device-keys.json", "r
 
 
 SEND_STATE = Path(".local/state/bipagents/send.json")   # and send.lock, held while a send the app asked for runs
-IMPORT_WAIT = 2.5 * 3600   # past the place's own limit for an import stopped half-way (place_import.rs STALE_SECONDS)
+SILENCE = 3600   # a place that has the export and says nothing for that long: the agents run on the computer again
+FOLLOWER = "bipagents-send"   # what asks it again after this computer restarted (a Mac's: MAC_FOLLOWER)
+MAC_FOLLOWER = "io.github.bipagents.send"
 
 
 class PlaceError(Exception):
@@ -212,7 +214,7 @@ def hello(host: str, port: int, code: str, client: Any = None) -> Dict[str, Any]
     if resp.status_code == 404:
         raise PlaceError("this place waits for nothing: ask the app for a new code (each lasts an hour)", "code")
     if resp.status_code == 429:
-        raise PlaceError("too many wrong tries: wait a few minutes", "code")
+        raise PlaceError("too many wrong tries: wait a few minutes", "unreachable")
     if resp.status_code != 200:
         raise PlaceError(f"the place answered {resp.status_code}", "unreachable")
     data = resp.json()
@@ -229,6 +231,8 @@ def meet(host: str, port: int, code: str, client: Any = None,
     data = hello(host, port, code, client)
     if data.get("state"):
         raise PlaceError("this code has already served: ask the app for a new one", "code")
+    if "room" not in data:   # before 1.3.3 it never says how it went
+        raise PlaceError("your place has to be updated first: try again later", "old_place")
     fingerprint, challenge = str(data.get("fingerprint") or ""), str(data.get("challenge") or "")
     pem = (certificate or (lambda h, p: ssl.get_server_certificate((h, p), timeout=20)))(host, port)
     if hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest() != fingerprint.lower():
@@ -237,15 +241,21 @@ def meet(host: str, port: int, code: str, client: Any = None,
 
 
 def outcome(host: str, port: int, code: str, wait: float, ended: bool = True, client: Any = None) -> str:
-    """What became of the export once sent, asked for `wait` seconds at most (the place's bridge restarts meanwhile):
-    « done » or « failed » (`ended`: « importing » is waited out), « waiting » when the place never had it whole, ""
-    when it doesn't say."""
+    """What became of the export once sent, asked until the place says nothing for `wait` seconds (its bridge restarts
+    meanwhile): « done » or « failed » (`ended`: « importing » is waited out), « waiting » when the place never had it
+    whole, "" when it doesn't say, or has another code since."""
     deadline = time.monotonic() + wait
     while True:
-        with contextlib.suppress(PlaceError, OSError, ValueError):   # (OSError: no certificate while it restarts)
+        try:
             state = str(hello(host, port, code, client).get("state") or "waiting")
             if state != "importing" or not ended:
                 return state
+            deadline = time.monotonic() + wait
+        except PlaceError as exc:
+            if ended and exc.reason == "code":
+                return ""
+        except (OSError, ValueError):
+            pass
         if time.monotonic() >= deadline:
             return ""
         time.sleep(3)
@@ -350,6 +360,48 @@ def weight(inv: moving.Inventory) -> int:
     return total
 
 
+def at_boot(runner: hermes.Runner, home: Path, on: bool) -> None:
+    """A place still has to say how it went: if this computer restarts meanwhile, `send --follow` asks it (`settle`)."""
+    from . import stack
+    from .__main__ import INSTALLER_PYTHON
+    program, env = [str(INSTALLER_PYTHON), "-m", "bipinstall", "send", "--follow"], {"PYTHONPATH": str(moving.REPO / "installer")}
+    mac = sys.platform == "darwin"
+    if mac:   # read at the next login
+        path = home / "Library" / "LaunchAgents" / f"{MAC_FOLLOWER}.plist"
+        text = stack.launchd_plist(MAC_FOLLOWER, program, moving.REPO, env, Path("/dev/null"), keep_alive=False)
+    else:
+        path = home / ".config" / "systemd" / "user" / f"{FOLLOWER}.service"
+        text = stack.systemd_unit("BipAgents: a send to a place followed to its end", program, moving.REPO, env)
+    if on and not runner.dry:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    if not mac:
+        runner.run(["systemctl", "--user", "enable" if on else "disable", FOLLOWER], check=False)
+    if not on and not runner.dry:
+        path.unlink(missing_ok=True)
+
+
+def settle(runner: hermes.Runner, home: Path) -> None:
+    """The end of a send the place has whole, here or after this computer restarted: the agents stay stopped here once
+    the place has put them in; anything else, they start again here."""
+    record = home / ".config" / "bipagents" / moving.MOVED
+    try:
+        noted = json.loads(record.read_text(encoding="utf-8"))
+        there = noted.pop("follow")
+    except (OSError, ValueError, KeyError):   # settled already, or started again by hand
+        noted = there = None
+    state = outcome(*there, SILENCE) if there else "done"
+    if state != "done":
+        moving.resume(runner, home)
+    elif there and record.exists():
+        record.write_text(json.dumps(noted, indent=2) + "\n", encoding="utf-8")
+    at_boot(runner, home, False)
+    if state == "failed":
+        raise PlaceError("your place couldn't put them in and is as it was: your agents run here again", "place_failed")
+    if state != "done":
+        raise PlaceError("your place didn't say it has them: your agents run here again")
+
+
 def deliver(inv: moving.Inventory, host: str, port: int, code: str, runner: hermes.Runner, home: Path, keep: bool,
             step: Callable[..., None] = lambda state, **more: None) -> bool:
     """The export made and sent. Without `keep`, the agents here stop for it: after a first copy made while they run
@@ -387,7 +439,8 @@ def deliver(inv: moving.Inventory, host: str, port: int, code: str, runner: herm
         say("Sending them to your place…")
         upload(host, port, pem, code, challenge, out)
         if found:
-            moving.stop(runner, found, home)
+            at_boot(runner, home, True)
+            moving.stop(runner, found, home, follow=[host, port, code])   # the code has served: it only asks now
     except BaseException:
         if stopped:
             moving.resume(runner, home, found)
@@ -399,9 +452,7 @@ def deliver(inv: moving.Inventory, host: str, port: int, code: str, runner: herm
         return False
     say("Sent. Your place is putting your agents in (a few minutes; the app shows it too)…")
     step("importing")
-    if outcome(host, port, code, IMPORT_WAIT) == "failed":
-        moving.resume(runner, home)
-        raise PlaceError("your place couldn't put them in and is as it was: your agents run here again", "place_failed")
+    settle(runner, home)
     return True
 
 
@@ -420,17 +471,29 @@ def send_main(argv: List[str]) -> int:
     parser.add_argument("--plan", action="store_true", help="only what would go and stay, as JSON")
     parser.add_argument("--from-app", metavar="ID", help=argparse.SUPPRESS)   # the bridge's: the code on the input
     parser.add_argument("--back", action="store_true", help=argparse.SUPPRESS)   # after it, however it ended
+    parser.add_argument("--follow", action="store_true", help=argparse.SUPPRESS)   # after a restart (at_boot)
     args = parser.parse_args(argv)
     home, runner = Path.home(), hermes.Runner()
     if args.back:   # killed while its services were stopped for the copy: they start again
         if not (home / ".config" / "bipagents" / moving.MOVED).exists():
             from .detect import detect
             moving.resume(runner, home, moving.services(home, detect().system))
+        elif (home / ".config" / "systemd" / "user" / f"{FOLLOWER}.service").exists():   # killed later: still followed
+            runner.run(["systemctl", "--user", "start", FOLLOWER], check=False)
         return 0
+    if args.follow:
+        with contextlib.suppress(OSError, ValueError):
+            going = json.loads((home / SEND_STATE).read_text(encoding="utf-8"))
+            args.from_app = going["id"] if going.get("state") in ("sending", "importing") else None
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))   # stopped: `deliver` puts back what it stopped
     app = FromApp(home, args.from_app) if args.from_app else None
-    code = normalize_code(sys.stdin.readline() if app else args.code)
+    code = normalize_code(sys.stdin.readline() if app and not args.follow else args.code)
     try:
+        if args.follow:
+            settle(runner, home)
+            if app:
+                app.step("done")
+            return 0
         inv = what_to_send(args.config, home)
         lone = isinstance(inv, LoneHermes)
         left = [] if lone else inv.left_out()   # type: ignore[attr-defined]
@@ -465,7 +528,7 @@ def send_main(argv: List[str]) -> int:
             with contextlib.suppress(PlaceError):
                 reason = "no_room" if full else exc.reason if isinstance(exc, PlaceError) else "failed"
                 app.step("failed", error=text, reason=reason)
-        return 1
+        return 0 if args.follow else 1
     if app:
         app.step("done")
     if stopped:
@@ -984,11 +1047,14 @@ def bring_in(archive: Path, passphrase: str, runner: hermes.Runner, base: Option
         # tools, Bot Mode; those of a Hermes alone claimed), then their browsers from the place's own ports. Each
         # checked: an agent not claimed is a failed import (the lab, 19/11: « done » with no agent at all).
         _step(runner, bridge + ["adopt", "--config", str(config)], "an agent you sent couldn't be set up here", cwd=repo / "bridge")
-        if browsers:   # the agents are in and served: a browser not starting is said, the import kept (the bridge's
-            # `browser add --all` at the next update, or the app's switch, brings it)
+        # They are in and served: said now (the bridge waits for the end of this run to tell: place_import.rs), and
+        # nothing below undoes it. A server stopped from here on: the place has them, the computer never starts its own.
+        progress(base, len(STEPS), done=True, left_out=info["left_out_code"] or None)
+        if browsers:   # a browser not starting is said, the import kept (the bridge's `browser add --all` at the next
+            # update, or the app's switch, brings it)
             try:
                 runner.run(bridge + ["browser", "add", "--all", "--config", str(config)], cwd=repo / "bridge")
-            except RuntimeError as exc:
+            except Exception as exc:   # noqa: BLE001
                 say(f"Imported, but an agent's browser didn't start: {str(exc)[-300:]}")
     except BaseException:
         if aside is None:
@@ -1008,14 +1074,36 @@ def bring_in(archive: Path, passphrase: str, runner: hermes.Runner, base: Option
     finally:
         tar.close()
         handle.close()
-        _remove(scratch)
-    aside.drop()
+        with contextlib.suppress(OSError):   # (the next import removes them)
+            _remove(scratch)
+    with contextlib.suppress(OSError):
+        aside.drop()
     return info
 
 
 def scratch_config_text(scratch: Path) -> str:
     path = scratch / "config" / "bridge.toml"
     return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+@contextlib.contextmanager
+def alone(base: Path, wait: float = 900) -> Iterator[None]:
+    """This run's lock, held to its end (the bridge sees by it that an import goes on, or stopped half-way), and the
+    updates': one going on ends first, none starts and restarts the bridge while the data changes."""
+    import fcntl
+    from . import migrations
+    deadline = time.monotonic() + wait
+    with open(moving.place_work(base) / "import.lock", "w") as lock, contextlib.ExitStack() as held:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        while True:
+            try:
+                held.enter_context(migrations.update_lock(base))
+                break
+            except migrations.NotYet:
+                if time.monotonic() >= deadline:
+                    raise PlaceError("your place is being updated: try again later") from None
+                time.sleep(3)
+        yield
 
 
 def import_place_main(argv: List[str]) -> int:
@@ -1031,8 +1119,10 @@ def import_place_main(argv: List[str]) -> int:
     archive = Path(args.archive)
     runner = hermes.Runner()
     try:
-        info = bring_in(archive, passphrase, runner, base)
-    except (PlaceError, SealedError, OSError, ValueError, KeyError) as exc:
+        with alone(base):
+            bring_in(archive, passphrase, runner, base)
+            settle_in(archive, runner, base)
+    except Exception as exc:   # whatever it is, said: the person's agents wait stopped on their computer
         message = str(exc) if isinstance(exc, (PlaceError, SealedError)) else "the export couldn't be put in"
         with contextlib.suppress(SealedError, OSError):
             progress(base, 0, error=message)
@@ -1042,14 +1132,17 @@ def import_place_main(argv: List[str]) -> int:
         from .family import bridge_restart
         runner.run(bridge_restart(base), check=False)
         return 1
+    print("Imported.", flush=True)
+    return 0
+
+
+def settle_in(archive: Path, runner: hermes.Runner, base: Path) -> None:
+    """After the agents are in (said already): nothing here fails the import."""
     archive.unlink(missing_ok=True)
-    from . import conversations, migrations
+    from . import conversations
     from .family import bridge_restart
     runner.run(bridge_restart(base), check=False)   # it comes back with its agents
     try:   # their conversations as a place keeps them, now rather than at its next update
         conversations.activate_if_managed(runner, base, base / ".config" / "bipagents" / "bridge.toml")
-    except migrations.NotYet as exc:
+    except Exception as exc:   # noqa: BLE001
         print(f"The conversations stay as the computer had them until the next update: {exc}", flush=True)
-    progress(base, len(STEPS), done=True, left_out=info.get("left_out_code") or None)
-    print("Imported.", flush=True)
-    return 0
