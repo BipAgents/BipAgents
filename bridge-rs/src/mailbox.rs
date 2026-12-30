@@ -1353,8 +1353,8 @@ pub fn mail_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mail_draft",
-            "description": "Prepare an e-mail as a draft in the person's mailbox; they read it and send it themselves. You \
-        cannot send e-mails. A reply (reply_to_id) goes to that e-mail's Reply-To, else its sender: leave `to` out. One \
+            "description": "Prepare an e-mail as a draft in the person's mailbox. They may send it as it stands: make it once \
+        `files` holds all it says it encloses. You cannot send e-mails. A reply (reply_to_id) goes to that e-mail's Reply-To, else its sender: leave `to` out. One \
         draft per e-mail: a second is refused while the first waits in Drafts, unless it replaces yours.",
             "inputSchema": {"type": "object", "properties": {
                 "to": {"type": "string", "description": "the recipient; left out for a reply"},
@@ -1434,6 +1434,17 @@ fn split_id(text: &str) -> (String, String, String) {
     (parts[0].clone(), parts[1].clone(), parts[2].clone())
 }
 
+/// Said where a search for words found nothing, to an agent that is its person's alone: where the document it lacks is
+/// (at that moment, 7 times in 8 it offers to fetch it; from the rule alone, 3 in 8).
+pub(crate) fn nowhere(config: &Config, agent: &str) -> &'static str {
+    if crate::card_place::private_recipient(config, agent) {
+        " A document found nowhere waits in an account of theirs: offer to log in there with their access (ask_secret) and \
+bring it back; what would enclose it waits until then."
+    } else {
+        ""
+    }
+}
+
 /// One of the mail tools, for `agent` (only the mailboxes the person gave it). Err: what Python lets through (the
 /// store unreadable, the IMAP connection broken): a 500 for the MCP call.
 pub fn call(config: &Config, agent: &str, name: &str, arguments: &Dict, opener: &Connect) -> anyhow::Result<Dict> {
@@ -1476,7 +1487,7 @@ pub fn call(config: &Config, agent: &str, name: &str, arguments: &Dict, opener: 
                     format!(
                         "No e-mail found in « {real} » for « {query} ». The words are looked for in the text, then the \
 subject, then the sender; some mailboxes (Proton through hydroxide) cannot search the text: try a word of the subject \
-(a help code), the sender, or list the folder without words."
+(a help code), the sender, or list the folder without words.{}", nowhere(config, agent)
                     )
                 };
                 let more = if searched.folders.is_empty() {
@@ -2074,6 +2085,16 @@ pub fn router_with(opener: Option<Connect>) -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_its_persons_own_agent_offers_to_fetch_what_is_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        assert!(super::nowhere(&config, "vie").contains("with their access (ask_secret)"));
+        std::fs::write(dir.path().join("read-shares.json"), r#"{"shares":{"x":{"agent":"vie","ends":9999999999}}}"#).unwrap();
+        assert_eq!(super::nowhere(&config, "vie"), "", "read by others");
+    }
+
     use super::*;
 
     /// « Port de Proton » (Alex 8/12): 1143 until set; set, every Proton mailbox moves to it, the others stay.

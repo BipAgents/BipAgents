@@ -6551,7 +6551,7 @@ fn finishing_goes_to_the_result_and_is_the_persons_own_agents() {
         profile.model.model = model.into();
         let own = build_prompt(&profile, None, false, &HashSet::new()).system_prompt;
         assert_eq!(own.matches("# Finishing the job").count(), 1, "{model}");
-        for rule in ["still be left for them to do", "all together", "only if you haven't already", "ready only once nothing in it is empty", "only with evidence"] {
+        for rule in ["still be left for them to do", "offer to get yourself in their account", "Ask for everything once", "only if you haven't already", "ready only once nothing in it is empty", "only with evidence"] {
             assert!(own.contains(rule), "{model}: {rule}");
         }
         let guest = build_prompt(&profile, None, true, &HashSet::new()).system_prompt;
@@ -6559,7 +6559,7 @@ fn finishing_goes_to_the_result_and_is_the_persons_own_agents() {
         let shared = build_prompt(&profile, None, false, &HashSet::new()).system_prompt;
         for text in [guest, shared] {
             assert!(text.contains("# Finishing the job") && text.contains("only with evidence"), "{model}");
-            assert!(!text.contains("saved logins") && !text.contains("ask for it once"), "{model}");
+            assert!(!text.contains("saved logins") && !text.contains("Ask for everything once"), "{model}");
         }
     }
 }

@@ -95,8 +95,8 @@ life (an appointment, a trip, a habit), end with the card, not a question in wor
 offer_act for one reminder or event. Not for the past, a « maybe », \
 someone else's life, or what they just declined. Add to their calendar only when asked; else offer it.";
 /// What « Intelligente » adds to `BASIC_RULE`.
-pub const SMART_RULE: &str = "In chat, use offer_act for at most one useful extra you can do. Do what they already \
-asked for.";
+pub const SMART_RULE: &str = "In chat, offer_act at most once, only for what they would miss without you; a finished \
+answer ends there. Do what they asked.";
 
 /// The personality without the block.
 pub fn split_block(soul: &str) -> (String, bool) {
@@ -331,7 +331,7 @@ mod tests {
         set_level(&config, "vie", Level::Smart).unwrap();
         let smart = with_block(&config, "vie", soul);
         assert!(smart.contains(BASIC_RULE) && smart.contains(SMART_RULE));
-        assert!(SMART_RULE.contains("offer_act") && SMART_RULE.contains("at most one"));
+        assert!(SMART_RULE.contains("offer_act") && SMART_RULE.contains("at most once"));
         set_level(&config, "vie", Level::Off).unwrap();
         let off = with_block(&config, "vie", soul);
         assert!(!off.contains("plan_propose") && !off.contains(SMART_RULE));
