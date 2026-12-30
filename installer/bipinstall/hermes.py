@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import secrets
 import shlex
+import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,7 +17,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 
 import yaml
 
-from . import routing
+from . import routing, ui
 
 INSTALL_URL = "https://hermes-agent.nousresearch.com/install.sh"
 # The Hermes version BipAgents is tested with, v0.23.6: its patches (hermes/patches/, base in hermes/patches/BASE) apply
@@ -496,6 +497,15 @@ def _rust_profile_doc(model: Model, *, sandbox: Optional[str], timezone: Optiona
     return doc
 
 
+def keep_copy(path: Path) -> None:
+    """A file already there (a Hermes this installer did not see: root's, Nix's, opened from its disk image) copied
+    beside itself, once, before ours takes its place; and said."""
+    copy = path.with_name(path.name + ".before-bipagents")
+    if path.is_file() and not copy.exists():
+        shutil.copy2(path, copy)
+        print(ui.note(f"{path} was already there: its copy is {copy}"))
+
+
 def setup_rust_hub(runner: Runner, model: Model, *, sandbox: Optional[str] = None) -> None:
     """1.3 fresh install without Hermes Python: write `~/.hermes/config.yaml` and `.env` directly in Python."""
     from .detect import local_timezone
@@ -507,6 +517,7 @@ def setup_rust_hub(runner: Runner, model: Model, *, sandbox: Optional[str] = Non
     runner.log.append(f"write {cfg_path} (BipAgents Rust engine, no Hermes Python)")
     if not runner.dry:
         hub.mkdir(parents=True, exist_ok=True)
+        keep_copy(cfg_path)
         cfg_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
         if model.provider == "custom" and routing.pins(model.base_url or ""):
             routing.write(cfg_path, routing.DEFAULT_ORDER)
@@ -539,6 +550,8 @@ def create_rust_agent(
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "uploads").mkdir(parents=True, exist_ok=True)
         (folder / "memories").mkdir(parents=True, exist_ok=True)
+        keep_copy(cfg_path)
+        keep_copy(folder / "SOUL.md")
         cfg_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
         if model.provider == "custom" and routing.pins(model.base_url or ""):
             routing.write(cfg_path, routing.DEFAULT_ORDER)
