@@ -36,6 +36,7 @@ impl Peer {
             base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
             api_key: String::new(),
             supports_vision: false,
+            blind: false,
             default_reasoning_effort: None,
             provider_order: Vec::new(),
             extra_body: Map::new(),

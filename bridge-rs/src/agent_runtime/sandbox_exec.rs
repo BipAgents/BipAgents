@@ -1209,8 +1209,14 @@ pub(super) async fn exec_local_or_sandboxed(
 
     let code = status.code().unwrap_or(-1);
 
-    // Patch 0031: detect OOM kills via exit 137 or `/run/bipagents/stopped/<uid>.json`.
-    if code == 137 || seat_stopped_since(started_at) {
+    // Patch 0031: out of memory when the container counted such a kill (137 is any kill -9, the agent's own `pkill`
+    // included; the container is new after each one), or `/run/bipagents/stopped/<uid>.json` says so.
+    let out_of_memory = match podman_id.as_ref().filter(|_| code == 137) {
+        Some(id) => in_container(&profile.terminal.docker_binary, id, "cat /sys/fs/cgroup/memory.events").await
+            .is_some_and(|events| events.lines().any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n.trim() != "0"))),
+        None => false,
+    };
+    if out_of_memory || seat_stopped_since(started_at) {
         // Recycle container after an OOM kill so the next command starts cleanly.
         if let Some(id) = podman_id {
             let _ = remove_container(profile, Some(&id)).await;
@@ -1225,8 +1231,14 @@ pub(super) async fn exec_local_or_sandboxed(
 async fn kill_marked(bin: &str, container: &str, mark: &str) -> bool {
     let script = format!("for n in 1 2 3; do for p in /proc/[0-9]*; do case \"$(cat $p/environ 2>/dev/null)\" in \
 *{mark}*) kill -9 ${{p#/proc/}};; esac; done; done 2>/dev/null; true");
-    let kill = Command::new(bin).args(["exec", container, "sh", "-c", &script]).kill_on_drop(true).output();
-    matches!(tokio::time::timeout(Duration::from_secs(5), kill).await, Ok(Ok(out)) if out.status.success())
+    in_container(bin, container, &script).await.is_some()
+}
+
+/// What `script` says in the container; None: it did not run to its end.
+async fn in_container(bin: &str, container: &str, script: &str) -> Option<String> {
+    let run = Command::new(bin).args(["exec", container, "sh", "-c", script]).kill_on_drop(true).output();
+    let out = tokio::time::timeout(Duration::from_secs(5), run).await.ok()?.ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Kills the group of a command run on the computer itself once that computer is linked (true). False: the group ended.
