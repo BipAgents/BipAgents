@@ -233,11 +233,14 @@ static FRENCH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"{}|\bCarnet\b(\s+(?:del?\b|d['’])|\s*\^)?", words.join("|"))).expect("valid regex")
 });
 
+/// Android's local calendar, also used when the bridge does not know which phone is reading.
+pub const PHONE_CALENDAR: [&str; 4] = ["Calendrier du téléphone", "Phone calendar", "Handykalender", "Calendario del teléfono"];
+
 /// The app's buttons and switches a text for the model quotes (« Essayer », « Qui peut écrire à qui »…), as each app
 /// shows them (Localizable.xcstrings, values*/strings.xml), in `NAMES`' order: fr, en, de, es (Alex, 2026-11-01: an
 /// English agent told of the card « Essayer / Plus tard / Pas pour moi » said it so). Only a whole quote changes:
 /// « Santé » the switch, not « Domaines/Santé » a Carnet page.
-pub const LABELS: [[&str; 4]; 29] = [
+pub const LABELS: [[&str; 4]; 30] = [
     ["Essayer / Plus tard / Pas pour moi", "Try it / Later / Not for me", "Ausprobieren / Später / Nichts für mich",
         "Probar / Más tarde / No es para mí"],
     ["Essayer", "Try it", "Ausprobieren", "Probar"],
@@ -252,12 +255,13 @@ pub const LABELS: [[&str; 4]; 29] = [
     ["Modifier le mot de passe", "Change the password", "Passwort ändern", "Cambiar la contraseña"],
     ["Payer dans le navigateur de l'agent", "Pay in the agent’s browser", "Im Browser des Agenten bezahlen",
         "Pagar en el navegador del agente"],
-    // the tiles and rows the tools' refusals point to (Applis et outils › « Mails »…; Réglages › Coffre › « Paiements »)
+    // the tiles and rows the tools' refusals point to (Applis et outils › « Tes boîtes mail »…; Réglages › Coffre › « Paiements par tes agents »)
     ["Mails", "Mail", "Mails", "Correo"],
-    ["Calendrier", "Calendar", "Kalender", "Calendario"],
+    ["Tes boîtes mail", "Your mailboxes", "Deine Postfächer", "Tus buzones"],
+    ["Calendrier iPhone", "iPhone calendar", "iPhone-Kalender", "Calendario del iPhone"],
+    PHONE_CALENDAR,
     ["Contacts", "Contacts", "Kontakte", "Contactos"],
     ["Routines", "Routines", "Routinen", "Rutinas"],
-    ["Paiements", "Payments", "Zahlungen", "Pagos"],
     ["Ajouter des fichiers", "Add files", "Dateien hinzufügen", "Añadir archivos"],
     // the cards' answers (Alex 24/12, his phone in English: « it's waiting for your « Oui » in the app »)
     ["Oui", "Yes", "Ja", "Sí"],
@@ -470,11 +474,11 @@ mod tests {
     #[test]
     fn a_persons_own_name_stays_as_written() {
         // 09/12 battery: an archive named « Mails » became « Mail » for an English agent (the tile's label)
-        let text = format!("From one of their archives ({}, {}). See Applis et outils › « Mails ».", own("Mails"), own("Météo"));
+        let text = format!("From one of their archives ({}, {}). See Applis et outils › « Tes boîtes mail ».", own("Mails"), own("Météo"));
         let en = localize(&text, "en");
-        assert!(en.contains("(« Mails », « Météo »)") && en.contains("› « Mail »"), "{en}");
+        assert!(en.contains("(« Mails », « Météo »)") && en.contains("› « Your mailboxes »"), "{en}");
         assert!(!en.contains(OWN) && !localize(&text, "fr").contains(OWN));
-        assert_eq!(localize(&text, "fr"), "From one of their archives (« Mails », « Météo »). See Applis et outils › « Mails ».");
+        assert_eq!(localize(&text, "fr"), "From one of their archives (« Mails », « Météo »). See Applis et outils › « Tes boîtes mail ».");
         let mut tools = vec![serde_json::json!({"name": "t", "description": text})];
         localize_tools(&mut tools, "fr");
         assert!(!tools[0]["description"].as_str().unwrap().contains(OWN));
@@ -494,20 +498,20 @@ mod tests {
         assert_eq!(names("Español").notebook, "Cuaderno");
         assert_eq!(names("fr").notebook, "Carnet");
         assert_eq!(names("nl").notebook, "Notebook", "another language: English");
-        let text = "Filed in the Carnet. The person turns it on in the app (Réglages › Coffre › « Paiements »); \
+        let text = "Filed in the Carnet. The person turns it on in the app (Réglages › Coffre › « Paiements par tes agents »); \
                     they follow it in « Tâches de fond », in their Boîte, or « Archives ». See Applis et outils › \
-                    « Mails », Documents en ligne and Réglages › Coffre › « Coordonnées ». Their Rappels. \
+                    « Tes boîtes mail », Documents en ligne and Réglages › Coffre › « Coordonnées ». Their Rappels. \
                     [[archive:r1|voir le document]] Google Agenda";
         assert_eq!(
             localize(text, "en"),
-            "Filed in the Notebook. The person turns it on in the app (Settings › Vault › « Payments »); they follow it \
-             in « Background tasks », in their Inbox, or « Archives ». See Apps and tools › « Mail », Online documents \
+            "Filed in the Notebook. The person turns it on in the app (Settings › Vault › « Payments by your agents »); they follow it \
+             in « Background tasks », in their Inbox, or « Archives ». See Apps and tools › « Your mailboxes », Online documents \
              and Settings › Vault › « Contact details ». Their Reminders. [[archive:r1|see the \
              document]] Google Calendar"
         );
         assert!(localize(text, "de").contains("in the Notizbuch") && localize(text, "de").contains("« Archive »"));
         assert!(localize(text, "es").contains("« Tareas en segundo plano »"));
-        assert!(localize(text, "de").contains("Apps und Werkzeuge › « Mails », Online-Dokumente and Einstellungen › Tresor"));
+        assert!(localize(text, "de").contains("Apps und Werkzeuge › « Deine Postfächer », Online-Dokumente and Einstellungen › Tresor"));
         assert_eq!(localize("ton coffre Obsidian, un Coffret", "en"), "ton coffre Obsidian, un Coffret", "whole words, case kept");
         assert_eq!(localize(text, "fr"), text);
         for lang in ["en", "de", "es"] {

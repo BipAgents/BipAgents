@@ -2110,13 +2110,13 @@ mod tests {
     « Rappels » for you in the BipAgents app (Applis et outils): tell them so in one sentence, without steps for a particular phone."),
             // calendar.rs (calendar_add, the phone's calendar not shared)
             ("calendar_add", "The person hasn't shared their phone calendar with you: they turn it on for you in the \
-    BipAgents app (Applis et outils › « Calendrier »)."),
+    BipAgents app (Applis et outils › « Calendrier iPhone » on iPhone, « Calendrier du téléphone » on Android)."),
             // contacts.rs (contacts_add, the address book not shared)
             ("contacts_add", "The person hasn't shared their address book with you: they turn it on for you in the \
     BipAgents app (Applis et outils › « Contacts »)."),
             // mailbox.rs (mail_draft, no mailbox connected)
             ("mail_draft", "No mailbox is connected for you: the person connects one in the BipAgents app (Applis et outils › \
-    « Mails »)."),
+    « Tes boîtes mail »)."),
         ];
         let turns = Turns::default();
         let settings = Settings::default();

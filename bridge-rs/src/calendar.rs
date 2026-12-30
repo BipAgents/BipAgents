@@ -604,7 +604,7 @@ fn call_as(
         }
         return Ok(crate::tool_answers::lifted_in_the_app(tool_text(
             "The person hasn't shared their phone calendar with you: they turn it on for you in the \
-BipAgents app (Applis et outils › « Calendrier »).",
+BipAgents app (Applis et outils › « Calendrier iPhone » on iPhone, « Calendrier du téléphone » on Android).",
             true,
         )));
     }

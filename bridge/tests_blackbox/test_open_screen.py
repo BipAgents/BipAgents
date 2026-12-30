@@ -23,7 +23,7 @@ def test_the_tool_asked_about_opens_under_the_reply(bridges, asked):
             call = {"name": seen[0]["name"], "arguments": json.dumps({"topic": "apps_tools", "lang": "fr"} | asked)}
             return {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": call}]}
         seen.append(str(last_message(body)["content"]))
-        return {"content": "Oui, dans « Mails » ; ton agenda est dans « Calendrier »."}
+        return {"content": "Oui, dans « Tes boîtes mail » ; ton agenda est dans « Calendrier iPhone »."}
 
     fake = MockOpenAI(model).start()
     try:
@@ -39,5 +39,5 @@ def test_the_tool_asked_about_opens_under_the_reply(bridges, asked):
     assert "tools.notion" in screens and "tools.google_calendar" not in screens   # off on this place
     assert "shows the card" in answer and "Where" not in answer and "⊞+" not in answer
     cards = [i for i in items if i["kind"] == "open_screen"]
-    assert [(c["screen"], c["text"]) for c in cards] == [("tools.mail", "Mails")]
+    assert [(c["screen"], c["text"]) for c in cards] == [("tools.mail", "Tes boîtes mail")]
     assert items.index(cards[0]) == len(items) - 1

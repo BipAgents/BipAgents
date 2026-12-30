@@ -172,7 +172,7 @@ mod tests {
         known
     }
 
-    /// Every way into the app a bridge text gives (« Réglages › Coffre », « Applis et outils › « Mails » »…) names
+    /// Every way into the app a bridge text gives (« Réglages › Coffre », « Applis et outils › « Tes boîtes mail » »…) names
     /// screens the help knows (fix-bridge-screen-paths, 09/12: the 1.2 apps moved and renamed screens, and error texts
     /// still sent people to « Réglages › Coffre des agents », « your page of the app », « Réglages › Boîtes mail »).
     /// A path starts at a root below; each step after it is a label of the help, a service's own name or a `{…}`
