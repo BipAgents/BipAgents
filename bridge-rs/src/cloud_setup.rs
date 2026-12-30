@@ -143,7 +143,7 @@ pub fn restoring(config: &Config) -> bool {
 pub fn start_restore(config: &Config, key: &str) -> std::io::Result<()> {
     let key_file = setup_folder(config).join("restore-key");
     crate::py::write_with_mode(&key_file.to_string_lossy(), key.as_bytes(), 0o600)?;
-    let mut command = crate::place_import::installer_command("bipagents-restore");
+    let mut command = crate::place_import::installer_command("bipagents-restore", &[]);
     command.args(["restore", "--key-file", &key_file.to_string_lossy()]);
     crate::place_import::spawn_detached(command)
 }

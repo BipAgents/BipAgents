@@ -2300,6 +2300,7 @@ pub(crate) fn assemble(state: &AppState) -> Router {
         .merge(crate::data_export::router())
         .merge(crate::update_drain::router())
         .merge(import_admin)
+        .merge(crate::send_to_place::router())
         .merge(crate::ssh_keys::router())
         .merge(crate::device_keys::router())
         .merge(crate::home_link::router())

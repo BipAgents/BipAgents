@@ -115,7 +115,7 @@ def test_a_computer_proves_the_code_then_sends_its_export_once(bridges):
     bridge = cloud(bridges, lan=True)
     pem = (bridge.data / "lan" / "bridge-lan.pem").read_text()
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
-    assert bridge.get("/v1/import", headers=AUTH).json() == {"state": "none"}
+    assert bridge.get("/v1/import", headers=AUTH).json() == {"state": "none", "replaces": ["Wellness"]}
     assert bridge.get("/v1/import/hello", params={"nonce": secrets.token_hex(16)}).status_code == 404   # no code yet
     assert bridge.post("/v1/import").status_code == 401
     given = bridge.post("/v1/import", headers=AUTH).json()
@@ -152,9 +152,11 @@ def test_a_computer_proves_the_code_then_sends_its_export_once(bridges):
     assert run[:4] == ["--user", "--unit", "bipagents-import", "--collect"]
     assert run[-7:] == ["-m", "bipinstall", "import-place", "--archive", str(archive), "--passphrase-file", str(secret)]
     status = bridge.get("/v1/import", headers=AUTH).json()
-    assert status == {"state": "importing", "step": 0, "total": 4, "label": "Received"}
+    assert status == {"state": "importing", "step": 0, "total": 4, "label": "Received", "percent": 90}
     # Used: no second sending with it, and nothing to say hello to.
-    assert bridge.get("/v1/import/hello", params={"nonce": nonce}).status_code == 404
+    after = bridge.get("/v1/import/hello", params={"nonce": nonce}).json()   # used: how it goes, to who has the code
+    assert after == {"fingerprint": fingerprint, "state": "importing",
+                     "proof": mac(code, IMPORT_CONTEXT, nonce, fingerprint, "", "importing")}
     again = bridge.put("/v1/import/archive", content=body, headers={
         "X-Import-Challenge": challenge, "X-Import-Proof": mac(code, UPLOAD_CONTEXT, challenge, str(len(body)))})
     assert again.status_code == 403 and again.json() == {"detail": "no code waits: ask the app for a new one"}
@@ -163,9 +165,10 @@ def test_a_computer_proves_the_code_then_sends_its_export_once(bridges):
     assert bridge.delete("/v1/import", headers=AUTH).status_code == 409
 
     (folder / "progress.json").write_text(json.dumps({"step": 4, "total": 4, "label": "Ready", "done": True, "at": 1}))
-    assert bridge.get("/v1/import", headers=AUTH).json() == {"state": "done", "step": 4, "total": 4, "label": "Ready"}
+    assert bridge.get("/v1/import", headers=AUTH).json() == {"state": "done", "step": 4, "total": 4, "label": "Ready",
+                                                             "percent": 100}
     assert bridge.delete("/v1/import", headers=AUTH).status_code == 204
-    assert bridge.get("/v1/import", headers=AUTH).json() == {"state": "none"}
+    assert bridge.get("/v1/import", headers=AUTH).json() == {"state": "none", "replaces": ["Wellness"]}
     (folder / "progress.json").write_text(json.dumps({"step": 2, "total": 4, "label": "Agents", "at": time.time() - 3 * 3600}))
     assert bridge.get("/v1/import", headers=AUTH).json() == {"state": "failed", "error": "the import stopped half-way",
                                                              "step": 2, "total": 4, "label": "Agents"}

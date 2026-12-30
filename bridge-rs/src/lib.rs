@@ -328,6 +328,7 @@ pub mod place_move;
 pub mod update_drain;
 pub mod used;
 pub mod place_import;
+pub mod send_to_place;
 pub mod vault;
 pub mod vault_contacts;
 pub mod vault_line;
