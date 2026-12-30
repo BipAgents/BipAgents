@@ -315,6 +315,14 @@ fn browser_frame(url: String) -> Value {
 // abandoned prompts to the same cap. Detached title generation binds it too.
 tokio::task_local! { static ACTIVE_RUN: Arc<RunHandle>; }
 
+/// The person's Stop on the run this tool works for; never outside a run.
+async fn stop_asked() {
+    match ACTIVE_RUN.try_with(Arc::clone) {
+        Ok(run) => run.wait_for_stop().await,
+        Err(_) => std::future::pending().await,
+    }
+}
+
 fn stream_read_error(error: &str) -> Option<&str> {
     ["model stream read failed: ", "responses stream read error: ", "anthropic stream read error: "]
         .into_iter()

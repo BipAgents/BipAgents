@@ -12,7 +12,7 @@
   // Order matters: the security code and the expiry's parts before the number (« card security code »).
   const RULES = [
     ["csc", /\b(cvc|cvv|cvv2|cvc2|csc|cvn|cid)\b|cvc|cvv|security.?code|securitycode|code.?de.?s[ée]curit|cryptogramme|\bcrypto\b|sicherheitscode|pr[üu]fnummer|c[oó]digo.?de.?seguridad/],
-    ["exp_month", /(exp|expir|valid|ablauf|caduc|venc)[a-z]*.{0,12}(month|mois|monat|\bmes\b)|(month|mois|monat)[a-z]*.{0,12}(exp|expir)|exp.?month|expirymonth|\bexp.?mm\b/],
+    ["exp_month", /(exp|expir|valid|ablauf|caduc|venc)[a-z]*.{0,12}(month|mois|monat|\bmes\b)|(month|mois|monat)[a-z]*.{0,12}(exp|expir)|exp.?month|expirymonth|\bexp.?mm\b(?!\/)/],
     ["exp_year", /(exp|expir|valid|ablauf|caduc|venc)[a-z]*.{0,12}(year|ann[ée]e|jahr|a[nñ]o)|(year|ann[ée]e|jahr)[a-z]*.{0,12}(exp|expir)|exp.?year|expiryyear|\bexp.?yy(yy)?\b/],
     ["exp", /exp.?date|expir|date.?d.?exp|date.?de.?validit|validit[ée]|valid.?thru|mm.?\/.?(yy|aa|jj)|ablaufdatum|g[üu]ltig|caducidad|vencimiento/],
     ["name", /card.?holder|cardholder|name.?on.?(the.?)?card|nameoncard|cc.?name|holder.?name|titulaire|porteur|nom.?sur.?la.?carte|karteninhaber|titular/],
@@ -55,7 +55,9 @@
     for (const a of el.attributes) if (a.name.startsWith("data-")) parts.push(a.value);
     // Keep in sync with card_details.rs FULL_DATE_SRC. Keep explicit expiry labels.
     return parts.filter(Boolean).join(" ").toLowerCase().slice(0, 600)
-      .replace(/\b(?:dd?|jj?|tt?|gg?)\s*\/\s*mm\s*\/\s*(?:yy(?:yy)?|aa(?:aa)?|jj(?:jj)?)\b/g, " ");
+      .replace(/\b(?:dd?|jj?|tt?|gg?)\s*\/\s*mm\s*\/\s*(?:yy(?:yy)?|aa(?:aa)?|jj(?:jj)?)\b/g, " ")
+      // « MM / AAAA », « mois/année »: the whole date in one field, never its month alone
+      .replace(/\b(?:month|mois|monat|mes|mm?)\s*[\/-]\s*(?:year|ann[ée]e|jahr|a[nñ]o|y{2,4}|a{2,4}|j{2,4})/g, "mm/yy");
   };
   const tokens = (el) => (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).filter(Boolean);
   const elements = (root, out) => {

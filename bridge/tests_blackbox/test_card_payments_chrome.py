@@ -267,6 +267,36 @@ def test_a_shop_that_sells_gift_cards_is_paid_as_any_other(bridges, fakes, label
         shop.shutdown()
 
 
+LONG = f"12/{EXPIRY_YEAR}"
+
+
+@pytest.mark.parametrize("dates, typed", [
+    ([["exp", "Date", "MM/AA"]], [EXPIRY]),
+    ([["exp", "", "MM/YY"]], [EXPIRY]),
+    ([["exp", "Date", "MM / YYYY"]], [LONG]),
+    ([["exp", "Date d'expiration (mois/année)", ""]], [EXPIRY]),
+    ([["card-exp", "Expiry (month / year)", "MM / YY"]], [EXPIRY]),
+    ([["exp_mm", "Mois", "MM"], ["exp_yy", "Année", "AA"]], ["12", EXPIRY[-2:]]),
+    ([["exp_mm", "Expiration (MM/AA)", ""], ["exp_yy", "Expiration (MM/AA)", ""]], ["12", EXPIRY[-2:]]),
+    ([["exp-month", "Expiration : mois / année", ""], ["exp-year", "Expiration : mois / année", "AAAA"]], ["12", str(EXPIRY_YEAR)]),
+])
+def test_the_expiry_goes_whole_into_one_field_or_in_two(bridges, fakes, dates, typed):
+    # 30/12: a field named « exp » with « MM/AA » got the month alone, and the shop refused the card.
+    shop = site()
+    browser = Browser(f"http://127.0.0.1:{shop.server_port}/expiry.html?" + urllib.parse.urlencode({"dates": json.dumps(dates)}))
+    try:
+        bridge = pay_bridge(bridges, fakes, browser)
+        turn_on(bridge)
+        bridge.post("/v1/vault", headers=AUTH, json={**CARD, "sites": ["127.0.0.1"]})
+        result, _ = pay(bridge, ARGS)
+        assert result["isError"] is False, result
+        values = browser.values()["expiry.html"]
+        assert [values[id] for id, _, _ in dates] == typed and (values["numero"], values["crypto"]) == (NUMBER, CODE), values
+    finally:
+        browser.stop()
+        shop.shutdown()
+
+
 def back_finds_nothing(browser, shown):
     """The tab on `shown` has no history before it: « back » (the agent's go_back) stays there, and no document the
     browser shows holds the card."""

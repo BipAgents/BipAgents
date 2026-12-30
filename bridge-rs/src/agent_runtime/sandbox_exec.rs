@@ -1044,6 +1044,7 @@ pub(super) async fn exec_local_or_sandboxed(
     let root = profile.workspace().map_err(|e| format!("terminal: workspace invalid: {e}"))?;
     let mode = resolve_sandbox_mode(config, profile).await?;
     let mut podman_id: Option<String> = None;
+    let mark = format!("BIP_CALL={}", crate::py::uuid4_hex());
     let alias = (mode != SandboxMode::Podman && code.is_none()).then(|| local_aliases(command)).flatten();
     let shell = alias.as_deref().unwrap_or(command);
     let wrapped = format!("export TZ={tz_quoted}; {shell}");
@@ -1104,6 +1105,8 @@ pub(super) async fn exec_local_or_sandboxed(
                 "/workspace",
                 "-e",
                 &format!("TZ={timezone}"),
+                "-e",
+                &mark,
                 &id,
                 "sh",
                 "-c",
@@ -1120,7 +1123,7 @@ pub(super) async fn exec_local_or_sandboxed(
             sbpl.push_str(&format!("(allow file-read* (subpath \"{}\"))\n", sbpl_escape(&skills)));
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.kill_on_drop(true);
-            c.args(["-p", &sbpl, "/bin/sh", "-c", &wrapped])
+            c.process_group(0).args(["-p", &sbpl, "/bin/sh", "-c", &wrapped])
                 .current_dir(&at)
                 .env("TZ", timezone)
                 .env("TMPDIR", &agent_tmp);
@@ -1146,6 +1149,7 @@ pub(super) async fn exec_local_or_sandboxed(
     let mut child = cmd.spawn().map_err(|e| format!("failed to run command: {e}"))?;
     // Followed on its own until its last process ends: a command left behind with « & » stops at the link too.
     let mut stopped = tokio::spawn(stop_when_linked(profile.data_dir.clone(), child.id().filter(|_| local)));
+    let group = child.id().filter(|_| podman_id.is_none());
     let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -1165,10 +1169,29 @@ pub(super) async fn exec_local_or_sandboxed(
         status
     };
 
-    let result = tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(timeout_secs), run_fut) => result,
+    let mut run_fut = Box::pin(run_fut);
+    let (result, by_person) = tokio::select! {
+        biased;
+        result = &mut run_fut => (Ok(result), false),
+        _ = super::stop_asked() => (Err("command stopped by your person while it ran".to_string()), true),
+        _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => (Err(format!("command timed out after {timeout_secs}s")), false),
         Ok(true) = &mut stopped => return Err("terminal: computer linked, host command stopped".into()),
     };
+    if result.is_err() {
+        if let Some(group) = group {
+            // SAFETY: its own group (process_group(0)), whose number isn't given again while a process is in it.
+            unsafe { libc::killpg(group as libc::pid_t, libc::SIGKILL) };
+        }
+        // Ensure timed-out Podman container is forcibly removed immediately (Claude Finding #2). A Stop ends its own
+        // command there: a task of the same agent may be at work beside it.
+        if let Some(id) = &podman_id {
+            if !(by_person && kill_marked(&profile.terminal.docker_binary, id, &mark).await) {
+                let _ = remove_container(profile, Some(id)).await;
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut run_fut).await; // what it had written
+    }
+    drop(run_fut);
     // the errors come last, and the end is kept: they are what says why a long command failed
     let mut combined = String::from_utf8_lossy(&out.bytes).into_owned();
     if !combined.is_empty() && !err.bytes.is_empty() {
@@ -1178,13 +1201,9 @@ pub(super) async fn exec_local_or_sandboxed(
     let mut clipped = super::tools::cut(&combined, 16_000, 8_000, out.lost + err.lost);
     let status = match result {
         Ok(res) => res.map_err(|e| format!("failed to wait on command: {e}"))?,
-        Err(_) => {
+        Err(why) => {
             let _ = child.start_kill();
-            // Ensure timed-out Podman container is forcibly removed immediately (Claude Finding #2).
-            if let Some(id) = podman_id {
-                let _ = remove_container(profile, Some(&id)).await;
-            }
-            return Err(format!("command timed out after {timeout_secs}s. {}\n{clipped}", super::tools::MAYBE_DONE));
+            return Err(format!("{why}. {}\n{clipped}", super::tools::MAYBE_DONE));
         }
     };
 
@@ -1199,6 +1218,15 @@ pub(super) async fn exec_local_or_sandboxed(
         clipped.push_str(MEMORY_STOPPED_NOTE);
     }
     Ok(format!("exit_code: {code}\n{clipped}"))
+}
+
+/// Kills what a command started in the container, found by the mark its processes inherit (more than once: they may be
+/// starting others). False: the engine did not do it.
+async fn kill_marked(bin: &str, container: &str, mark: &str) -> bool {
+    let script = format!("for n in 1 2 3; do for p in /proc/[0-9]*; do case \"$(cat $p/environ 2>/dev/null)\" in \
+*{mark}*) kill -9 ${{p#/proc/}};; esac; done; done 2>/dev/null; true");
+    let kill = Command::new(bin).args(["exec", container, "sh", "-c", &script]).kill_on_drop(true).output();
+    matches!(tokio::time::timeout(Duration::from_secs(5), kill).await, Ok(Ok(out)) if out.status.success())
 }
 
 /// Kills the group of a command run on the computer itself once that computer is linked (true). False: the group ended.

@@ -225,3 +225,144 @@ async fn two_agents_with_two_accounts_never_share_a_service_s_session_or_tools()
     }
     server.abort();
 }
+
+/// A model that runs `command` once, then answers; what it was asked; the runtime of an agent at home.
+#[cfg(target_os = "linux")]
+async fn with_command(tmp: &tempfile::TempDir, command: &str) -> (Arc<RustAgentRuntime>, AgentConfig, std::path::PathBuf, Arc<Mutex<Vec<Value>>>) {
+    let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let (log, call) = (asked.clone(), json!({"command": command, "timeout": 60}).to_string());
+    let app = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+        let (log, call) = (log.clone(), call.clone());
+        async move {
+            let first = !body["messages"].to_string().contains("La suite");
+            log.lock().unwrap().push(body["messages"].clone());
+            let (delta, finish) = if first {
+                (json!({"tool_calls": [{"index": 0, "id": "c", "type": "function", "function": {"name": "terminal", "arguments": call}}]}), "tool_calls")
+            } else {
+                (json!({"content": "Oui."}), "stop")
+            };
+            let frame = json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+            ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {frame}\n\ndata: [DONE]\n\n"))
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let (mut cfg, mut agent) = make_test_place(tmp, &url, "test-model");
+    cfg.hermes.expert_unsandboxed = true;
+    cfg.hermes.isolated = false;
+    (agent.sandboxed, agent.isolated) = (false, false);
+    let p = load_profile(&cfg, &agent);
+    let settings = p.profile_dir.join("config.yaml");
+    std::fs::write(&settings, std::fs::read_to_string(&settings).unwrap() + "\nplatform_toolsets:\n  api_server: [hermes-cli]\n").unwrap();
+    (Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg))), agent, p.terminal.cwd, asked)
+}
+
+#[cfg(target_os = "linux")]
+async fn ends(runtime: &RustAgentRuntime, run: &str, within: u64) -> String {
+    let end = async {
+        loop {
+            let status = runtime.get_run(run).unwrap()["status"].as_str().unwrap_or_default().to_owned();
+            if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(within), end).await.unwrap_or_else(|_| "still running".into())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stop_ends_the_command_its_children_and_the_turn_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (runtime, agent, work, asked) = with_command(&tmp,
+        "(sleep 3; echo enfant >> fait.txt) & echo 'mail 1 parti'; echo debut > fait.txt; sleep 4; echo fin >> fait.txt").await;
+    let file = work.join("fait.txt");
+    let run = runtime.start_run(&agent, json!("Lance"), "sess_stop", None, None, None).unwrap();
+    for _ in 0..500 {
+        if std::fs::read_to_string(&file).is_ok_and(|s| s == "debut\n") { break; }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    runtime.stop_run(&run).unwrap();
+    assert_eq!(ends(&runtime, &run, 1).await, "cancelled");
+    let next = runtime.start_run(&agent, json!("La suite"), "sess_stop", None, None, None).unwrap();
+    assert_eq!(ends(&runtime, &next, 5).await, "completed");
+    let told = asked.lock().unwrap().last().unwrap().as_array().unwrap().iter()
+        .find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_owned();
+    assert!(told.starts_with("command stopped by your person") && told.contains("mail 1 parti"), "{told}");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "debut\n", "nothing of it went on");
+}
+
+/// With a real engine: only the stopped command goes, its children with it; what else runs in the agent's sandbox stays.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires rootless Podman and tests/guard/image.sh in an isolated temporary HOME"]
+async fn stop_in_the_sandbox_leaves_the_other_commands_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (runtime, agent, work, _) = with_command(&tmp,
+        "(sleep 3; echo enfant >> fait.txt) & echo debut > fait.txt; sleep 4; echo fin >> fait.txt").await;
+    let settings = work.parent().unwrap().join("config.yaml");
+    std::fs::write(&settings, std::fs::read_to_string(&settings).unwrap()
+        + "terminal:\n  backend: podman\n  docker_image: localhost/bip-guard:test\n  docker_network: none\n").unwrap();
+    let cfg = runtime.config.get();
+    let p = load_profile(&cfg, &agent);
+    let other = tokio::spawn(async move {
+        let call = args(json!({"command": "sleep 6; echo reste > autre.txt; echo reste"}));
+        crate::agent_runtime::sandbox_exec::exec_sandboxed_terminal(&cfg, &p, &call, None).await
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;   // its container is up
+    let run = runtime.start_run(&agent, json!("Lance"), "sess_stop", None, None, None).unwrap();
+    for _ in 0..500 {
+        if work.join("fait.txt").exists() { break; }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    runtime.stop_run(&run).unwrap();
+    assert_eq!(ends(&runtime, &run, 2).await, "cancelled");
+    assert_eq!(other.await.unwrap().unwrap(), "exit_code: 0\nreste\n");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(std::fs::read_to_string(work.join("fait.txt")).unwrap(), "debut\n");
+    let _ = crate::agent_runtime::sandbox_exec::remove_container(&load_profile(&runtime.config.get(), &agent), None).await;
+}
+
+#[tokio::test]
+async fn an_answer_is_taken_as_soon_as_it_is_there() {
+    let app = Router::new().route("/{kind}", post(|axum::extract::Path(kind): axum::extract::Path<String>, axum::Json(body): axum::Json<Value>| async move {
+        let result = if body["method"] == "tools/list" { json!({"tools": [{"name": "search"}]}) }
+            else { json!({"content": [{"type": "text", "text": "trouvé"}]}) };
+        let answer = json!({"jsonrpc": "2.0", "id": body["id"], "result": result}).to_string();
+        let (left, right) = answer.split_at(answer.len() / 2);
+        // a note first, then the answer in two pieces, then nothing: the connection stays open
+        let (mime, parts) = if kind == "sse" {
+            let note = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n";
+            ("text/event-stream", vec![note.to_owned(), format!("event: message\ndata: {left}"), format!("{right}\n\n")])
+        } else {
+            ("application/json", vec![left.to_owned(), right.to_owned()])
+        };
+        let parts = futures::stream::iter(parts).then(|part| async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok::<_, std::io::Error>(part)
+        });
+        ([(header::CONTENT_TYPE, mime)], Body::from_stream(parts.chain(futures::stream::pending())))
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, mut p) = at_home(&tmp);
+    let http = reqwest::Client::new();
+    for kind in ["sse", "json"] {
+        let url = format!("{base}/{kind}");
+        let mut spec = p.mcp_servers[0].clone();
+        (spec.name, spec.url, spec.timeout_secs) = ("ouvert".into(), Some(url.clone()), 5);
+        p.mcp_servers = vec![spec];
+        let bridge = crate::agent_runtime::mcp_bridge::McpBridge::new();
+        let work = async {
+            assert_eq!(bridge.list_tools(&http, &p).await.len(), 1, "{kind}");
+            assert_eq!(bridge.call_external(&http, &p, "ouvert", &url, "search", json!({}), true).await.unwrap(), ("trouvé".into(), false));
+        };
+        tokio::time::timeout(Duration::from_secs(3), work).await.expect(kind);
+    }
+    server.abort();
+}
