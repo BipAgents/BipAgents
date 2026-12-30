@@ -1413,7 +1413,7 @@ async fn renew(config: &Config, slot: Slot, refused: Option<&str>) -> Result<Str
             Ok(token)
         }
         Err((0, _)) => Err(Fault::Unreachable),
-        Err((status, why)) if (400..500).contains(&status) => {
+        Err((status, why)) if connections::refused(status) => {
             link.state = "expired".into();
             if status == 401 && ep.exchange_key.is_some() {
                 // Kerfy's exchange doesn't take this install's key any more (too old, or ended): the app asks the

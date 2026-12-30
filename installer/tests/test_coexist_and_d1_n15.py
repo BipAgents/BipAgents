@@ -505,6 +505,35 @@ HERMES_BENCH = ROOT / "scripts" / "release-battery" / "hermes_bench.py"
 
 # scripts/ stays private (scripts/public-paths.txt): the public repository has no release battery to check
 @pytest.mark.skipif(not HERMES_BENCH.is_file(), reason="scripts/release-battery/ is private, not in this export")
+def test_a_hermes_the_installer_did_not_see_keeps_a_copy_of_its_files(tmp_path, monkeypatch, capsys):
+    """Installed by root, by Nix or opened from its disk image: no ~/.local/bin/hermes, so its config.yaml was replaced
+    without a copy (30/12)."""
+    monkeypatch.setattr(hermes, "hermes_home", lambda: tmp_path / ".hermes")
+    folder = tmp_path / ".hermes" / "profiles" / "bip"
+    folder.mkdir(parents=True)
+    theirs = {tmp_path / ".hermes" / "config.yaml": "model:\n  default: le-mien\n", folder / "config.yaml": "a: 1\n",
+              folder / "SOUL.md": "Je suis Bip.\n"}
+    for path, text in theirs.items():
+        path.write_text(text)
+        path.chmod(0o600)
+    model = hermes.Model(provider="custom", name="m", base_url="http://127.0.0.1:1/v1", api_key="k")
+
+    def install(dry):
+        runner = hermes.Runner(dry=dry)
+        hermes.setup_rust_hub(runner, model)
+        hermes.create_rust_agent(runner, "bip", description="d", soul="Nouveau", model=model)
+    install(True)
+    assert all(path.read_text() == text for path, text in theirs.items())
+    assert not list(tmp_path.rglob("*.before-bipagents"))
+    install(False)
+    said = capsys.readouterr().out
+    install(False)   # a second run never takes our file for theirs
+    for path, text in theirs.items():
+        copy = path.with_name(path.name + ".before-bipagents")
+        assert path.read_text() != text and copy.read_text() == text and copy.stat().st_mode & 0o777 == 0o600
+        assert str(copy) in said
+
+
 def test_hermes_bench_version_only_detects_rust_when_engine_is_rust():
     """Battery fix: `hermes_bench.py` `version()` must NOT treat `engine='hermes', engine_ready=True` as Rust!"""
     bench_src = HERMES_BENCH.read_text(encoding="utf-8")

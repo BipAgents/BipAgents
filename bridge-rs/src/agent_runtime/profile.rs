@@ -1195,7 +1195,7 @@ fn parse_skill_file(root: &Path, path: &Path, text: &str) -> Option<SkillMeta> {
                     name = n.to_string();
                 }
                 if let Some(d) = v.get("description").and_then(Value::as_str) {
-                    desc = d.trim().to_string();
+                    desc = d.split_whitespace().collect::<Vec<_>>().join(" ");   // one line of the list
                 }
                 if let Some(c) = v.get("category").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     category = c.to_string();
@@ -1329,6 +1329,10 @@ where
         }
     }
 
+    // only a missing file is an empty memory: one that can't be read would be replaced by this write alone
+    if let Some(e) = std::fs::read_to_string(&path).err().filter(|e| e.kind() != std::io::ErrorKind::NotFound) {
+        return Err(format!("{filename} can't be read ({e}): nothing changed in it"));
+    }
     let base_entries = read_memory_entries(profile_dir, filename);
     let mut entries = base_entries.clone();
     let out = mutate(&mut entries)?;

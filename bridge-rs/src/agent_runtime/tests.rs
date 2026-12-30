@@ -6086,6 +6086,7 @@ mod cut_calls;
 mod local_time;
 mod long_memory;
 mod mistral;
+mod partial;
 mod sse_utf8;
 
 #[tokio::test]
@@ -6337,7 +6338,7 @@ async fn deepseek_parallel_reads_cross_one_barrier_and_replay_in_call_order() {
     assert_eq!(batch[1]["name"], "mcp__bipagents__notebook_read");
     assert!(batch[1]["result"].as_str().unwrap().contains("<untrusted_tool_result"));
     assert!(replies[3]["content"].as_str().unwrap().contains("file evidence"));
-    assert_eq!(replies[4]["content"], "child done");
+    assert_eq!(replies[4]["content"], super::wrap_untrusted_tool_result("delegate_task", "child done"));
     assert_eq!(rt.get_run(&id).unwrap()["usage"]["input_tokens"], 40);
 }
 
@@ -6427,7 +6428,8 @@ async fn web_extract_starts_three_pages_together_and_keeps_errors_in_place() {
         }
     });
     let results = tokio::time::timeout(Duration::from_secs(3), pages).await.unwrap();
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 4);
+    assert!(results[3]["error"].as_str().unwrap().starts_with("not read"));
     assert_eq!(results[0], json!({"url":"one","status":200,"text":"hello"}));
     assert_eq!(results[1], json!({"url":"two","error":"unavailable"}));
     assert_eq!(results[2]["url"], "three");
@@ -8630,7 +8632,7 @@ echo '{"id":3,"result":{"content":[{"type":"text","text":"ready"}]}}'"#).unwrap(
         std::fs::write(tmp.path().join("home-link"), "{").unwrap();
         for client in [&mcp, &crate::agent_runtime::mcp_bridge::McpBridge::new()] {
             assert_eq!(client.list_tools(&http, &p).await.len(), 1);
-            let result = client.call_external(&http, &p, "local_tool", "", "status", json!({})).await.unwrap();
+            let result = client.call_external(&http, &p, "local_tool", "", "status", json!({}), false).await.unwrap();
             assert_eq!(result, ("ready".into(), false));
         }
     }

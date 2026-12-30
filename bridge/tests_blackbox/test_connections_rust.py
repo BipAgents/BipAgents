@@ -18,6 +18,7 @@ class Service(FakeService):
 
     def __init__(self):
         self.seen = []   # (path, method, authorization, accepted)
+        self.sessions = set()   # /by-key's own, gone when it restarts
         super().__init__()
 
     def _handler(self):
@@ -32,12 +33,18 @@ class Service(FakeService):
                 fake.seen.append((self.path, asked["method"], given, given == wanted))
                 if given != wanted:
                     return self.send(401, {"error": "invalid_token"})
+                headers = []
+                if self.path == "/by-key" and asked["method"] == "initialize":
+                    fake.sessions.add(f"session-{len(fake.seen)}")
+                    headers = [("mcp-session-id", f"session-{len(fake.seen)}")]
+                elif self.path == "/by-key" and self.headers.get("mcp-session-id") not in fake.sessions:
+                    return self.send(404, {"jsonrpc": "2.0", "id": asked["id"], "error": {"code": -32001, "message": "Session not found"}})
                 result = {"initialize": {"protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "x"}},
                           "tools/list": {"tools": [{"name": "search", "description": "Search the pages.",
                                                     "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
                                                     "annotations": {"readOnlyHint": True}}]},
                           "tools/call": {"content": [{"type": "text", "text": f"PAGE-{fake.generation}"}]}}[asked["method"]]
-                self.send(200, {"jsonrpc": "2.0", "id": asked["id"], "result": result})
+                self.send(200, {"jsonrpc": "2.0", "id": asked["id"], "result": result}, headers)
 
         return Handler
 
@@ -86,6 +93,8 @@ def test_a_connected_service_works_until_it_is_disconnected(bridges):
 
         first = ask("before", "mcp__keyed__search")
         assert "mcp__notion__search" not in json.dumps(first[0]) and "PAGE-0" in json.dumps(first[-1]["messages"]), service.seen
+        service.sessions.clear()   # it restarted: its tool works all the same, in a new session
+        assert "PAGE-0" in json.dumps(ask("restarted", "mcp__keyed__search")[-1]["messages"][-3:]), service.seen
         _, back = sign_in(bridge, service, agents=["wellness"])
         done = bridge.post("/v1/connections/callback", headers=AUTH, json={"url": back})
         assert done.status_code == 200 and done.json()["state"] == "connected", done.text

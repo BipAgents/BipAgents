@@ -655,6 +655,11 @@ pub(crate) async fn token_request(
     }
 }
 
+/// A renewal's answer that ends the sign-in: not « too many requests » nor « too slow », tried again later.
+pub(crate) fn refused(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 408 | 429)
+}
+
 pub(crate) fn tokens_of(answer: &serde_json::Map<String, Value>, previous: Option<&Tokens>) -> Tokens {
     let expires_in = answer.get("expires_in").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
     Tokens {
@@ -1004,7 +1009,7 @@ pub async fn renew_due(config: &Config) {
                 }
                 tracing::info!(service = %conn.service, "connections: renewed");
             }
-            Err((status, why)) if (400..500).contains(&status) => {
+            Err((status, why)) if refused(status) => {
                 // the service refused it (revoked, or expired): the person connects again
                 conn.state = "expired".into();
                 changed = true;

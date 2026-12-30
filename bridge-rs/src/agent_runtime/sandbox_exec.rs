@@ -958,23 +958,32 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     Ok(id)
 }
 
-/// Reads at most `max_bytes` from an async pipe and drains/closes so runaway output NEVER OOMs `bipbridge` (#15).
-async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+/// What a command wrote: at most `STREAM_BYTES` of it (its start and its end), and how much is missing between them.
+#[derive(Default)]
+struct Written {
+    bytes: Vec<u8>,
+    lost: usize,
+}
+
+/// Runaway output is read to its end and never fills `bipbridge`'s memory (#15).
+const STREAM_BYTES: usize = 64 * 1024;
+
+async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>, out: &mut Written) {
     use tokio::io::AsyncReadExt;
-    let mut buf = Vec::with_capacity(max_bytes.min(8192));
+    let Some(mut reader) = reader else { return };
     let mut chunk = [0u8; 4096];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if buf.len() < max_bytes {
-                    let take = (max_bytes - buf.len()).min(n);
-                    buf.extend_from_slice(&chunk[..take]);
+                out.bytes.extend_from_slice(&chunk[..n]);
+                if let Some(over) = out.bytes.len().checked_sub(STREAM_BYTES) {
+                    out.bytes.drain(STREAM_BYTES / 2..STREAM_BYTES / 2 + over);
+                    out.lost += over;
                 }
             }
         }
     }
-    buf
 }
 
 /// The host shell has no /workspace mount. Rewrite only unambiguous
@@ -1141,21 +1150,8 @@ pub(super) async fn exec_local_or_sandboxed(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    // Medium #15: read stdout & stderr incrementally capped at 64 KiB each so runaway output never OOMs `bipbridge`!
-    const MAX_STREAM_BYTES: usize = 64 * 1024;
+    let (mut out, mut err) = (Written::default(), Written::default());
     let run_fut = async {
-        let out_fut = async {
-            match stdout_pipe {
-                Some(p) => read_pipe_capped(p, MAX_STREAM_BYTES).await,
-                None => Vec::new(),
-            }
-        };
-        let err_fut = async {
-            match stderr_pipe {
-                Some(p) => read_pipe_capped(p, MAX_STREAM_BYTES).await,
-                None => Vec::new(),
-            }
-        };
         let write_code = async move {
             use tokio::io::AsyncWriteExt;
             if let (Some(mut input), Some(source)) = (stdin_pipe, code) {
@@ -1163,16 +1159,24 @@ pub(super) async fn exec_local_or_sandboxed(
             }
             Ok::<(), std::io::Error>(())
         };
-        let (out_bytes, err_bytes, status, written) = tokio::join!(out_fut, err_fut, child.wait(), write_code);
+        let (_, _, status, written) = tokio::join!(
+            read_pipe_capped(stdout_pipe, &mut out), read_pipe_capped(stderr_pipe, &mut err), child.wait(), write_code);
         written?;
-        status.map(|st| (st, out_bytes, err_bytes))
+        status
     };
 
     let result = tokio::select! {
         result = tokio::time::timeout(Duration::from_secs(timeout_secs), run_fut) => result,
         Ok(true) = &mut stopped => return Err("terminal: computer linked, host command stopped".into()),
     };
-    let (status, out_bytes, err_bytes) = match result {
+    // the errors come last, and the end is kept: they are what says why a long command failed
+    let mut combined = String::from_utf8_lossy(&out.bytes).into_owned();
+    if !combined.is_empty() && !err.bytes.is_empty() {
+        combined.push('\n');
+    }
+    combined.push_str(&String::from_utf8_lossy(&err.bytes));
+    let mut clipped = super::tools::cut(&combined, 16_000, 8_000, out.lost + err.lost);
+    let status = match result {
         Ok(res) => res.map_err(|e| format!("failed to wait on command: {e}"))?,
         Err(_) => {
             let _ = child.start_kill();
@@ -1180,24 +1184,11 @@ pub(super) async fn exec_local_or_sandboxed(
             if let Some(id) = podman_id {
                 let _ = remove_container(profile, Some(&id)).await;
             }
-            return Err(format!("command timed out after {timeout_secs}s"));
+            return Err(format!("command timed out after {timeout_secs}s. {}\n{clipped}", super::tools::MAYBE_DONE));
         }
     };
 
     let code = status.code().unwrap_or(-1);
-    let mut combined = String::new();
-    let stdout = String::from_utf8_lossy(&out_bytes);
-    let stderr = String::from_utf8_lossy(&err_bytes);
-    if !stdout.is_empty() {
-        combined.push_str(&stdout);
-    }
-    if !stderr.is_empty() {
-        if !combined.is_empty() {
-            combined.push('\n');
-        }
-        combined.push_str(&stderr);
-    }
-    let mut clipped: String = combined.chars().take(16_000).collect();
 
     // Patch 0031: detect OOM kills via exit 137 or `/run/bipagents/stopped/<uid>.json`.
     if code == 137 || seat_stopped_since(started_at) {

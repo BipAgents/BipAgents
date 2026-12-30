@@ -29,6 +29,8 @@ const EXPANDED_MAX: u64 = 32 * 1024 * 1024;
 const OUTPUT_MAX: usize = 8 * 1024 * 1024;
 const ROWS_MAX: usize = 2000;
 const CELLS_MAX: usize = 250_000;
+/// Said under a sheet read in part: a total made from it would be wrong.
+const SHEET_CUT: &str = "[This sheet goes on: the rows after these are not here. No total of the whole sheet from them.]\n";
 const TIMEOUT_SECONDS: u32 = 20;
 pub(crate) const LIMIT_MESSAGE: &str = "Document exceeds the reading limits.";
 
@@ -275,13 +277,14 @@ fn streamed_sheet<'a, E>(
     use calamine::{Data, DataType};
     let mut first = None;
     let mut previous = None;
-    while *remaining > 0 {
-        let Some(cell) = next().map_err(|_| Read::Unreadable)? else { break };
+    let mut cut = false;
+    while let Some(cell) = next().map_err(|_| Read::Unreadable)? {
         let (row, column) = cell.get_position();
         if cell.get_value().is_empty() {
             continue;
         }
         if row.saturating_sub(*first.get_or_insert(row)) >= ROWS_MAX as u32 {
+            cut = true;
             break;
         }
         let tabs = match previous {
@@ -292,6 +295,7 @@ fn streamed_sheet<'a, E>(
         let cost = tabs + usize::from(new_row);
         if cost > *remaining {
             *remaining = 0;
+            cut = true;
             break;
         }
         *remaining -= cost;
@@ -314,6 +318,9 @@ fn streamed_sheet<'a, E>(
         previous = Some((row, column));
     }
     out.push('\n');
+    if cut {
+        out.push_str(SHEET_CUT);
+    }
     Ok(())
 }
 
@@ -332,6 +339,7 @@ fn sheets(bytes: &[u8]) -> Result<String, Read> {
     let mut remaining = CELLS_MAX;
     for name in book.sheet_names() {
         if remaining == 0 {
+            out.push_str(&format!("[« {name} » and the sheets after it are not here: too many cells before them.]\n"));
             break;
         }
         let start = out.len();
@@ -360,6 +368,9 @@ fn sheets(bytes: &[u8]) -> Result<String, Read> {
                         }
                     }
                     out.push('\n');
+                }
+                if remaining == 0 || range.height() > ROWS_MAX {
+                    out.push_str(SHEET_CUT);
                 }
                 Ok(())
             }),
@@ -527,7 +538,7 @@ pub mod tests {
         for last in ["B2001", "XFD1048576"] {
             assert_eq!(
                 document_bytes(workbook(last), "sheet.xlsx", ""),
-                Read::Text("--- Budget ---\nCotisation".into())
+                Read::Text(format!("--- Budget ---\nCotisation\n{SHEET_CUT}").trim_end().into())
             );
         }
         for last in ["B2000", "DV2000"] {

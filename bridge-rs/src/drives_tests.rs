@@ -118,6 +118,7 @@ async fn fake(seen: Seen, method: Method, uri: Uri, headers: HeaderMap, body: St
             (Some("refresh_token"), _, Some(r)) if r == "rt-1" => {
                 reply(200, json!({"access_token": "at-2", "expires_in": 3600}))
             }
+            (Some("refresh_token"), _, Some(r)) if r == "rt-busy" => reply(429, json!({"error": "slow_down"})),
             _ => reply(400, json!({"error": "invalid_grant"})),
         };
     }
@@ -881,6 +882,18 @@ async fn onedrive_pages_slow_downs_and_refused_tokens() {
     assert_eq!(listed["isError"], false, "{}", text(&listed));
     assert!(seen.lock().unwrap().iter().any(|(_, p, a)| p == "/token" && a.is_none()));
     assert_eq!(store.read().unwrap().drives["onedrive"].tokens.access_token, "at-2");
+    // « too many requests » at the renewal: tried again later, never « reconnect »
+    let renewal = |access: &str, refresh: &str| {
+        let mut stored = store.read().unwrap();
+        let tokens = &mut stored.drives.get_mut("onedrive").unwrap().tokens;
+        (tokens.access_token, tokens.refresh_token) = (access.into(), Some(refresh.into()));
+        store.write(&stored).unwrap();
+    };
+    renewal("at-old", "rt-busy");
+    let busy = call(&config, &vie, "drive_list", &args(json!({"folder": "onedrive:D"}))).await;
+    assert_eq!((busy["isError"].as_bool(), store.read().unwrap().drives["onedrive"].state.as_str()), (Some(true), "connected"));
+    renewal("at-old", "rt-1");
+    assert_eq!(call(&config, &vie, "drive_list", &args(json!({"folder": "onedrive:D"}))).await["isError"], false);
     // a remote folder can't be chosen
     let e = set_folders(&config, "onedrive", &[Chosen { id: "R".into(), agents: vec![], writers: None }])
         .await
