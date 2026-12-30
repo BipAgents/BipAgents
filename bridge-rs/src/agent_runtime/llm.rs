@@ -468,9 +468,12 @@ fn dsml_calls(mut text: &str, allowed: &HashSet<String>) -> Option<Vec<ToolCall>
 }
 
 static DEEPSEEK_CALL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)<[|｜]tool[▁_]call[▁_]begin[|｜]>\s*function<[|｜]tool[▁_]sep[|｜]>([A-Za-z0-9_.:-]+)\s*```(?:json)?\s*(\{.*?\})\s*```\s*<[|｜]tool[▁_]call[▁_]end[|｜]>")
+    Regex::new(r"(?is)<[|｜]tool[▁_]call[▁_]begin[|｜]>\s*(?:function<[|｜]tool[▁_]sep[|｜]>)?([A-Za-z0-9_.:-]+)\s*(?:<[|｜]tool[▁_]sep[|｜]>)?\s*(?:```(?:json)?)?\s*(\{.*?\})\s*(?:```)?\s*<[|｜]tool[▁_]call[▁_]end[|｜]>")
         .expect("valid regex")
 });
+/// What DeepSeek V3 and V3.1 write around their calls.
+static DEEPSEEK_CALLS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<[|｜]tool[▁_]calls[▁_](?:begin|end)[|｜]>").expect("valid regex"));
 static ANY_MARKUP_TAG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)</?(?:tool_call|arg_key|arg_value|function_call|[|｜]DSML|[|｜]tool)").expect("valid regex"));
 
@@ -516,7 +519,7 @@ pub fn recover_leaked_tool_calls(
         }
         let remainder = TOOL_CALL_TAG.replace_all(trimmed, "");
 
-        // DeepSeek V3 native <|tool_call_begin|>
+        // DeepSeek V3 native <|tool_call_begin|>, V3.1's without « function » nor a code block
         for cap in DEEPSEEK_CALL.captures_iter(trimmed) {
             let name = cap[1].trim();
             if allowed_tools.contains(name) {
@@ -528,6 +531,7 @@ pub fn recover_leaked_tool_calls(
             }
         }
         let remainder = DEEPSEEK_CALL.replace_all(&remainder, "");
+        let remainder = DEEPSEEK_CALLS.replace_all(&remainder, "");
 
         // Security audit invariant (patch 0010): if ANY non-markup prose remains alongside recovered calls, reject!
         if !recovered.is_empty() && !remainder.trim().is_empty() {

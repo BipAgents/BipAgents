@@ -240,3 +240,25 @@ async fn out_of_memory_is_told_apart_from_a_kill_in_a_real_container() {
     assert!(!run("sh -c 'kill -9 $$'").await.contains("memory"), "a new container counts from zero");
     let _ = crate::agent_runtime::sandbox_exec::remove_container(&p, None).await;
 }
+
+#[test]
+fn deepseek_v3_s_calls_written_as_text_are_read_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "deepseek-v3");
+    let endpoint = load_profile(&cfg, &agent).model;
+    let allowed: HashSet<String> = ["web_search".to_owned(), "read_file".to_owned()].into();
+    let read = |text: &str| recover_leaked_tool_calls(text, &endpoint, &allowed).0.into_iter()
+        .map(|c| (c.name, serde_json::from_str::<Value>(&c.arguments).unwrap())).collect::<Vec<_>>();
+    let (one, two) = (json!({"query": "météo {Lyon}"}), json!({"path": "a.txt", "range": {"from": 1}}));
+    let wanted = vec![("web_search".to_owned(), one.clone()), ("read_file".to_owned(), two.clone())];
+    let v3 = |name: &str, args: &Value| format!("<｜tool▁call▁begin｜>function<｜tool▁sep｜>{name}\n```json\n{args}\n```<｜tool▁call▁end｜>");
+    let v31 = |name: &str, args: &Value| format!("<｜tool▁call▁begin｜>{name}<｜tool▁sep｜>{args}<｜tool▁call▁end｜>");
+    for calls in [v3("web_search", &one) + "\n" + &v3("read_file", &two), v31("web_search", &one) + &v31("read_file", &two)] {
+        assert_eq!(read(&calls), wanted, "{calls}");
+        let whole = format!("<｜tool▁calls▁begin｜>{calls}<｜tool▁calls▁end｜>");
+        assert_eq!(read(&whole), wanted, "{whole}");
+        // words around it: an explanation, never run
+        assert!(read(&format!("Voici un exemple : {whole}")).is_empty());
+    }
+    assert!(read(&format!("<｜tool▁calls▁begin｜>{}<｜tool▁calls▁end｜>", v31("autre_outil", &one))).is_empty());
+}
