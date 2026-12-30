@@ -14,6 +14,10 @@ that certificate. Nothing goes through Kerfy Studio. The bridge then runs `bipin
 own (restarting the bridge must not stop it): the place's agents set aside, the export's put in their place and
 adjusted to this server, the place's own settings put back; on a failure, the place as it was.
 
+The app of a computer with BipAgents does it without typing anything: it gives the code to that computer's bridge
+(bridge-rs/src/send_to_place.rs), which runs `bipinstall send <address> --from-app <id>`, the code on its input.
+
+    ~/.local/state/bipagents/send.json      that send as the app shows it (the computer's)
     ~/.local/state/bipagents/import/        the archive, its passphrase, progress.json (what the app shows), and
                                             while it runs the export unpacked (in/) and the place's agents (aside/)
 """
@@ -21,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -28,14 +33,16 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import ssl
 import stat
+import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import bridgeconf, hermes, moving, safe_archive, ui, vault_keys
+from . import bridgeconf, drain, hermes, moving, safe_archive, ui, vault_keys
 from .existing import profile_label, read_env, read_yaml
 from .souls import RESERVED_PROFILES
 from .sealed import SealedError
@@ -55,13 +62,22 @@ MODEL_KEYS = ("OPENROUTER_API_KEY", "CUSTOM_MODEL_API_KEY")   # the offer's mode
 HUB_SERVER = ("API_SERVER_ENABLED", "API_SERVER_HOST", "API_SERVER_PORT")
 # The place's own in its data folder (with its door's certificate), never the export's: its bridge's programs
 # (rustbridge.py BINARIES, bridge/<key>/: the running bridge's, for this server's processor; exports don't carry them),
-# its voices (fetched for its own voice engine: voices.py, pocketunit.py) and migrations.json (what its installer did
-# to its own settings, the hub and bridge.toml's machine part, which the send keeps: every migration's target).
-PLACE_DATA = {"sleep.json", "bridge", "voices", "migrations.json"}
+# its voices (fetched for its own voice engine: voices.py, pocketunit.py), its web search (search.py) and
+# migrations.json (what its installer did to its own settings, the hub and bridge.toml's machine part, which the send
+# keeps: every migration's target). Never sent either (`ForPlace.skipped`).
+PLACE_DATA = {"sleep.json", "bridge", "voices", "search", "migrations.json"}
+
+
+SEND_STATE = Path(".local/state/bipagents/send.json")   # and send.lock, held while a send the app asked for runs
+IMPORT_WAIT = 2.5 * 3600   # past the place's own limit for an import stopped half-way (place_import.rs STALE_SECONDS)
 
 
 class PlaceError(Exception):
-    """Safe to show."""
+    """Safe to show. `reason`: the same for the apps, which say it in their language."""
+
+    def __init__(self, text: str, reason: str = "failed"):
+        super().__init__(text)
+        self.reason = reason
 
 
 def say(text: str = "") -> None:
@@ -85,7 +101,8 @@ class ForPlace(moving.Inventory):
     hand (its own container), stays here (a place has neither)."""
 
     def skipped(self, path: Path) -> bool:
-        return moving._relative(path, self.spaces_root) is not None or super().skipped(path)
+        return (moving._relative(path, self.spaces_root) is not None or super().skipped(path)
+                or (moving._relative(path, self.data_dir) or ("",))[0] in PLACE_DATA)
 
     def roots(self) -> Dict[str, Path]:
         return {name: path for name, path in super().roots().items() if path != self.spaces_root}
@@ -176,10 +193,9 @@ def pinned(pem: str) -> ssl.SSLContext:
     return context
 
 
-def meet(host: str, port: int, code: str, client: Any = None,
-         certificate: Optional[Callable[[str, int], str]] = None) -> Tuple[str, str, str]:
-    """The place proves it holds the code and which certificate is its own. Returns (fingerprint, a one-time
-    challenge for the upload, the certificate)."""
+def hello(host: str, port: int, code: str, client: Any = None) -> Dict[str, Any]:
+    """The place's answer to the code, proved: its certificate's fingerprint, and a challenge for the upload with the
+    room it has (`room`), or once the code has served, what became of the export (`state`)."""
     import httpx
     nonce = secrets.token_hex(16)
     try:
@@ -189,21 +205,50 @@ def meet(host: str, port: int, code: str, client: Any = None,
         else:
             resp = client.get(f"https://{host}:{port}/v1/import/hello", params={"nonce": nonce})
     except httpx.HTTPError as exc:
-        raise PlaceError(f"the place doesn't answer at {host}:{port}") from exc
+        raise PlaceError(f"the place doesn't answer at {host}:{port}", "unreachable") from exc
     if resp.status_code == 404:
-        raise PlaceError("this place waits for nothing: ask the app for a new code (each lasts an hour)")
+        raise PlaceError("this place waits for nothing: ask the app for a new code (each lasts an hour)", "code")
     if resp.status_code == 429:
-        raise PlaceError("too many wrong tries: wait a few minutes")
+        raise PlaceError("too many wrong tries: wait a few minutes", "code")
     if resp.status_code != 200:
-        raise PlaceError(f"the place answered {resp.status_code}")
+        raise PlaceError(f"the place answered {resp.status_code}", "unreachable")
     data = resp.json()
+    parts = [str(data.get(k) or "") for k in ("fingerprint", "challenge", "state") if k != "state" or data.get(k)]
+    if not hmac.compare_digest(proof(code, IMPORT_CONTEXT, nonce, *parts), str(data.get("proof") or "")):
+        raise PlaceError("this code isn't this place's: check both, or ask the app for a new one", "code")
+    return data
+
+
+def meet(host: str, port: int, code: str, client: Any = None,
+         certificate: Optional[Callable[[str, int], str]] = None) -> Tuple[str, str, str]:
+    """The place proves it holds the code and which certificate is its own. Returns (fingerprint, a one-time
+    challenge for the upload, the certificate)."""
+    data = hello(host, port, code, client)
+    if data.get("state"):
+        raise PlaceError("this code has already served: ask the app for a new one", "code")
     fingerprint, challenge = str(data.get("fingerprint") or ""), str(data.get("challenge") or "")
-    if not hmac.compare_digest(proof(code, IMPORT_CONTEXT, nonce, fingerprint, challenge), str(data.get("proof") or "")):
-        raise PlaceError("this code isn't this place's: check both, or ask the app for a new one")
     pem = (certificate or (lambda h, p: ssl.get_server_certificate((h, p), timeout=20)))(host, port)
     if hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest() != fingerprint.lower():
-        raise PlaceError("the place's certificate isn't the one it proved: nothing sent")
+        raise PlaceError("the place's certificate isn't the one it proved: nothing sent", "unreachable")
     return fingerprint, challenge, pem
+
+
+def outcome(host: str, port: int, code: str, wait: float, ended: bool = True, client: Any = None) -> str:
+    """What became of the export once sent, asked for `wait` seconds at most (the place's bridge restarts meanwhile):
+    « done » or « failed » (`ended`: « importing » is waited out), « waiting » when the place never had it whole, ""
+    when it doesn't say."""
+    deadline = time.monotonic() + wait
+    while True:
+        with contextlib.suppress(PlaceError, OSError, ValueError):   # (OSError: no certificate while it restarts)
+            state = str(hello(host, port, code, client).get("state") or "waiting")
+            if state != "importing" or not ended:
+                return state
+        if time.monotonic() >= deadline:
+            return ""
+        time.sleep(3)
+
+
+NO_ROOM_THERE = "not enough room left on the place's server for this export"
 
 
 def upload(host: str, port: int, pem: str, code: str, challenge: str, archive: Path, client: Any = None) -> Dict:
@@ -226,28 +271,31 @@ def upload(host: str, port: int, pem: str, code: str, challenge: str, archive: P
     url = f"https://{host}:{port}/v1/import/archive"
     try:
         if client is None:
-            with httpx.Client(verify=pinned(pem), timeout=httpx.Timeout(60, write=900, read=600)) as tls:
+            with httpx.Client(verify=pinned(pem), timeout=httpx.Timeout(60, write=120, read=600)) as tls:
                 resp = tls.put(url, content=chunks(), headers=headers)
         else:
             resp = client.put(url, content=chunks(), headers=headers)
     except httpx.HTTPError as exc:
-        raise PlaceError("the sending stopped half-way: run the same command again (the code still works)") from exc
+        if outcome(host, port, code, 60, ended=False, client=client) not in ("", "waiting"):
+            return {}   # it has it all: only its answer was lost. Else the agents would run in both places
+        raise PlaceError("the sending stopped half-way: run the same command again (the code still works)",
+                         "cut") from exc
     if resp.status_code in (401, 403):
-        raise PlaceError("the place refused the code (an hour went by?): ask the app for a new one")
+        raise PlaceError("the place refused the code (an hour went by?): ask the app for a new one", "code")
     if resp.status_code == 409:
         raise PlaceError("the place is already receiving or putting in an export")
     if resp.status_code == 413:
-        raise PlaceError("this export is too big for a place (10 GB at most)")
+        raise PlaceError("this export is too big for a place (10 GB at most)", "too_big")
     if resp.status_code == 507:
-        raise PlaceError("not enough room left on the place's server for this export")
+        raise PlaceError(NO_ROOM_THERE, "place_full")
     if resp.status_code >= 400:
         raise PlaceError(f"the place answered {resp.status_code}")
     return resp.json() if resp.content else {}
 
 
-def stays_here(inv: moving.Inventory) -> Optional[str]:
-    """What of the agents to send the place won't take (profile_guard: what would run outside its sandbox), said
-    before sending; nothing changes here."""
+def stay_labels(inv: moving.Inventory) -> List[str]:
+    """What of the agents to send the place won't take (profile_guard's labels: what would run outside its sandbox),
+    said before sending; nothing changes here."""
     from . import profile_guard
     labels: List[str] = []
     for home in [inv.hermes_home]:   # what goes (agents in a space of their own stay here anyway)
@@ -257,81 +305,170 @@ def stays_here(inv: moving.Inventory) -> Optional[str]:
                 labels += profile_guard.scan(folder)
             except (OSError, ValueError):   # unreadable: said nothing of it (the import reads it again)
                 continue
-    return profile_guard.left_out_labels(labels, "en")
+    return labels
+
+
+def stays_here(inv: moving.Inventory) -> Optional[str]:
+    from . import profile_guard
+    return profile_guard.left_out_labels(stay_labels(inv), "en")
+
+
+class FromApp:
+    """A send the app asked this computer's bridge for: each step in SEND_STATE, which the bridge wrote first with this
+    run's id. Another id there, or none: called off, seen here before anything stops."""
+
+    def __init__(self, home: Path, run: str):
+        self.path, self.run = home / SEND_STATE, run
+        self.lock = open(self.path.with_suffix(".lock"), "w")   # noqa: SIM115 - held until this process ends
+        import fcntl
+        fcntl.flock(self.lock, fcntl.LOCK_EX)   # (one called off may still end its first copy)
+
+    def step(self, state: str, **more: Any) -> None:
+        try:
+            mine = json.loads(self.path.read_text(encoding="utf-8")).get("id") == self.run
+        except (OSError, ValueError):
+            mine = False
+        if not mine:
+            raise PlaceError("called off", "cancelled")
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"id": self.run, "state": state, "at": time.time(), **more}), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+
+def weight(inv: moving.Inventory) -> int:
+    """The bytes an export for a place reads."""
+    total = 0
+    for name, root in inv.roots().items():
+        for folder, dirs, files in os.walk(root) if name in moving.PLACE_ROOTS else ():
+            dirs[:] = [d for d in dirs if not inv.skipped(Path(folder, d))]
+            for path in (Path(folder, f) for f in files):
+                with contextlib.suppress(OSError):   # gone meanwhile
+                    total += 0 if inv.skipped(path) else path.lstat().st_size
+    return total
+
+
+def deliver(inv: moving.Inventory, host: str, port: int, code: str, runner: hermes.Runner, home: Path, keep: bool,
+            step: Callable[..., None] = lambda state, **more: None) -> bool:
+    """The export made and sent. Without `keep`, the agents here stop for it: after a first copy made while they run
+    (what would fail, fails there: a database that can't be copied, no room here or on the place, a code withdrawn),
+    and for good only once the place has it all. Whatever fails before, they start again here; the place failing to put
+    them in too. Returns whether they are stopped here."""
+    from .detect import detect
+    machine, lone = detect(), isinstance(inv, LoneHermes)
+    found = [] if keep else [("hermes", "gateway")] if lone else moving.services(home, machine.system)
+    extra = {"for_place": True, "lone": lone, "left_out": [] if lone else inv.left_out()}   # type: ignore[attr-defined]
+    scratch = Path(tempfile.mkdtemp(prefix=".bipagents-send-", dir=home))   # next to the files: the same disk
+    out, stopped = scratch / "export.bipagents", False
+    try:
+        say("Copying your agents (encrypted with the code)…")
+        total, shown = max(weight(inv), 1), [0]
+
+        def said(size: int) -> None:   # the first fifth of the way (the place says the rest: place_import.rs)
+            if (percent := min(20, 20 * size // total)) != shown[0]:
+                shown[0] = percent
+                step("preparing", percent=percent)
+        _, tally = moving.export(inv, out, code, machine, extra=extra, said=said)
+        if out.stat().st_size > hello(host, port, code).get("room", out.stat().st_size):
+            raise PlaceError(NO_ROOM_THERE, "place_full")
+        if found:
+            say("Stopping them here and copying what changed since…")
+            step("copying")
+            if not lone:
+                drain.until_quiet(inv.config, seconds=60)   # an answer going on ends first
+            stopped = True
+            moving.stop(runner, found, home, for_good=False)
+            _, tally = moving.export(inv, out, code, machine, extra=extra)
+        say(ui.done(f"{tally.files} files, {out.stat().st_size / 2**20:.0f} MB to send."))
+        _, challenge, pem = meet(host, port, code)
+        step("sending")
+        say("Sending them to your place…")
+        upload(host, port, pem, code, challenge, out)
+        if found:
+            moving.stop(runner, found, home)
+    except BaseException:
+        if stopped:
+            moving.resume(runner, home, found)
+        say(ui.note("Nothing was sent: " + ("your agents run here again." if stopped else "your place is as it was.")))
+        raise
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if not found:
+        return False
+    say("Sent. Your place is putting your agents in (a few minutes; the app shows it too)…")
+    step("importing")
+    if outcome(host, port, code, IMPORT_WAIT) == "failed":
+        moving.resume(runner, home)
+        raise PlaceError("your place couldn't put them in and is as it was: your agents run here again", "place_failed")
+    return True
 
 
 def send_main(argv: List[str]) -> int:
     from .__main__ import ask, yes
-    from .detect import detect
 
     parser = argparse.ArgumentParser(prog="bipinstall send", description="Send this computer's agents (BipAgents, or "
                                      "a Hermes alone) to your place of the all-included offer, with the code its app "
                                      "shows: they replace the place's agents")
-    parser.add_argument("address", help="the place's address, as the app shows it (e.g. 203.0.113.7:8701)")
-    parser.add_argument("code", help="the one-time code the app shows")
+    parser.add_argument("address", nargs="?", help="the place's address, as the app shows it (e.g. 203.0.113.7:8701)")
+    parser.add_argument("code", nargs="?", default="", help="the one-time code the app shows")
     parser.add_argument("--keep", action="store_true", help="keep the agents running here too (by default they stop "
                         "here once sent: no routine runs twice, no bot answers twice; `bipagents resume` restarts them)")
     parser.add_argument("--yes", action="store_true", help="no questions")
     parser.add_argument("--config", help="the bridge's config (default: found)")
+    parser.add_argument("--plan", action="store_true", help="only what would go and stay, as JSON")
+    parser.add_argument("--from-app", metavar="ID", help=argparse.SUPPRESS)   # the bridge's: the code on the input
+    parser.add_argument("--back", action="store_true", help=argparse.SUPPRESS)   # after it, however it ended
     args = parser.parse_args(argv)
-    code = normalize_code(args.code)
-    if len(code) != CODE_LENGTH:
-        say(ui.fail("This code isn't whole: 16 letters and digits, as the app shows it."))
-        return 1
-    home = Path.home()
+    home, runner = Path.home(), hermes.Runner()
+    if args.back:   # killed while its services were stopped for the copy: they start again
+        if not (home / ".config" / "bipagents" / moving.MOVED).exists():
+            from .detect import detect
+            moving.resume(runner, home, moving.services(home, detect().system))
+        return 0
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))   # stopped: `deliver` puts back what it stopped
+    app = FromApp(home, args.from_app) if args.from_app else None
+    code = normalize_code(sys.stdin.readline() if app else args.code)
     try:
-        host, port = parse_address(args.address)
         inv = what_to_send(args.config, home)
+        lone = isinstance(inv, LoneHermes)
+        left = [] if lone else inv.left_out()   # type: ignore[attr-defined]
+        if args.plan:
+            say(json.dumps({"agents": inv.names(), "left_out": left, "left_out_code": sorted(set(stay_labels(inv))),   # type: ignore[attr-defined]
+                            "own_hermes": bridgeconf.coexist_hermes_enabled(inv.config)}))
+            return 0
+        if len(code) != CODE_LENGTH:
+            raise PlaceError("this code isn't whole: 16 letters and digits, as the app shows it", "code")
+        host, port = parse_address(args.address or "")
         say("Checking the place…")
         meet(host, port, code)
-    except PlaceError as exc:
-        say(ui.fail(str(exc)[0].upper() + str(exc)[1:] + "."))
-        return 1
-    lone = isinstance(inv, LoneHermes)
-    say(ui.done(f"Your place answers. To send: {', '.join(inv.names()) or 'no agent'}, with their memory, "  # type: ignore[attr-defined]
-                "conversations, skills, routines and files."))
-    if not lone and inv.left_out():   # type: ignore[attr-defined]
-        say(ui.note(f"Agents in a space of their own stay here: {', '.join(inv.left_out())} (a place has none yet)."))  # type: ignore[attr-defined]
-    say(ui.note("They replace your place's agents. The place keeps the offer's model (your AI credit) for all of them."))
-    staying = stays_here(inv)
-    if staying:
-        say(ui.note(staying))
-    if not args.yes and not yes(ask("Send them? (y/n)", "y")):
-        return 1
-    machine = detect()
-    runner = hermes.Runner()
-    found: List[Tuple[str, str]] = []
-    if not args.keep:
-        found = [("hermes", "gateway")] if lone else moving.services(home, machine.system)
-        say("Stopping them here first (nothing changes meanwhile)…")
-        moving.stop(runner, found, home)
-    scratch = Path(tempfile.mkdtemp(prefix=".bipagents-send-", dir=home))   # next to the files: the same disk
-    try:
-        say("Copying your agents (encrypted with the code)…")
-        out = scratch / "export.bipagents"
-        _, tally = moving.export(inv, out, code, machine, extra={"for_place": True, "lone": lone,
-                                                                 "left_out": [] if lone else inv.left_out()})  # type: ignore[attr-defined]
-        say(ui.done(f"{tally.files} files, {out.stat().st_size / 2**20:.0f} MB to send."))
-        _, challenge, pem = meet(host, port, code)   # a fresh challenge: the copy may have taken a while
-        say("Sending them to your place…")
-        upload(host, port, pem, code, challenge, out)
-    except (PlaceError, SealedError, OSError) as exc:
-        if found:
-            moving.resume(runner, home)
-            say(ui.note("Nothing was sent: your agents run here again."))
-        if isinstance(exc, moving.SqliteCopyError):   # which database, and why: this terminal is the person's own
-            say(ui.fail(exc.told()))
-            if not found:
-                say(ui.note("Nothing was sent: your place is as it was."))
+        say(ui.done(f"Your place answers. To send: {', '.join(inv.names()) or 'no agent'}, with their memory, "  # type: ignore[attr-defined]
+                    "conversations, skills, routines and files."))
+        if left:
+            say(ui.note(f"Agents in a space of their own stay here: {', '.join(left)} (a place has none yet)."))
+        say(ui.note("They replace your place's agents. The place keeps the offer's model (your AI credit) for all of them."))
+        staying = stays_here(inv)
+        if staying:
+            say(ui.note(staying))
+        if not (args.yes or app) and not yes(ask("Send them? (y/n)", "y")):
             return 1
-        say(ui.fail(str(exc)[0].upper() + str(exc)[1:] + "."))
+        stopped = deliver(inv, host, port, code, runner, home, args.keep, app.step if app else lambda state, **more: None)
+    except (Exception, SystemExit) as exc:
+        full = isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+        text = "not enough room left on this computer for the copy" if full \
+            else exc.told() if isinstance(exc, moving.SqliteCopyError) and not app \
+            else str(exc) if isinstance(exc, (PlaceError, SealedError, OSError)) else f"it stopped ({type(exc).__name__})"
+        text = text[0].upper() + text[1:].rstrip(".") + "."
+        say(ui.fail(text))
+        if app:
+            with contextlib.suppress(PlaceError):
+                app.step("failed", error=text, reason="no_room" if full else getattr(exc, "reason", "failed"))
         return 1
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-    say(ui.finale("Sent! Your place is putting your agents in: the app shows how it goes (a few minutes)."))
-    if found:
+    if app:
+        app.step("done")
+    if stopped:
+        say(ui.finale("Your agents are sent: the app shows them in your place."))
         say("They are stopped here. `bipagents resume` starts them again (they would then run in both places).")
     else:
+        say(ui.finale("Sent! Your place is putting your agents in: the app shows how it goes (a few minutes)."))
         say(ui.note("They still run here too: their routines run twice and their bots answer from both places."))
     return 0
 

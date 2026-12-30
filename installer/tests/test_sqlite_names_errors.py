@@ -206,7 +206,7 @@ def test_bipagents_send_sends_nothing_of_a_refused_copy(install, monkeypatch, ca
         assert to_place.send_main(["203.0.113.7:8701", CODE, "--yes"] + (["--keep"] if keep else [])) == 1
     finally:
         holder.close()
-    assert calls == (["meet"] if keep else ["meet", "stop", "resume"])   # nothing uploaded, no second meeting
+    assert calls == ["meet"]   # nothing uploaded, no second meeting, nothing stopped either (the first copy failed)
     said = capsys.readouterr()
     assert str(install.db) in said.out and "keeps it locked" in said.out and "Nothing was sent" in said.out
     assert "Traceback" not in said.out + said.err and CODE not in said.out

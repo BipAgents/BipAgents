@@ -495,6 +495,7 @@ class Tally:
     size: int = 0
     skipped: List[str] = field(default_factory=list)
     locks: SqliteLocks = field(default_factory=SqliteLocks)
+    said: Callable[[int], None] = lambda size: None   # `size` as it grows
 
 
 def _info(tar: tarfile.TarFile, path: Path, arcname: str) -> tarfile.TarInfo:
@@ -724,6 +725,7 @@ def add_tree(tar: tarfile.TarFile, inv: Inventory, name: str, root: Path, tally:
                     tar.addfile(info, handle)
             tally.files += 1
             tally.size += info.size
+            tally.said(tally.size)
         except PermissionError:
             tally.skipped.append(str(path))   # e.g. written by a sandbox under another user id
 
@@ -754,8 +756,9 @@ def _pending_export(out: Path) -> Iterator[Any]:
 
 
 def export(inv: Inventory, out: Path, passphrase: str, machine: Any,
-           extra: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], Tally]:
-    """`extra`: more in the manifest (an export for a place says so: to_place.py)."""
+           extra: Optional[Dict[str, Any]] = None,
+           said: Callable[[int], None] = lambda size: None) -> Tuple[Dict[str, Any], Tally]:
+    """`extra`: more in the manifest (an export for a place says so: to_place.py). `said`: the bytes read so far."""
     info = {**manifest(inv, machine), **(extra or {})}
     for_place = bool(info.get("for_place"))
     if for_place:
@@ -777,7 +780,7 @@ def export(inv: Inventory, out: Path, passphrase: str, machine: Any,
     out.parent.mkdir(parents=True, exist_ok=True)
     with archive_locks(inv.home, "export") as locks, _pending_export(out) as raw, \
             tempfile.TemporaryDirectory() as scratch, SealedWriter(raw, passphrase) as writer:
-        tally = Tally(locks=locks)
+        tally = Tally(locks=locks, said=said)
         with tarfile.open(fileobj=writer, mode="w|gz", format=tarfile.PAX_FORMAT) as tar:
             data = json.dumps(info, indent=2).encode()
             entry = tarfile.TarInfo(MANIFEST)
@@ -824,33 +827,38 @@ def services(home: Path, system: str) -> List[Tuple[str, str]]:
     return found
 
 
-def stop(runner: hermes.Runner, found: List[Tuple[str, str]], home: Path) -> None:
-    """Stopped and kept from starting again (at boot or login), each one noted for `resume`."""
+def stop(runner: hermes.Runner, found: List[Tuple[str, str]], home: Path, for_good: bool = True) -> None:
+    """Stopped and kept from starting again (at boot or login), each one noted for `resume` first. Not `for_good`:
+    stopped for a copy only, nothing noted, all of it starts by itself if this computer restarts meanwhile."""
     parked = home / ".config" / "bipagents" / "moved"
+    record = home / ".config" / "bipagents" / MOVED
+    if for_good:
+        runner.log.append(f"write {record}")
+        if not runner.dry:
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.write_text(json.dumps({"stopped": found}, indent=2) + "\n", encoding="utf-8")
     for how, name in found:
         if how == "systemd":
-            runner.run(["systemctl", "--user", "disable", "--now", name], check=False)
+            runner.run(["systemctl", "--user", *(["disable", "--now"] if for_good else ["stop"]), name], check=False)
         elif how == "launchd":
             runner.run(["launchctl", "bootout", f"gui/{os.getuid()}/{name}"], check=False)
             plist = home / "Library" / "LaunchAgents" / f"{name}.plist"
-            if plist.exists() and not runner.dry:
+            if for_good and plist.exists() and not runner.dry:
                 parked.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(plist), str(parked / plist.name))
         else:
             runner.run([hermes.hermes_bin(), "gateway", "stop"], check=False)
-            runner.run([hermes.hermes_bin(), "gateway", "uninstall"], check=False)
-    record = home / ".config" / "bipagents" / MOVED
-    runner.log.append(f"write {record}")
-    if not runner.dry:
-        record.parent.mkdir(parents=True, exist_ok=True)
-        record.write_text(json.dumps({"stopped": found}, indent=2) + "\n", encoding="utf-8")
+            if for_good:
+                runner.run([hermes.hermes_bin(), "gateway", "uninstall"], check=False)
 
 
-def resume(runner: hermes.Runner, home: Optional[Path] = None) -> List[str]:
+def resume(runner: hermes.Runner, home: Optional[Path] = None,
+           found: Optional[List[Tuple[str, str]]] = None) -> List[str]:
+    """What `stop` stopped, started again: what it noted, or `found` (stopped for a copy only)."""
     home = home or Path.home()
     record = home / ".config" / "bipagents" / MOVED
     try:
-        found = [tuple(item) for item in json.loads(record.read_text(encoding="utf-8")).get("stopped", [])]
+        found = found or [tuple(item) for item in json.loads(record.read_text(encoding="utf-8")).get("stopped", [])]
     except (OSError, ValueError):
         return []
     parked = home / ".config" / "bipagents" / "moved"

@@ -3,9 +3,12 @@
 //! its own (restarting the bridge must not stop it).
 //!
 //!     POST   /v1/import               {state: waiting, code, address, command, command_alone, expires}   a new code
-//!     GET    /v1/import               {state: none | waiting | receiving | importing | done | failed, …}
+//!     GET    /v1/import               {state: none | waiting | receiving | importing | done | failed, …}; none and
+//!                                     waiting name the agents it would replace: {replaces: [name]}; `percent` of
+//!                                     the whole move, the computer's own part first (send_to_place.rs: 0 to 20)
 //!     DELETE /v1/import               the code withdrawn, or a finished import's result cleared
-//!     GET    /v1/import/hello?nonce=  {fingerprint, challenge, proof}   the computer (no bridge key: the code instead)
+//!     GET    /v1/import/hello?nonce=  {fingerprint, challenge, room, proof}   the computer (no bridge key: the code
+//!                                     instead); the code once used: {fingerprint, state: importing | done | failed, proof}
 //!     PUT    /v1/import/archive       the export; X-Import-Challenge, X-Import-Proof (an HMAC with the code)
 //!
 //! A code lasts an hour and serves once (a sending cut short may start again with it). The computer learns this place's
@@ -106,12 +109,18 @@ pub fn repo_and_python() -> (PathBuf, String) {
     (repo, python)
 }
 
-/// `systemd-run --user --unit <unit> --collect --setenv=PYTHONPATH=<repo>/installer --working-directory=<repo>
-/// <python> -m bipinstall` (the caller adds the installer's command).
-pub fn installer_command(unit: &str) -> std::process::Command {
+/// `systemd-run --user --unit <unit> --collect <options> --setenv=PYTHONPATH=<repo>/installer
+/// --working-directory=<repo> <python> -m bipinstall` (the caller adds the installer's command). A Mac has no such
+/// units: the installer itself, which outlives this bridge in the session [`spawn_detached`] gives it.
+pub fn installer_command(unit: &str, options: &[&str]) -> std::process::Command {
     let (repo, python) = repo_and_python();
+    if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new(python);
+        command.args(["-m", "bipinstall"]).env("PYTHONPATH", repo.join("installer")).current_dir(repo);
+        return command;
+    }
     let mut command = std::process::Command::new("systemd-run");
-    command.args(["--user", "--unit", unit, "--collect"]);
+    command.args(["--user", "--unit", unit, "--collect"]).args(options);
     command.arg(format!("--setenv=PYTHONPATH={}", repo.join("installer").to_string_lossy()));
     command.arg(format!("--working-directory={}", repo.to_string_lossy()));
     command.args([python.as_str(), "-m", "bipinstall"]);
@@ -139,7 +148,7 @@ pub fn spawn_detached(mut command: std::process::Command) -> std::io::Result<()>
 
 /// The installer's import-place, in a systemd unit of its own.
 pub fn start_import(_folder: &Path, archive: &Path, passphrase: &Path) -> std::io::Result<()> {
-    let mut command = installer_command(UNIT);
+    let mut command = installer_command(UNIT, &[]);
     command.args([
         "import-place",
         "--archive",
@@ -197,6 +206,17 @@ impl Imports {
         Some(code)
     }
 
+    /// The code that served, for the computer that sent with it to learn how it went (its agents wait stopped there).
+    fn used(&self) -> Option<String> {
+        Some(read(&self.folder().join("code.json")).get("used")?.as_str()?.to_string())
+    }
+
+    /// The biggest export there is room for.
+    fn room(&self) -> anyhow::Result<u64> {
+        crate::py::makedirs(&self.folder().to_string_lossy(), 0o700)?;
+        Ok((free_bytes(&self.folder())?.saturating_sub(SPARE_BYTES) / 3).min(MAX_BYTES))
+    }
+
     pub fn progress(&self) -> Dict {
         read(&self.folder().join("progress.json"))
     }
@@ -235,7 +255,8 @@ impl Imports {
 
     pub fn status(&self, config: &Config) -> Value {
         if let Some((received, size)) = self.receiving() {
-            return json!({"state": "receiving", "received": received, "size": size});
+            return json!({"state": "receiving", "received": received, "size": size,
+                          "percent": 25 + 65 * received / size.max(1)});
         }
         let step = self.progress();
         if !step.is_empty() {
@@ -249,6 +270,9 @@ impl Imports {
                 all.insert("state".into(), json!(state));
                 if let Some(e) = error {
                     all.insert("error".into(), e);
+                } else {
+                    let done = 90 + 2 * float_of(step.get("step")) as u64;
+                    all.insert("percent".into(), json!(if state == "done" { 100 } else { done }));
                 }
                 all.extend(out.clone());
                 Value::Object(all)
@@ -270,13 +294,15 @@ impl Imports {
             }
             return with("importing", None);
         }
+        let replaces: Vec<&str> = config.agents.values().map(|a| a.display_name.as_str()).collect();
         let Some(code) = self.code() else {
-            return json!({"state": "none"});
+            return json!({"state": "none", "replaces": replaces});
         };
         let public = config.public_url.clone().unwrap_or_default();
         let address = public.strip_prefix("https://").unwrap_or(&public).trim_end_matches('/').to_string();
         let expires = float_of(read(&self.folder().join("code.json")).get("expires"));
         json!({"state": "waiting", "code": shown(&code), "address": address, "expires": expires as i64,
+               "replaces": replaces,
                "command": format!("bipagents send {address} {}", shown(&code)),
                "command_alone": format!("curl -fsSL {INSTALLER} | bash -s -- send {address} {}", shown(&code))})
     }
@@ -315,8 +341,7 @@ impl Imports {
             return Err(HttpError::new(413, "an export of 10 GB at most"));
         }
         let folder = self.folder();
-        crate::py::makedirs(&folder.to_string_lossy(), 0o700).map_err(anyhow::Error::from)?;
-        if free_bytes(&folder).map_err(anyhow::Error::from)? < size.saturating_mul(3).saturating_add(SPARE_BYTES) {
+        if self.room()? < size {
             return Err(HttpError::new(507, "not enough room left for this export"));
         }
         let (part, archive) = (folder.join("archive.part"), folder.join("archive.bipagents"));
@@ -371,7 +396,9 @@ impl Imports {
         std::fs::rename(part, archive).map_err(anyhow::Error::from)?;
         let secret = folder.join("passphrase");
         write_private(&secret, code).map_err(anyhow::Error::from)?;
-        let _ = std::fs::remove_file(folder.join("code.json")); // used: never twice
+        // used: never twice
+        write_private(&folder.join("code.json"), &crate::py::dumps(&json!({"used": code})))
+            .map_err(anyhow::Error::from)?;
         let progress =
             json!({"step": 0, "total": 4, "label": "Received", "done": false, "error": null, "at": (self.clock)()});
         write_private(&folder.join("progress.json"), &crate::py::dumps(&progress)).map_err(anyhow::Error::from)?;
@@ -438,14 +465,20 @@ pub fn routers_with(imports: Arc<Imports>) -> (Router<AppState>, Router<AppState
             get(move |State(state): State<AppState>, ClientAddr(address): ClientAddr, q: QueryMap| async move {
                 let nonce = crate::cloud_setup::nonce_query(&q)?;
                 let config = guarded(&state, address.as_deref())?;
+                let print_fp = crate::lan::fingerprint(&config).unwrap_or_default();
+                if let Some(code) = i4.used() {
+                    let state = i4.status(&config)["state"].as_str().unwrap_or_default().to_string();
+                    let proof = proof(&code, &[IMPORT_CONTEXT, &nonce.to_lowercase(), &print_fp, "", &state]);
+                    return Ok(web::ok(json!({"fingerprint": print_fp, "state": state, "proof": proof})));
+                }
                 let code = i4.code();
                 let Some(code) = code.filter(|_| i4.receiving().is_none() && !i4.importing()) else {
                     return Err(HttpError::new(404, "not found"));
                 };
-                let print_fp = crate::lan::fingerprint(&config).unwrap_or_default();
                 let challenge = i4.challenges.issue();
                 let proof = proof(&code, &[IMPORT_CONTEXT, &nonce.to_lowercase(), &print_fp, &challenge]);
-                ApiResult::Ok(web::ok(json!({"fingerprint": print_fp, "challenge": challenge, "proof": proof})))
+                ApiResult::Ok(web::ok(json!({"fingerprint": print_fp, "challenge": challenge, "room": i4.room()?,
+                                             "proof": proof})))
             }),
         )
         .route(
@@ -492,7 +525,7 @@ mod tests {
         assert_eq!(given["expires"], json!(4600));
         *now.lock().unwrap() += CODE_SECONDS + 1.0;
         assert!(imports.code().is_none());
-        assert_eq!(imports.status(&config), json!({"state": "none"}));
+        assert_eq!(imports.status(&config), json!({"state": "none", "replaces": []}));
         let at = *now.lock().unwrap();
         std::fs::write(
             dir.path().join(FOLDER).join("progress.json"),
@@ -515,7 +548,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             imports.status(&config),
-            json!({"state": "done", "step": 4, "total": 4, "label": "Ready", "left_out": ["mcp:temoin", "hooks"]})
+            json!({"state": "done", "step": 4, "total": 4, "label": "Ready", "percent": 100,
+                   "left_out": ["mcp:temoin", "hooks"]})
         );
         std::fs::write(dir.path().join(FOLDER).join("progress.json"), r#"{"step": 4, "total": 4, "done": true}"#)
             .unwrap();
