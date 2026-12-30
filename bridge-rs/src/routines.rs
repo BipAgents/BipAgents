@@ -3525,6 +3525,94 @@ fn hermes_clock(job: &Dict, now: f64, zone: Tz) -> Result<HermesClock, &'static 
 #[path = "routine_transfer_counter_tests.rs"]
 mod transfer_counter_tests;
 
+/// A Hermes job as a routine of ours, on the clock `hermes_clock` read; None: one that is over.
+fn hermes_routine(agent: &AgentConfig, job: &Dict, clock: HermesClock, muted: bool) -> Option<Routine> {
+    let HermesClock::Ready { schedule, enabled, repeat, next_run } = clock else { return None };
+    let text = |k: &str| job.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    Some(Routine {
+        id: text("id"),
+        agent: agent.name.clone(),
+        name: text("name"),
+        prompt: text("prompt"),
+        next_run,
+        schedule,
+        skills: job.get("skills").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
+        enabled,
+        muted,
+        notify: true,
+        // where it was made: patch 0019's session, else an older job's api_server chat (the main conversation)
+        origin: match text("origin_session_id") {
+            o if o.is_empty() => job
+                .get("origin")
+                .filter(|o| o.get("platform").and_then(Value::as_str) == Some("api_server"))
+                .and_then(|o| o.get("chat_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            o => o,
+        },
+        repeat,
+        last_run: DateTime::parse_from_rfc3339(&text("last_run_at")).ok().map(|d| d.timestamp() as f64),
+        last_status: text("last_status"),
+        last_session: String::new(),
+        created: py::time_time(),
+        card: None,
+        suggested_silent: None,
+        awaits_start: false,
+        change: None,
+        asked: None,
+        by: None,
+        asker: None,
+        say: None,
+        urgent: false,
+        plan: None,
+        approx: false,
+        frame: Default::default(),
+    })
+}
+
+/// The end of an import (main_cli.rs `adopt`, never a start): on the Rust engine nothing reads the jobs a Hermes kept in
+/// its file. Each comes in once, at its next time; those with a time zone of their own, or that we can't run, are named
+/// to the person in one line.
+pub async fn end_of_import(config: &Config) -> anyhow::Result<()> {
+    let mut left: Vec<(&AgentConfig, String)> = Vec::new();
+    let (now, zone) = (py::time_time(), zone(config));
+    for agent in config.agents.values().filter(|a| crate::agent_runtime::is_enabled(Some(config), &a.name)) {
+        let file = crate::agents_admin::profile_folder(config, agent).join("cron").join("jobs.json");
+        let Ok(raw) = std::fs::read_to_string(&file) else { continue };
+        let Ok(doc) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+            eprintln!("{}: its routines can't be read", agent.name);
+            continue;
+        };
+        let jobs: Vec<Dict> = doc.get("jobs").unwrap_or(&doc).as_array().into_iter().flatten().filter_map(|j| j.as_object().cloned()).collect();
+        change_saved(config, true, |book| for job in &jobs {
+            let text = |k: &str| job.get(k).and_then(Value::as_str).unwrap_or("").trim();
+            if book.routines.iter().chain(book.transfers.iter().map(|t| &t.routine)).any(|r| r.id == text("id")) {
+                continue;
+            }
+            let ours = unique_job(&jobs, text("id")).is_some() && ["", zone.name()].contains(&text("timezone"));
+            match hermes_clock(job, now, zone) {
+                Ok(HermesClock::Archived) => {}
+                Ok(clock) if ours => book.routines.extend(hermes_routine(agent, job, clock, false)),
+                _ => left.push((agent, text(if text("name").is_empty() { "prompt" } else { "name" }).chars().take(60).collect())),
+            }
+        })?;
+        std::fs::rename(&file, file.with_extension("json.imported"))?;
+    }
+    let Some((agent, _)) = left.first() else { return Ok(()) };
+    let line = match crate::handback::language_of(config, agent).as_str() {
+        "fr" => "Je n’ai pas pu reprendre ces routines : ",
+        "de" => "Diese Routinen konnte ich nicht übernehmen: ",
+        "es" => "No pude traer estas rutinas: ",
+        "nl" => "Deze routines kon ik niet overnemen: ",
+        _ => "I couldn’t bring over these routines: ",
+    };
+    let line = format!("{line}{}.", left.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", "));
+    crate::store::Store::open(&config.outbox.db_path)?.add_outbox(&agent.name, &line, Default::default()).await?;
+    Ok(())
+}
+
 pub async fn migrate(state: &AppState, agent: &AgentConfig) {
     let config = state.config();
     let current = || {
@@ -3569,59 +3657,17 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
             tracing::warn!(agent = %agent.name, "unsafe or ambiguous Hermes job id, left at source");
             continue;
         }
-        let text = |k: &str| job.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
-        let now = py::time_time();
-        let (schedule, enabled, repeat, next_run) = match hermes_clock(job, now, zone) {
-            Ok(HermesClock::Archived) => continue,
-            Ok(HermesClock::Ready { schedule, enabled, repeat, next_run }) => (schedule, enabled, repeat, next_run),
+        let clock = match hermes_clock(job, py::time_time(), zone) {
+            Ok(clock) => clock,
             Err(reason) => {
                 complete = false;
                 tracing::warn!(agent = %agent.name, job = %id, reason, "Hermes job left at source");
                 continue;
             }
         };
-        let routine = Routine {
-            id: id.into(),
-            agent: agent.name.clone(),
-            name: text("name"),
-            prompt: text("prompt"),
-            next_run,
-            schedule,
-            skills: job.get("skills").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
-            enabled,
-            muted: rows.iter().any(|row| row.get("job").and_then(Value::as_str) == Some(id)
-                && row.get("notify").and_then(Value::as_bool) == Some(false)),
-            notify: true,
-            // where it was made: patch 0019's session, else an older job's api_server chat (the main conversation)
-            origin: match text("origin_session_id") {
-                o if o.is_empty() => job
-                    .get("origin")
-                    .filter(|o| o.get("platform").and_then(Value::as_str) == Some("api_server"))
-                    .and_then(|o| o.get("chat_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string(),
-                o => o,
-            },
-            repeat,
-            last_run: DateTime::parse_from_rfc3339(&text("last_run_at")).ok().map(|d| d.timestamp() as f64),
-            last_status: text("last_status"),
-            last_session: String::new(),
-            created: now,
-            card: None,
-            suggested_silent: None,
-            awaits_start: false,
-            change: None,
-            asked: None,
-            by: None,
-            asker: None,
-            say: None,
-            urgent: false,
-            plan: None,
-            approx: false,
-            frame: Default::default(),
-        };
+        let muted = rows.iter().any(|row| row.get("job").and_then(Value::as_str) == Some(id)
+            && row.get("notify").and_then(Value::as_bool) == Some(false));
+        let Some(routine) = hermes_routine(agent, job, clock, muted) else { continue };
         let Some(source) = source_stamp(agent, job) else { return };
         let Some(scope) = review::scope(agent, id, &source) else { return };
         let transfer = HermesTransfer { routine, source, deleting: false, scope: Some(scope), acknowledged: false };

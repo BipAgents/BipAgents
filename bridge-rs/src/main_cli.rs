@@ -599,10 +599,12 @@ async fn adopt(config: Config) -> i32 {
         }
     }
     if failed > 0 {
-        1
-    } else {
-        0
+        return 1;
     }
+    if let Err(e) = crate::routines::end_of_import(&shared.get()).await {
+        eprintln!("routines: {e}");
+    }
+    0
 }
 
 /// Each agent with a space of its own (spaces.py) gets its gateway's service again: after `bipagents import`
