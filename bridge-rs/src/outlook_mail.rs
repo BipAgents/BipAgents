@@ -308,7 +308,7 @@ fn since_day(days: Option<i64>) -> Option<String> {
     Some((chrono::Utc::now().date_naive() - chrono::Duration::days(days)).format("%Y-%m-%d").to_string())
 }
 
-async fn search(config: &Config, account: AccountId, api: &Api, arguments: &Dict) -> Dict {
+async fn search(config: &Config, agent: &str, account: AccountId, api: &Api, arguments: &Dict) -> Dict {
     let label = outlook::label(config, account);
     let arg = |k: &str| tk::str_or_empty(arguments.get(k));
     let folder = match open_folder(api, &arg("folder")).await {
@@ -341,7 +341,8 @@ async fn search(config: &Config, account: AccountId, api: &Api, arguments: &Dict
         let said = if query.is_empty() && sender.is_empty() && since.is_none() {
             format!("No e-mail in {label} › « {} ».", folder.name)
         } else {
-            format!("No e-mail found in {label} › « {} ».", folder.name)
+            let nowhere = if query.is_empty() { "" } else { crate::mailbox::nowhere(config, agent) };
+            format!("No e-mail found in {label} › « {} ».{nowhere}", folder.name)
         };
         return tool_text(&said, false);
     }
@@ -1289,7 +1290,7 @@ pub async fn call(state: &AppState, agent: &AgentConfig, name: &str, arguments: 
         Err(fault) => return outlook::fault_result(&fault, "I can't reach your Outlook mail just now."),
     };
     let mut result = match name {
-        "mail_search" => search(&config, account, &api, arguments).await,
+        "mail_search" => search(&config, &agent.name, account, &api, arguments).await,
         "mail_read" => read(&config, account, &api, &tk::str_or_empty(arguments.get("id"))).await,
         "mail_attachment" => save_attachment(&config, account, agent, &api, arguments).await,
         "mail_draft" => draft(&config, account, agent, &api, arguments).await,

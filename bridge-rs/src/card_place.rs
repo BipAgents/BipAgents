@@ -1035,10 +1035,11 @@ fn told_words(config: &Config, card: &str, summary: &str, ok: bool) -> String {
         return words;
     }
     if ok && card.starts_with(crate::routines::RUN_PREFIX) {
-        // a routine's own question (routines.rs `ask_once`), the only card of a routine told to its agent
-        return "« your question about your routine » (do it now with what that run found, then say in a few words that you \
-                will do it every time, until they say stop; the app has already added it to the routine: don't change it)"
-            .into();
+        // a routine's own question (routines.rs `ask_once`), the only card of a routine told to its agent, whose
+        // conversation never had it
+        return format!("« {summary} » (your question about your routine: do it now with what that run found and tell them \
+                        the result, then in a few words that you will do it every time, until they say stop; the app has \
+                        already added it to the routine: don't change it)");
     }
     let by_bridge = card.starts_with(crate::mail_tidy::RUN_PREFIX) || card.starts_with(crate::mail_rules::RUN_PREFIX);
     match (ok && by_bridge, summary.is_empty()) {

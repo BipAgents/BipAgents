@@ -77,6 +77,7 @@ def test_a_word_search_hydroxide_cannot_answer_finds_the_words_in_the_subject(br
     assert f"{account}|INBOX|103" in text_of(call(bridge, "mail_search", {"query": "shop"}, token=TOKEN))
     nothing = text_of(call(bridge, "mail_search", {"query": "introuvable"}, token=TOKEN))
     assert nothing.startswith("No e-mail found in « INBOX » for « introuvable ».") and "subject" in nothing, nothing
+    assert "offer to log in there with their access" in nothing, nothing
 
 
 def test_a_rule_call_for_several_senders_makes_a_card_each_never_an_error(bridges, fakes):

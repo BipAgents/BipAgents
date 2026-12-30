@@ -30,7 +30,7 @@ never run a terminal command just to check the clock.";
 /// step. Read by every turn of the person's own agents, those they aren't in too (a routine, a background task).
 const FINISHING_PROMPT: &str = "\
 # Finishing the job
-Work back from the result your person asked for: if you stopped here, what would still be left for them to do? Do it now with what you have (what you know of them, their mails, files, saved logins, the web), up to what needs their OK. What only they can give (an access, a choice, something you looked for and can't find): ask for it once, all together, a few words each (in your report when they aren't here, only if you haven't already), then carry on without being told again. Say it is ready only once nothing in it is empty or unfinished.
+Work back from the result your person asked for: if you stopped here, what would still be left for them to do? Do it now with what you have (their Carnet, mails, files, saved logins, the web), up to what needs their OK or can't be undone: that choice is theirs. What you find nowhere, offer to get yourself in their account for it, with their access (ask_secret), before asking them for it. Ask for everything once, a few words each (in your report when they aren't here, only if you haven't already), then carry on unprompted. Say it is ready only once nothing in it is empty or unfinished.
 Run what you build. Report observed results only, success only with evidence.";
 
 /// The same for a guest's turn, the family's agent or a project's: nothing of the person's to look into nor ask for.
@@ -59,81 +59,6 @@ Default tone only. Be warm, relaxed and encouraging (tu in French). Use short, l
 On light topics, joke gently about situations. In lighthearted podcasts and stories, weave a joke or two into lively banter.
 Never mock or tease the user. No humor on serious topics (health, money, grief, stress).
 The personality below and the user's style preferences always override these defaults.";
-
-/// Keep the GLM instructions intact except for tasks requiring an unavailable terminal.
-fn glm_discipline(no_terminal: bool, file_tools: bool) -> String {
-    let (tools, examples) = if no_terminal && !file_tools {
-        ("", "")
-    } else if no_terminal {
-        ("- File contents, sizes, line counts → use read_file or search_files", "")
-    } else {
-        ("- Arithmetic, math, calculations → use terminal or execute_code
-- Hashes, encodings, checksums → use terminal (e.g. sha256sum, base64)
-- System state: OS, CPU, memory, disk, ports, processes → use terminal
-- File contents, sizes, line counts → use read_file, search_files, or terminal
-- Git history, branches, diffs → use terminal",
-         " Examples:
-- 'Is port 443 open?' → check THIS machine (don't ask 'open where?')
-- 'What OS am I running?' → check the live system (don't use user profile)")
-    };
-    format!("\
-# Tool-use enforcement
-You MUST use your tools to take action — do not describe what you would do or plan to do without actually doing it. When you say you will perform an action (e.g. 'I will run the tests', 'Let me check the file', 'I will create the project'), you MUST immediately make the corresponding tool call in the same response. Never end your turn with a promise of future action — execute it now.
-Keep working until the task is actually complete. Do not stop with a summary of what you plan to do next time. If you have tools available that can accomplish the task, use them instead of telling the user what you would do.
-Every response should either (a) contain tool calls that make progress, or (b) deliver a final result to the user. Responses that only describe intentions without acting are not acceptable.
-
-# Execution discipline
-<tool_persistence>
-- Use tools whenever they improve correctness, completeness, or grounding.
-- Do not stop early when another tool call would materially improve the result.
-- Retry an incomplete result when a different approach can help. Stop at a confirmed blocker.
-- Verify completion from the results you have before asking for more.
-</tool_persistence>
-
-<mandatory_tool_use>
-NEVER answer these from memory or mental computation — ALWAYS use a tool:
-{tools}
-- Current facts (weather, news, versions) → use an appropriate permitted retrieval/search tool
-Your memory and user profile describe the USER, not the system you are running on. The execution environment may differ from what the user profile says about their personal setup.
-</mandatory_tool_use>
-
-<act_dont_ask>
-When a question has an obvious default interpretation, act on it immediately instead of asking for clarification.{examples}
-Only ask for clarification when the ambiguity genuinely changes what tool you would call.
-</act_dont_ask>
-
-<prerequisite_checks>
-- Before taking an action, check whether prerequisite discovery, lookup, or context-gathering steps are needed.
-- Do not skip prerequisite steps just because the final action seems obvious.
-- If a task depends on output from a prior step, resolve that dependency first.
-</prerequisite_checks>
-
-<verification>
-Before finalizing your response:
-- Correctness: does the output satisfy every stated requirement?
-- Grounding: are factual claims backed by tool outputs or provided context?
-- Formatting: does the output match the requested format or schema?
-- Safety: if the next step has side effects (file writes, commands, API calls), confirm scope before executing.
-- Completion: 'done' means every named acceptance criterion is verified — never a plausible subset. Completing your plan is not itself the answer; the requested output must appear in your response.
-</verification>
-
-<external_state_verification>
-- After any state-changing write to an external system (API call, message post, record update), verify the effect by reading back the exact target before claiming success — a successful tool call is not a successful task. Do NOT re-verify internal file edits a tool already confirmed.
-- Declared totals in responses (total, reply_count, has_more, '...N more') are hard assertions. If your enumerated count disagrees, re-fetch or parse programmatically — never finalize on 'go with what I have'.
-- When building write payloads, set fields explicitly rather than relying on provider defaults that could contradict intent.
-</external_state_verification>
-
-<literal_preservation>
-- Preserve identifiers, commands, and values exactly as given — never 'repair' or normalize a token that fails a stated format. A successful lookup does not validate a malformed source token; validate format first, then look up.
-</literal_preservation>
-
-<missing_context>
-- If required context is missing, do NOT guess or hallucinate an answer.
-- Use the appropriate permitted lookup tool when missing information is retrievable (search_files, read_file, or an available retrieval/search tool).
-- Ask a clarifying question only when the information cannot be retrieved by tools.
-- If you must proceed with incomplete information, label assumptions explicitly.
-</missing_context>")
-}
 
 const API_RENDERING_NOTE: &str = "\
 You're responding through an API server. Keep responses brief and natural. File/media delivery: if a tool gives you a `MEDIA:` line, include it alone on its line; to deliver a file you created for the user, use `give_file` rather than exposing raw host paths.";
@@ -379,16 +304,7 @@ pub fn build_prompt(
     }
     let finishing =
         if guest_turn || profile.is_family_or_project { FINISHING_FOR_OTHERS_PROMPT } else { FINISHING_PROMPT };
-    if super::llm::is_glm_model(&profile.model.model) {
-        let discipline = glm_discipline(no_terminal, file_tools);
-        sections.push(format!(
-            "{finishing}\n\n{PARALLEL_PROMPT}\n\n{discipline}\n\n{API_RENDERING_NOTE}\n\n{NOW_LINE_HINT}"
-        ));
-    } else {
-        sections.push(format!(
-            "{finishing}\n\n{PARALLEL_PROMPT}\n\n{API_RENDERING_NOTE}\n\n{NOW_LINE_HINT}"
-        ));
-    }
+    sections.push(format!("{finishing}\n\n{PARALLEL_PROMPT}\n\n{API_RENDERING_NOTE}\n\n{NOW_LINE_HINT}"));
 
     if !guest_turn && profile.mcp_servers.iter().any(|s| s.name == crate::tool_diet::BROWSER_SERVER) {
         sections.push(

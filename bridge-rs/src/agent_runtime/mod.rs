@@ -2746,9 +2746,16 @@ impl RustAgentRuntime {
                     } else {
                         RoutineResult::Reply(final_output)
                     };
+                    let told = matches!(result, RoutineResult::Reply(_));
+                    if let RoutineResult::Reply(words) = &result {
+                        messages.push(assistant_message(words, reasoning.filter(|_| flash), None));
+                    }
                     handle.finish_routine(&db, user_row_id, report.as_deref(), result,
                         resp.finish_reason.as_deref(), reasoning).await;
                     self.record_real_turn_ok(&agent.name);
+                    if told {
+                        self.one_question(&handle, &agent, endpoint, messages, &toolset, base_reasoning, &usage_tracker).await;
+                    }
                     return;
                 }
                 // The answer is durable before completion. The title has a separate lifetime.
@@ -2780,7 +2787,15 @@ impl RustAgentRuntime {
                     }
                     handle.state.lock().unwrap_or_else(|e| e.into_inner()).bubble = result;
                 }
+                // (a routine's on a place without the finish_silently protocol)
+                let told = automation == Some(Kind::Routine) && !crate::background_turn::is_silent(&final_output);
+                if told {
+                    messages.push(assistant_message(&final_output, reasoning.filter(|_| flash), None));
+                }
                 handle.finish_reply(stored, final_output, disposition);
+                if told {
+                    self.one_question(&handle, &agent, endpoint, messages, &toolset, base_reasoning, &usage_tracker).await;
+                }
                 return;
             }
 
@@ -3492,6 +3507,33 @@ impl RustAgentRuntime {
                 }
             }
         }
+    }
+
+    /// A routine's report told: its one question to the person (routines.rs `question_turn`), asked of its own run, whose
+    /// prompt is in the cache. One more model call: no tool runs, nothing of it is kept in the conversation.
+    #[allow(clippy::too_many_arguments)]
+    async fn one_question(
+        &self, handle: &RunHandle, agent: &AgentConfig, endpoint: &profile::ModelEndpoint, mut messages: Vec<Value>,
+        toolset: &tools::ResolvedToolset, reasoning: Option<Value>, usage: &RunUsageTracker,
+    ) {
+        let (run, session, done) = {
+            let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.run_id.clone(), st.session_id.clone(), st.status == "completed")
+        };
+        let Some(bridge) = self.bridge.get().and_then(std::sync::Weak::upgrade).filter(|_| done) else { return };
+        let state = crate::app::AppState(bridge);
+        let Some(routine) = crate::routines::of_session(&state, agent, &session).await else { return };
+        let turn = crate::notebook::reads::Turn { run: Some(run.clone()), session: Some(session), busy: true, ..Default::default() };
+        let Some(ask) = crate::routines::question_turn(&self.config.get(), &routine, &turn) else { return };
+        messages.push(json!({"role": "user", "content": ask}));
+        let options = llm::CallOptions { no_retry: true, reasoning, stream: true, ..Default::default() };
+        let none = HashSet::new();
+        let call = llm::chat_once(&self.http, endpoint, &messages, &toolset.direct_schemas, &options, &none, |_| {});
+        let Ok(Ok(answer)) = tokio::time::timeout(Duration::from_secs(60), call).await else { return };
+        usage.record(&endpoint.model, &answer.usage);
+        let heard = messages[1..].iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
+        let agent = agent.clone();
+        tokio::spawn(async move { crate::routines::ask_once(&state, &agent, &routine, &run, &answer.content, &heard).await });
     }
 
     /// The browser's question before a press (second_look.rs): what the turn's own model says it does, or the person's yes.
