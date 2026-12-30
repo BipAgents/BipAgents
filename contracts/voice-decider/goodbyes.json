@@ -1,5 +1,5 @@
 {
- "_doc": "A Live call's sentence that ends the call (LiveGoodbye.swift in HermesKit, LiveLines.isGoodbye on Android): the Bip says goodbye and hangs up, without the model. `maybe_hello`: the person hasn't spoken yet in the call, or a v2 decider reads the context (« salut » alone isn't a goodbye then). Agent name: Vie.",
+ "_doc": "A Live call's sentence that ends the call (LiveGoodbye.swift in HermesKit, LiveLines.isGoodbye on Android): the Bip says goodbye and hangs up, without the model. `maybe_hello`: the person hasn't spoken yet in the call, or a v2 decider reads the context (« salut » alone isn't a goodbye then). `holding`: words wait for their answer (« c'est tout, merci » sends them, « au revoir » ends the call). Agent name: Vie.",
  "cases": [
   {"text": "À plus !", "goodbye": true},
   {"text": "Au revoir Vie", "goodbye": true},
@@ -66,6 +66,19 @@
   {"text": "Je te laisse, bonne soirée", "goodbye": true},
   {"text": "Merci, c'est tout pour aujourd'hui", "goodbye": true},
   {"text": "I'll let you go, take care", "goodbye": true},
-  {"text": "bye", "goodbye": true}
+  {"text": "bye", "goodbye": true},
+  {"text": "Merci, c'est bon", "goodbye": false},
+  {"text": "C'est bon, merci", "goodbye": false},
+  {"text": "Lovely, night night", "goodbye": true},
+  {"text": "Estupendo, que descanses", "goodbye": true},
+  {"text": "Fijn, slaap lekker", "goodbye": true},
+  {"text": "Gute Nacht, schlaf gut", "goodbye": true},
+  {"text": "Au revoir", "holding": true, "goodbye": true},
+  {"text": "Merci, à plus", "holding": true, "goodbye": true},
+  {"text": "On va arrêter là", "holding": true, "goodbye": true},
+  {"text": "Raccroche", "holding": true, "goodbye": true},
+  {"text": "Ok bye", "holding": true, "goodbye": true},
+  {"text": "C'est tout, merci", "holding": true, "goodbye": false},
+  {"text": "Thanks, that's all", "holding": true, "goodbye": false}
  ]
 }

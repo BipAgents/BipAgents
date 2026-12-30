@@ -217,7 +217,7 @@ C’est le service de l’offre tout compris, avec les comptes et les liens fami
 
 | Quand | Appel | Ce qui est envoyé |
 |---|---|---|
-| Quand la personne ouvre l’offre (pas sur l’écran d’accueil, pas en démo) | `GET /v1/where?country=` | le code pays de la boutique (storefront de l’App Store, configuration de facturation Play) |
+| Quand la personne ouvre l’offre (pas en démo ; sur l’écran d’accueil seulement dans les versions d’essai, jusqu’au 5 janvier 2027) | `GET /v1/where?country=` | le code pays de la boutique (storefront de l’App Store, configuration de facturation Play) |
 | Écrans de l’offre, et choix du modèle d’un agent sur une place de l’offre | `GET /v1/models?region=` | la région seule |
 | Avant l’achat | `POST /v1/offer` | forfait, région ; pour la semaine offerte : sur iOS un **jeton DeviceCheck**, sur Android un **jeton Play Integrity + le SHA-256 de `"bipagents-trial:"` + ANDROID_ID** (l’identifiant brut n’est pas envoyé) |
 | Achat, restauration, changement de forfait | `POST /v1/activate` | iOS : la **transaction signée (JWS)** de l’App Store + un jeton DeviceCheck ; Android : le **jeton d’achat** Play ; région, ticket |
