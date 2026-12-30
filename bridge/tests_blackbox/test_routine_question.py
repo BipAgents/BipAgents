@@ -4,6 +4,7 @@ the answer: one card once the run is over, muted or not, « Oui » done now with
 « Non », silence or nothing to ask never looked at again."""
 from contextlib import closing
 import json
+import threading
 import time
 
 import pytest
@@ -11,7 +12,8 @@ import pytest
 from bbkit.common import AUTH, boite_items
 from bbkit.servers import wait_until
 from test_empty_sessions import idle
-from test_lab_automations import pilot
+from test_lab_automations import phase, pilot
+from test_lab_dispatch import crash
 from test_notifications_journal import journal
 from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
 from test_threads_send import send
@@ -39,6 +41,7 @@ class Greenhouse:
     def __init__(self):
         self.report, self.answer, self.bridge = "21 °C dans la serre.", ANSWER, None
         self.runs, self.resumed, self.offers, self.during = [], [], [], []
+        self.slow = None        # the question answered only once this is set
 
     def cards(self):
         items = self.bridge.get("/v1/approvals", headers=AUTH, params={"agent": "wellness"}).json()["items"]
@@ -52,8 +55,11 @@ class Greenhouse:
         said, results = text(messages[last]), [text(m) for m in messages[last + 1:] if m["role"] == "tool"]
         if ASKED in said:
             self.offers.append((said, "\n".join(text(m) for m in messages[:last]), body.get("tools")))
+            if self.slow:
+                self.slow.wait(60)
+                return {"content": self.answer}
             self.during.append(len(self.cards()))
-            return {"content": self.answer} if self.answer else {"http_status": 400}
+            return self.answer if isinstance(self.answer, dict) else {"content": self.answer} if self.answer else {"http_status": 400}
         if "<!--bip:card" in said:
             self.resumed.append((said, "\n".join(text(m) for m in messages[:last])))
             return {"content": "Deux degrés de plus. Je le ferai à chaque fois, dis stop quand tu veux."}
@@ -85,8 +91,9 @@ def first():
 def place(bridges, request, first):
     model = Greenhouse()
     vars(model).update(first)
+    model.slow = model.slow and threading.Event()
     model.muted, model.offer = request.param
-    fake = MockOpenAI(model).start()
+    fake = MockOpenAI(model, question=model).start()
     try:
         b = model.bridge = _setup_rust_bridge(bridges, fake.url, prepare=as_installed)
         if model.offer:
@@ -103,6 +110,8 @@ def place(bridges, request, first):
         b.start(write=False)
         yield b, model
     finally:
+        if model.slow:
+            model.slow.set()
         fake.stop()
 
 
@@ -227,6 +236,75 @@ def test_a_model_that_fails_there_costs_the_report_nothing_and_is_asked_another_
     model.answer = ANSWER
     again(b, model)
     assert wait_until(lambda: model.cards(), timeout=20), b.log_tail()
+
+
+@pytest.mark.parametrize("first", [{"answer": tool("mcp__bipagents__routine_schedule", action="pause", name="Serre")}], ids=[""])
+def test_a_tool_called_there_never_runs(place):
+    b, model = place
+    assert wait_until(lambda: row(b).get("asked") == {"at": 0.0}, timeout=60), (row(b), b.log_tail())
+    assert job(b)["enabled"] and len(model.offers) == 1 and not model.cards()
+
+
+def slow(b, model):
+    """Its first run over and told, the question still at the model."""
+    assert wait_until(lambda: model.offers, timeout=60), b.log_tail()
+    assert wait_until(lambda: job(b)["state"] == "scheduled", timeout=10), "over for its person at its report"
+    assert job(b)["last_status"] == ("muted" if model.muted else "sent") and "asked" not in row(b)
+    assert reports(b) == ([] if model.muted else [model.report])
+
+
+@pytest.mark.parametrize("first", [{"slow": True}], ids=[""])
+def test_a_slow_question_holds_nothing_and_a_crash_loses_only_it(place):
+    b, model = place
+    slow(b, model)
+    # the run's own conversation is free (a card it asked, answered now, goes on there)
+    with closing(b.db()) as db:
+        thread, = db.execute("SELECT id FROM threads WHERE kind='routine'").fetchone()
+    assert send(b, thread, "word-0001", "Bonjour ?").status_code == 200
+    page = lambda: b.get(f"/v1/threads/{thread}/timeline", headers=AUTH, params={"agent": "wellness"}).json()
+    assert wait_until(lambda: any(i.get("text") == "Bonjour." for i in page()["items"]), timeout=20), page()
+    crash(b)
+    b.start(write=False)
+    model.slow.set()
+    time.sleep(8)
+    assert reports(b) == ([] if model.muted else [model.report]) and len(model.runs) == 1, "nothing done again"
+    assert not model.cards() and "asked" not in row(b)
+    again(b, model)
+    assert wait_until(lambda: model.cards(), timeout=20) and len(model.offers) == 2
+
+
+@pytest.mark.parametrize("first", [{"slow": True}], ids=[""])
+def test_no_card_while_the_place_moves_or_is_in_maintenance(place):
+    b, model = place
+    slow(b, model)
+    moves = not model.offer or model.muted
+    if moves:
+        assert b.post("/v1/place/move/drain", headers=AUTH, json={}).json()["quiet"]
+    else:
+        phase(b, "maintenance")
+    model.slow.set()
+    time.sleep(6)
+    assert not model.cards() and "asked" not in row(b)
+    if moves:
+        assert b.post("/v1/place/move/resume", headers=AUTH, json={}).status_code == 200
+        again(b, model)
+    else:
+        phase(b, "active")
+    assert wait_until(lambda: model.cards(), timeout=20), b.log_tail()
+
+
+@pytest.mark.parametrize("first", [{"slow": True}], ids=[""])
+def test_no_card_before_a_report_its_person_has_not_got(place):
+    b, model = place
+    if model.muted or not model.offer:
+        return
+    with closing(b.db()) as db, db:
+        db.execute("CREATE TRIGGER refuse BEFORE INSERT ON notifications WHEN NEW.type='boite' "
+                   "BEGIN SELECT RAISE(ABORT,'journal offline'); END")
+    assert wait_until(lambda: model.offers, timeout=60) and wait_until(lambda: b.logged("delivery pending"), timeout=20), b.log_tail()
+    model.slow.set()
+    time.sleep(6)
+    assert not reports(b) and not model.cards() and "asked" not in row(b)
 
 
 @pytest.mark.parametrize("choice", ["deny", None], ids=["non", "silence"])

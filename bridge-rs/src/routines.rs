@@ -2045,6 +2045,12 @@ pub(crate) async fn ask_once(state: &AppState, agent: &AgentConfig, r: &Routine,
     while is_running(&r.id) {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    // the place in maintenance: once it is over; moving, or that report not given yet: the next run asks
+    let given = crate::threads::lab::automation::after_pause(&state.store).await
+        && try_load(&state.config()).ok().flatten().is_some_and(|book| !book.attempts.contains_key(&r.id));
+    if !given || crate::place_move::moving(&state.config()) {
+        return;
+    }
     let Some((line, card)) = keep_question(&state.config(), r, answer, heard, page) else { return };
     // not `taken`: « Oui » goes on with this run (card_place.rs `settle`)
     crate::card_place::place_for(state, agent, &format!("{RUN_PREFIX}{card}"), Some(run)).await;

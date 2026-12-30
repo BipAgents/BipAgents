@@ -51,7 +51,9 @@ def _persistent_messages(messages):
 class MockOpenAI:
     """Minimal local OpenAI-compatible SSE server driving the native Rust agent runtime."""
 
-    def __init__(self, handler: Callable[[dict[str, Any]], dict[str, Any]]):
+    def __init__(self, handler: Callable[[dict[str, Any]], dict[str, Any]], question=None):
+        """`question`: who answers what a routine's run is asked after its report (test_routine_question.py). Elsewhere
+        there is nothing to ask, and that call is not one of the turn's (`calls`)."""
         self._handler = handler
         self.calls: list[dict[str, Any]] = []
         parent = self
@@ -63,7 +65,9 @@ class MockOpenAI:
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n).decode("utf-8"))
-                parent.calls.append(body)
+                asked = "<!--bip:ask" in str(body["messages"][-1].get("content"))
+                if not asked:
+                    parent.calls.append(body)
                 body_s = json.dumps(body)
                 if not body.get("stream") and "Give a very short conversation title" in body_s:
                     out = json.dumps({
@@ -76,7 +80,8 @@ class MockOpenAI:
                     self.wfile.write(out)
                     return
 
-                spec = parent._handler(body)
+                nothing = lambda _: {"content": "asked: fais\nkind: A"}
+                spec = (question or nothing)(body) if asked else parent._handler(body)
                 if "http_status" in spec:
                     self.send_response(spec["http_status"])
                     self.send_header("Content-Length", "0")
