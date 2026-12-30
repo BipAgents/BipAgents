@@ -1722,6 +1722,9 @@ where
         if !resp.interrupted_during_backoff {
             on_usage(&resp.usage);
         }
+        for call in resp.tool_calls.iter_mut().filter(|c| c.arguments.trim() == "null") {
+            call.arguments = "{}".into();   // a tool without parameters
+        }
         if resp.content_filtered || !resp.incomplete() {
             asked.shown.truncate(before);
             if before > 0 && resp.answers() {

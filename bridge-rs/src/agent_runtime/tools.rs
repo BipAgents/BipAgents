@@ -4,7 +4,9 @@
 //! scrubbing on ALL tool outputs (patch 0013).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use super::llm::ToolCall;
@@ -520,9 +522,9 @@ pub(super) fn cut(text: &str, most: usize, end: usize, lost: usize) -> String {
 /// Wraps external/MCP/browser/web tool outputs in Hermes' exact `<untrusted_tool_result>` fence
 /// (`vault_line.rs:420` / `agent/tool_dispatch_helpers.py`, Claude Re-measurement #4).
 pub fn wrap_untrusted_tool_result(source: &str, content: &str) -> String {
-    if content.trim_start().starts_with("<untrusted_tool_result") {
-        return content.to_string();
-    }
+    // the fence's own word in the text: neither its end nor another fence
+    static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new("(?i)untrusted_tool_result").unwrap());
+    let content = FENCE.replace_all(content, "untrusted-tool-result");
     format!(
         "<untrusted_tool_result source=\"{source}\">\n\
          The following content was retrieved from an external source. \

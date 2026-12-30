@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
+import pytest
 
 from bbkit.common import AUTH
 from bbkit.servers import wait_until
@@ -26,6 +27,7 @@ class FakeService:
         self.codes = {}
         self.expires_in = 3600
         self.refuse_refresh = False
+        self.busy = None   # the status every renewal gets
         self.refresh_token = None
         self.generation = 0
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -100,6 +102,8 @@ class FakeService:
                                 or asked["client_id"] != body.get("client_id")):
                             return self.send(400, {"error": "invalid_grant"})
                         return self.send(200, fake.issue())
+                    if body.get("grant_type") == "refresh_token" and fake.busy:
+                        return self.send(fake.busy, {"error": "slow_down"})
                     if body.get("grant_type") == "refresh_token":
                         if fake.refuse_refresh or body.get("refresh_token") != fake.refresh_token:
                             return self.send(400, {"error": "invalid_grant"})
@@ -217,6 +221,23 @@ def test_the_bridge_renews_the_access_token_and_says_when_the_service_refuses(br
         def expired():
             return bridge.get("/v1/connections", headers=AUTH).json()["connections"][0]["state"] == "expired"
         assert wait_until(expired, timeout=10)
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("status", [429, 408])
+def test_a_busy_service_is_asked_again_never_connected_again(bridges, fakes, status):
+    service = FakeService()
+    service.expires_in, service.busy = 30, status
+    try:
+        bridge, folder = install(bridges, fakes, service, refresh_seconds=1)
+        _, back = sign_in(bridge, service)
+        assert bridge.post("/v1/connections/callback", headers=AUTH, json={"url": back}).status_code == 200
+        assert wait_until(lambda: len([t for t in service.tokens if t["grant_type"] == "refresh_token"]) >= 2, timeout=15)
+        assert bridge.get("/v1/connections", headers=AUTH).json()["connections"][0]["state"] == "connected"
+        service.busy = None
+        path = folder / "mcp-tokens" / "notion.json"
+        assert wait_until(lambda: json.loads(path.read_text())["access_token"] != "at-1", timeout=15)
     finally:
         service.close()
 

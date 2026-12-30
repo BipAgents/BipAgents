@@ -6338,7 +6338,7 @@ async fn deepseek_parallel_reads_cross_one_barrier_and_replay_in_call_order() {
     assert_eq!(batch[1]["name"], "mcp__bipagents__notebook_read");
     assert!(batch[1]["result"].as_str().unwrap().contains("<untrusted_tool_result"));
     assert!(replies[3]["content"].as_str().unwrap().contains("file evidence"));
-    assert_eq!(replies[4]["content"], "child done");
+    assert_eq!(replies[4]["content"], super::wrap_untrusted_tool_result("delegate_task", "child done"));
     assert_eq!(rt.get_run(&id).unwrap()["usage"]["input_tokens"], 40);
 }
 
@@ -8632,7 +8632,7 @@ echo '{"id":3,"result":{"content":[{"type":"text","text":"ready"}]}}'"#).unwrap(
         std::fs::write(tmp.path().join("home-link"), "{").unwrap();
         for client in [&mcp, &crate::agent_runtime::mcp_bridge::McpBridge::new()] {
             assert_eq!(client.list_tools(&http, &p).await.len(), 1);
-            let result = client.call_external(&http, &p, "local_tool", "", "status", json!({})).await.unwrap();
+            let result = client.call_external(&http, &p, "local_tool", "", "status", json!({}), false).await.unwrap();
             assert_eq!(result, ("ready".into(), false));
         }
     }

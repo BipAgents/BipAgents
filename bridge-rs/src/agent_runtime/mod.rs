@@ -3511,7 +3511,7 @@ impl RustAgentRuntime {
                 }
                 match self
                     .mcp
-                    .call_external(&self.http, profile, server, url, tool_name, Value::Object(args_map))
+                    .call_external(&self.http, profile, server, url, tool_name, Value::Object(args_map), def.read_only_hint)
                     .await
                 {
                     Ok((txt, err)) => (txt, err, None),
@@ -4244,7 +4244,8 @@ fn effective_tool_name(name: &str, raw_args: &str) -> String {
 /// `web_search`, `web_extract`, a document's words) and MUST be wrapped in `<untrusted_tool_result>` (Claude Re-measurement #4).
 fn should_wrap_untrusted(toolset: &tools::ResolvedToolset, name: &str, raw_args: &str) -> bool {
     let eff = effective_tool_name(name, raw_args);
-    if matches!(eff.as_str(), "web_search" | "web_extract") {
+    // (a sub-agent's report repeats the pages it read)
+    if matches!(eff.as_str(), "web_search" | "web_extract" | "delegate_task") {
         return true;
     }
     if matches!(eff.as_str(), "read_file" | "vision_analyze") {

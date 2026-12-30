@@ -292,3 +292,12 @@ async fn an_answer_cut_refused_or_lost_never_passes_for_a_whole_one() {
     let end = turn.end().await;
     assert_eq!((end.status.as_str(), end.tools, turn.requests().len()), ("run.completed", 1, 3));
 }
+
+#[tokio::test]
+async fn a_tool_without_parameters_called_with_null_runs_once() {
+    let turn = Turn::start(vec![reply("", &[("skills_list", "null")], "tool_calls"), reply("Voilà.", &[], "stop")], None).await;
+    let end = turn.end().await;
+    assert_eq!((end.status.as_str(), end.tools, turn.requests().len()), ("run.completed", 1, 2));
+    let sent = turn.requests()[1]["messages"].as_array().unwrap().iter().find_map(|m| m["tool_calls"][0]["function"]["arguments"].as_str().map(str::to_owned));
+    assert_eq!(sent.as_deref(), Some("{}"));
+}

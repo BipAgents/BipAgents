@@ -958,7 +958,6 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     Ok(id)
 }
 
-/// Reads at most `max_bytes` from an async pipe and drains/closes so runaway output NEVER OOMs `bipbridge` (#15).
 /// What a command wrote: at most `STREAM_BYTES` of it (its start and its end), and how much is missing between them.
 #[derive(Default)]
 struct Written {
@@ -966,7 +965,7 @@ struct Written {
     lost: usize,
 }
 
-/// Medium #15: runaway output never fills `bipbridge`'s memory.
+/// Runaway output is read to its end and never fills `bipbridge`'s memory (#15).
 const STREAM_BYTES: usize = 64 * 1024;
 
 async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>, out: &mut Written) {

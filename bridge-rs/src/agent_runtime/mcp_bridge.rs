@@ -249,6 +249,7 @@ const MAX_EXTERNAL_MCP_BYTES: usize = 2 * 1024 * 1024; // 2 MiB cap on external 
 pub struct McpBridge {
     router_factory: Mutex<Option<RouterFactory>>,
     internal_sessions: Mutex<HashMap<(String, String), String>>,
+    /// By agent, server name and address: two agents may have two accounts there.
     external_sessions: Mutex<HashMap<String, String>>,
     external_tools_cache: Mutex<HashMap<String, (std::time::Instant, Vec<ToolDef>)>>,
     stealth_clients: Mutex<HashMap<String, Arc<AsyncMutex<Option<LazyStdioClient>>>>>,
@@ -437,7 +438,7 @@ impl McpBridge {
                         all.extend(tools);
                     }
                 }
-            } else if let Ok(tools) = self.list_external(http, url, spec).await {
+            } else if let Ok(tools) = self.list_external(http, &profile.agent_name, url, spec).await {
                 all.extend(tools);
             }
         }
@@ -455,7 +456,7 @@ impl McpBridge {
             return self.list_external_stdio(agent_name, spec).await.map(|t| t.len());
         }
         let url = spec.url.as_deref().ok_or_else(|| "missing MCP server URL".to_string())?;
-        self.list_external(http, url, spec).await.map(|t| t.len())
+        self.list_external(http, agent_name, url, spec).await.map(|t| t.len())
     }
 
     async fn list_internal(
@@ -683,8 +684,10 @@ impl McpBridge {
         Ok((bounded(text), failed, image))
     }
 
-    async fn list_external(&self, http: &reqwest::Client, url: &str, spec: &McpServerSpec) -> Result<Vec<ToolDef>, String> {
-        let cache_key = format!("{}|{}", spec.name, url);
+    async fn list_external(
+        &self, http: &reqwest::Client, agent: &str, url: &str, spec: &McpServerSpec,
+    ) -> Result<Vec<ToolDef>, String> {
+        let cache_key = external_key(agent, spec, url);
         if let Some((at, cached)) = self
             .external_tools_cache
             .lock()
@@ -696,23 +699,11 @@ impl McpBridge {
                 return Ok(cached);
             }
         }
-        let sid = self.init_external_session(http, url, spec).await;
-
-        let mut req = http
-            .post(url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .timeout(Duration::from_secs(15))
-            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
-        if let Some(s) = &sid {
-            req = req.header("mcp-session-id", s);
-        }
-        let resp = with_headers(req, spec).send().await.map_err(|e| e.to_string())?;
-        let text = read_capped_http_text(resp, MAX_EXTERNAL_MCP_BYTES).await?;
+        let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
         // (a refusal is no list: never kept as « this service has no tools »)
-        let val = parse_json_or_sse_response(&text).filter(|v| v["result"]["tools"].is_array())
-            .ok_or("external MCP tools/list: invalid response")?;
-        let parsed = Self::parse_tool_list(val["result"]["tools"].as_array().unwrap(), spec, None, false);
+        let val = self.post_external(http, agent, url, spec, &list, Duration::from_secs(15), true).await?;
+        let arr = val["result"]["tools"].as_array().ok_or("external MCP tools/list: invalid response")?;
+        let parsed = Self::parse_tool_list(arr, spec, None, false);
         let mut cache = self.external_tools_cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= 64 {
             cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(300));
@@ -724,8 +715,38 @@ impl McpBridge {
         Ok(parsed)
     }
 
-    async fn init_external_session(&self, http: &reqwest::Client, url: &str, spec: &McpServerSpec) -> Option<String> {
-        let key = format!("{}|{}", spec.name, url);
+    /// One request in the agent's session there. A session the service no longer knows (it was restarted) is forgotten,
+    /// and the request sent again in a new one when it only reads.
+    #[allow(clippy::too_many_arguments)]
+    async fn post_external(
+        &self, http: &reqwest::Client, agent: &str, url: &str, spec: &McpServerSpec, body: &Value, timeout: Duration, reads: bool,
+    ) -> Result<Value, String> {
+        let mut again = reads;
+        loop {
+            let sid = self.init_external_session(http, agent, url, spec).await;
+            let mut req = http
+                .post(url)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .timeout(timeout)
+                .json(body);
+            if let Some(s) = &sid {
+                req = req.header("mcp-session-id", s);
+            }
+            let resp = with_headers(req, spec).send().await.map_err(|e| e.to_string())?;
+            if sid.is_some() && matches!(resp.status().as_u16(), 400 | 404) {
+                self.external_sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&external_key(agent, spec, url));
+                if std::mem::take(&mut again) {
+                    continue;
+                }
+            }
+            let text = read_capped_http_text(resp, MAX_EXTERNAL_MCP_BYTES).await?;
+            return parse_json_or_sse_response(&text).ok_or_else(|| "external MCP: invalid response".into());
+        }
+    }
+
+    async fn init_external_session(&self, http: &reqwest::Client, agent: &str, url: &str, spec: &McpServerSpec) -> Option<String> {
+        let key = external_key(agent, spec, url);
         if let Some(cached) = self.external_sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
             return Some(cached);
         }
@@ -809,6 +830,7 @@ impl McpBridge {
         Ok(parsed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn call_external(
         &self,
         http: &reqwest::Client,
@@ -817,9 +839,11 @@ impl McpBridge {
         url: &str,
         tool_name: &str,
         arguments: Value,
+        reads: bool,
     ) -> Result<(String, bool), String> {
-        let spec = profile.mcp_servers.iter().find(|s| s.name == server_name);
-        if let Some(s) = spec.filter(|s| s.command.is_some() && url.is_empty()) {
+        let s = profile.mcp_servers.iter().find(|s| s.name == server_name)
+            .ok_or_else(|| format!("MCP server `{server_name}` not configured"))?;
+        if s.command.is_some() && url.is_empty() {
             let slot_key = format!("stdio|{}|{}", profile.agent_name, s.name);
             let slot = {
                 let mut map = self.stealth_clients.lock().unwrap_or_else(|e| e.into_inner());
@@ -844,28 +868,15 @@ impl McpBridge {
                 }
             };
         }
-        let timeout = Duration::from_secs(spec.map_or(60, |s| s.timeout_secs));
-        let sid = match spec {
-            Some(s) => self.init_external_session(http, url, s).await,
-            None => None,
-        };
-        let mut req = http
-            .post(url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .timeout(timeout)
-            .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": tool_name, "arguments": arguments}}));
-        if let Some(s) = &sid {
-            req = req.header("mcp-session-id", s);
-        }
-        if let Some(s) = spec {
-            req = with_headers(req, s);
-        }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
-        let text = read_capped_http_text(resp, MAX_EXTERNAL_MCP_BYTES).await?;
-        let val = parse_json_or_sse_response(&text).ok_or("external MCP tools/call: invalid response")?;
+        let call = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": tool_name, "arguments": arguments}});
+        let timeout = Duration::from_secs(s.timeout_secs);
+        let val = self.post_external(http, &profile.agent_name, url, s, &call, timeout, reads).await?;
         Ok(extract_mcp_tool_result(&val))
     }
+}
+
+fn external_key(agent: &str, spec: &McpServerSpec, url: &str) -> String {
+    format!("{agent}|{}|{url}", spec.name)
 }
 
 /// The service's own headers, and its access token as it is now (a long turn goes on after a renewal).
