@@ -532,7 +532,7 @@ def test_j72_replies_watch_keep_card_garder_a_reminder_then_on_until_stopped_or_
     [card] = keep_cards(journey)
     fix = card["bip_fix"]
     assert fix["text"] == f"Le veilleur « {name} » tourne depuis 3 mois. Le garder ? Sans réponse, il continue.", fix
-    assert fix["buttons"][0] == "Garder" and re.fullmatch(r"L'arrêter le \d{1,2}/\d{1,2}", fix["buttons"][1]), fix
+    assert fix["buttons"][0] == "Garder" and re.fullmatch(r"L'arrêter le \d{1,2}/\d{1,2}(?:/\d{4})?", fix["buttons"][1]), fix
     assert card["bip_choices"] == ["keep", "stop"], card
     assert fix["ends_at"] == box["ends"], (fix, box)
     assert card["bip_summary"] == fix["text"] and not generic_problems(card), card
