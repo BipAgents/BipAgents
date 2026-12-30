@@ -1969,9 +1969,9 @@ fn may_ask(config: &Config, r: &Routine) -> bool {
 
 /// The one message more that `r`'s run reads after its report (agent_runtime `one_question`), when it `may_ask`: does the
 /// routine leave its person something to work out alone? Judged by its words, with what their Carnet says around them.
-pub(crate) fn question_turn(config: &Config, r: &Routine, turn: &crate::notebook::reads::Turn) -> Option<String> {
+pub(crate) fn question_turn(config: &Config, r: &Routine) -> Option<String> {
     let r = get(config, &r.id).filter(|x| x.prompt == r.prompt && may_ask(config, x))?;
-    let carnet = crate::notebook::tools::around(config, &r.agent, &format!("{} {}", r.name, r.prompt), turn);
+    let carnet = crate::notebook::tools::near(config, &r.agent, &format!("{} {}", r.name, r.prompt), 400);
     let carnet = if carnet.is_empty() { carnet } else { format!("Their Carnet, around it:\n{carnet}\n") };
     Some(format!(
         "<!--bip:ask\nYour report is sent. This routine was asked: « {} »\n{carnet}Answer line by line, nothing else:
@@ -5041,7 +5041,7 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
     }
 
     fn offered(config: &Config, r: &Routine) -> Option<String> {
-        question_turn(config, r, &Default::default())
+        question_turn(config, r)
     }
 
     const ANSWER: &str = "demandé : relève, range\ntype : B\nquestion : « Veux-tu que je les compare ? »\nadd: Compare-les aux précédentes.";

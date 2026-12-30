@@ -3,9 +3,11 @@
 `bip-tip-` card « Essayer / Plus tard / Pas pour moi »; one a day, never at night, never in a routine's run, « Pas pour
 moi » never again; the page `/v1/tips` with each feature's state, the costumes, the counts; a switch to turn it off."""
 import json
+import time
 
 from bbkit.fakes import taken_notes, waiting_notes
 from bbkit.common import AUTH, answered
+from bbkit.mcp import call, give_token
 
 
 def tips_file(bridge):
@@ -145,3 +147,16 @@ def test_a_plain_message_on_day_0(bridge):
     assert say(bridge, "Bonjour") is None   # day 0: nothing from the calendar
     view = bridge.get("/v1/tips", headers=AUTH).json()
     assert view["day"] == 0 and view["enabled"] is True and len(view["features"]) == 13
+
+
+def test_what_the_carnet_has_near_a_message_comes_with_it_in_private_only(bridge):
+    give_token(bridge)
+    assert bridge.patch("/v1/notebook/settings", json={"language": "fr"}, headers=AUTH).status_code == 200
+    call(bridge, "notebook_write", {"page": "Karim Benali", "kind": "person", "section": "tastes", "facts": ["Végétarien"]})
+    asked = "Karim vient dîner, je fais quoi ?"
+    assert "« Karim Benali »: Végétarien" in taken_notes(bridge, text=asked)
+    assert "bip:carnet" not in taken_notes(bridge, text="merci")
+    # the conversation shown read-only to others: nothing of the Carnet
+    shares = {"probe": {"agent": "wellness", "ends": time.time() + 3600, "session": "s1"}}
+    (bridge.state_dir / "read-shares.json").write_text(json.dumps({"shares": shares}))
+    assert "bip:carnet" not in taken_notes(bridge, text=asked)

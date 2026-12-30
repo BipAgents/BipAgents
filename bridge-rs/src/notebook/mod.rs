@@ -4041,7 +4041,9 @@ pub fn search(config: &Config, parts: &[Part], words_text: &str, kind: &str) -> 
                     lines.push((hits.len(), tk::head(line.trim(), 240).to_string()));
                 }
             }
-            if !decisive.iter().any(|d| found.contains(d)) {
+            // a short word with a digit counts when the page is named by it (« Passer à 4/5 », « Louer un T3 »)
+            let numbered = |w: &&String| w.len() < 3 && w.bytes().any(|b| b.is_ascii_digit()) && names.split(' ').any(|n| n == *w);
+            if !decisive.iter().any(|d| found.contains(d)) && !wanted.iter().any(|w| numbered(&w)) {
                 continue;
             }
             // the lines with the most words first (the page's order kept among equals)

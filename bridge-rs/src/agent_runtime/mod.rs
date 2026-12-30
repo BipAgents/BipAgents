@@ -3523,8 +3523,7 @@ impl RustAgentRuntime {
         let Some(bridge) = self.bridge.get().and_then(std::sync::Weak::upgrade).filter(|_| done) else { return };
         let state = crate::app::AppState(bridge);
         let Some(routine) = crate::routines::of_session(&state, agent, &session).await else { return };
-        let turn = crate::notebook::reads::Turn { run: Some(run.clone()), session: Some(session), busy: true, ..Default::default() };
-        let Some(ask) = crate::routines::question_turn(&self.config.get(), &routine, &turn) else { return };
+        let Some(ask) = crate::routines::question_turn(&self.config.get(), &routine) else { return };
         messages.push(json!({"role": "user", "content": ask}));
         let options = llm::CallOptions { no_retry: true, reasoning, stream: true, ..Default::default() };
         let none = HashSet::new();

@@ -892,6 +892,56 @@ impl Finder {
         }
         Found { query, order, groups, counts }
     }
+
+    /// The pages a message is clearly about, three at most, the nearest first, each with its lines (those with the most
+    /// of its words first): the pages it names (title, nickname, « Mère »; a word naming more than three names none, nor
+    /// does a small number alone), those with a line holding two of its words, the trips to come when it speaks of
+    /// one. Words as themselves or as a neighbour, never as a typo. Not « Toi »: the agent has it.
+    pub fn near(&self, text: &str, today: NaiveDate) -> Vec<(usize, Vec<usize>)> {
+        let small = |w: &str| w.len() < 3 && w.trim_end_matches('e').bytes().all(|b| b.is_ascii_digit());
+        // (« 4/5e » is the page « Passer à 4/5 », « annonces d'appartements » « Appartement à trouver »)
+        let plain = |folded: &str| -> String {
+            let one = |w: &str| if small(w) { w.trim_end_matches('e').into() } else if w.len() > 4 { w.trim_end_matches(['s', 'x']).into() } else { w.to_string() };
+            format!(" {} ", folded.split(' ').map(one).collect::<Vec<_>>().join(" "))
+        };
+        let terms: Vec<Vec<String>> = self.query(text, today).terms.iter().map(|t| t.iter().map(|w| plain(&w.join(" "))).collect()).collect();
+        let holds = |plain: &str, term: &[String]| term.iter().any(|w| plain.contains(w));
+        let kept = |at: &usize| self.items[*at].kind == "page" && !self.archived[*at] && self.items[*at].page_kind.as_deref() != Some("self");
+        let pages: HashMap<&str, usize> = (0..self.items.len()).filter(kept).map(|at| (self.items[at].id.as_str(), at)).collect();
+        // per page: the words naming it (4 each, a small number 2; else 3), the most words a line of it holds
+        let mut near: HashMap<usize, (usize, usize)> = HashMap::new();
+        let names: Vec<(usize, Vec<String>)> = pages.values().map(|at| {
+            let link = self.items[*at].link.as_deref().map(fold);
+            (*at, self.aliases[*at].iter().chain(&link).chain([&self.titles[*at]]).map(|n| plain(n)).collect())
+        }).collect();
+        for term in &terms {
+            let named: Vec<usize> = names.iter().filter(|(_, said)| said.iter().any(|n| holds(n, term))).map(|(at, _)| *at).collect();
+            for at in named.iter().filter(|_| named.len() <= 3) {
+                near.entry(*at).or_default().0 += if small(term[0].trim()) { 2 } else { 4 };
+            }
+        }
+        let trip = super::trip::said(text);
+        for (at, item) in self.items.iter().enumerate() {
+            let Some(page) = item.page.as_deref().and_then(|p| pages.get(p)) else { continue };
+            let said = plain(&item.fold);
+            let held = terms.iter().filter(|t| t[0].len() > 5 && holds(&said, &t[..1])).count();
+            if held > 1 || trip && self.items[*page].page_kind.as_deref() == Some("trip") && self.dated[at] >= key_of(today) {
+                let score = near.entry(*page).or_default();
+                *score = (score.0.max(3), score.1.max(held));
+            }
+        }
+        let mut near: Vec<(usize, (usize, usize))> = near.into_iter().filter(|(_, score)| score.0 > 2).collect();
+        near.sort_by_key(|(at, score)| (std::cmp::Reverse(*score), *at));
+        let lines = |page: usize| {
+            let mut lines: Vec<usize> = (0..self.items.len()).filter(|at| self.items[*at].page.as_ref() == Some(&self.items[page].id)).collect();
+            lines.sort_by_cached_key(|at| {
+                let said = plain(&format!("{} {}", self.items[*at].fold, fold(self.items[*at].source.as_deref().unwrap_or_default())));
+                std::cmp::Reverse(terms.iter().filter(|t| holds(&said, t)).count())
+            });
+            lines
+        };
+        near.into_iter().take(3).map(|(page, _)| (page, lines(page))).collect()
+    }
 }
 
 #[cfg(test)]
