@@ -110,3 +110,73 @@ async fn a_photo_never_blocks_the_conversation_of_a_model_that_does_not_see() {
         assert!(sent.contains("QUJD") && !sent.contains("can't see images"), "{sent}");
     }
 }
+
+fn chatgpt(text: &str, end: Value) -> String {
+    let delta = json!({"type": "response.output_text.delta", "delta": text});
+    let words = if text.is_empty() { String::new() } else { format!("data: {delta}\n\n") };
+    format!("{words}data: {end}\n\n")
+}
+
+#[tokio::test]
+async fn a_message_refused_by_claude_is_read_as_refused() {
+    let asked = [json!({"role": "user", "content": "Bonjour"})];
+    let (said, _) = called(CLAUDE.0, CLAUDE.1, &claude("", "refusal"), &asked).await;
+    assert!(said.unwrap().content_filtered);
+    let (said, _) = called(CLAUDE.0, CLAUDE.1, &claude("Bonjour.", "end_turn"), &asked).await;
+    assert!(!said.unwrap().content_filtered);
+}
+
+#[tokio::test]
+async fn an_answer_chatgpt_refused_cut_or_lost_is_read_so() {
+    let asked = [json!({"role": "user", "content": "Bonjour"})];
+    let stopped = |reason: &str| json!({"type": "response.incomplete", "response": {"status": "incomplete",
+        "incomplete_details": {"reason": reason}, "usage": {"input_tokens": 30, "output_tokens": 5}}});
+    let (said, _) = called(CHATGPT.0, CHATGPT.1, &chatgpt("", stopped("content_filter")), &asked).await;
+    let said = said.unwrap();
+    assert!(said.content_filtered && said.usage.input_tokens == 30);
+    // cut by the length: not a refusal, and not a whole answer
+    let (said, _) = called(CHATGPT.0, CHATGPT.1, &chatgpt("Voici la", stopped("max_output_tokens")), &asked).await;
+    let said = said.unwrap();
+    assert!(!said.content_filtered && said.cut_short(), "{said:?}");
+    let failed = json!({"type": "response.failed", "response": {"status": "failed", "error": {"code": "invalid_prompt", "message": "No."}}});
+    let (said, _) = called(CHATGPT.0, CHATGPT.1, &chatgpt("Voici la", failed), &asked).await;
+    assert!(said.as_ref().is_err_and(|e| e.contains("invalid_prompt")), "{said:?}");
+}
+
+#[tokio::test]
+async fn a_conversation_goes_on_after_a_message_claude_refused() {
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let log = bodies.clone();
+    let app = Router::new().route("/v1/messages", post(move |axum::Json(body): axum::Json<Value>| {
+        let held = body["messages"].to_string().contains("REFUSE-MOI");
+        log.lock().unwrap().push(body);
+        async move {
+            Response::builder().status(if held { 400 } else { 200 }).header(header::CONTENT_TYPE, "text/event-stream").body(Body::from(if held {
+                json!({"type": "error", "error": {"type": "invalid_request_error", "message": "Output blocked by content filtering policy"}}).to_string()
+            } else { claude("Il fait beau.", "end_turn") })).unwrap()
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &url, "claude-test");
+    let settings = load_profile(&cfg, &agent).profile_dir.join("config.yaml");
+    std::fs::write(&settings, std::fs::read_to_string(&settings).unwrap().replacen("provider: custom", "provider: anthropic", 1)).unwrap();
+    let runtime = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    let mut said = Vec::new();
+    for words in ["REFUSE-MOI", "Quel temps fait-il ?"] {
+        let run = runtime.start_run(&agent, json!(words), "sess_refused", None, None, None).unwrap();
+        let mut events = runtime.run_events(&run).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(Ok(event)) = events.next().await {
+                if crate::hermes::is_terminal(&event.r#type) {
+                    return said.push((event.r#type.clone(), event.data["output"].as_str().unwrap_or_default().to_owned()));
+                }
+            }
+        }).await.unwrap();
+    }
+    server.abort();
+    assert_eq!(said[0], ("run.completed".into(), "Ce message a été refusé par le filtre de sécurité du modèle.".into()));
+    assert_eq!(said[1], ("run.completed".into(), "Il fait beau.".into()));
+}

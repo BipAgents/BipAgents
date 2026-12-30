@@ -187,9 +187,9 @@ impl ModelStream {
     }
 }
 
-/// The provider's safety filter, in OpenAI's word or GLM's.
+/// The provider's safety filter, in OpenAI's word, GLM's or Claude's.
 fn refused(finish_reason: Option<&str>) -> bool {
-    matches!(finish_reason, Some("content_filter" | "sensitive"))
+    matches!(finish_reason, Some("content_filter" | "sensitive" | "refusal"))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -969,7 +969,7 @@ where
                 tool_calls,
                 finish_reason: val.get("status").and_then(Value::as_str).map(str::to_string),
                 usage,
-                content_filtered: false,
+                content_filtered: refused(val["incomplete_details"]["reason"].as_str()),
                 call_markup_only: false,
                 cut_calls: false,
                 interrupted_by_steer: false,
@@ -1013,8 +1013,13 @@ where
                         }
                     }
                 }
-                "response.completed" => {
-                    finish_reason = Some("stop".into());
+                "response.failed" => retry::check_stream_error(&ev["response"], content.is_empty() && fc_by_item.is_empty())?,
+                "response.completed" | "response.incomplete" => {
+                    finish_reason = Some(match ev["response"]["incomplete_details"]["reason"].as_str() {
+                        None => "stop",
+                        Some("content_filter") => "content_filter",
+                        Some(_) => "incomplete",
+                    }.to_string());
                     if let Some(u) = ev.get("response").and_then(|r| r.get("usage")) {
                         usage = responses_usage(u);
                     }
@@ -1032,9 +1037,9 @@ where
         content,
         reasoning: String::new(),
         tool_calls,
+        content_filtered: refused(finish_reason.as_deref()),
         finish_reason,
         usage,
-        content_filtered: false,
         call_markup_only: false,
         cut_calls,
         interrupted_by_steer: stream.steered,
@@ -1204,9 +1209,9 @@ where
                 content,
                 reasoning,
                 tool_calls,
+                content_filtered: refused(finish_reason.as_deref()),
                 finish_reason,
                 usage,
-                content_filtered: false,
                 call_markup_only: false,
                 cut_calls: false,
                 interrupted_by_steer: false,
@@ -1290,9 +1295,9 @@ where
         content,
         reasoning,
         tool_calls,
+        content_filtered: refused(finish_reason.as_deref()),
         finish_reason,
         usage,
-        content_filtered: false,
         call_markup_only: false,
         cut_calls,
         interrupted_by_steer: stream.steered,
