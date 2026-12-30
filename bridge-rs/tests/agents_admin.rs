@@ -2900,4 +2900,10 @@ fn automatic_navigation_respects_the_model_floor_and_the_persons_choice() {
             assert!(turn_options(&c, &agent, request, None).is_none());
         }
     }
+    // at home a conversation never thinks, whatever is asked (30/12)
+    std::fs::write(&path, GLM_EU.replace("glm-5.3-flash", "dgx-spark").replace("https://api.eurouter.ai/api/v1", "http://sparks:8888/v1")).unwrap();
+    agents_admin::choose_thinking(&c, &agent, "auto").unwrap();
+    for request in ["Bonjour", "137/3 ?", "Compare ces trois plans et choisis"] {
+        assert_eq!(turn_options(&c, &agent, request, None).unwrap()["reasoning"]["enabled"], false, "{request}");
+    }
 }

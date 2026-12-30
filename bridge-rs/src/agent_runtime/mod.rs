@@ -3630,8 +3630,11 @@ impl RustAgentRuntime {
         let mut turn = TurnCount::default();
         let mut refusals = None;
         let mut last_page = None;
-        let settings = self.config.get().brake.clone();
-        let limits = settings.limits(true);
+        let config = self.config.get();
+        let limits = config.brake.limits(true);
+        let level = config.agents.get(&profile.agent_name)
+            .and_then(|agent| crate::turn_thinking::level(&config, agent, true))
+            .or_else(|| (flash && profile.model.default_reasoning_effort.is_none()).then(|| json!({"effort":"high"})));
         for _ in 0..max_steps {
             if handle.cancelled.load(Ordering::SeqCst) {
                 return Ok("Sub-agent cancelled by parent.".into());
@@ -3648,8 +3651,7 @@ impl RustAgentRuntime {
                 &msgs,
                 &child_schemas,
                 &child_schemas,
-                (flash && profile.model.default_reasoning_effort.is_none())
-                    .then(|| json!({"effort":"high"})),
+                level.clone(),
                 false,
                 &child_allowed,
                 Some((dump_dir.as_path(), session_id)),
@@ -3694,7 +3696,7 @@ impl RustAgentRuntime {
                 let mut signatures = Vec::new();
                 for tc in batch {
                     let start = tool_start_data(tc, &key, &[]);
-                    if settings.enabled && note_native_call(&mut turn, &start, limits, true) {
+                    if config.brake.enabled && note_native_call(&mut turn, &start, limits, true) {
                         return Err(NativeStop::looping(tc));
                     }
                     signatures.push(loop_brake::event_signature(&start));
@@ -3717,7 +3719,7 @@ impl RustAgentRuntime {
                     if loop_brake::third_task_refusal(&mut refusals, refused) {
                         return Err(NativeStop::looping(tc));
                     }
-                    if settings.enabled {
+                    if config.brake.enabled {
                         if let Some(stop) = completed_native_call(&mut turn, tc, &data, &limits, true) {
                             return Err(stop);
                         }

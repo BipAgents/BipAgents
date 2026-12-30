@@ -1,15 +1,12 @@
-//! Automatic thinking (Alex, 9/11: a reply that corrects itself mid-way, « … non attends, sur cet exemple Fabien n'a
-//! encore rien payé… »): the model thinks before answering only on the turns that need it (a calculation, a plan of
-//! several steps, a comparison, a riddle), and answers at once on the others (speed, cost). Decided per turn by a
-//! cheap rule on the person's words, no model call ([`needs_thinking`]); a phone may send its own decision with the
-//! message (`thinking` of threads/send.rs `NewMessage`: the on-phone decider studied on branch voice-decider-spike),
-//! which wins over the rule.
+//! Automatic thinking (Alex, 9/11, 30/12): where the model can answer without it, a turn whose person waits (a
+//! conversation) doesn't think, however hard the message, and one the agent works alone (a routine, a trigger, a task, a
+//! sub-agent) thinks at « medium » ([`level`]). Measured on Alex's Sparks with Mistral 5 Flash, 30/12: a hard message
+//! 80 s against 5 minutes, one point of 5 lost; a routine marked 4.3 against 3.3, nobody waiting. A level always goes:
+//! told nothing, a home server thinks at its own, « high » at every step.
 //!
 //! Only for an agent whose level the person never chose (agents_admin::chosen_thinking): a chosen level stays the
-//! level of every turn, as before. The level of a thinking turn is Hermes' default (« medium »); a turn without is
-//! thinking off. Outside navigation GLM through EUrouter stays on its floor « low » (agents_admin::keeps_thinking_on:
-//! « none » makes it answer nothing; the bench: « medium » doubled its time on calculations for no better result, and
-//! a plan with numbers took 40-65 s of checks). Sent as the run's `model_options` (Hermes
+//! level of every turn. Outside navigation GLM through EUrouter stays on its floor « low » (agents_admin::
+//! keeps_thinking_on: « none » makes it answer nothing). Sent as the run's `model_options` (Hermes
 //! `_request_reasoning_config`).
 //!
 //! Never an empty turn: Hermes' empty-answer ladder (patch 0010) asks again without thinking, then without tools, in
@@ -36,62 +33,6 @@ pub const GLM_HIGH_NAVIGATION: bool = true;
 
 /// The level of a thinking turn (Hermes' own default for a custom server).
 pub const THINKING_TURN: &str = crate::agents_admin::DEFAULT_THINKING;
-
-/// A calculation: two numbers with an operator between them (« 137/3 », « 20 % de 45 », « 3 x 12 »).
-static ARITHMETIC: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\d\s*(?:[+*/×÷=^x]|\s-)\s*\d|\d\s*[%‰]").expect("valid regex"));
-
-/// Words that ask for a calculation, a conversion, date arithmetic, a plan, a comparison or a reasoning, in the
-/// apps' languages (fr, en, de, es, nl, it). Matched on the lowercased words, at a word's start.
-static ASKS_TO_THINK: LazyLock<Regex> = LazyLock::new(|| {
-    #[rustfmt::skip]
-    let stems = [
-        // calculations, splits, money
-        "calcul", "combien", "divis", "partag", "rembours", "solde", "pourcent", "moyenne", "total", "somme",
-        "chacun", "qui doit", "dépens", "multipli", "soustr", "intérêt", "remise", "réduction", "tva", "how much",
-        "how many", "comput", "split", "owe ", "owes", "percent", "average", "interest", "discount", "wie viel",
-        "wieviel", "berechn", "aufteil", "prozent", "durchschnitt", "cuánto", "cuanto", "divid", "porcentaje",
-        "promedio", "hoeveel", "bereken", "procent", "gemiddeld", "quanto", "percentuale",
-        // conversions and units
-        "convert", "conversion", "umrechn", "omrekenen", "en miles", "en km", "in miles", "in km", "fahrenheit",
-        "celsius", "gallon", "pouces", "inches", "feet", "pounds", "ounces",
-        // dates
-        "quel jour", "dans combien", "jours entre", "what day", "days until", "days between", "weeks until",
-        "welcher tag", "qué día", "welke dag",
-        // plans, comparisons, reasoning
-        "planifi", "organis", "étapes", "plan d", "un plan", "itinéraire", "compar", "versus", "vs ", "lequel",
-        "laquelle", "avantages", "inconvénients", "pour et contre", "énigme", "logique", "raisonn", "déduis",
-        "step by step", "steps", "plan for", "a plan", "itinerary", "which is better", "which one", "pros and cons",
-        "riddle", "puzzle", "logic", "schritt", "vergleich", "planen", "paso a paso", "pasos", "planifica",
-        "stappen", "vergelijk", "plannen",
-        // a stay, a trip, a seat, a slot: without thinking the model chose the missing day itself (25/12)
-        "airbnb", "hôtel", "chambre", "logement", "gîte", "un train", "le train", "bus ", "un vol", "vols ", "billets",
-        "un créneau", "un rdv", "un rendez-vous", "table pour", "places pour", "place au", "hotel", "room", "flight",
-        "ticket", "seats", "appointment", "table for",
-    ];
-    let alternatives = stems.iter().map(|s| regex::escape(s)).collect::<Vec<_>>().join("|");
-    Regex::new(&format!(r"(?:^|[^\p{{L}}])(?:{alternatives})")).expect("valid regex")
-});
-
-/// Whether a turn whose person wrote `words` needs the model to think first: a calculation (sums, splits,
-/// conversions, dates, percentages), a plan of several steps, a comparison, tricky logic. Plain chat, a question of
-/// fact, a quick task don't. Cheap: two regular expressions on the words, no model call.
-pub fn needs_thinking(words: &str) -> bool {
-    let text = words.to_lowercase();
-    let text = text.trim();
-    if text.is_empty() {
-        return false;
-    }
-    if ARITHMETIC.is_match(text) {
-        return true;
-    }
-    if ASKS_TO_THINK.is_match(text) {
-        return true;
-    }
-    // several amounts in one message (« Alex a payé 120 €, John 80 €, Fabien rien »): a split to work out
-    let amounts = text.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).count();
-    amounts >= 3 && text.chars().any(|c| "€$£¥".contains(c))
-}
 
 /// The agents whose last thinking turn ended without an answer, and when.
 static NO_REPLY: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -158,12 +99,6 @@ pub fn options(think: bool, floor: bool) -> Value {
     }
 }
 
-/// Whether this turn thinks: the phone's decision when it sent one, else the rule; never during a pause after a
-/// thinking turn without an answer.
-pub fn decide(agent: &str, words: &str, phone: Option<bool>) -> bool {
-    !paused(agent) && phone.unwrap_or_else(|| needs_thinking(words))
-}
-
 /// Explicit navigation, or a request to find/book an offer before any URL is known.
 /// Do not count boilerplate appended to background instructions.
 pub(crate) fn browser_request(words: &str) -> bool {
@@ -199,9 +134,7 @@ pub(crate) fn browser_reasoning(agent: &str, auto: Option<crate::agents_admin::A
 /// hand, a provider of its own).
 pub fn turn_options(config: &Config, agent: &AgentConfig, words: &str, phone: Option<bool>) -> Option<Value> {
     let auto = crate::agents_admin::auto_thinking(config, agent)?;
-    let think = decide(&agent.name, words, phone);
-    tracing::debug!(agent = %agent.name, think, "turn thinking");
-    let mut result = options(think, auto.floor);
+    let mut result = options(false, auto.floor);
     if phone.is_none() {
         if let Some(level) = browser_reasoning(&agent.name, Some(auto)) {
             if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
@@ -213,6 +146,12 @@ pub fn turn_options(config: &Config, agent: &AgentConfig, words: &str, phone: Op
         }
     }
     Some(result)
+}
+
+/// The level of a turn the bridge starts, `alone` or not, where the model can answer without thinking (None: a level the
+/// person chose, a model with a floor).
+pub(crate) fn level(config: &Config, agent: &AgentConfig, alone: bool) -> Option<Value> {
+    crate::agents_admin::auto_thinking(config, agent).filter(|auto| !auto.floor).map(|_| options(alone, false)["reasoning"].clone())
 }
 
 /// Whether a run's `model_options` asked for thinking above GLM's floor (a thinking turn of [`options`]).
@@ -235,21 +174,9 @@ mod tests {
         assert!(browser_request("Open the browser"));
         assert!(browser_request("<!--bip:now 10:00, Europe/Paris (UTC+01:00)-->\nOpen the browser"));
         assert!(browser_request("Choisis une chambre pour un adulte"));
-        // a room, a trip, a seat, a table, a slot: no simple message, however short
-        for text in ["trouve moi un airbnb à Biarritz pour 4 avec parking", "il reste des chambres à Honfleur ce week-end ?",
-            "tu peux me trouver une chambre d’hôtes près de Sarlat ?", "je voudrais une table pour 6 chez Paul Bocuse",
-            "reste t il des places pour Le Roi Lion", "Y a de la place au Bouillon Chartier demain midi ?", "prix du bus Rennes Paris",
-            "Regarde s’il y a un créneau chez un dentiste à Rennes", "il me faut un rdv chez un ostéo à Dijon", "Are there seats left on the train to Bath?", "I’d like a table for two tonight"] {
-            assert!(decide("simple", text, None), "{text}");
-            assert!(!decide("simple", text, Some(false)), "the phone's word first");
-        }
-        for text in ["Il reste du lait ?", "Y a quoi demain dans mon agenda ?", "Il me faut du pain", "Mon rendez-vous s'est bien passé", "Fais-moi un tableau des tailles", "Je voudrais dormir",
-            "Raconte-moi ton plus beau voyage en train", "Mets la table !"] {
-            assert!(!decide("simple", text, None), "{text}");
-        }
         assert!(!browser_request("<!--bip:now 10:00-->\nMerci\n<!--bip:task-rules open the browser -->"));
         assert!(!browser_request("Merci <!--bip:task-rules use the browser -->"));
-        assert_eq!(options(decide("simple", "Bonjour", None), auto.floor)["reasoning"]["effort"], "low");
+        assert_eq!(options(false, auto.floor)["reasoning"]["effort"], "low");
         for text in ["Merci pour le lien https://example.com", "C’est quoi ce site ?", "Tu connais example.org ?"] {
             assert!(!browser_request(text), "{text}");
         }
@@ -276,70 +203,6 @@ mod tests {
     }
 
     #[test]
-    fn calculations_plans_and_comparisons_think() {
-        for words in [
-            "Alex a payé 120 €, John 80 € et Fabien rien : qui doit combien à qui ?",
-            "On partage les frais du week-end entre nous trois",
-            "137/3 ?",
-            "ça fait 20 % de 45 ?",
-            "Convertis 26 miles en km",
-            "Quel jour serons-nous dans 45 jours ?",
-            "Combien de jours jusqu'au 25 décembre ?",
-            "Fais-moi un plan en 3 étapes pour ranger le garage",
-            "Compare l'iPhone 17 et le Pixel 11",
-            "Lequel est le moins cher au litre ?",
-            "How much is 15% tip on 84 dollars?",
-            "Split 240 between 4 people",
-            "What day is it 100 days from now?",
-            "Wie viel sind 30 Prozent von 80?",
-            "¿Cuánto es 12 por 7?",
-            "Hoeveel dagen tot kerst?",
-            "3 x 12",
-            "Plein 52 €, péage 18 €, parking 9 € : total ?",
-            // the bench's (internal/notes/reply-no-selfcorrect.md)
-            "Week-end à Lisbonne : Alex a payé 240 € (logement), John 90 € (courses), Fabien rien. On partage tout à \
-             trois. Qui doit combien à qui ?",
-            "Resto : Alex a payé 60 €, John 60 €, Fabien 30 €, et Fabien a aussi payé 90 € d'essence. Comment on \
-             équilibre ?",
-            "On est 4 : Marie a payé 156,40 €, Paul 73,20 €, Léa 0 €, Tom 50 €. Partage égal, qui rembourse qui ?",
-            "Le resto fait 87,50 € et on veut laisser 15 % de pourboire, puis diviser par 3. Combien chacun ?",
-            "Le semi-marathon fait combien en miles ? Et 26,2 miles en km ?",
-            "Il fait 72 °F à Miami, ça fait combien en °C ? Et 350 °F pour le four ?",
-            "On part le 23 décembre et on rentre le 6 janvier. Ça fait combien de nuits ? Et quel jour de la semaine \
-             on rentre ?",
-            "Le voyage est dans 47 jours : quel jour serons-nous, avec le jour de la semaine ?",
-            "Fais-moi un plan en 3 étapes pour organiser l'enterrement de vie de garçon de John à Porto (budget 300 € \
-             par personne, 6 personnes).",
-            "Train : 89 € par personne aller-retour. Voiture : 620 km aller, 6,5 L/100 km, essence à 1,85 €/L, péages \
-             45 € à l'aller ; on est 4. Qu'est-ce qui coûte le moins cher ?",
-        ] {
-            assert!(needs_thinking(words), "{words}");
-        }
-    }
-
-    #[test]
-    fn plain_chat_answers_at_once() {
-        for words in [
-            "Salut !",
-            "Merci beaucoup",
-            "Bonne nuit Bip",
-            "Raconte-moi une blague",
-            "Quelle est la capitale du Portugal ?",
-            "Rappelle-moi d'appeler maman demain à 18 h",
-            "Hello, how are you?",
-            "Écris un petit poème sur l'automne",
-            "Je suis fatigué aujourd'hui",
-            "C'est quoi la météo à Lyon ?",
-            "Salut ! Ça va ?",
-            "Merci pour ton aide hier, c'était top",
-            "Raconte-moi une blague courte sur les vacances",
-            "",
-        ] {
-            assert!(!needs_thinking(words), "{words}");
-        }
-    }
-
-    #[test]
     fn the_options_of_each_kind_of_turn() {
         assert_eq!(options(true, false), json!({"reasoning": {"enabled": true, "effort": "medium"}}));
         // GLM through EUrouter: its floor on every turn (« none » makes it answer nothing, « medium » slower only)
@@ -351,13 +214,6 @@ mod tests {
         assert!(!thought(Some(&options(false, true))));
         assert!(!thought(Some(&options(false, false))));
         assert!(!thought(None));
-    }
-
-    #[test]
-    fn the_phone_decides_when_it_says() {
-        assert!(decide("t-phone", "Salut", Some(true)));
-        assert!(!decide("t-phone", "Combien font 12 x 7 ?", Some(false)));
-        assert!(decide("t-phone", "Combien font 12 x 7 ?", None));
     }
 
     #[test]
@@ -406,15 +262,10 @@ mod tests {
 
     #[test]
     fn a_thinking_turn_without_an_answer_pauses_thinking() {
-        assert!(decide("t-pause", "137/3 ?", None));
         record_no_reply("t-pause");
-        assert!(paused("t-pause"));
-        assert!(!decide("t-pause", "137/3 ?", None));
-        assert!(!decide("t-pause", "137/3 ?", Some(true)), "the pause wins over the phone too");
-        assert!(decide("t-other", "137/3 ?", None), "another agent still thinks");
+        assert!(paused("t-pause") && !paused("t-other"));
         // the pause ends
         NO_REPLY.lock().unwrap().insert("t-pause".into(), Instant::now() - NO_REPLY_PAUSE - Duration::from_secs(1));
         assert!(!paused("t-pause"));
-        assert!(decide("t-pause", "137/3 ?", None));
     }
 }
