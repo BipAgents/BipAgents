@@ -2090,6 +2090,7 @@ async fn claude_remeasurement_2_to_10_catalog_stealth_taming_untrusted_glm_skill
         command: Some("/usr/bin/true".into()),
         args: vec![cfg_json_path.to_string_lossy().into_owned()],
         headers: std::collections::BTreeMap::new(),
+        token_file: None,
         env: std::collections::BTreeMap::new(),
         timeout_secs: 60,
         call_context: true,
