@@ -237,7 +237,7 @@ GET /v1/threads/{thread}/timeline?agent=<id>
       [&after=<cursor>]           every item after the cursor, at most `limit` (catch-up; `more_after` says if cut)
       [&join_id=<item id>]        the held item at the before or after cursor (optional)
       [&around=<item id>[&before_count=20][&after_count=all|N]]
-                                  the item, `before_count` items before it and `after_count` after (default all:
+                                  the item, `before_count` items before it and `after_count` after (default all, 500 at most:
                                   a notification or a search hit opens the conversation there with everything after)
 ```
 
