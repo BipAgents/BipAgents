@@ -322,6 +322,7 @@ pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Resu
             for kept in ["sessions", "told"] {
                 if let Some(map) = pair.get_mut(kept).and_then(Value::as_object_mut) {
                     map.shift_remove(&gone.agent);
+                    map.shift_remove(&format!("{}{OWN}", gone.agent));
                 }
             }
             agents.iter().filter_map(Value::as_str).any(|a| a != gone.agent && config.agents.contains_key(a))
@@ -353,7 +354,19 @@ pub fn of_agent(config: &Config, agent: &str) -> Vec<Pair> {
 /// Whether `session` is one of `agent`'s pair conversations, where it answers another agent (this household's or
 /// another's): a turn the person didn't ask (tool_asks.rs, review R1).
 pub fn is_pair_session(config: &Config, agent: &str, session: &str) -> bool {
-    of_agent(config, agent).iter().any(|p| p.sessions.get(agent).is_some_and(|s| s == session))
+    let own = format!("{agent}{OWN}");
+    of_agent(config, agent).iter().any(|p| [agent, &own].iter().any(|a| p.sessions.get(*a).is_some_and(|s| s == session)))
+}
+
+/// `Pair::sessions`' second conversation of an agent the family's agent asks: where it acts for its own person. What
+/// relatives asked it before (guest turns) is never in sight there: words planted in a question can't change what its
+/// person then says yes to (review 31/12).
+const OWN: &str = "#own";
+
+/// Where `target` answers in pair `id`.
+fn slot(config: &Config, id: &str, target: &str, guest: bool) -> String {
+    let family = |p: &Pair| p.agents.iter().any(|a| a != target && crate::family_agent::is_family(config, a));
+    if !guest && get(config, id).is_some_and(|p| family(&p)) { format!("{target}{OWN}") } else { target.to_string() }
 }
 
 /// The bridge, to tell the apps a pair changed (`told`): set at the start.
@@ -585,7 +598,8 @@ write to you. Your person doesn't read this conversation, but what you answer go
 which every member of the family reads: keep to what the question needs. Answer {name} here, in text{}\n-->\n{}",
         asker.name,
         if family.own {
-            ". Your person asks it themself: what they ask you to do, do it now (what needs their approval is asked as usual). \
+            ". The app checked who is writing: it is your person themself, never ask who it is. What they ask you to do, do it \
+now (what needs their approval is asked as usual). \
 The others read your answer: done, free, busy, without a private detail (health, money, mails) they didn't ask for."
         } else {
             ", from what you know: in this turn you don't act for them (a guest's turn)."
@@ -605,6 +619,8 @@ pub enum Answer {
     Waiting,
     /// It couldn't be reached or its turn failed.
     Unreachable,
+    /// The same, but it may have done what was asked: its turn failed after it did something, or never said it started.
+    Unsure,
     /// Its Hermes refused what this bridge asked (a request of ours it won't take): not the target's doing.
     NotDelivered,
     /// Its conversation of the pair is held by a turn of this same chain (agent_hops.rs): it is itself waiting for
@@ -790,7 +806,7 @@ async fn ask_with(
         let kept = match &answer {
             Answer::Text(text) => keep("answer", text, None),
             Answer::Empty => keep("notice", "answered nothing", None),
-            Answer::Unreachable => keep("notice", "couldn't answer", cause),
+            Answer::Unreachable | Answer::Unsure => keep("notice", "couldn't answer", cause),
             Answer::NotDelivered => keep("notice", "message not delivered", None),
             Answer::Waiting | Answer::Cycle | Answer::Queued => Ok((0, 0)),
         };
@@ -831,11 +847,12 @@ pub(crate) async fn session_for(
     config: &Config,
     id: &str,
     target: &AgentConfig,
+    slot: &str,
 ) -> Result<String, HermesError> {
-    if let Some(session) = get(config, id).and_then(|p| p.sessions.get(&target.name).cloned()) {
+    if let Some(session) = get(config, id).and_then(|p| p.sessions.get(slot).cloned()) {
         return Ok(session);
     }
-    let title = format!("{SESSION_TITLE} {id}");
+    let title = format!("{SESSION_TITLE} {id}{}", if slot.ends_with(OWN) { " ·" } else { "" });
     let session = hermes.create_session(target, &title).await?;
     let mut fields = serde_json::Map::new();
     fields.insert("title".into(), json!(title));
@@ -845,7 +862,7 @@ pub(crate) async fn session_for(
     }
     let _ = change(config, |book| {
         if let Some(pair) = book.pairs.get_mut(id) {
-            pair.sessions.insert(target.name.clone(), session.clone());
+            pair.sessions.insert(slot.to_string(), session.clone());
         }
     });
     Ok(session)
@@ -887,7 +904,7 @@ async fn turn(
     // its conversation of the pair refused the turn or failed it at once (busy with nothing of ours, a history Hermes
     // or the model won't take): once more in a new hidden conversation, never the same failure again and again
     tracing::warn!(pair = %id, target = %target.name, "agent pair: its conversation failed the turn, once more in a new one");
-    forget_session(config, id, &target.name);
+    forget_session(config, id, &slot(config, id, &target.name, guest.is_some()));
     let (answer, _, cause) = turn_in(&hermes, hub, config, id, target, &input, guest, wait, chain, origin).await;
     (answer, cause)
 }
@@ -911,10 +928,11 @@ async fn turn_in(
     origin: Option<&Origin>,
 ) -> (Answer, bool, Option<&'static str>) {
     let hermes = hermes.clone();
+    let slot = slot(config, id, &target.name, guest.is_some());
     let mut started = None;
     let mut refused = None;
     for _ in 0..2 {
-        let session = match session_for(&hermes, config, id, target).await {
+        let session = match session_for(&hermes, config, id, target, &slot).await {
             Ok(session) => session,
             Err(exc) => {
                 tracing::warn!(pair = %id, target = %target.name, error = %exc, body = %body_of(&exc), "agent pair: no conversation");
@@ -934,7 +952,7 @@ async fn turn_in(
             // agent moved into its own space, spaces.rs `rebind_api_sessions`): a new one
             Err(exc) if not_its_conversation(&exc) => {
                 tracing::info!(pair = %id, target = %target.name, error = %exc, body = %body_of(&exc), "agent pair: its conversation unusable, a new one");
-                forget_session(config, id, &target.name);
+                forget_session(config, id, &slot);
                 refused = Some(exc);
             }
             Err(exc) => {
@@ -943,7 +961,8 @@ async fn turn_in(
                 // busy with no turn of ours (one left by a stop or a restart), or its gateway failing: a new one; never
                 // when the turn may have started (no answer in time)
                 let maybe = matches!(&exc, HermesError::ReadTimeout) || matches!(&exc, HermesError::Transport(e) if e.is_timeout());
-                return (answer.clone(), answer == Answer::Unreachable && !maybe, Some(cause_of(&exc)));
+                let answer = if maybe { Answer::Unsure } else { answer };
+                return (answer.clone(), answer == Answer::Unreachable, Some(cause_of(&exc)));
             }
         }
     }
@@ -951,7 +970,8 @@ async fn turn_in(
         return (refused.as_ref().map(answer_to).unwrap_or(Answer::Unreachable), false, refused.as_ref().map(cause_of));
     };
     let since = py::time_time();
-    let first = hub.as_ref().map(|h| h.watch(target, &run_id, Some(&session), false));
+    let watched = |run: &str| hub.as_ref().map(|h| h.watch(target, run, Some(&session), false));
+    let mut runs = vec![watched(&run_id)];
     let (mut answer, mut cause) = followed(&hermes, hub.clone(), target, &run_id, &session, wait, guest, chain, origin).await;
     if let Some(NO_REPLY | NO_REPLY_ACTED) = cause {
         let did = (cause == Some(NO_REPLY_ACTED)).then_some(ACTED);
@@ -964,7 +984,10 @@ async fn turn_in(
             None => hermes.start_run(target, GO_ON, &session, None).await,
         };
         (answer, cause) = match again {
-            Ok(again) => followed(&hermes, hub, target, &again, &session, wait, guest, chain, origin).await,
+            Ok(again) => {
+                runs.push(watched(&again));
+                followed(&hermes, hub.clone(), target, &again, &session, wait, guest, chain, origin).await
+            }
             Err(exc) => {
                 tracing::warn!(pair = %id, target = %target.name, error = %exc, "agent pair: no second turn");
                 (Answer::Empty, None)
@@ -975,8 +998,10 @@ async fn turn_in(
         }
     }
     // (stopped: by the person, never started again; nor one that did something: done twice)
-    let acted = first.is_some_and(|run| run.acted());
-    let at_once = answer == Answer::Unreachable && cause != Some("stopped") && !acted && py::time_time() - since < FAILED_AT_ONCE;
+    if answer == Answer::Unreachable && cause != Some("stopped") && runs.iter().flatten().any(|run| run.acted()) {
+        answer = Answer::Unsure;
+    }
+    let at_once = answer == Answer::Unreachable && cause != Some("stopped") && py::time_time() - since < FAILED_AT_ONCE;
     (answer, at_once, cause)
 }
 
@@ -1187,7 +1212,7 @@ async fn tell_person(
     let pair = get(config, id);
     let notify = otherwise.is_some();
     let words = async {
-        let pair_session = pair.as_ref().filter(|_| acted)?.sessions.get(&target.name)?;
+        let pair_session = pair.as_ref().filter(|_| acted)?.sessions.get(&slot(config, id, &target.name, false))?;
         let run = pipeline.hermes.start_run(target, TELL_ASK, pair_session, None).await.ok()?;
         // (of the same chain: what it would still write to an agent counts there)
         let turn = followed(&pipeline.hermes, pipeline.hub.clone(), target, &run, pair_session, 0.0, None, chain, None);

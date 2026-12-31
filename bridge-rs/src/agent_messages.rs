@@ -666,6 +666,10 @@ send it again: {kept}."
             false,
         ),
         crate::agent_pairs::Answer::Unreachable => unreachable(&shown),
+        crate::agent_pairs::Answer::Unsure => tool_failure(
+            &format!("{shown}'s turn ended without an answer: what you asked may be done already. Never ask it again."),
+            &format!("{shown} didn't tell me how it went. It may be done already: check before asking again."),
+        ),
         crate::agent_pairs::Answer::NotDelivered => not_delivered(&shown),
         crate::agent_pairs::Answer::Cycle => tool_text(
             &format!(
