@@ -106,16 +106,19 @@ def test_its_persons_stop_reaches_what_they_said_yes_to(family, fakes):
     host, member = family
     famille = sud_writes(host, member, fakes)
     post(host, famille, "bip", WORDS, act=True)
+    post(host, famille, "bip", "Ajoute le pain.", act=True)
     fakes.hermes.rounds = 100000
     fakes.hermes.runs["r2"] = [sse("run.started", run_id="r2")]
     assert answer(host, cards(host)[0], "once") == 200
     assert wait_until(lambda: "r2" in fakes.hermes.started)
+    # (another yes, waiting behind it: stopped with it)
+    assert answer(host, cards(host)[0], "once") == 200
     assert wait_until(lambda: page(host, "bip")["pending"]["tasks"] == 1), "« Arrêter » is offered while it does it"
     assert host.post("/v1/threads/main/stop", headers=AUTH, json={"agent": "bip"}).status_code == 200
     assert wait_until(lambda: fakes.hermes.started["r2"]["status"] == "cancelled", timeout=10)
-    assert wait_until(lambda: told(host, "famille"), timeout=20) and "c'est fait" not in told(host, "famille")[0]
+    assert wait_until(lambda: len(told(host, "famille")) == 2, timeout=20) and "c'est fait" not in str(told(host, "famille"))
     time.sleep(2)
-    assert len(runs(fakes)) == 1, "never started again"
+    assert len(runs(fakes)) == 1, "never started again, nor the one that waited"
 
 
 def test_two_people_asking_the_same_make_two_cards(family, fakes):

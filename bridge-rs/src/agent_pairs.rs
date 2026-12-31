@@ -139,6 +139,25 @@ fn pair_origins() -> std::sync::MutexGuard<'static, PairOrigins> {
     PAIR_ORIGINS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The conversations stopped lately: the agent, its sessions, whether it was its main one, and when. An ask from there may
+/// still wait for its turn (`ask_with`), longer than a run is remembered.
+#[allow(clippy::type_complexity)]
+static STOPS: Mutex<Vec<(String, Vec<String>, bool, f64)>> = Mutex::new(Vec::new());
+
+/// `agent`'s conversation (`sessions`) stopped by its person (jobs.rs `stop_launched`).
+pub fn note_stop(agent: &str, sessions: &[String], main: bool) {
+    let now = py::time_time();
+    let mut stops = STOPS.lock().unwrap_or_else(|e| e.into_inner());
+    stops.retain(|s| now - s.3 < 2.0 * APPROVAL_WAIT);
+    stops.push((agent.to_string(), sessions.to_vec(), main, now));
+}
+
+fn stopped_since(origin: &Origin, at: f64) -> bool {
+    let here = |sessions: &[String], main: bool| origin.session.as_ref().map_or(main, |s| sessions.contains(s));
+    let stops = STOPS.lock().unwrap_or_else(|e| e.into_inner());
+    stops.iter().any(|(agent, sessions, main, when)| *when >= at && *agent == origin.agent && here(sessions, *main))
+}
+
 struct OriginGuard {
     run_id: String,
     session_key: (String, String),
@@ -771,27 +790,16 @@ async fn ask_with(
     if let Err(exc) = record_with(config, asker, &target.name, "ask", message, py::time_time(), None, session.as_deref()) {
         tracing::warn!(agent = %asker, target = %target.name, error = %exc, "agent pair: the ask not kept");
     }
+    let asked_at = py::time_time();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
     let (tx, mut rx) = tokio::sync::oneshot::channel::<Answer>();
     let (http, config, asker, target, chain) =
         (http.clone(), config.clone(), asker.to_string(), target.clone(), chain.map(str::to_string));
     tokio::spawn(async move {
-        // stopped by the person while it waited for this conversation: nothing starts any more
-        let asker_run = origin.clone().filter(|o| o.run.is_some() || o.job.is_some());
-        let (stop_hub, stop_config) = (hub.clone(), config.clone());
-        let stopped = || asker_run.as_ref().is_some_and(|o| crate::jobs::turn_stopped(stop_hub.as_ref(), &stop_config, &o.agent, o.run.as_deref()));
-        let mut stop_seen = false;
         let _turn = match held {
             Some(guard) => guard,
             None => {
-                // (looked at while it waits: a stop is forgotten with its turn, runs.rs `FINISHED_RETENTION_SECONDS`)
-                let mut turn = Box::pin(lock.lock_owned());
-                let guard = loop {
-                    tokio::select! {
-                        guard = &mut turn => break guard,
-                        _ = tokio::time::sleep(Duration::from_secs(60)) => stop_seen |= stopped(),
-                    }
-                };
+                let guard = lock.lock_owned().await;
                 match &chain {
                     Some(chain) => holders().insert(key.clone(), chain.clone()),
                     None => holders().remove(&key),
@@ -802,7 +810,12 @@ async fn ask_with(
         let _ = started_tx.send(());
         // a relative's turn closes this agent's private bridge tools while it goes on (shared_pages.rs)
         let marked = guest.is_some().then(|| crate::peers::household_turn_began(&target.name));
-        let (answer, cause) = match stop_seen || stopped() {
+        // stopped by the person while it waited for this conversation: nothing starts any more
+        let stopped = origin.as_ref().is_some_and(|o| {
+            let run = (o.run.is_some() || o.job.is_some()) && crate::jobs::turn_stopped(hub.as_ref(), &config, &o.agent, o.run.as_deref());
+            run || stopped_since(o, asked_at)
+        });
+        let (answer, cause) = match stopped {
             true => (Answer::Unreachable, Some("stopped")),
             false => turn(&http, hub, &config, &id, &target, &input, guest.as_deref(), wait, chain.as_deref(), origin.as_ref()).await,
         };
@@ -977,7 +990,7 @@ async fn turn_in(
                 // busy with no turn of ours (one left by a stop or a restart), or its gateway failing: a new one; never
                 // when the turn may have started (no answer in time, or one that can't be read: hermes.rs `start_request`)
                 let maybe = matches!(&exc, HermesError::ReadTimeout)
-                    || matches!(&exc, HermesError::Transport(e) if e.is_timeout())
+                    || matches!(&exc, HermesError::Transport(e) if e.is_timeout() || !e.is_connect())
                     || matches!(&exc, HermesError::Http { status: 502, body } if body == "no run id");
                 let answer = if maybe { Answer::Unsure } else { answer };
                 return (answer.clone(), answer == Answer::Unreachable, Some(cause_of(&exc)));

@@ -2511,7 +2511,10 @@ impl RunHub {
             // tool failing again and again stops the turn (`same_failure`)
             self.brake_failure(sub, &mut st, &event);
         }
-        if kind == "tool.completed" && !crate::turn_restart::read_only(&crate::loop_brake::event_tool(&event.data)) {
+        if kind == "tool.completed"
+            && !crate::loop_brake::completed_with_error(&event.data)
+            && !crate::turn_restart::read_only(&crate::loop_brake::event_tool(&event.data))
+        {
             st.did = true;
         }
         if kind == "tool.started" {
