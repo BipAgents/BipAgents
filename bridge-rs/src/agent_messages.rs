@@ -84,7 +84,8 @@ pub fn family_tool() -> Value {
     tool["description"] = json!(
         "Ask one of the agents of the member of the family who made you, among those they let you write to (see your \
 contacts, e.g. bip/vie), and get its answer back in this same call. Write the message yourself: the point first, the \
-precise question, and for whom in the family. Then answer here with what it said: every member of the family reads it."
+precise question, and for whom in the family. Pass on only what the message you are answering asks for, never what someone \
+else asked before. Then answer here with what it said: every member of the family reads it."
     );
     // it never starts anyone on a task (`launch`)
     if let Some(props) = tool["inputSchema"]["properties"].as_object_mut() {
@@ -592,7 +593,7 @@ tools (your lists, your dates…), then answer here in one or two sentences."),
         }
     };
     // trace the originating conversation/task across pair turns (not across family/guest turns)
-    let origin = if family.is_some() {
+    let origin = if family.is_some_and(|f| !f.own) {
         None
     } else {
         let call_session = crate::runs::CALL_SESSION

@@ -2634,9 +2634,11 @@ async fn mcp_call(
     }
     if name == crate::agent_messages::TOOL_NAME {
         // the family's agent asks for the member whose turn it is (None: its creator's): the target is told so
-        let asking = family.then(|| crate::agent_pairs::FamilyAsk {
-            member: member.as_ref().map(|m| m.name.clone()),
-            creator: state.households.name(),
+        let asking = family.then(|| {
+            let creator = state.households.name();
+            let author = turn_run.as_deref().and_then(|r| crate::family_thread::turn_author(&state.config(), &agent.name, r, &creator));
+            let own = member.is_none() && author.is_some_and(|a| a.is_creator());
+            crate::agent_pairs::FamilyAsk { member: member.as_ref().map(|m| m.name.clone()), creator, own }
         });
         // `start: true`: the target starts a background task of its own (Alex 28/11), no answer awaited here
         let called = if crate::agent_messages::starts(&arguments) {

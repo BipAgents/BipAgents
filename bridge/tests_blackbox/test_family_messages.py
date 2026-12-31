@@ -24,10 +24,11 @@ def switch(bridge, on):
     assert bridge.put("/v1/agent-rules/family", headers=AUTH, json={"on": on}).json()["family_talks"] is on
 
 
-def chat(bridge, fakes, agent):
+def chat(bridge, fakes, agent, first=()):
     fakes.hermes.rounds = 100000
     for i in range(1, 10):
         fakes.hermes.runs[f"r{i}"] = []
+    fakes.hermes.runs["r1"] = list(first)
     sent = bridge.post("/v1/threads/main/messages", headers=AUTH,
                        json={"agent": agent, "text": "Transmets le plan à Famille", "client_id": "send-the-plan"})
     assert sent.json()["state"] == "started", sent.text
@@ -193,6 +194,43 @@ def test_the_family_agent_answers_a_bip_in_place(bridges, fakes):
         gate.set()
         thread.join(timeout=10)
     assert "C'est sur la liste." in text_of(result[0])
+
+
+def test_an_agent_acts_for_its_own_person_only_when_the_family_agent_asks(bridges, fakes):
+    """Alex 31/12: he writes to the family's agent, his Bip does it and says it in its own conversation; asked for a
+    relative, it answers and never acts."""
+    host, member = homes(bridges, fakes)
+    switch(host, True)
+    gate = threading.Event()
+    sender = chat(host, fakes, "famille", [sse("run.started", run_id="r1"), gate, sse("run.completed", run_id="r1", output="C'est fait.")])
+    fakes.hermes.runs["r2"] = [sse("run.started", run_id="r2"), sse("tool.started", run_id="r2", tool="mcp__bipagents__calendar_add"),
+                               sse("run.completed", run_id="r2", output="C'est fait.")]
+    fakes.hermes.run_outputs.update(r2="C'est fait.", r3="J'ai déplacé ton rendez-vous à 10 h.")
+    fakes.hermes.rounds = 1
+    assert "C'est fait." in text_of(post(host, sender, "bip", "Déplace mon rendez-vous à 10 h."))
+    run = fakes.hermes.started["r2"]
+    assert run["guest_turn"] is None and "do it now" in run["input"]
+    told = lambda: [(i["title"], i["text"]) for i in page(host, "bip")["items"] if i["kind"] == "boite"]
+    assert wait_until(lambda: told() == [("Demandé par Famille", "J'ai déplacé ton rendez-vous à 10 h.")]), told()
+    # Sud, a relative, asks there for the same thing
+    gate.set()
+    assert wait_until(lambda: page(host, "famille")["pending"]["run"] is None)
+    fakes.hermes.run_outputs["r5"] = "Il est à 10 h."
+    fakes.hermes.runs["r5"] = [sse("run.started", run_id="r5"), sse("run.completed", run_id="r5", output="Il est à 10 h.")]
+    asked = member.post("/v1/threads/main/messages", headers=AUTH,
+                        json={"agent": "famille__nord", "text": "Demande à Bip d'annuler son rendez-vous", "client_id": "for-her-1"})
+    assert asked.status_code == 200 and asked.json()["state"] == "started", asked.text
+    assert wait_until(lambda: "r4" in fakes.hermes.started)
+    hers = agent_token(host, "famille"), fakes.hermes.started["r4"]["session_id"]
+    post(host, hers, "bip", "Annule le rendez-vous.")
+    run = fakes.hermes.started["r5"]
+    assert run["agent"] == "bip" and run["guest_turn"] and "you don't act for them" in run["input"]
+    assert len(told()) == 1 and "r6" not in fakes.hermes.started
+    # what it did for the family's agent, it knows when its person answers it there
+    said = host.post("/v1/threads/main/messages", headers=AUTH,
+                     json={"agent": "bip", "text": "Remets-le à 11 h", "client_id": "back-to-eleven"})
+    assert said.json()["state"] == "started", said.text
+    assert "J'ai déplacé ton rendez-vous à 10 h." in str(fakes.hermes.started["r6"]["input"])
 
 
 def test_family_messages_count_towards_the_same_cap(bridges, fakes):

@@ -155,6 +155,15 @@ pub fn unframe(text: &str) -> Option<(Author, String)> {
     Some((author, rest))
 }
 
+/// Words steered into a turn of the family's conversation, taken back for the next one (msg_queue.rs): who wrote them, as
+/// the queue keeps it, and the words without the frame. A relative's never pass for the creator's.
+pub fn written_by(text: &str) -> (Option<Value>, String) {
+    match unframe(text) {
+        Some((author, words)) => (Some(author.to_value()), words),
+        None => (None, text.to_string()),
+    }
+}
+
 /// Whether `agent` is a family agent of this place (one common conversation).
 pub fn is_common(config: &Config, agent: &str) -> bool {
     crate::family_agent::is_family(config, agent)
@@ -208,7 +217,7 @@ static CREATOR_TURNS: LazyLock<std::sync::Mutex<std::collections::VecDeque<(Stri
     LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
 const CREATOR_TURNS_KEPT: usize = 200;
 
-fn note_creator_turn(agent: &str, run_id: &str) {
+pub(crate) fn note_creator_turn(agent: &str, run_id: &str) {
     let mut turns = CREATOR_TURNS.lock().unwrap_or_else(|e| e.into_inner());
     turns.push_back((agent.to_string(), run_id.to_string()));
     while turns.len() > CREATOR_TURNS_KEPT {
@@ -613,9 +622,6 @@ pub fn said(state: &AppState, agent: &AgentConfig, author: &Author, words: &str,
 /// is noted in her entry (who writes, her tokens), and its end tells everyone its reply.
 pub fn started(state: &AppState, agent: &AgentConfig, run_id: &str, author: &Author, tip: &str, queued: bool) {
     let config = state.config();
-    if author.is_creator() {
-        note_creator_turn(&agent.name, run_id);
-    }
     let key = (!author.is_creator()).then(|| {
         let key = entry(&config, &agent.name, &author.household, Some(&author.name)).unwrap_or_else(|_| key_of(&agent.name, &author.household));
         let _ = shares::update(&shares::owner_path(&config), |data| {
@@ -670,7 +676,11 @@ pub fn started_queued(agent: &AgentConfig, run_id: &str, by: Option<&Value>, tip
     if !is_common(&state.config(), &agent.name) {
         return;
     }
-    let author = by.and_then(Author::of_value).unwrap_or_else(|| Author::creator(&state.households.name()));
+    let known = by.and_then(Author::of_value);
+    if known.as_ref().is_some_and(Author::is_creator) {
+        note_creator_turn(&agent.name, run_id); // (never when nobody says who wrote it)
+    }
+    let author = known.unwrap_or_else(|| Author::creator(&state.households.name()));
     started(state, agent, run_id, &author, tip, true);
 }
 
