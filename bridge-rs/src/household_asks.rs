@@ -211,7 +211,7 @@ fn state_of(answer: &Answer) -> Value {
         Answer::Queued => json!({"state": "queued"}),
         Answer::NotDelivered => json!({"state": "not_delivered"}),
         // a relative's turn never writes to an agent (no message_agent there): no chain crosses
-        Answer::Unreachable | Answer::Cycle => json!({"state": "unreachable"}),
+        Answer::Unreachable | Answer::Unsure | Answer::Cycle => json!({"state": "unreachable"}),
     }
 }
 
@@ -279,7 +279,7 @@ async fn tell_late(state: &AppState, household: &str, from: &str, to: &str, answ
     let (kind, text) = match answer {
         Answer::Text(text) => ("answer", text.clone()),
         Answer::Empty => ("notice", "answered nothing".to_string()),
-        Answer::Unreachable | Answer::Cycle => ("notice", "couldn't answer".to_string()),
+        Answer::Unreachable | Answer::Unsure | Answer::Cycle => ("notice", "couldn't answer".to_string()),
         Answer::NotDelivered => ("notice", "message not delivered".to_string()),
         Answer::Waiting | Answer::Queued => return,
     };

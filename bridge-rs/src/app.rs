@@ -341,6 +341,7 @@ impl AppState {
         self.spawn(crate::mail_rules::run_forever(self.clone())); // standing mail rules: resumes, weekly line
         crate::held_approvals::start(self); // what turns nobody follows ask: kept as cards, never waited for
         self.spawn(crate::door_tls::announce_forever(self.clone())); // our door's certificate to linked households
+        self.spawn(crate::family_cards::run_forever(self.clone())); // what the family asked: cut by a restart, unanswered, told
         self.spawn(crate::rules_live::run_forever(self.clone())); // our side of « Entre tes agents » to them
         // « le socle » (1.2): the 1.1 switches dropped, web search and memory back on in each profile, once; then the
         // connected tools « pour tous », every minute
@@ -1584,6 +1585,10 @@ async fn bridge_card(
             return Err(HttpError::new(403, "this card is a family member's: they answer it"));
         }
         return Ok(Some(routine_card(state, agent, id, &body.choice).await?));
+    }
+    // someone of the family has this agent act (family_cards.rs): « Oui » does it, once
+    if let Some(id) = run_id.strip_prefix(crate::family_cards::RUN_PREFIX) {
+        return Ok(Some(crate::family_cards::approve(state, &agent.name, id, &body.choice).await?));
     }
     // agents at their cap of messages between them (agent_hops.rs): « Oui » is « Continuer », the chain starts over
     if let Some(id) = run_id.strip_prefix(crate::agent_hops::RUN_PREFIX) {

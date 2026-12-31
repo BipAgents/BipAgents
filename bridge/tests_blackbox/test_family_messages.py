@@ -225,6 +225,8 @@ def test_an_agent_acts_for_its_own_person_only_when_the_family_agent_asks(bridge
     post(host, hers, "bip", "Annule le rendez-vous.")
     run = fakes.hermes.started["r5"]
     assert run["agent"] == "bip" and run["guest_turn"] and "you don't act for them" in run["input"]
+    # never in the conversation where it acts: what she asks there would stay under its eyes at its person's next ask
+    assert run["session_id"] != fakes.hermes.started["r2"]["session_id"]
     assert len(told()) == 1 and "r6" not in fakes.hermes.started
     # what it did for the family's agent, it knows when its person answers it there
     said = host.post("/v1/threads/main/messages", headers=AUTH,

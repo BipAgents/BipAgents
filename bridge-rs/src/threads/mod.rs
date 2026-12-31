@@ -2053,7 +2053,9 @@ async fn local_page(
         let sessions: Vec<String> = segments.iter().map(|s| s.session_id.clone()).collect();
         tokio::task::spawn_blocking(move || {
             let all = crate::jobs::launched_all(&c, &name, &sessions, main);
-            (crate::jobs::launched_from(&c, &name, &sessions, main).len(), all)
+            // (and what another agent asked is doing for it, its own once its person said yes: family_cards.rs)
+            let asked = crate::agent_pairs::active_turns_from(&name, &sessions, main, &Default::default()).len();
+            (crate::jobs::launched_from(&c, &name, &sessions, main).len() + asked, all)
         })
         .await
         .unwrap_or_default()

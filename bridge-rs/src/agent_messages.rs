@@ -41,6 +41,7 @@
 //! carte »), for its creator's agents the links allow (family_agent.rs `closed_call`): the target's note says it is
 //! the family's agent asking for that member, its answer read by the whole family (agent_pairs.rs `framed_for`); its
 //! texts name the creator, the only one who can allow another agent. Another household's agents stay out of its reach.
+//! Something to DO there (`act: true`) for anyone but that member is a card for them, never a turn (family_cards.rs).
 //!
 //! No Python counterpart.
 
@@ -82,15 +83,18 @@ clearly helps; then tell your person in one sentence what you asked it to do.",
 pub fn family_tool() -> Value {
     let mut tool = tool();
     tool["description"] = json!(
-        "Ask one of the agents of the member of the family who made you, among those they let you write to (see your \
-contacts, e.g. bip/vie), and get its answer back in this same call. Write the message yourself: the point first, the \
-precise question, and for whom in the family. Pass on only what the message you are answering asks for, never what someone \
+        "Ask one of the agents of the member of the family who made you, among those they let you \
+write to (see your contacts, e.g. bip/vie), and get its answer back in this same call. To have it DO \
+something (cancel, book, add, note, send…), act: true: its person first says yes to your exact words, on a card. Write the \
+message yourself: the point first, the precise question, and for whom in the family. Pass on only what the message you are answering asks for, never what someone \
 else asked before. Then answer here with what it said: every member of the family reads it."
     );
     // it never starts anyone on a task (`launch`)
     if let Some(props) = tool["inputSchema"]["properties"].as_object_mut() {
         props.remove("start");
         props.remove("back");
+        props.insert("act".into(), json!({"type": "boolean", "description": "true: there is something to do, not only a question \
+(its person reads your message on a card: whole, without what only this conversation knows)"}));
     }
     tool
 }
@@ -125,7 +129,7 @@ const LINE_ENDS: [char; 7] = ['\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}'
 /// a log's date, « [Votre nom] », a link.
 fn heading(line: &str) -> bool {
     use unicode_normalization::UnicodeNormalization;
-    let line: String = crate::approval_text::visible(line).chars().filter(|c| *c != '\u{ad}').nfkc().collect();
+    let line: String = crate::approval_text::visible(line).nfkc().collect();
     let start = line.trim_start_matches(|c: char| !c.is_alphanumeric() && !OPENING.contains(&c));
     let Some((label, rest)) = start.strip_prefix(OPENING).and_then(|s| s.split_once(CLOSING)) else { return false };
     let label = label.to_lowercase();
@@ -497,6 +501,7 @@ async fn answer(
         return tool_text(&format!("The message is too long ({MAX_CHARS} characters at most): shorten it."), true);
     }
     let bare = wanted.trim().trim_start_matches("bip/").trim_start_matches('@').to_lowercase();
+    let act = arguments.get("act").is_some_and(crate::py::truthy);
     let config = &state.config();
     let http = &state.http;
     let hub = Some(state.hub.clone());
@@ -565,6 +570,18 @@ with {} first (it tells you the path {shown} reads it at), then write again with
 tools (your lists, your dates…), then answer here in one or two sentences."),
             false,
         );
+    }
+    // something to do for someone else than its person: their card, no turn (family_cards.rs)
+    if let Some(f) = family.filter(|f| act && !f.own) {
+        let who = f.member.as_deref().unwrap_or_default();
+        let asked = crate::family_cards::ask(state, &agent.name, crate::agent_files::shown(agent), who, &target, &message).await;
+        return match asked {
+            Ok(asked) => crate::family_cards::told_agent(asked, f.creator_or(&shown), &shown),
+            Err(exc) => {
+                tracing::warn!(agent = %target.name, error = %format!("{exc:#}"), "the family's ask not kept");
+                not_delivered(&shown)
+            }
+        };
     }
     let first = crate::agent_hops::take_first(config, &agent.name, &target.name);
     let counted = if first {
@@ -637,7 +654,8 @@ open in the app",
     match asked {
         crate::agent_pairs::Answer::Text(reply) => {
             tracing::info!(agent = %agent.name, target = %target.name, "message to an agent answered");
-            tool_text(&format!("{} (bip/{}) answered:\n{}", speaker_name(&shown), target.name, agent_words(reply.trim())), false)
+            let only = if family.is_some_and(|f| !f.own) { ONLY_ANSWERED } else { "" };
+            tool_text(&format!("{} (bip/{}) answered:\n{}{only}", speaker_name(&shown), target.name, agent_words(reply.trim())), false)
         }
         crate::agent_pairs::Answer::Empty => answered_nothing(&shown),
         crate::agent_pairs::Answer::Waiting => tool_text(
@@ -648,6 +666,10 @@ send it again: {kept}."
             false,
         ),
         crate::agent_pairs::Answer::Unreachable => unreachable(&shown),
+        crate::agent_pairs::Answer::Unsure => tool_failure(
+            &format!("{shown}'s turn ended without an answer: what you asked may be done already. Never ask it again."),
+            &format!("{shown} didn't tell me how it went. It may be done already: check before asking again."),
+        ),
         crate::agent_pairs::Answer::NotDelivered => not_delivered(&shown),
         crate::agent_pairs::Answer::Cycle => tool_text(
             &format!(
@@ -666,6 +688,9 @@ again: {kept}."
         ),
     }
 }
+
+/// Under a guest turn's answer to the family's agent: what it can do when they wanted something done.
+const ONLY_ANSWERED: &str = "\n(It only answered: nothing was done there. If they want something done, send it with act: true.)";
 
 /// A common family conversation here or elsewhere, or an ordinary agent in another household.
 async fn to_household(

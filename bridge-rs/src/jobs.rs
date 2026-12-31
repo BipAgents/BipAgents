@@ -3018,6 +3018,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         let config = self.config.get();
         let mut count = 0;
         let mut stopped_jobs = std::collections::HashSet::new();
+        crate::agent_pairs::note_stop(&agent.name, sessions, main);
         for job in launched_from(&config, &agent.name, sessions, main) {
             let id = tk::str_or_empty(job.get("id"));
             stopped_jobs.insert(id.clone());

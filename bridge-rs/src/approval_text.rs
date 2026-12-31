@@ -142,9 +142,11 @@ static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t\x0B\x0C\r]+"
 
 /// A character that changes how the text around it reads without being seen: zero-width marks and joiners, bidi
 /// embeddings, overrides and isolates (U+202E turns « exe.txt » into « txt.exe »), the byte-order mark. The list of
-/// `cards::quoted`, plus U+061C, U+2060–2064 and U+FEFF (audit 11/11 BV-13).
+/// `cards::quoted`, plus U+061C, U+2060–2064 and U+FEFF (audit 11/11 BV-13), the soft hyphen, U+180E, the Hangul fillers and
+/// the tags and their like (U+E0000–E0FFF: whole sentences only a model reads).
 fn invisible(c: char) -> bool {
-    matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    matches!(c, '\u{ad}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2069}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// `text` without its invisible characters, its other control characters (but line breaks and tabs) as spaces: what an
@@ -868,6 +870,7 @@ mod tests {
 
     #[test]
     fn invisible_characters_never_reach_a_card() {
+        assert_eq!(visible("Annule\u{ad} le\u{180e} \u{3164}pain\u{e0050}\u{e0061}\u{e007f}\u{e0101}."), "Annule le pain.");
         let hidden = ['\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200b}', '\u{200c}', '\u{200d}',
                       '\u{200e}', '\u{200f}', '\u{feff}'];
         let seen = |d: &Described| {

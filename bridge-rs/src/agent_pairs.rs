@@ -27,7 +27,8 @@
 //! - **The family's agent** asks the same way (21/11): its note says it asks for a member of the family, from their
 //!   common conversation, which every member reads (`framed_for`); the pair is « Famille ⇄ Vie », the person's alone.
 //!   The target answers in a guest turn (Alex 21/11: what comes from someone else runs as a guest turn: it answers
-//!   from what it knows, never acts for them); it acts when its own person is the one writing there (`own`, Alex 31/12).
+//!   from what it knows, never acts for them); it acts when its own person is the one writing there (`own`, Alex 31/12),
+//!   or said yes to the card of what someone of the family asks (`approved`, family_cards.rs).
 //! - **The person's next message to either agent, in its main conversation, tells that agent once** what it said and
 //!   read in its pairs since (29/12: « je n'ai reçu aucun document ni message de compta », right under the exchange's
 //!   line): one hidden note (`take_note`, live_brief.rs `message_notes`), never in a conversation others read, and only of
@@ -136,6 +137,25 @@ static PAIR_ORIGINS: LazyLock<Mutex<PairOrigins>> = LazyLock::new(|| Mutex::new(
 
 fn pair_origins() -> std::sync::MutexGuard<'static, PairOrigins> {
     PAIR_ORIGINS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The conversations stopped lately: the agent, its sessions, whether it was its main one, and when. An ask from there may
+/// still wait for its turn (`ask_with`), longer than a run is remembered.
+#[allow(clippy::type_complexity)]
+static STOPS: Mutex<Vec<(String, Vec<String>, bool, f64)>> = Mutex::new(Vec::new());
+
+/// `agent`'s conversation (`sessions`) stopped by its person (jobs.rs `stop_launched`).
+pub fn note_stop(agent: &str, sessions: &[String], main: bool) {
+    let now = py::time_time();
+    let mut stops = STOPS.lock().unwrap_or_else(|e| e.into_inner());
+    stops.retain(|s| now - s.3 < 2.0 * APPROVAL_WAIT);
+    stops.push((agent.to_string(), sessions.to_vec(), main, now));
+}
+
+fn stopped_since(origin: &Origin, at: f64) -> bool {
+    let here = |sessions: &[String], main: bool| origin.session.as_ref().map_or(main, |s| sessions.contains(s));
+    let stops = STOPS.lock().unwrap_or_else(|e| e.into_inner());
+    stops.iter().any(|(agent, sessions, main, when)| *when >= at && *agent == origin.agent && here(sessions, *main))
 }
 
 struct OriginGuard {
@@ -321,6 +341,7 @@ pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Resu
             for kept in ["sessions", "told"] {
                 if let Some(map) = pair.get_mut(kept).and_then(Value::as_object_mut) {
                     map.shift_remove(&gone.agent);
+                    map.shift_remove(&format!("{}{OWN}", gone.agent));
                 }
             }
             agents.iter().filter_map(Value::as_str).any(|a| a != gone.agent && config.agents.contains_key(a))
@@ -352,7 +373,19 @@ pub fn of_agent(config: &Config, agent: &str) -> Vec<Pair> {
 /// Whether `session` is one of `agent`'s pair conversations, where it answers another agent (this household's or
 /// another's): a turn the person didn't ask (tool_asks.rs, review R1).
 pub fn is_pair_session(config: &Config, agent: &str, session: &str) -> bool {
-    of_agent(config, agent).iter().any(|p| p.sessions.get(agent).is_some_and(|s| s == session))
+    let own = format!("{agent}{OWN}");
+    of_agent(config, agent).iter().any(|p| [agent, &own].iter().any(|a| p.sessions.get(*a).is_some_and(|s| s == session)))
+}
+
+/// `Pair::sessions`' second conversation of an agent the family's agent asks: where it acts for its own person. What
+/// relatives asked it before (guest turns) is never in sight there: words planted in a question can't change what its
+/// person then says yes to (review 31/12).
+const OWN: &str = "#own";
+
+/// Where `target` answers in pair `id`.
+fn slot(config: &Config, id: &str, target: &str, guest: bool) -> String {
+    let family = |p: &Pair| p.agents.iter().any(|a| a != target && crate::family_agent::is_family(config, a));
+    if !guest && get(config, id).is_some_and(|p| family(&p)) { format!("{target}{OWN}") } else { target.to_string() }
 }
 
 /// The bridge, to tell the apps a pair changed (`told`): set at the start.
@@ -546,6 +579,8 @@ pub struct FamilyAsk {
     /// their agents asks. For anyone else it only answers: a relative never makes the creator's agents act (Alex 21/11,
     /// 31/12).
     pub own: bool,
+    /// The target's own person said yes to these very words (family_cards.rs): it acts, and answers them, not the family.
+    pub approved: bool,
 }
 
 impl FamilyAsk {
@@ -565,6 +600,16 @@ pub fn framed_for(asker: &AgentConfig, message: &str, family: Option<&FamilyAsk>
         None if family.creator_or("").is_empty() => "for your person".to_string(),
         None => format!("for your person ({})", tk::in_note_line(&family.creator)),
     };
+    if family.approved {
+        return format!(
+            "<!--bip:pair\nThis is your own conversation with {name} (@{}), the family's agent. It writes {whom}. Your person \
+read these exact words in the app and said yes: do it now (what needs their approval is asked as usual). Then answer in one \
+or two sentences, to your person. Really done: end your answer with {DONE_MARK} alone on its last line. Not done: say what \
+is missing, without it.\n-->\n{}",
+            asker.name,
+            crate::agent_messages::signed(asker, message)
+        );
+    }
     format!(
         "<!--bip:pair\nThis is your own conversation with {name} (@{}), the family's agent (your person's family): it \
 serves the whole family and writes to you from the family's common conversation, {whom}. Your person allowed it to \
@@ -572,10 +617,12 @@ write to you. Your person doesn't read this conversation, but what you answer go
 which every member of the family reads: keep to what the question needs. Answer {name} here, in text{}\n-->\n{}",
         asker.name,
         if family.own {
-            ". Your person asks it themself: what they ask you to do, do it now (what needs their approval is asked as usual). \
+            ". The app checked who is writing: it is your person themself, never ask who it is. What they ask you to do, do it \
+now (what needs their approval is asked as usual). \
 The others read your answer: done, free, busy, without a private detail (health, money, mails) they didn't ask for."
         } else {
-            ", from what you know: in this turn you don't act for them (a guest's turn)."
+            ", from what you know: in this turn you don't act for them (a guest's turn). Never a private thing about your \
+person (health, money, their mails, who they see or write to) they didn't ask you to share: say you keep it for them."
         },
         crate::agent_messages::signed(asker, message)
     )
@@ -592,6 +639,8 @@ pub enum Answer {
     Waiting,
     /// It couldn't be reached or its turn failed.
     Unreachable,
+    /// The same, but it may have done what was asked: its turn failed after it did something, or never said it started.
+    Unsure,
     /// Its Hermes refused what this bridge asked (a request of ours it won't take): not the target's doing.
     NotDelivered,
     /// Its conversation of the pair is held by a turn of this same chain (agent_hops.rs): it is itself waiting for
@@ -645,8 +694,37 @@ pub async fn ask_from_origin(
     let session = origin.as_ref().and_then(|o| crate::jobs::caller_session(hub.as_ref(), config, &asker.name, o.run.as_deref()));
     let input = framed_for(asker, message, family);
     let tell = tell.filter(|_| guest.is_none());
-    let asked = Asked { asker: &asker.name, said: message, input, guest, chain, origin, session, tell };
+    let asked = Asked { asker: &asker.name, said: message, input, guest, chain, origin, session, tell, approved: None, since: None };
     ask_with(http, hub, config, target, asked, wait).await.0
+}
+
+/// The family's agent's ask its person said yes to (family_cards.rs): the target's own turn, to its end; what it did, else
+/// what it answered, told in its conversation. Whether it did something and says it is done.
+/// `since`: when they said it (a stop after that stops it, wherever it is).
+pub(crate) async fn ask_approved(
+    state: &AppState,
+    asker: &AgentConfig,
+    target: &AgentConfig,
+    message: &str,
+    family: &FamilyAsk,
+    since: f64,
+) -> bool {
+    let (tx, end) = tokio::sync::oneshot::channel();
+    let asked = Asked {
+        asker: &asker.name,
+        said: message,
+        input: framed_for(asker, message, Some(family)),
+        guest: None,
+        chain: None,
+        // stopped with the target's main conversation, where its person said yes
+        origin: Some(Origin { agent: target.name.clone(), session: None, run: None, job: None }),
+        session: None,
+        tell: Some(crate::background_turn::Pipeline::of(state)),
+        approved: Some(tx),
+        since: Some(since),
+    };
+    ask_with(&state.http, Some(state.hub.clone()), &state.config(), target, asked, crate::agent_messages::ANSWER_SECONDS).await;
+    end.await.unwrap_or(false)
 }
 
 /// Another household's agent `remote` (`vie__alex`, shown « Vie (Alex) ») asks our `target` in their pair's
@@ -670,7 +748,7 @@ pub async fn ask_household(
     let signed = format!("Message from {name} (@{remote}): {}", agent_words(message.trim()));
     let input = format!("{}{signed}", household_note(shown, remote));
     let tools = crate::agent_shares::guest_tools(&crate::agent_shares::RELATIVE_TOOLS);
-    let asked = Asked { asker: remote, said: message, input, guest: Some(tools), chain: None, origin: None, session: None, tell: None };
+    let asked = Asked { asker: remote, said: message, input, guest: Some(tools), chain: None, origin: None, session: None, tell: None, approved: None, since: None };
     ask_with(http, hub, config, target, asked, wait).await
 }
 
@@ -686,6 +764,10 @@ struct Asked<'a> {
     session: Option<String>,
     /// Where the target's `<tell>` goes (None: a guest's turn, nothing told).
     tell: Option<crate::background_turn::Pipeline>,
+    /// Its person said yes to it (`ask_approved`): told here whether it is done.
+    approved: Option<tokio::sync::oneshot::Sender<bool>>,
+    /// When it was asked, if not now (`ask_approved`).
+    since: Option<f64>,
 }
 
 /// The ask, its turn in the target's conversation of the pair (one at a time): the answer within `wait`, and while
@@ -698,7 +780,7 @@ async fn ask_with(
     asked: Asked<'_>,
     wait: f64,
 ) -> (Answer, Option<tokio::sync::oneshot::Receiver<Answer>>) {
-    let Asked { asker, said: message, input, guest, chain, origin, session, tell } = asked;
+    let Asked { asker, said: message, input, guest, chain, origin, session, tell, approved, since } = asked;
     let id = pair_id(asker, &target.name);
     let key = lock_key(&id, &target.name);
     let lock = turn_lock(&key);
@@ -719,6 +801,7 @@ async fn ask_with(
     if let Err(exc) = record_with(config, asker, &target.name, "ask", message, py::time_time(), None, session.as_deref()) {
         tracing::warn!(agent = %asker, target = %target.name, error = %exc, "agent pair: the ask not kept");
     }
+    let asked_at = since.unwrap_or_else(py::time_time);
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
     let (tx, mut rx) = tokio::sync::oneshot::channel::<Answer>();
     let (http, config, asker, target, chain) =
@@ -739,7 +822,10 @@ async fn ask_with(
         // a relative's turn closes this agent's private bridge tools while it goes on (shared_pages.rs)
         let marked = guest.is_some().then(|| crate::peers::household_turn_began(&target.name));
         // stopped by the person while it waited for this conversation: nothing starts any more
-        let stopped = origin.as_ref().is_some_and(|o| crate::jobs::turn_stopped(hub.as_ref(), &config, &o.agent, o.run.as_deref()));
+        let stopped = origin.as_ref().is_some_and(|o| {
+            let run = (o.run.is_some() || o.job.is_some()) && crate::jobs::turn_stopped(hub.as_ref(), &config, &o.agent, o.run.as_deref());
+            run || stopped_since(o, asked_at)
+        });
         let (answer, cause) = match stopped {
             true => (Answer::Unreachable, Some("stopped")),
             false => turn(&http, hub, &config, &id, &target, &input, guest.as_deref(), wait, chain.as_deref(), origin.as_ref()).await,
@@ -748,6 +834,7 @@ async fn ask_with(
             crate::peers::household_turn_ended(mark);
         }
         holders().remove(&key);
+        let (answer, done) = if approved.is_some() { without_mark(answer) } else { (answer, false) };
         let at = py::time_time();
         // the asker's call over before (`Waiting`, `Queued`): it has not read this answer
         let session = session.filter(|_| !tx.is_closed());
@@ -755,16 +842,29 @@ async fn ask_with(
         let kept = match &answer {
             Answer::Text(text) => keep("answer", text, None),
             Answer::Empty => keep("notice", "answered nothing", None),
-            Answer::Unreachable => keep("notice", "couldn't answer", cause),
+            Answer::Unreachable | Answer::Unsure => keep("notice", "couldn't answer", cause),
             Answer::NotDelivered => keep("notice", "message not delivered", None),
             Answer::Waiting | Answer::Cycle | Answer::Queued => Ok((0, 0)),
         };
         if let Err(exc) = &kept {
             tracing::warn!(agent = %asker, target = %target.name, error = %exc, "agent pair: the answer not kept");
         }
+        // its person said yes: they read what came of it, whatever it is
+        let otherwise = approved.as_ref().map(|_| match &answer {
+            Answer::Text(text) => text.clone(),
+            _ => crate::card_place::missing_followup(crate::names::person_lang(&config, Some(&target.name))).to_string(),
+        });
+        let said = match &answer {
+            Answer::Text(text) => Some(text.clone()),
+            _ => None,
+        };
         let _ = tx.send(answer);
-        if let (Some(ACTED), Some(pipeline), Ok((message, _))) = (cause, &tell, &kept) {
-            tell_person(pipeline, &config, &asker, &target, &id, *message, chain.as_deref()).await;
+        let acted = matches!(cause, Some(ACTED | DID));
+        if let Some(end) = approved {
+            let _ = end.send(done && cause == Some(DID));
+        }
+        if let (true, Some(pipeline), Ok((message, _))) = (acted || otherwise.is_some(), &tell, &kept) {
+            tell_person(pipeline, &config, &asker, &target, &id, *message, chain.as_deref(), otherwise, said).await;
         }
     });
     // its conversation held by another exchange: queued past BUSY_WAIT, the asker told at once
@@ -787,11 +887,12 @@ pub(crate) async fn session_for(
     config: &Config,
     id: &str,
     target: &AgentConfig,
+    slot: &str,
 ) -> Result<String, HermesError> {
-    if let Some(session) = get(config, id).and_then(|p| p.sessions.get(&target.name).cloned()) {
+    if let Some(session) = get(config, id).and_then(|p| p.sessions.get(slot).cloned()) {
         return Ok(session);
     }
-    let title = format!("{SESSION_TITLE} {id}");
+    let title = format!("{SESSION_TITLE} {id}{}", if slot.ends_with(OWN) { " ·" } else { "" });
     let session = hermes.create_session(target, &title).await?;
     let mut fields = serde_json::Map::new();
     fields.insert("title".into(), json!(title));
@@ -801,7 +902,7 @@ pub(crate) async fn session_for(
     }
     let _ = change(config, |book| {
         if let Some(pair) = book.pairs.get_mut(id) {
-            pair.sessions.insert(target.name.clone(), session.clone());
+            pair.sessions.insert(slot.to_string(), session.clone());
         }
     });
     Ok(session)
@@ -843,7 +944,7 @@ async fn turn(
     // its conversation of the pair refused the turn or failed it at once (busy with nothing of ours, a history Hermes
     // or the model won't take): once more in a new hidden conversation, never the same failure again and again
     tracing::warn!(pair = %id, target = %target.name, "agent pair: its conversation failed the turn, once more in a new one");
-    forget_session(config, id, &target.name);
+    forget_session(config, id, &slot(config, id, &target.name, guest.is_some()));
     let (answer, _, cause) = turn_in(&hermes, hub, config, id, target, &input, guest, wait, chain, origin).await;
     (answer, cause)
 }
@@ -866,11 +967,13 @@ async fn turn_in(
     chain: Option<&str>,
     origin: Option<&Origin>,
 ) -> (Answer, bool, Option<&'static str>) {
+    let began = py::time_time();
     let hermes = hermes.clone();
+    let slot = slot(config, id, &target.name, guest.is_some());
     let mut started = None;
     let mut refused = None;
     for _ in 0..2 {
-        let session = match session_for(&hermes, config, id, target).await {
+        let session = match session_for(&hermes, config, id, target, &slot).await {
             Ok(session) => session,
             Err(exc) => {
                 tracing::warn!(pair = %id, target = %target.name, error = %exc, body = %body_of(&exc), "agent pair: no conversation");
@@ -890,13 +993,18 @@ async fn turn_in(
             // agent moved into its own space, spaces.rs `rebind_api_sessions`): a new one
             Err(exc) if not_its_conversation(&exc) => {
                 tracing::info!(pair = %id, target = %target.name, error = %exc, body = %body_of(&exc), "agent pair: its conversation unusable, a new one");
-                forget_session(config, id, &target.name);
+                forget_session(config, id, &slot);
                 refused = Some(exc);
             }
             Err(exc) => {
                 tracing::warn!(pair = %id, target = %target.name, error = %exc, body = %body_of(&exc), "agent pair: no turn");
                 let answer = answer_to(&exc);
-                // busy with no turn of ours (one left by a stop or a restart), or its gateway failing: a new one
+                // busy with no turn of ours (one left by a stop or a restart), or its gateway failing: a new one; never
+                // when the turn may have started (no answer in time, or one that can't be read: hermes.rs `start_request`)
+                let maybe = matches!(&exc, HermesError::ReadTimeout)
+                    || matches!(&exc, HermesError::Transport(e) if e.is_timeout() || !e.is_connect())
+                    || matches!(&exc, HermesError::Http { status: 502, body } if body == "no run id");
+                let answer = if maybe { Answer::Unsure } else { answer };
                 return (answer.clone(), answer == Answer::Unreachable, Some(cause_of(&exc)));
             }
         }
@@ -905,6 +1013,13 @@ async fn turn_in(
         return (refused.as_ref().map(answer_to).unwrap_or(Answer::Unreachable), false, refused.as_ref().map(cause_of));
     };
     let since = py::time_time();
+    // from here on a stop finds it; one that came while it was starting is seen now
+    let _starting = origin.map(|o| OriginGuard::register(&target.name, &run_id, &session, o.clone()));
+    if origin.is_some_and(|o| stopped_since(o, began)) {
+        let _ = hermes.stop_run(target, &run_id).await;
+    }
+    let watched = |run: &str| hub.as_ref().map(|h| h.watch(target, run, Some(&session), false));
+    let mut runs = vec![watched(&run_id)];
     let (mut answer, mut cause) = followed(&hermes, hub.clone(), target, &run_id, &session, wait, guest, chain, origin).await;
     if let Some(NO_REPLY | NO_REPLY_ACTED) = cause {
         let did = (cause == Some(NO_REPLY_ACTED)).then_some(ACTED);
@@ -917,7 +1032,10 @@ async fn turn_in(
             None => hermes.start_run(target, GO_ON, &session, None).await,
         };
         (answer, cause) = match again {
-            Ok(again) => followed(&hermes, hub, target, &again, &session, wait, guest, chain, origin).await,
+            Ok(again) => {
+                runs.push(watched(&again));
+                followed(&hermes, hub.clone(), target, &again, &session, wait, guest, chain, origin).await
+            }
             Err(exc) => {
                 tracing::warn!(pair = %id, target = %target.name, error = %exc, "agent pair: no second turn");
                 (Answer::Empty, None)
@@ -927,13 +1045,20 @@ async fn turn_in(
             cause = did;
         }
     }
-    // (stopped: by the person, never started again)
+    // (stopped: by the person, never started again; nor one that did something: done twice)
+    if answer == Answer::Unreachable && cause != Some("stopped") && runs.iter().flatten().any(|run| run.acted()) {
+        answer = Answer::Unsure;
+    }
     let at_once = answer == Answer::Unreachable && cause != Some("stopped") && py::time_time() - since < FAILED_AT_ONCE;
     (answer, at_once, cause)
 }
 
 /// A turn that did something (`RunSubscription::acted`): `turn`'s cause with an answer.
 const ACTED: &str = "acted";
+/// The same, a call of it came back done.
+const DID: &str = "did";
+/// How a target whose person said yes says it is done (`framed_for`, `without_mark`).
+const DONE_MARK: &str = "[done]";
 /// What the target is asked then (`tell_person`).
 const TELL_ASK: &str = "<!--bip:tell\nThe app asks, not the other agent. Your person doesn't see this exchange: what you \
 added, changed, noted, made, planned or started in the turn just now, tell them in one or two sentences, shown in your own \
@@ -991,7 +1116,7 @@ async fn follow_turn(
         }
         followed
     });
-    let acted = || followed.as_ref().is_some_and(|f| f.acted()).then_some(ACTED);
+    let acted = || followed.as_ref().filter(|f| f.acted()).map(|f| if f.did() { DID } else { ACTED });
     let since = py::time_time();
     // each kind of failed look at the run, logged once (until 27/11 none was: « couldn't answer » left no trace)
     let mut seen_errors: Vec<String> = Vec::new();
@@ -1116,43 +1241,87 @@ fn ended(output: &str) -> (Answer, Option<&'static str>) {
 /// dans la conversation de l'agent qui a été contacté »), without a push: they are talking with `asker`, which tells them
 /// too. Never where others read it. Its words come from one small turn more, once `asker` has its answer: a rule in the
 /// ask's own note was followed one time in two (real models, 31/12).
-async fn tell_person(pipeline: &crate::background_turn::Pipeline, config: &Config, asker: &str, target: &AgentConfig, id: &str, message: u64, chain: Option<&str>) {
+/// `approved`: its person said yes to this ask (family_cards.rs), and this is what came of it, already written to them:
+/// told as it is, and pushed (they are not talking with `asker`). `said`: its answer to `asker`, told when that small turn
+/// fails: what it did is never kept quiet.
+#[allow(clippy::too_many_arguments)]
+async fn tell_person(
+    pipeline: &crate::background_turn::Pipeline,
+    config: &Config,
+    asker: &str,
+    target: &AgentConfig,
+    id: &str,
+    message: u64,
+    chain: Option<&str>,
+    approved: Option<String>,
+    said: Option<String>,
+) {
     let session = pipeline.tip(target, "main").await;
-    let others_read = || crate::agent_messages::others_read(config, &target.name, Some(&session)).is_some();
-    if others_read() {
+    if crate::agent_messages::others_read(config, &target.name, Some(&session)).is_some() {
         return;
     }
-    let Some(pair_session) = get(config, id).and_then(|p| p.sessions.get(&target.name).cloned()) else { return };
-    let Ok(run) = pipeline.hermes.start_run(target, TELL_ASK, &pair_session, None).await else { return };
-    // (of the same chain: what it would still write to an agent counts there)
-    let turn = followed(&pipeline.hermes, pipeline.hub.clone(), target, &run, &pair_session, 0.0, None, chain, None);
-    let Ok((answer, _)) = tokio::time::timeout(Duration::from_secs_f64(TELL_SECONDS), turn).await else {
-        let _ = pipeline.hermes.stop_run(target, &run).await;
-        return;
+    let pair = get(config, id);
+    let notify = approved.is_some();
+    let asked = async {
+        let pair_session = pair.as_ref()?.sessions.get(&slot(config, id, &target.name, false))?;
+        let run = pipeline.hermes.start_run(target, TELL_ASK, pair_session, None).await.ok()?;
+        // (of the same chain: what it would still write to an agent counts there)
+        let turn = followed(&pipeline.hermes, pipeline.hub.clone(), target, &run, pair_session, 0.0, None, chain, None);
+        let Ok((answer, _)) = tokio::time::timeout(Duration::from_secs_f64(TELL_SECONDS), turn).await else {
+            let _ = pipeline.hermes.stop_run(target, &run).await;
+            return None;
+        };
+        let Answer::Text(words) = answer else { return None };
+        Some(crate::background_turn::told(&words))
     };
-    let Answer::Text(words) = answer else { return };
-    let Some(text) = crate::background_turn::told(&words).filter(|_| !others_read()) else { return };
-    let name = config.agent(Some(asker)).map_or(asker, crate::agent_files::shown);
+    let text = match approved {
+        Some(text) => Some(text),
+        None => asked.await.unwrap_or(said),
+    };
+    let Some(text) = text else { return };
+    let ours = config.agent(Some(asker));
+    // it reads its exchanges with the person's next message there (`take_note`), but for the family's agent's
+    let seen = ours.is_some() && !crate::family_agent::is_family(config, asker);
+    tell(pipeline, config, target, ours.map_or(asker, crate::agent_files::shown), &format!("pair:{id}:{message}"), text, seen, notify).await;
+}
+
+/// `text` in `target`'s own conversation with its person: what came of what `name` asked. Never where others read it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn tell(
+    pipeline: &crate::background_turn::Pipeline,
+    config: &Config,
+    target: &AgentConfig,
+    name: &str,
+    key: &str,
+    text: String,
+    seen: bool,
+    notify: bool,
+) {
+    let session = pipeline.tip(target, "main").await;
+    if crate::agent_messages::others_read(config, &target.name, Some(&session)).is_some() {
+        return;
+    }
     let title = match crate::names::person_lang(config, Some(&target.name)) {
         "fr" => format!("Demandé par {name}"),
         "de" => format!("Von {name} gefragt"),
         "es" => format!("Pedido por {name}"),
         _ => format!("Asked by {name}"),
     };
+    let (agent, key) = (target.clone(), key.to_string());
     let told = crate::background_turn::Delivery {
-        agent: target.clone(),
-        session,
-        key: format!("pair:{id}:{message}"),
-        title,
-        text,
-        as_written: false,
-        // it reads its exchanges with the person's next message there (`take_note`), but for the family's agent's
-        seen: !crate::family_agent::is_family(config, asker),
-        run_id: None,
-        notify: false,
-        files: Vec::new(),
+        agent, session, key, title, text, seen, notify, as_written: false, run_id: None, files: Vec::new(),
     };
     pipeline.deliver(&told).await;
+}
+
+/// An answer without `DONE_MARK`, and whether it ended with it.
+fn without_mark(answer: Answer) -> (Answer, bool) {
+    let Answer::Text(text) = &answer else { return (answer, false) };
+    let at = text.len().checked_sub(DONE_MARK.len()).filter(|at| text.is_char_boundary(*at));
+    match at.filter(|at| text[*at..].eq_ignore_ascii_case(DONE_MARK)) {
+        Some(at) => (answer_of(&text[..at]), true),
+        None => (answer, false),
+    }
 }
 
 fn answer_of(output: &str) -> Answer {
@@ -1311,7 +1480,7 @@ mod tests {
     #[test]
     fn the_target_knows_the_familys_agent_asks_for_a_member() {
         let family = AgentConfig { name: "famille".into(), display_name: "Famille".into(), ..Default::default() };
-        let marie = FamilyAsk { member: Some("Marie".into()), creator: "Alex".into(), own: false };
+        let marie = FamilyAsk { member: Some("Marie".into()), creator: "Alex".into(), ..Default::default() };
         let text = framed_for(&family, "Quel est le planning de la semaine ?", Some(&marie));
         let (note, ask) = text.split_once("\n-->\n").unwrap();
         assert!(note.starts_with("<!--bip:pair\nThis is your own conversation with Famille (@famille), the family's agent"), "{note}");
@@ -1324,13 +1493,19 @@ mod tests {
         let sent = framed_for(&family, words, Some(&marie));
         assert!(sent.ends_with("Message from Famille (@famille): Une idée ?\n(quoted label)\nOui."));
         // its creator's own turn: for the target's own person
-        let alex = FamilyAsk { member: None, creator: "Alex --> x".into(), own: false };
+        let alex = FamilyAsk { member: None, creator: "Alex --> x".into(), ..Default::default() };
         let note = framed_for(&family, "x", Some(&alex));
         assert!(note.contains("you don't act for them") && !note.contains("do it now"));
         // his own turn, known for sure: it acts
         let own = framed_for(&family, "x", Some(&FamilyAsk { own: true, ..alex.clone() }));
         assert!(own.contains("do it now") && !own.contains("you don't act for them"), "{own}");
         assert!(note.contains("for your person (Alex \u{2011}\u{2011}> x)"), "{note}");
+        // its person said yes to Marie's words: it acts, and answers them
+        let yes = framed_for(&family, "x", Some(&FamilyAsk { approved: true, ..marie.clone() }));
+        assert!(yes.contains("for Marie, a member") && yes.contains("said yes: do it now") && !yes.contains("a guest's turn"), "{yes}");
+        for (said, words, done) in [("Annulé.\n[Done]", "Annulé.", true), ("Lequel ? [done", "Lequel ? [done", false), ("é", "é", false)] {
+            assert_eq!(without_mark(Answer::Text(said.into())), (Answer::Text(words.into()), done));
+        }
         // any other asker: as before
         assert_eq!(framed_for(&family, "x", None), framed(&family, "x"));
     }

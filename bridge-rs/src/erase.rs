@@ -158,6 +158,7 @@ pub const FILES: &[(&str, Goes)] = &[
     ("mail-scans", WithAgent(|c, g| remove(&crate::mail_scan::job_path(c, &g.agent)))),
     ("agent-pairs.json", WithAgent(crate::agent_pairs::erase)),
     ("agent-hops.json", WithAgent(crate::agent_hops::erase)),
+    ("family-asks.json", WithAgent(crate::family_cards::erase)),
     ("agent-firsts.json", Forget(crate::agent_hops::forget_first)),
     ("tips.json", WithAgent(crate::feature_tips::erase)),
     ("heavy_work.json", WithAgent(crate::heavy_work::erase)),

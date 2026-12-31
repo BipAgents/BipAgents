@@ -865,6 +865,8 @@ pub struct SubscriptionState {
     /// The turn did something (a call that changes things, a card asked): a message sent now goes in at its next
     /// step, never cutting it (turn_restart.rs).
     pub acted: bool,
+    /// One of those calls came back done, not only started.
+    pub did: bool,
     /// The person's words this run was stopped for, to start again with at its end (`restart`).
     pub restart: Option<crate::turn_restart::Plan>,
     /// The run that took over from this one (`restart`): this one is no longer the conversation's run.
@@ -965,6 +967,7 @@ impl Default for SubscriptionState {
             capped: false,
             media: Default::default(),
             acted: false,
+            did: false,
             restart: None,
             restarted_as: None,
             restart_of: None,
@@ -1003,6 +1006,11 @@ impl RunSubscription {
     /// The turn did something already (turn_restart.rs): a call that changes things, a card asked.
     pub fn acted(&self) -> bool {
         lock(&self.state).acted
+    }
+
+    /// A call that changes things came back done.
+    pub fn did(&self) -> bool {
+        lock(&self.state).did
     }
 
     /// The run's tool steps so far (one model answer asking for tools each): words steered in are read at a step's
@@ -2502,6 +2510,12 @@ impl RunHub {
             // a call that failed: the identical call right after is a retry, not « the same call again »; the same
             // tool failing again and again stops the turn (`same_failure`)
             self.brake_failure(sub, &mut st, &event);
+        }
+        if kind == "tool.completed"
+            && !crate::loop_brake::completed_with_error(&event.data)
+            && !crate::turn_restart::read_only(&crate::loop_brake::event_tool(&event.data))
+        {
+            st.did = true;
         }
         if kind == "tool.started" {
             let tool = event.data.get("tool").or_else(|| event.data.get("name")).and_then(Value::as_str).unwrap_or("");
