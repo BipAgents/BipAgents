@@ -452,6 +452,37 @@ pub async fn running(state: &AppState, agent: &AgentConfig) -> Option<String> {
 
 // -- writing --------------------------------------------------------------------------------------------------------
 
+/// A personal agent uses the same common conversation, notifications and queue as its person.
+pub(crate) async fn from_agent(state: &AppState, id: &str, by: &str, text: &str, chain: &str) -> ApiResult<()> {
+    let name = state.households.name();
+    let person = if name.is_empty() { by.to_string() } else { format!("{name} · {by}") };
+    let body = json!({"text": text, "person": person, "client_id": format!("fam-{}", py::token_hex(8))});
+    let config = state.config();
+    let local = config.agent(Some(id));
+    let answer = if let Some(agent) = local.filter(|_| is_common(&config, id)) {
+        member_post(state, agent, CREATOR, body.as_object().unwrap()).await?
+    } else {
+        let (status, answer) = shares::to_owner(state, id, reqwest::Method::POST, "conversations/family/messages", Some(body)).await?;
+        if status != 200 {
+            return Err(HttpError::new(502, "family message refused"));
+        }
+        answer
+    };
+    match answer["state"].as_str() {
+        Some("started") => {
+            let run = str_of(&answer, "run_id");
+            if local.is_some() {
+                crate::agent_hops::follow(&run, chain);
+            } else {
+                state.spawn(shares::follow_from_here(state.clone(), id.into(), CID.into(), run));
+            }
+        }
+        Some("queued" | "steered" | "known") => {}
+        _ => return Err(HttpError::new(502, "family message unconfirmed")),
+    }
+    Ok(())
+}
+
 /// A member's message (`POST /family/s/{agent}/conversations/family/messages`): into the main thread as the creator's
 /// own go (threads/send.rs), framed with who writes, with a member's instructions; its files claimed from the pool.
 pub async fn member_post(state: &AppState, agent: &AgentConfig, household: &str, body: &Dict) -> ApiResult<Value> {
@@ -465,7 +496,9 @@ pub async fn member_post(state: &AppState, agent: &AgentConfig, household: &str,
     let shown = shares::shown_household(&config, household);
     let person = Some(tk::squeeze(&tk::str_or_empty(body.get("person")))).filter(|p| !p.is_empty()).unwrap_or(shown);
     let author = Author { household: household.into(), name: first_name(&person) };
-    entry(&config, &agent.name, household, Some(&author.name))?;
+    if !author.is_creator() {
+        entry(&config, &agent.name, household, Some(&author.name))?;
+    }
     let client_id = Some(tk::str_or_empty(body.get("client_id")))
         .filter(|c| crate::threads::send::CLIENT_ID.is_match(c))
         .unwrap_or_else(|| format!("fam-{}", py::token_hex(8)));

@@ -478,7 +478,7 @@ fn listing(members: &[Member], sender: &str, links: &[(String, String)]) -> Opti
 pub fn tell_family_tool() -> Value {
     json!({
         "name": TELL_FAMILY,
-        "description": "Propose to pass something on to someone of your person's family, through their own agent: when \
+        "description": "Propose a message to a person in the family (family agent: message_agent): when \
     what your person tells you concerns them (home late tonight, a dentist's appointment made for one of them, lunch \
 ordered). Nothing is sent: your person sees the proposal in the app, may \
     change the words or the recipients, and sends it or not. It reaches the person; one of their agents reads it too \
@@ -497,14 +497,22 @@ ordered). Nothing is sent: your person sees the proposal in the app, may \
 pub fn family_members_tool() -> Value {
     json!({
         "name": FAMILY_MEMBERS,
-        "description": "The people of your person's family whose agents you can pass things on to with tell_family \
-    (after your person's approval), and their agents.",
+        "description": "Family agents (message_agent) and people (tell_family).",
         "inputSchema": {"type": "object", "properties": {}},
     })
 }
 
 pub fn tools() -> [Value; 2] {
     [tell_family_tool(), family_members_tool()]
+}
+
+pub(crate) fn family_closed(config: &Config, sender: &str) -> &'static str {
+    let rules = crate::rules::gated(config);
+    if !rules.closed && !rules.family_reaches(sender) {
+        "Tell your person in one sentence: « Parle à tes agents » is off for you on the family agent's page."
+    } else {
+        "You cannot write to the family agent while kept apart."
+    }
 }
 
 /// One of the family tools.
@@ -516,12 +524,24 @@ pub async fn call_tool(
     arguments: &Dict,
 ) -> anyhow::Result<Dict> {
     let found = members(http, config).await;
+    if name == FAMILY_MEMBERS {
+        let links = own_links(config);
+        let mut lines = Vec::new();
+        for (id, shown) in crate::family_agent::contacts(config) {
+            let how = if sends_to(&links, &agent.name, &id) {
+                "message_agent, in the shared conversation"
+            } else {
+                family_closed(config, &agent.name)
+            };
+            lines.push(format!("Family agent {} (bip/{id}): {how}", tk::in_note_line(&shown)));
+        }
+        lines.extend(listing(&found, &agent.name, &links));
+        if !lines.is_empty() {
+            return Ok(tool_text(&lines.join("\n"), false));
+        }
+    }
     if found.is_empty() {
         return Ok(crate::tool_answers::lifted_in_the_app(tool_text("No family is linked to this install: nobody to tell.", true)));
-    }
-    let links = own_links(config);
-    if name == FAMILY_MEMBERS {
-        return Ok(tool_text(&listing(&found, &agent.name, &links).unwrap_or_default(), false));
     }
     let wanted: Vec<String> = match arguments.get("to") {
         Some(Value::Array(items)) => items.iter().map(py::py_str).collect(),
@@ -571,6 +591,14 @@ pub fn propose(
     }
     if message.chars().count() > TEXT_MAX {
         return Err(NewsError(format!("keep it under {TEXT_MAX} characters")).into());
+    }
+    // Never let resolve's fallback to the person turn a family agent into its creator.
+    for raw in wanted {
+        let id = raw.trim().trim_start_matches('@').trim_start_matches("bip/").to_lowercase();
+        if crate::family_agent::is_family_of_household(config, &id) || crate::family_agent::is_family(config, &id) {
+            let how = if crate::rules::allows(config, &agent.name, &id) { "Use message_agent." } else { family_closed(config, &agent.name) };
+            return Err(NewsError(how.into()).into());
+        }
     }
     let (to, only_person) = resolve(members, wanted, &agent.name, &own_links(config))?;
     update(config, now, |data| {

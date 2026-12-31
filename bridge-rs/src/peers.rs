@@ -96,7 +96,7 @@ pub fn managed_home(config: &Config, agent: &AgentConfig) -> Option<PathBuf> {
 /// what `apply` passes on as `manual` (nothing any more).
 pub fn refresh(config: &Config, _links: &Links, households: Option<&Households>) -> anyhow::Result<Dict> {
     let world = crate::rules::World::of(config, false);
-    let rules = crate::rules::load(config);
+    let rules = crate::rules::gated(config);
     write_contacts(config, &crate::rules::effective_links(&world, &rules), households);
     Ok(Dict::new())
 }
@@ -189,7 +189,7 @@ Use `message_agent` with one of these targets (the person allowed exactly these;
 
 {lines}
 
-Each one answers in the same call, another household's agent too (through your person's bridge and theirs). A
+Unless marked otherwise, each answers in the same call, another household's agent too (through your person's bridge and theirs). A
 message an agent of another household writes to you comes signed with its household, for example « Message from
 <agent> (<first name>) (@<agent>__<household>) », in your own conversation with it: just answer there, in text.
 
@@ -226,6 +226,7 @@ pub fn contacts_skill_path(home: &Path, agent: &str) -> PathBuf {
 
 /// Each agent this bridge manages gets the list of agents it may write to (a skill in its profile).
 pub fn write_contacts(config: &Config, links: &[(String, String)], households: Option<&Households>) {
+    let common = crate::family_agent::contacts(config);
     let names: BTreeMap<String, String> = households
         .map(|h| {
             h.public()
@@ -271,6 +272,11 @@ pub fn write_contacts(config: &Config, links: &[(String, String)], households: O
         }
         let mut lines = Vec::new();
         for target in targets {
+            if let Some((_, name)) = common.iter().find(|(id, _)| id == target) {
+                let name = crate::tools_knowledge::in_note_line(name);
+                lines.push(format!("- `bip/{target}`: {name}, family agent. Messages and replies in the shared chat, text only."));
+                continue;
+            }
             match split(target) {
                 Some((other, household)) => {
                     let household_name = names.get(&household).cloned().unwrap_or(household);

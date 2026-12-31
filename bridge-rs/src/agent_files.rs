@@ -12,9 +12,8 @@
 //! - the audio files the bridge made for it (`/bipagents/audio/<agent>/…`);
 //! - or a short text the tool writes as a file.
 //!
-//! It checks what the rules of « Entre tes agents » allow (rules.rs, through `targets`: the same as for messages;
-//! never another household's agent:
-//! family_news.rs stays the only way there), then stores each file in the recipient's uploads as an upload from the
+//! It checks « Entre tes agents » (rules.rs), excluding family conversations and other households,
+//! then stores each file in the recipient's uploads as an upload from the
 //! app would (its « Fichiers », retention, the copy in its isolated sandbox), and gives back where the recipient
 //! reads them, for the message the sender writes it next: the path its tools really see (`seen_root`), readable at
 //! once, also in a sandbox started before its profile mounted that folder (`into_running_sandboxes`); a recipient
@@ -71,9 +70,9 @@ fn detail(exc: &crate::web::HttpError) -> String {
 }
 
 /// The agents of this place `agent` may write to (rules.rs `may_write`: your agents' rule, its « liens à part », the
-/// family's agent's « Peut demander à », « à l'écart »). The one gate of `send_files_to_agent` and `message_agent`.
+/// family's agent's « Peut demander à », « à l'écart »), excluding the common conversation.
 pub(crate) fn targets<'a>(config: &'a Config, agent: &'a str) -> impl Iterator<Item = String> + 'a {
-    crate::rules::local_targets(config, agent).into_iter()
+    crate::rules::local_targets(config, agent).into_iter().filter(|t| !crate::family_agent::is_family(config, t))
 }
 
 /// Whether `from` may write to `to`, both of this place (`targets`' gate, for one target).
@@ -436,6 +435,9 @@ pub fn call(config: &Config, agent: &AgentConfig, arguments: &Dict) -> Dict {
     };
     if target.name == agent.name {
         return tool_text("That is you: name another agent.", true);
+    }
+    if crate::family_agent::is_family(config, &target.name) {
+        return tool_text("Nothing was given: the family's agent takes messages only.", true);
     }
     if !may_write(config, &agent.name, &target.name) {
         return refused(config, agent, &target, "Nothing was given");

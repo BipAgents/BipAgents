@@ -4,7 +4,7 @@
 //! it reads, else Bips); `list_voices` lists the voices the agent may give them; `create_page` and its kin keep the
 //! small web pages the agent makes for the person (pages.py); `mail_search`, `mail_read`, `mail_attachment` and
 //! `mail_draft` reach the mailboxes the person connected for it (mailbox.py); `start_task` starts a background task
-//! (jobs.rs); `tell_family` proposes to pass something on to the family's agents, which the person sends
+//! (jobs.rs); `tell_family` proposes a message to a person in the family, which the person sends
 //! or not from the app (family_news.rs, only for an install with a linked household).
 //!
 //! The agent's own Hermes calls it (an MCP server entry `bipagents` in its profile, with a token of its own), not its
@@ -2643,15 +2643,7 @@ async fn mcp_call(
         let called = if crate::agent_messages::starts(&arguments) {
             crate::agent_messages::launch(&state, &agent, &arguments, asking.is_some()).await
         } else {
-            crate::agent_messages::call(
-                &state.http,
-                Some(state.hub.clone()),
-                &state.config(),
-                &agent,
-                &arguments,
-                asking.as_ref(),
-            )
-            .await
+            crate::agent_messages::call(&state, &agent, &arguments, asking.as_ref()).await
         };
         let mut result = called.result;
         if let Some(card) = called.card {

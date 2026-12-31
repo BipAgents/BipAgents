@@ -115,7 +115,7 @@ async fn the_familys_agent_talks_to_your_agents_only_once_you_say_so() {
     assert_eq!(said.json()["family_talks"], json!(true));
     assert_eq!(said.json()["family"], json!([{"id": "famille", "name": "Famille"}]));
     assert!(rules::allows(&config, "famille", "vie") && rules::allows(&config, "famille", "wellness"));
-    assert!(!rules::allows(&config, "vie", "famille"), "still no one writes to it");
+    assert!(rules::allows(&config, "vie", "famille"));
     // the one gate (agent_files.rs `targets`) the family's agent's message_agent follows
     assert!(bipbridge::agent_messages::offered(&config, "famille"));
     // Vie isolated: the family's agent can't ask it either
@@ -202,7 +202,7 @@ async fn message_agent_and_send_files_obey_the_rules() {
         "Coach": {"hermes_url": format!("{url}/p/coach"), "hermes_key": "c".repeat(32)},
     });
     let mut config = parse_config(&d, None).unwrap();
-    let http = reqwest::Client::new();
+    let app = TestApp::new(config.clone());
     let ask = |text: &str| {
         let mut args = bipbridge::Dict::new();
         args.insert("target".into(), json!("bip/coach"));
@@ -221,25 +221,25 @@ async fn message_agent_and_send_files_obey_the_rules() {
     // Coach isolated: refused, nothing reaches it
     rules::change(&config, |r| r.isolated = vec!["coach".into()]).unwrap();
     assert!(!bipbridge::agent_messages::offered(&config, "quotidien"));
-    let called = bipbridge::agent_messages::call(&http, None, &config, &quotidien, &ask("Combien ?"), None).await;
+    let called = bipbridge::agent_messages::call(&app.app.state, &quotidien, &ask("Combien ?"), None).await;
     assert!(said(&called.result).contains("Coach is isolated: you can change that on its page."), "{}", said(&called.result));
     assert!(give(&config).contains("Coach is isolated: you can change that on its page."), "{}", give(&config));
     assert!(calls.0.lock().unwrap().is_empty());
     // open (the default of 1.2): asked, answered
     rules::change(&config, |r| r.isolated.clear()).unwrap();
     assert!(bipbridge::agent_messages::offered(&config, "quotidien"));
-    let called = bipbridge::agent_messages::call(&http, None, &config, &quotidien, &ask("Combien ?"), None).await;
+    let called = bipbridge::agent_messages::call(&app.app.state, &quotidien, &ask("Combien ?"), None).await;
     assert!(said(&called.result).contains("Sept heures."), "{}", said(&called.result));
     assert!(!give(&config).contains("can't pass things on"), "{}", give(&config));
     // Coach holds the health: asked like any other (Alex 05/12; 29/11 to 05/12 it was refused by rule)
     bipbridge::health::set_enabled(&config, "coach", true).unwrap();
-    let called = bipbridge::agent_messages::call(&http, None, &config, &quotidien, &ask("Et demain ?"), None).await;
+    let called = bipbridge::agent_messages::call(&app.app.state, &quotidien, &ask("Et demain ?"), None).await;
     assert!(said(&called.result).contains("Sept heures."), "{}", said(&called.result));
     // (its files may still fail here for want of a folder: never because of the rules)
     assert!(!give(&config).contains("isolated") && !give(&config).contains("apart"), "{}", give(&config));
     // isolated by the person: the refusal says so, never « unreachable » as a failure
     rules::change(&config, |r| r.isolated = vec!["coach".into()]).unwrap();
-    let called = bipbridge::agent_messages::call(&http, None, &config, &quotidien, &ask("Et demain ?"), None).await;
+    let called = bipbridge::agent_messages::call(&app.app.state, &quotidien, &ask("Et demain ?"), None).await;
     assert!(said(&called.result).contains("Coach is isolated: you can change that on its page."), "{}", said(&called.result));
     assert!(give(&config).contains("Coach is isolated: you can change that on its page."), "{}", give(&config));
     rules::change(&config, |r| r.isolated.clear()).unwrap();
@@ -394,7 +394,7 @@ async fn ask_agent(app: &TestApp, agent: &str, target: &str, message: &str) -> S
     let mut args = bipbridge::Dict::new();
     args.insert("target".into(), json!(target));
     args.insert("message".into(), json!(message));
-    let called = bipbridge::agent_messages::call(&reqwest::Client::new(), None, &config, &asker, &args, None).await;
+    let called = bipbridge::agent_messages::call(&app.app.state, &asker, &args, None).await;
     called.result["content"][0]["text"].as_str().unwrap_or_default().to_string()
 }
 

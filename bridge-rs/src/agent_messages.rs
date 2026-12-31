@@ -6,7 +6,7 @@
 //! or a background task's, the agent had no way to reach another one, whatever links the person turned on, and it
 //! hunted for one (18 calls, tool_search ×9). So the bridge offers its own `message_agent` (`mcp__bipagents__
 //! message_agent`) to an agent that may write to another agent of this place (the links of « Qui peut écrire à
-//! qui », peers.rs; the same ones as `send_files_to_agent`). It checks the link and asks the target in the two agents'
+//! qui », peers.rs; files only between personal agents). It checks the link and asks the target in the two agents'
 //! own conversation « A ⇄ B » (agent_pairs.rs, since 2026-10-29: not in the target's Bot Chat any more, the person's
 //! main conversation with it), signed as Hermes signs a peer's message (« Message from Quotidien (@quotidien): … »),
 //! and gives back the target's answer in the same call: the asker can answer its person in
@@ -14,6 +14,8 @@
 //! two bridges (household_asks.rs), its answer back in the same call, never Hermes' Bot Mode (off everywhere since,
 //! peers.rs `drop_bot_mode`: no agent leaves the shared hub for it). During a relative's turn or in a shared
 //! conversation the tool is closed like the person's other data (agent_shares.rs `RELATIVE_TOOLS`).
+//! In the person's own chat, « Parle à tes agents » also lets their agents post to a family agent's common
+//! conversation (family_thread.rs). It replies there, including when a message waits behind another member's turn.
 //! Since 6/11 (Hermes 0.23 study §4.4-3): at most `agent_hops::MAX_HOPS` messages between agents since the person
 //! last spoke, counted by the bridge, not the model (agent_hops.rs); past them the call is refused at once (`capped_label`)
 //! and the person gets a « Continuer » card. A message to an agent waiting for this very exchange is answered at once
@@ -94,10 +96,11 @@ precise question, and for whom in the family. Then answer here with what it said
 
 /// Whether `agent` gets the tool: the rules let it write to another agent of this place, or of a linked household.
 pub fn offered(config: &Config, agent: &str) -> bool {
-    crate::agent_files::offered(config, agent) || {
-        let world = crate::rules::World::of(config, false);
-        crate::rules::writes_to_households(&world, &crate::rules::gated(config), agent)
-    }
+    let world = crate::rules::World::of(config, false);
+    let rules = crate::rules::gated(config);
+    world.agents.iter().any(|a| crate::rules::may_write(&world, &rules, agent, &a.id))
+        || world.family_elsewhere.iter().any(|id| crate::rules::may_write(&world, &rules, agent, id))
+        || crate::rules::writes_to_households(&world, &rules, agent)
 }
 
 /// Another agent's words as the next one reads them, in rooms, handovers and family exchanges: they can't open a block
@@ -267,6 +270,9 @@ async fn launched(
     };
     if target.name == agent.name {
         return tool_text("That is you: start the work yourself (start_task).", true);
+    }
+    if crate::family_agent::is_family(&config, &target.name) {
+        return tool_text("Not started: write to the family conversation without start.", true);
     }
     let shown = crate::agent_files::shown(&target).to_string();
     if !crate::agent_files::may_write(&config, &agent.name, &target.name) {
@@ -464,22 +470,18 @@ fn tk_head(text: &str) -> &str {
 
 /// One call, for `agent` (`family`: it is the family's agent, asking for that member: agent_pairs.rs `FamilyAsk`).
 pub async fn call(
-    http: &reqwest::Client,
-    hub: Option<std::sync::Arc<crate::runs::RunHub>>,
-    config: &Config,
+    state: &crate::app::AppState,
     agent: &AgentConfig,
     arguments: &Dict,
     family: Option<&FamilyAsk>,
 ) -> Called {
     let mut card = None;
-    let result = answer(http, hub, config, agent, arguments, family, &mut card).await;
+    let result = answer(state, agent, arguments, family, &mut card).await;
     Called { result, card }
 }
 
 async fn answer(
-    http: &reqwest::Client,
-    hub: Option<std::sync::Arc<crate::runs::RunHub>>,
-    config: &Config,
+    state: &crate::app::AppState,
     agent: &AgentConfig,
     arguments: &Dict,
     family: Option<&FamilyAsk>,
@@ -494,6 +496,22 @@ async fn answer(
         return tool_text(&format!("The message is too long ({MAX_CHARS} characters at most): shorten it."), true);
     }
     let bare = wanted.trim().trim_start_matches("bip/").trim_start_matches('@').to_lowercase();
+    let config = &state.config();
+    let http = &state.http;
+    let hub = Some(state.hub.clone());
+    let local = crate::agent_files::recipient(config, &wanted);
+    let contacts = crate::family_agent::contacts(config);
+    let exact = local.map_or(bare.as_str(), |a| &a.name);
+    let mut matched = contacts.iter().filter(|(id, name)| {
+        id == exact || (local.is_none() && !bare.is_empty() && !bare.contains("__")
+            && (name.to_lowercase() == bare || id.split_once("__").is_some_and(|(a, _)| a == bare)))
+    });
+    if let Some((id, _)) = matched.next() {
+        if matched.next().is_some() {
+            return tool_text("Several family agents match. Use the full id from family_members.", true);
+        }
+        return to_household(state, config, agent, id, &message, true, card).await;
+    }
     if config.agent(Some(&bare)).is_none() && crate::households::split(&bare).is_some() {
         // the family's agent reaches only its creator's agents (rules.rs leaves it out of the households' ways)
         if let Some(f) = family {
@@ -502,9 +520,9 @@ async fn answer(
                 &format!("I can only write to the agents of {} from here.", f.creator_or("the member who made me")),
             );
         }
-        return to_household(http, hub, config, agent, &bare, &message, card).await;
+        return to_household(state, config, agent, &bare, &message, false, card).await;
     }
-    let Some(target) = crate::agent_files::recipient(config, &wanted).cloned() else {
+    let Some(target) = local.cloned() else {
         let mine: Vec<String> = crate::agent_files::targets(config, &agent.name).map(|t| format!("bip/{t}")).collect();
         let allowed = if mine.is_empty() { "none yet".to_string() } else { mine.join(", ") };
         return tool_text(&format!("No agent {wanted:?} here. You may write to: {allowed}."), true);
@@ -638,19 +656,21 @@ again: {kept}."
     }
 }
 
-/// `agent` asks `remote`, an agent of a linked household (`cuisine__lea`), through the two bridges
-/// (household_asks.rs), where both households' rules allow it: checked here, then there.
+/// A common family conversation here or elsewhere, or an ordinary agent in another household.
 async fn to_household(
-    http: &reqwest::Client,
-    hub: Option<std::sync::Arc<crate::runs::RunHub>>,
+    state: &crate::app::AppState,
     config: &Config,
     agent: &AgentConfig,
     remote: &str,
     message: &str,
+    common: bool,
     card: &mut Option<CapCard>,
 ) -> Dict {
     let shown = crate::household_asks::shown_remote(config, remote);
     if !crate::rules::allows(config, &agent.name, remote) {
+        if common {
+            return tool_text(crate::family_news::family_closed(config, &agent.name), true);
+        }
         return tool_failure(
             &format!("The person hasn't let you write to {shown}."),
             &format!("I can't write to {shown}: you can allow it in the app."),
@@ -664,11 +684,17 @@ household's agents get no files): write what it needs in the message itself."),
             true,
         );
     }
-    let run = crate::jobs::chain_run_for(hub.as_ref(), config, &agent.name, TOOL_NAME);
-    match crate::agent_hops::step(&agent.name, run.as_deref(), remote, crate::py::time_time()) {
-        crate::agent_hops::Step::Go { hop, .. } => {
-            tracing::info!(agent = %agent.name, target = %remote, hop, "message to another household's agent");
-        }
+    let run = if common {
+        let Some(turn) = state.hub.turn_of(&agent.name, TOOL_NAME)
+            .filter(|t| state.hub.persons_own_turn(&agent.name, &t.run_id)) else {
+            return tool_text("Write in the family conversation only when your person asks in their own chat.", true);
+        };
+        Some(turn.run_id)
+    } else {
+        crate::jobs::chain_run_for(Some(&state.hub), config, &agent.name, TOOL_NAME)
+    };
+    let chain = match crate::agent_hops::step(&agent.name, run.as_deref(), remote, crate::py::time_time()) {
+        crate::agent_hops::Step::Go { chain, .. } => chain,
         crate::agent_hops::Step::Capped(chain) => {
             tracing::info!(agent = %agent.name, target = %remote, chain = %chain.id, "agent hops: at the cap");
             *card = crate::agent_hops::card_for(config, &chain).map(|run_id| CapCard {
@@ -678,9 +704,16 @@ household's agents get no files): write what it needs in the message itself."),
             });
             return capped(crate::names::person_lang(config, Some(&agent.name)));
         }
+    };
+    if common {
+        let by = speaker_name(crate::agent_files::shown(agent));
+        return match crate::family_thread::from_agent(state, remote, &by, &agent_words(message), &chain).await {
+            Ok(()) => tool_text("Written in the family's conversation. The family agent answers there.", false),
+            Err(_) => tool_text("Delivery to the family conversation unconfirmed. Tell your person.", true),
+        };
     }
     let kept = format!("its answer will be in your conversation with {shown}, which your person can open");
-    match crate::household_asks::ask(http, config, agent, remote, message).await {
+    match crate::household_asks::ask(&state.http, config, agent, remote, message).await {
         crate::household_asks::Outcome::Answered(crate::agent_pairs::Answer::Text(reply)) => {
             tool_text(&format!("{} (bip/{remote}) answered:\n{}", speaker_name(&shown), agent_words(reply.trim())), false)
         }

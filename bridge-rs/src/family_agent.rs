@@ -16,9 +16,10 @@
 //! sent to it, and pages, audio and routines for the family; mail, contacts, health, the personal Carnet, archives,
 //! files, tasks, family news, cards, and since 1.2 the calendars too (Alex 28/11: it has only the socle), are closed
 //! (`closed_tool`), and `tools/list` gives only those (`tools`). `message_agent` comes only while
-//! its creator lets it write to one of their agents in « Qui peut écrire à qui » (Alex 21/11: that link is the
+//! its creator lets it write to one of their agents in « Parle à tes agents » (Alex 21/11: that link is the
 //! consent, no card): the target answers in their pair's conversation (agent_pairs.rs), told it is the family's agent
-//! asking for that member and that the family reads its answer; another household's agents stay out of its reach.
+//! asking for that member and that the family reads its answer. The same switch lets each member's agents write
+//! in the common conversation when that member asks them to.
 //! Hermes' own tools that read the place's disk or drive a browser with someone's logins (`agents_admin::DISK_TOOLS`:
 //! terminal, file, code_execution, browser) are turned off when it is made, isolated install or not, its visible
 //! browser is not set up, and the settings refuse to turn them (or Santé, the Carnet, the browser) back on: with them,
@@ -1273,6 +1274,13 @@ fn known_all(config: &Config) -> Vec<(String, Value)> {
         .filter(|a| a.get("family").is_some_and(py::truthy))
         .map(|a| (str_of(&a, "id"), a))
         .collect()
+}
+
+/// Common conversations by their local or shared id and display name.
+pub(crate) fn contacts(config: &Config) -> Vec<(String, String)> {
+    let mut list: Vec<_> = own_agents(config).into_iter().map(|a| (a.name, a.display_name)).collect();
+    list.extend(known_all(config).into_iter().map(|(id, a)| (id, str_of(&a, "name"))));
+    list
 }
 
 /// The first of them (the household holding the family's agents, its Carnet).
