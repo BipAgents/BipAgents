@@ -308,10 +308,10 @@ impl AgentQueue {
         if let (Some(s), Some(pending)) = (session.as_deref(), pending_steer.as_deref().map(str::trim).filter(|p| !p.is_empty())) {
             if let Some(first) = steered.iter().find(|t| pending.contains(t.text.trim())) {
                 // shown without the bridge's note to the agent (instant_reply.rs), which still goes with the words
-                let shown = crate::instant_reply::without_note(pending);
+                let (by, shown) = crate::family_thread::written_by(&crate::instant_reply::without_note(pending));
                 let input = (shown != pending).then(|| Value::String(pending.to_string()));
                 let eyes = taken.iter().any(|t| Some(&t.client_id) == first.client_id.as_ref());
-                let sent = Sent { client_id: first.client_id.clone(), input, eyes, ..Sent::default() };
+                let sent = Sent { client_id: first.client_id.clone(), input, eyes, by, ..Sent::default() };
                 self.items.insert(0, new_item(s, &shown, true, sent));
                 changed = true;
             }
@@ -756,8 +756,9 @@ impl Queues {
             q.steers.retain(|s| s.run_id != run_id);
             for (at, (said, client_id)) in words.into_iter().enumerate() {
                 let input = Some(Value::String(format!("{CARRIED_NOTE}\n{said}")));
+                let (by, said) = crate::family_thread::written_by(&said);
                 let eyes = q.taken.iter().any(|t| Some(&t.client_id) == client_id.as_ref());
-                let mut item = new_item(session_id, &said, true, Sent { input, client_id, eyes, ..Sent::default() });
+                let mut item = new_item(session_id, &said, true, Sent { input, client_id, eyes, by, ..Sent::default() });
                 item.pushed = true;
                 q.items.insert(at, item);
             }
@@ -1488,6 +1489,15 @@ mod tests {
         q.run_ended("r3", Some("s1"), "run.completed", Some(&steer), None);
         assert_eq!(q.items[0].text, "sans gluten");
         assert_eq!(q.items[0].input, Some(Value::String(steer)));
+        // a relative's in the family's conversation stay hers, never the creator's (review 31/12: his agents then acted
+        // for her)
+        let marie = crate::family_thread::Author { household: "marie".into(), name: "Marie".into() };
+        let framed = crate::family_thread::framed(&marie, "et annule son rendez-vous");
+        let mut q = queue_of(&[]);
+        q.steers.push(Steer { run_id: "r4".into(), text: framed.clone(), client_id: Some("c-steer-3".into()) });
+        q.run_ended("r4", Some("s1"), "run.completed", Some(&framed), None);
+        assert_eq!((q.items[0].text.as_str(), q.items[0].by.clone()), ("et annule son rendez-vous", Some(marie.to_value())));
+        assert_eq!(q.items[0].input, Some(Value::String(framed)));
     }
 
     #[test]
@@ -1667,6 +1677,17 @@ mod review_fix_brake_network {
             q.steers.push(Steer { run_id: "r1".into(), text: never.into(), client_id: Some("c2".into()) });
             (true, ())
         });
+        let marie = crate::family_thread::Author { household: "marie".into(), name: "Marie".into() };
+        queues.update_quiet("maison", |q| {
+            let text = crate::family_thread::framed(&marie, "Et mardi ?");
+            q.steers.push(Steer { run_id: "r9".into(), text, client_id: Some("c9".into()) });
+            (true, ())
+        });
+        assert!(queues.carry(&agent, "s9", "r9", None));
+        let hers = queues.get("maison").items.remove(0);
+        assert_eq!((hers.text.as_str(), hers.by), ("Et mardi ?", Some(marie.to_value())));
+        assert!(hers.input.unwrap().as_str().unwrap().contains("[Marie, a member of the family"));
+        queues.update_quiet("maison", |q| { q.items.clear(); (true, ()) });
         // runs.rs `loop_rescue`: carried after the rescue turn, then the end (the rescue's, with the pending words)
         assert!(queues.carry(&agent, "s1", "r1", Some(never)));
         queues.run_ended("maison", "r1", Some("s1"), "run.completed", Some(never), None);

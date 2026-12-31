@@ -226,6 +226,11 @@ def test_an_agent_acts_for_its_own_person_only_when_the_family_agent_asks(bridge
     run = fakes.hermes.started["r5"]
     assert run["agent"] == "bip" and run["guest_turn"] and "you don't act for them" in run["input"]
     assert len(told()) == 1 and "r6" not in fakes.hermes.started
+    # what it did for the family's agent, it knows when its person answers it there
+    said = host.post("/v1/threads/main/messages", headers=AUTH,
+                     json={"agent": "bip", "text": "Remets-le à 11 h", "client_id": "back-to-eleven"})
+    assert said.json()["state"] == "started", said.text
+    assert "J'ai déplacé ton rendez-vous à 10 h." in str(fakes.hermes.started["r6"]["input"])
 
 
 def test_family_messages_count_towards_the_same_cap(bridges, fakes):

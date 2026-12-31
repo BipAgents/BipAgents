@@ -572,7 +572,8 @@ write to you. Your person doesn't read this conversation, but what you answer go
 which every member of the family reads: keep to what the question needs. Answer {name} here, in text{}\n-->\n{}",
         asker.name,
         if family.own {
-            ". Your person asks it themself: what they ask you to do, do it now (what needs their approval is asked as usual)."
+            ". Your person asks it themself: what they ask you to do, do it now (what needs their approval is asked as usual). \
+The others read your answer: done, free, busy, without a private detail (health, money, mails) they didn't ask for."
         } else {
             ", from what you know: in this turn you don't act for them (a guest's turn)."
         },
@@ -737,8 +738,12 @@ async fn ask_with(
         let _ = started_tx.send(());
         // a relative's turn closes this agent's private bridge tools while it goes on (shared_pages.rs)
         let marked = guest.is_some().then(|| crate::peers::household_turn_began(&target.name));
-        let (answer, cause) =
-            turn(&http, hub, &config, &id, &target, &input, guest.as_deref(), wait, chain.as_deref(), origin.as_ref()).await;
+        // stopped by the person while it waited for this conversation: nothing starts any more
+        let stopped = origin.as_ref().is_some_and(|o| crate::jobs::turn_stopped(hub.as_ref(), &config, &o.agent, o.run.as_deref()));
+        let (answer, cause) = match stopped {
+            true => (Answer::Unreachable, Some("stopped")),
+            false => turn(&http, hub, &config, &id, &target, &input, guest.as_deref(), wait, chain.as_deref(), origin.as_ref()).await,
+        };
         if let Some(mark) = marked {
             crate::peers::household_turn_ended(mark);
         }
@@ -922,7 +927,8 @@ async fn turn_in(
             cause = did;
         }
     }
-    let at_once = answer == Answer::Unreachable && py::time_time() - since < FAILED_AT_ONCE;
+    // (stopped: by the person, never started again)
+    let at_once = answer == Answer::Unreachable && cause != Some("stopped") && py::time_time() - since < FAILED_AT_ONCE;
     (answer, at_once, cause)
 }
 
@@ -1139,7 +1145,8 @@ async fn tell_person(pipeline: &crate::background_turn::Pipeline, config: &Confi
         title,
         text,
         as_written: false,
-        seen: true, // it reads its exchanges with the person's next message there (`take_note`)
+        // it reads its exchanges with the person's next message there (`take_note`), but for the family's agent's
+        seen: !crate::family_agent::is_family(config, asker),
         run_id: None,
         notify: false,
         files: Vec::new(),

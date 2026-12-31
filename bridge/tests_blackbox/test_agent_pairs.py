@@ -121,6 +121,17 @@ def test_what_an_agent_did_for_another_is_told_in_its_own_conversation(bridges, 
     assert pair["messages"] == 6 and pair["last"]["text"] == "C'est fait."
 
 
+def test_an_ask_the_person_stopped_never_starts_again(bridges, fakes):
+    """Review of 31/12: a turn over without an answer within 30 s was taken for a broken conversation, and asked once more
+    in a new one, even when the person had just stopped it."""
+    bridge = bridges.new()
+    bridge.config["agents"].pop("Wellness", None)
+    linked(bridge, fakes, [{"from": "quotidien", "to": "coach"}])
+    fakes.hermes.run_info["r1"] = {"status": "cancelled", "output": ""}
+    text, _ = ask(bridge, "quotidien", target="bip/coach", message="Déplace mon rendez-vous.")
+    assert "Coach" in text and list(fakes.hermes.started) == ["r1"] and len(fakes.hermes.created) == 1
+
+
 def test_a_relative_never_sees_the_pair_conversation(bridges, fakes):
     a = household(bridges, fakes, "alex", ["quotidien", "coach"])
     b = household(bridges, fakes, "marie", ["vie"])

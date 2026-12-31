@@ -76,6 +76,7 @@ pub fn from_key(key: &str) -> &'static str {
         "plan" => "your plan",
         "offer" => "your offer",
         "handback" => "your background work",
+        "pair" => "what you did for another agent",
         _ => "the app, in your name",
     }
 }
