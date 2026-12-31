@@ -567,6 +567,18 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    #[test]
+    fn a_queued_family_message_keeps_its_chain_once() {
+        let (root, client) = fresh("family");
+        let (first, next) = fresh("reply");
+        let Step::Go { chain, .. } = step("bip", Some(&root), "famille", 5.0) else { panic!() };
+        follow(&format!("send:{client}"), &chain);
+        start_message(&client, &first);
+        start_message(&client, &next);
+        assert!(matches!(step("famille", Some(&first), "vie", 6.0), Step::Go { hop: 2, .. }));
+        assert!(!is_followed(&next));
+    }
+
     fn fresh(tag: &str) -> (String, String) {
         (format!("a-{tag}-{}", py::uuid4_hex()), format!("b-{tag}-{}", py::uuid4_hex()))
     }

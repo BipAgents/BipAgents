@@ -105,7 +105,7 @@ async fn the_familys_agent_talks_to_your_agents_only_once_you_say_so() {
     let (k, v) = auth();
     let h = [(k, v.as_str())];
     let config = app.app.state.config();
-    // the family's agent is not one of « tes agents »: it asks no one, no one writes to it
+    // Off by default in both directions.
     assert!(rules::allows(&config, "vie", "wellness"));
     assert!(!rules::allows(&config, "famille", "vie") && !rules::allows(&config, "vie", "famille"));
     assert!(!bipbridge::agent_messages::offered(&config, "famille"));
@@ -116,7 +116,7 @@ async fn the_familys_agent_talks_to_your_agents_only_once_you_say_so() {
     assert_eq!(said.json()["family"], json!([{"id": "famille", "name": "Famille"}]));
     assert!(rules::allows(&config, "famille", "vie") && rules::allows(&config, "famille", "wellness"));
     assert!(rules::allows(&config, "vie", "famille"));
-    // the one gate (agent_files.rs `targets`) the family's agent's message_agent follows
+    // The family agent can ask again.
     assert!(bipbridge::agent_messages::offered(&config, "famille"));
     // Vie isolated: the family's agent can't ask it either
     app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "vie", "on": true})).await;

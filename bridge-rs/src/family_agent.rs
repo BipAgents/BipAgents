@@ -16,8 +16,8 @@
 //! sent to it, and pages, audio and routines for the family; mail, contacts, health, the personal Carnet, archives,
 //! files, tasks, family news, cards, and since 1.2 the calendars too (Alex 28/11: it has only the socle), are closed
 //! (`closed_tool`), and `tools/list` gives only those (`tools`). `message_agent` comes only while
-//! its creator lets it write to one of their agents in « Parle à tes agents » (Alex 21/11: that link is the
-//! consent, no card): the target answers in their pair's conversation (agent_pairs.rs), told it is the family's agent
+//! its creator lets it write to one of their agents in « Parle à tes agents ». The target answers without a card
+//! in their pair's conversation (agent_pairs.rs), told it is the family's agent
 //! asking for that member and that the family reads its answer. The same switch lets each member's agents write
 //! in the common conversation when that member asks them to.
 //! Hermes' own tools that read the place's disk or drive a browser with someone's logins (`agents_admin::DISK_TOOLS`:

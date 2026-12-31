@@ -1581,22 +1581,22 @@ mod tests {
     /// household link): never by the household's rules alone, never an isolated one.
     #[test]
     fn the_familys_agent_elsewhere_follows_your_switch_not_the_households_rules() {
-        let mut w = world(&["vie", "sante", "kerfy"], &["alex"]);
-        w.family_elsewhere.insert("famille__alex".into());
+        let mut w = world(&["vie", "sante", "kerfy"], &["nord"]);
+        w.family_elsewhere.insert("famille__nord".into());
         let mut r = Rules { isolated: vec!["kerfy".into(), "sante".into()], ..Rules::default() };
-        r.households.insert("alex".into(), chi(Rule::all(), Rule::none(), Some((Rule::all(), Rule::none()))));
-        assert!(may_write(&w, &r, "bip__alex", "vie"), "the household's rules for its other agents");
-        assert!(!may_write(&w, &r, "famille__alex", "vie"), "its family's agent: the switch off");
-        r.households.insert("alex".into(), chi(Rule::none(), Rule::all(), Some((Rule::all(), Rule::all()))));
-        assert!(!may_write(&w, &r, "vie", "famille__alex"));
+        r.households.insert("nord".into(), chi(Rule::all(), Rule::none(), Some((Rule::all(), Rule::none()))));
+        assert!(may_write(&w, &r, "bip__nord", "vie"), "the household's rules for its other agents");
+        assert!(!may_write(&w, &r, "famille__nord", "vie"), "its family's agent: the switch off");
+        r.households.insert("nord".into(), chi(Rule::none(), Rule::all(), Some((Rule::all(), Rule::all()))));
+        assert!(!may_write(&w, &r, "vie", "famille__nord"));
         r.family_talks = true;
         r.households.clear();
-        assert!(effective_links(&w, &r).contains(&("vie".into(), "famille__alex".into())));
-        assert!(!may_write(&w, &r, "kerfy", "famille__alex"));
-        assert!(may_write(&w, &r, "famille__alex", "vie"));
-        assert!(!may_write(&w, &r, "famille__alex", "sante") && !may_write(&w, &r, "famille__alex", "kerfy"));
+        assert!(effective_links(&w, &r).contains(&("vie".into(), "famille__nord".into())));
+        assert!(!may_write(&w, &r, "kerfy", "famille__nord"));
+        assert!(may_write(&w, &r, "famille__nord", "vie"));
+        assert!(!may_write(&w, &r, "famille__nord", "sante") && !may_write(&w, &r, "famille__nord", "kerfy"));
         w.linked.clear();
-        assert!(!may_write(&w, &r, "famille__alex", "vie"), "unlinked: nothing");
+        assert!(!may_write(&w, &r, "famille__nord", "vie"), "unlinked: nothing");
     }
 
     /// Obligatory (1.2): what protected stays after the migration (« on garde ce qui protège »): « à l'écart », the

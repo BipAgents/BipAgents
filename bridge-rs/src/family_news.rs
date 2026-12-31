@@ -479,7 +479,7 @@ pub fn tell_family_tool() -> Value {
     json!({
         "name": TELL_FAMILY,
         "description": "Propose a message to a person in the family (family agent: message_agent). Use your person's \
-words and language, only what they agreed to share. The recipient always gets it, their agent too if both sides \
+words and language, only what they agreed to share. Once sent, the person gets it, their agent too if both sides \
 allow it (family_members). Your person can edit it. Tell them it awaits their « Envoyer ».",
         "inputSchema": {"type": "object", "properties": {
             "to": {"type": "array", "items": {"type": "string"},

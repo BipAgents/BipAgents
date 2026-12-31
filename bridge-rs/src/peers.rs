@@ -273,7 +273,8 @@ pub fn write_contacts(config: &Config, links: &[(String, String)], households: O
         let mut lines = Vec::new();
         if !family && !common.is_empty() && !crate::rules::load(config).family_reaches(&agent.name) {
             let lang = crate::handback::language_of(config, agent);
-            lines.push(crate::names::localize("Family agent: « Parle à tes agents » is off on its page.", &lang));
+            let why = crate::family_news::family_closed(config, &agent.name);
+            lines.push(crate::names::localize(&format!("Family agent unavailable. {why}"), &lang));
         }
         for target in targets {
             if let Some((_, name)) = common.iter().find(|(id, _)| id == target) {
