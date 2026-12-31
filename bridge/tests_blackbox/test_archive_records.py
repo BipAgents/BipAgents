@@ -216,7 +216,8 @@ def test_a_resume_or_a_new_pass_while_the_end_is_told_runs(bridges, fakes):
     assert again.status_code == 200, again.text
     assert wait_until(lambda: job_of(bridge, again.json()["id"])["state"] == "done", timeout=30), \
         job_of(bridge, again.json()["id"])
-    assert len(fakes.apns.pushes()) >= 2   # the pause and the end were told, each while the test went on
+    # the pause and the end told, each while the test went on (the second one after the first's answer: public CI, 31/12)
+    assert wait_until(lambda: len(fakes.apns.pushes()) >= 2, timeout=15), fakes.apns.pushes()
 
 
 @pytest.mark.parametrize("how", ["stopped", "deleted"])
