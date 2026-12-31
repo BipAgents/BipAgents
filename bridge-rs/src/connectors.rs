@@ -1513,6 +1513,11 @@ async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict
         tracing::info!(agent = %agent.name, site = %refused_site, "secret card not made: refused for this site in this turn");
         return Ok(refusal(&secrets::refused_again_text(&refused_site)));
     }
+    if kind == "password" && arg(arguments, "use") == "browser" {
+        if let Some(said) = crate::vault_logins::kept_already(state, &config, agent, &origin)? {
+            return Ok(text(&said));
+        }
+    }
     let page_code = kind == "code" && arg(arguments, "use") == "browser";
     if page_code {
         // the page itself first: no card for a page that isn't that site's, has no code field, or is a bank's

@@ -658,6 +658,29 @@ fn other_host_text(items: &[&crate::vault::Item], host: &str) -> String {
     )
 }
 
+/// What an agent asking for an access to `origin` is told when its vault has one already (31/12, the lab: GLM asked its
+/// person again 4 times in 9). None: it has none, or it was just typed, and the site refused it.
+pub fn kept_already(state: &AppState, config: &Config, agent: &AgentConfig, origin: &str) -> anyhow::Result<Option<String>> {
+    let logins = state.vault.logins_of(config, &agent.name)?;
+    let kept = match crate::vault_match::choose(&logins, origin, None) {
+        crate::vault_match::Choice::One(item) => vec![item],
+        crate::vault_match::Choice::Several(items) | crate::vault_match::Choice::OtherHost(items) => items,
+        _ => return Ok(None),
+    };
+    if kept.iter().any(|i| crate::vault_used::just_typed(&state.vault.folder, &i.id)) {
+        return Ok(None);
+    }
+    let pages: Vec<String> = kept
+        .iter()
+        .map(|i| format!("« {} », login page {}", crate::cards::quoted(&i.label, 120), i.login_url.as_deref().or(i.origin.as_deref()).unwrap_or("")))
+        .collect();
+    Ok(Some(format!(
+        "Their vault has it already ({}): no card. Log in now: {LOGIN} types it on that page (from a conversation: in the \
+         task you start). Ask again only if the site refuses it.",
+        pages.join("; ")
+    )))
+}
+
 /// When another entry was kept for the login just typed (an agent's Hermes held the same login: vault.rs
 /// `duplicate_of`), the line telling the agent how to try it if the site refuses this one (review pass 4, R-K).
 /// `same_password`: whether that other entry has the very password typed (then only its authenticator key differs,

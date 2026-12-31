@@ -70,6 +70,12 @@ pub fn all(folder: &Path) -> BTreeMap<String, (String, String)> {
         .collect()
 }
 
+/// Whether login `item` was typed in the last quarter of an hour: its site may have refused it.
+pub fn just_typed(folder: &Path, item: &str) -> bool {
+    let at = all(folder).get(item).and_then(|(at, _)| chrono::DateTime::parse_from_rfc3339(at).ok());
+    at.is_some_and(|at| chrono::Utc::now().signed_duration_since(at) < chrono::Duration::minutes(15))
+}
+
 /// The logins of a `GET /v1/vault` answer with their last use, when there is one.
 pub fn decorate(folder: &Path, items: &mut [Value]) {
     let used = all(folder);
