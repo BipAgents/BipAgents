@@ -1145,8 +1145,12 @@ async fn listing(State(state): State<AppState>, q: QueryMap) -> ApiResult<Respon
     let agent = config.agent(Some(&agent)).ok_or_else(HttpError::not_found)?.name.clone();
     let mut pairs = of_agent(&config, &agent);
     if crate::family_agent::is_family(&config, &agent) {
-        // what a Bip asked the family's agent is in their common conversation itself (family_thread.rs `with_by`)
-        pairs.iter_mut().for_each(|p| p.exchanges.retain(|e| e.from == agent));
+        // what a Bip asked the family's agent is in their common conversation itself (family_thread.rs `with_by`): only
+        // the exchanges where it asked something itself
+        for p in &mut pairs {
+            let asked: Vec<u64> = p.messages.iter().filter(|m| m.from == agent && m.kind == "ask").map(|m| m.exchange).collect();
+            p.exchanges.retain(|e| e.from == agent || asked.contains(&e.id));
+        }
     }
     let pairs: Vec<Value> = pairs.iter().map(|p| Value::Object(pair_view(&config, p))).collect();
     Ok(web::ok(json!({"pairs": pairs})))

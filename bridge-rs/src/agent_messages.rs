@@ -685,7 +685,7 @@ household's agents get no files): write what it needs in the message itself."),
             true,
         );
     }
-    if common && message.chars().count() > crate::agent_shares::TEXT_MAX {
+    if common && signed(agent, message).chars().count() > crate::agent_shares::TEXT_MAX {
         return tool_text("Too long for the family's conversation (8000 characters at most): shorten it.", true);
     }
     let run = if common {
