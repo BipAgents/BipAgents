@@ -1178,18 +1178,22 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     let running = state.hub.session_run(&agent.name, tip);
     // A steer can be coalesced with other words into one row. A quoted send
     // needs a distinct bubble, including when a clarification arrives mid-run.
-    body.after |= body.reply_to.is_some() && running.is_some();
+    // A Bip's message to the family's agent waits too: taken into its person's turn, the answer to the person would fold
+    // with it into « Vie ⇄ Famille » (layout.rs).
+    let from_bip = author.is_some() && super::timeline::peer_of(&words).is_some();
+    body.after |= running.is_some() && (body.reply_to.is_some() || from_bip);
     let waits = queues.get(&agent.name).items.iter().any(|i| i.session_id == tip);
     // the Bip's 👀 on this message instead of its sentence (eyes.rs); a common conversation has no reactions
     let eyes = body.reply_react == 1 && !thread.hidden && author.is_none();
     // in the family conversation, words steer only their writer's own turn: else they wait behind it; the others'
-    // messages waiting there don't hold hers back (only her own do: they keep her order)
+    // messages waiting there don't hold hers back, nor her Bip's (only her own do: they keep her order)
     let own_turn = |run: &str| {
         author.as_ref().is_none_or(|a| crate::family_thread::author_of(&config, &agent.name, run, &creator).household == a.household)
     };
     let held = match &author {
         Some(a) => queues.get(&agent.name).items.iter().any(|i| {
             i.session_id == tip
+                && super::timeline::peer_of(&i.text).is_none()
                 && i.by.as_ref().and_then(crate::family_thread::Author::of_value).is_none_or(|b| b.household == a.household)
         }),
         None => waits,
@@ -1315,7 +1319,8 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     };
     let notes = [waited, body.notes.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
     // a message that waits behind a turn going on: answered at once too (« right after »), its turn told so
-    let instant = running.is_some() && !eyes && !preference
+    // (never for a Bip: the line would stay alone in the family's conversation, its message folded away)
+    let instant = running.is_some() && !eyes && !preference && !from_bip
         && (instant || crate::instant_reply::reserve(&agent.name, &cap_key, crate::py::time_time()));
     // behind a turn, or behind what waits for one
     let eyes = eyes && (running.is_some() || !queues.get(&agent.name).waiting_with_eyes(tip).is_empty());

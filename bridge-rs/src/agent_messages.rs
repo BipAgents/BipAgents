@@ -556,6 +556,15 @@ with {} first (it tells you the path {shown} reads it at), then write again with
     }
     // the hop cap (agent_hops.rs): this turn's chain of messages between agents, since the person last spoke
     let run = crate::jobs::chain_run_for(hub.as_ref(), config, &agent.name, TOOL_NAME);
+    // the family's agent answers a Bip where that Bip wrote to it: written to apart, the two thanked each other up to the
+    // cap, the asked thing undone (GLM, 31/12: 3 times in 6)
+    if family.is_some() && run.as_deref().and_then(crate::agent_hops::root_of).is_some_and(|asker| asker == target.name) {
+        return tool_text(
+            &format!("Nothing to send: {shown} reads you here, it needs no message apart. Now do what it asked, with your other \
+tools (your lists, your dates…), then answer here in one or two sentences."),
+            false,
+        );
+    }
     let first = crate::agent_hops::take_first(config, &agent.name, &target.name);
     let counted = if first {
         // its creator's first message (Alex 2/12): not counted, never refused
@@ -612,6 +621,7 @@ with {} first (it tells you the path {shown} reads it at), then write again with
     };
     let asked = crate::agent_pairs::ask_from_origin(
         http, hub, config, agent, &target, &message, ANSWER_SECONDS, Some(&chain), family, origin,
+        Some(crate::background_turn::Pipeline::of(state)),
     )
     .await;
     // where its answer is kept when it comes later: the person opens the pair's conversation, the family can't
@@ -685,7 +695,7 @@ household's agents get no files): write what it needs in the message itself."),
             true,
         );
     }
-    if common && message.chars().count() > crate::agent_shares::TEXT_MAX {
+    if common && signed(agent, message).chars().count() > crate::agent_shares::TEXT_MAX {
         return tool_text("Too long for the family's conversation (8000 characters at most): shorten it.", true);
     }
     let run = if common {
@@ -713,11 +723,26 @@ household's agents get no files): write what it needs in the message itself."),
         tool_text(&format!("{} (bip/{remote}) answered:\n{}", speaker_name(&shown), agent_words(reply.trim())), false)
     };
     if common {
-        let by = speaker_name(crate::agent_files::shown(agent));
-        return match crate::family_thread::from_agent(state, remote, &by, &agent_words(message), &chain).await {
-            Ok(Some(reply)) => answered(&reply),
+        // the exchange's line in this agent's own conversation, as with any other (agent_pairs.rs)
+        if config.agent(Some(remote)).is_none() {
+            let _ = crate::agent_pairs::household_pair(config, remote, &shown, &agent.name);
+        }
+        let kept = |from: &str, to: &str, kind: &str, text: &str| {
+            if let Err(exc) = crate::agent_pairs::record(config, from, to, kind, text, crate::py::time_time()) {
+                tracing::warn!(agent = %agent.name, target = %remote, error = %exc, "family pair: not kept");
+            }
+        };
+        kept(&agent.name, remote, "ask", message);
+        return match crate::family_thread::from_agent(state, remote, agent, message, &chain).await {
+            Ok(Some(reply)) => {
+                kept(remote, &agent.name, "answer", &reply);
+                answered(&reply)
+            }
             Ok(None) => tool_text("Written in the family's conversation. The family agent answers there.", false),
-            Err(_) => tool_text("Delivery to the family conversation unconfirmed. Tell your person.", true),
+            Err(_) => {
+                kept(remote, &agent.name, "notice", "message not delivered");
+                tool_text("Delivery to the family conversation unconfirmed. Tell your person.", true)
+            }
         };
     }
     let kept = format!("its answer will be in your conversation with {shown}, which your person can open");

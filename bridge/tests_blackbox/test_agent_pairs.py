@@ -11,7 +11,7 @@ from pathlib import Path
 
 import yaml
 
-from bbkit.common import AUTH, set_links
+from bbkit.common import AUTH, set_links, sse
 from bbkit.fakes import taken_notes
 from bbkit.mcp import give_token
 from bbkit.servers import wait_until
@@ -90,6 +90,35 @@ def test_a_message_between_two_agents_lands_in_their_own_conversation(bridges, f
     assert bridge.get(f"/v1/agent-pairs/{pair['id']}").status_code == 401
     assert bridge.get("/v1/agent-pairs", params={"agent": "ghost"}, headers=AUTH).status_code == 404
     assert bridge.get("/v1/agent-pairs/p000000000000", headers=AUTH).status_code == 404
+
+
+def test_what_an_agent_did_for_another_is_told_in_its_own_conversation(bridges, fakes):
+    """Alex 31/12: « quand ça demande quelque chose, un message entre agents déclenche une action et un message dans la
+    conversation de l'agent qui a été contacté »: asked for it in one small turn once it did something, no push; a mere
+    answer asks nothing more."""
+    bridge = bridges.new()
+    bridge.config["agents"].pop("Wellness", None)
+    linked(bridge, fakes, [{"from": "quotidien", "to": "coach"}])
+    fakes.hermes.add_session("botchat-coach", [], title="Bot Chat", agent="coach", last_active=1.0)
+
+    def told():
+        page = bridge.get("/v1/threads/main/timeline", params={"agent": "coach"}, headers=AUTH).json()
+        return [(i["title"], i["text"]) for i in page["items"] if i["kind"] == "boite"]
+
+    fakes.hermes.run_output = "Sept heures."
+    ask(bridge, "quotidien", target="bip/coach", message="Combien d'heures a-t-il dormi ?")
+    assert "do it now" in fakes.hermes.started["r1"]["input"] and list(fakes.hermes.started) == ["r1"]
+    for run in ("r2", "r4"):   # they change something; r3 and r5: what it says of it to its person
+        fakes.hermes.runs[run] = [sse("run.started", run_id=run), sse("tool.started", run_id=run, tool="mcp__bipagents__calendar_add"),
+                                  sse("run.completed", run_id=run, output="C'est fait.")]
+    fakes.hermes.run_outputs.update(r2="C'est fait.", r3="J'ai ajouté ta séance de jeudi à 18 h.", r4="C'est fait.", r5="[SILENT]")
+    for n, words in ((3, "Ajoute une séance jeudi."), (5, "Range tes notes.")):
+        text, failed = ask(bridge, "quotidien", target="bip/coach", message=words)
+        assert not failed and "C'est fait." in text and "J'ai ajouté" not in text
+        assert wait_until(lambda: f"r{n}" in fakes.hermes.started) and "The app asks" in fakes.hermes.started[f"r{n}"]["input"]
+        assert wait_until(lambda: told() == [("Demandé par Quotidien", "J'ai ajouté ta séance de jeudi à 18 h.")]), told()
+    [pair] = bridge.get("/v1/agent-pairs", params={"agent": "coach"}, headers=AUTH).json()["pairs"]
+    assert pair["messages"] == 6 and pair["last"]["text"] == "C'est fait."
 
 
 def test_a_relative_never_sees_the_pair_conversation(bridges, fakes):

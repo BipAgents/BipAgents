@@ -304,6 +304,10 @@ pub fn former_label(lang: &str) -> &'static str {
 
 /// The person items' frames taken off, `by` relative to `viewer` (a household, `CREATOR` for the creator); words
 /// without a frame are the creator's (written before 12/11, or a Live call's). `former`: who no longer is linked.
+/// A Bip's message (`from_agent`) is that agent's, never a bubble of its person's: the apps fold it into « Vie ⇄ Famille »,
+/// as between any two agents, and the family agent's answer stays in sight (`answer_shown`: Alex 31/12, « un message dans
+/// la conversation de l'agent qui a été contacté »); another household's is « Vie (Alex) », under an id no agent of the
+/// viewer's has.
 pub fn with_by(items: &mut [Item], viewer: &str, creator: &str, former: &Former) {
     for item in items.iter_mut() {
         if item.kind() != "message" || item.body.get("role") != Some(&json!("person")) {
@@ -313,6 +317,16 @@ pub fn with_by(items: &mut [Item], viewer: &str, creator: &str, former: &Former)
             Some((author, words)) => (former.shown(author), words),
             None => (Author::creator(creator), item.text().to_string()),
         };
+        if let Some((id, name, said)) = crate::threads::timeline::peer_of(&words) {
+            let mine = author.household == viewer;
+            let home = if author.is_creator() { "family" } else { author.household.as_str() };
+            item.body.insert("role".into(), json!("peer"));
+            item.body.insert("from".into(), json!(if mine { id } else { format!("{id}__{home}") }));
+            item.body.insert("from_name".into(), json!(if mine { name } else { format!("{name} ({})", author.name) }));
+            item.body.insert("text".into(), json!(said));
+            item.body.insert("answer_shown".into(), json!(true));
+            continue;
+        }
         item.body.insert("text".into(), json!(words.trim()));
         item.body.insert("by".into(), author.by_of(viewer));
     }
@@ -407,9 +421,10 @@ pub async fn member_timeline(state: &AppState, agent: &AgentConfig, household: &
             *took = crate::turn_status::for_others(took);
         }
     }
-    let page = crate::threads::timeline::page(items, &want);
     let tip = segments.last().map(|s| s.session_id.clone());
     let going = tip.as_deref().and_then(|t| state.hub.session_run_since(&agent.name, t));
+    let open = crate::threads::lay_out(&mut items, &want, going.is_some());
+    let page = crate::threads::timeline::page(items, &want);
     let (run, (approvals, questions)) = match going {
         Some((run_id, started)) => {
             let prompts = shares::prompts_of(state, &agent.name, &run_id);
@@ -430,7 +445,9 @@ pub async fn member_timeline(state: &AppState, agent: &AgentConfig, household: &
     let mut pending = json!({"run": run, "approvals": approvals, "questions": questions});
     pending_by(&config, &agent.name, &creator, household, &mut pending);
     let shown = json!({"id": CID, "kind": "family", "title": agent.display_name, "version": thread.version});
-    Ok(page.answer(shown, thread.version, pending, false))
+    let mut answer = page.answer(shown, thread.version, pending, false);
+    answer["layout"] = json!({"open": open});
+    Ok(answer)
 }
 
 /// The family conversation in a member's list: one, always.
@@ -452,12 +469,11 @@ pub async fn running(state: &AppState, agent: &AgentConfig) -> Option<String> {
 
 // -- writing --------------------------------------------------------------------------------------------------------
 
-/// A personal agent uses the same common conversation, notifications and queue as its person.
-pub(crate) async fn from_agent(state: &AppState, id: &str, by: &str, text: &str, chain: &str) -> ApiResult<Option<String>> {
-    let name = state.households.name();
-    let person = if name.is_empty() { by.to_string() } else { format!("{name} · {by}") };
+/// A personal agent uses the same common conversation, notifications and queue as its person, its words signed as
+/// between two agents (`with_by`).
+pub(crate) async fn from_agent(state: &AppState, id: &str, by: &AgentConfig, text: &str, chain: &str) -> ApiResult<Option<String>> {
     let client = format!("fam-{}", py::token_hex(16));
-    let body = json!({"text": text, "person": person, "client_id": client});
+    let body = json!({"text": crate::agent_messages::signed(by, text), "person": state.households.name(), "client_id": client});
     let config = state.config();
     let local = config.agent(Some(id)).filter(|_| is_common(&config, id));
     // Listen before posting: even a reply that beats the POST response belongs to its exact turn.
@@ -518,6 +534,18 @@ async fn wait_for_reply(
     }
 }
 
+/// What the family's agent reads above a Bip's message (hidden by the apps): it does what is asked, and its answer is
+/// everyone's (Alex 31/12).
+fn bip_note(bip: &str, person: &str) -> String {
+    let person = if person.trim().is_empty() { "a member of the family".into() } else { tk::in_note_line(&first_name(person)) };
+    let bip = tk::in_note_line(bip);
+    format!(
+        "<!--bip:peer\n{bip}, the own agent of {person}, writes here for them. What it asks for, do it now, with your tools. Never \
+write to {bip} apart (message_agent): your answer here goes back to it, and stays in this conversation, which the whole family reads while {bip}'s message is folded away: write it \
+for them, one or two sentences with what is new for them or what you did.\n-->"
+    )
+}
+
 /// A member's message (`POST /family/s/{agent}/conversations/family/messages`): into the main thread as the creator's
 /// own go (threads/send.rs), framed with who writes, with a member's instructions; its files claimed from the pool.
 pub async fn member_post(state: &AppState, agent: &AgentConfig, household: &str, body: &Dict) -> ApiResult<Value> {
@@ -541,9 +569,9 @@ pub async fn member_post(state: &AppState, agent: &AgentConfig, household: &str,
         reply_to: None,
         agent: None,
         client_id,
+        notes: crate::threads::timeline::peer_of(&text).map(|(_, name, _)| bip_note(&name, &author.name)),
         text,
         attachments,
-        notes: None,
         kinds: Vec::new(),
         after: false,
         instructions: instructions_for(&config, &agent.name, &author),
@@ -565,15 +593,18 @@ pub async fn member_post(state: &AppState, agent: &AgentConfig, household: &str,
 /// A message stored in the family conversation (threads/send.rs, any writer): the others are told — the creator's
 /// devices for a member's, every other member's bridge.
 pub fn said(state: &AppState, agent: &AgentConfig, author: &Author, words: &str, client_id: &str, tip: &str) {
-    let text: String = words.chars().take(PUSH_TEXT_MAX).collect();
-    let line = if text.is_empty() { first_name(&author.name) } else { format!("{} : {text}", first_name(&author.name)) };
+    // a Bip's: « Vie (Alex) : … »
+    let peer = crate::threads::timeline::peer_of(words);
+    let name = peer.as_ref().map_or_else(|| author.name.clone(), |(_, agent, _)| format!("{agent} ({})", author.name));
+    let text: String = peer.as_ref().map_or(words, |(_, _, said)| said).chars().take(PUSH_TEXT_MAX).collect();
+    let line = if text.is_empty() { first_name(&name) } else { format!("{} : {text}", first_name(&name)) };
     let (state_c, agent_c, author_c, tip, key) =
         (state.clone(), agent.clone(), author.clone(), tip.to_string(), format!("said-{client_id}"));
     state.spawn(async move {
         if !author_c.is_creator() && !crate::threads::threads_of(&state_c).main_on_screen(&agent_c.name).await {
             state_c.push.notify_reply(&agent_c.name, &key, &line, Some(&tip)).await;
         }
-        let told = json!({"agent": agent_c.name, "kind": "person", "name": author_c.name, "text": text, "run_id": key});
+        let told = json!({"agent": agent_c.name, "kind": "person", "name": name, "text": text, "run_id": key});
         tell_members(&state_c, &agent_c, Some(&author_c.household), &told).await;
     });
 }
@@ -1130,6 +1161,23 @@ mod tests {
         with_by(&mut items, CREATOR, "Alex", &Former { linked: None, label: former_label("fr") });
         assert_eq!(items[0].body["by"]["mine"], false);
         assert_eq!(items[1].body["by"]["mine"], true);
+    }
+
+    #[test]
+    fn a_bips_message_is_the_agents_for_everyone_never_its_persons() {
+        let vie = AgentConfig { name: "vie".into(), display_name: "Vie".into(), ..Default::default() };
+        let sent = crate::agent_messages::signed(&vie, "Le plan de samedi");
+        let by = |author: Author, viewer: &str| {
+            let mut items = vec![person(&framed(&author, &sent))];
+            with_by(&mut items, viewer, "Alex", &Former { linked: None, label: former_label("fr") });
+            let body = &items[0].body;
+            assert_eq!((&body["role"], &body["text"], body.get("by")), (&json!("peer"), &json!("Le plan de samedi"), None));
+            (body["from"].as_str().unwrap().to_owned(), body["from_name"].as_str().unwrap().to_owned())
+        };
+        let marie = Author { household: "marie".into(), name: "Marie".into() };
+        assert_eq!(by(Author::creator("Alex"), CREATOR), ("vie".into(), "Vie".into()));
+        assert_eq!(by(Author::creator("Alex"), "marie"), ("vie__family".into(), "Vie (Alex)".into()));
+        assert_eq!(by(marie, CREATOR), ("vie__marie".into(), "Vie (Marie)".into()));
     }
 
     #[test]

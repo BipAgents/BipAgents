@@ -375,7 +375,9 @@ pub(crate) fn new_item(session_id: &str, text: &str, late: bool, sent: Sent) -> 
         voice: sent.voice,
         phone: sent.phone,
         thinking: sent.thinking,
-        pushed: false,
+        // a Bip's message to the family's agent goes however the turn before it ends: nobody sees it wait, so a pause
+        // would hold the family's conversation behind it for good
+        pushed: crate::threads::timeline::peer_of(text).is_some(),
         by: sent.by,
         eyes: sent.eyes,
     }

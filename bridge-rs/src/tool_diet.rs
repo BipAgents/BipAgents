@@ -517,6 +517,13 @@ pub fn diet(kind: &str, bridge_tools: &[String], browser: bool, holds_vault_item
             .iter()
             .filter(|name| bridge_tools.iter().any(|t| t == *name))
             .for_each(|name| add(&format!("!{BRIDGE_PREFIX}{name}")));
+        // the family's Carnet, its agent's own work: behind the search, asked to add two things to the shopping list,
+        // GLM-5.3 Flash called them by name, each call ended on `message_agent`, and the list stayed empty (31/12: 2 done
+        // in 8)
+        crate::family_agent::TOOL_NAMES
+            .iter()
+            .filter(|name| bridge_tools.iter().any(|t| t == *name))
+            .for_each(|name| add(&format!("!{BRIDGE_PREFIX}{name}")));
         // asking another agent (agent_messages.rs), whatever the kind: behind the search, the real-day bench's agent
         // hunted for it with 9 tool searches
         if bridge_tools.iter().any(|t| t == crate::agent_messages::TOOL_NAME) {
@@ -1016,6 +1023,8 @@ mod tests {
         for kind in ["daily", "guide", "home", "work", "learning", "creative", "tech", "custom"] {
             assert_eq!(in_view(kind), ["notebook_read", "notebook_search", "notebook_task", "notebook_write"], "{kind}");
         }
+        let family = diet("custom", &names(&crate::family_agent::TOOL_NAMES), false, false, false);
+        assert!(crate::family_agent::TOOL_NAMES.iter().all(|t| family.defer.contains(&format!("!{BRIDGE_PREFIX}{t}"))));
     }
 
     #[test]

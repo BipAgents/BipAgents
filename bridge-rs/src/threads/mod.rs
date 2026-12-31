@@ -1172,10 +1172,12 @@ impl Threads {
         extra.retain(|i| i.kind() != "tool" || i.at > last);
         let mut items = timeline::merge(items, extra);
         // a family agent's common conversation shows the messages waiting there among its items too (each with who
-        // wrote it), besides the queue (family_thread.rs)
+        // wrote it), besides the queue (family_thread.rs); never a Bip's before its turn: the phones would fold the answer
+        // being written with it
         let common = crate::family_thread::is_common(&self.config.get(), &agent.name);
-        let queued: Vec<String> = self.queued.get().and_then(Weak::upgrade).filter(|_| !common).map_or_else(Vec::new, |q| {
-            q.get(&agent.name).items.into_iter().filter_map(|i| i.client_id).collect()
+        let queued: Vec<String> = self.queued.get().and_then(Weak::upgrade).map_or_else(Vec::new, |q| {
+            let held = |i: &crate::msg_queue::Item| !common || timeline::peer_of(&i.text).is_some();
+            q.get(&agent.name).items.into_iter().filter(held).filter_map(|i| i.client_id).collect()
         });
         let shown: Vec<String> = match (self.queued.get().and_then(Weak::upgrade), segments.last()) {
             (Some(q), Some(tip)) if waiting => q.get(&agent.name).waiting_with_eyes(&tip.session_id),
@@ -2191,16 +2193,22 @@ fn conversation_page(
         items.retain(|i| !gone.contains(&i.id));
         &kept_days
     };
-    let shown = timeline::range(&items, want);
-    let decided = layout::layout(&items, shown.clone(), running);
-    let open = open_on_page(&items, decided.open, &shown);
-    for (n, fields) in decided.fields {
-        items[n].body.insert("layout".into(), Value::Object(fields));
-    }
+    let open = lay_out(&mut items, want, running);
     let page = timeline::page(items, want).with_days(days);
     // a sent message no turn took (nothing runs here now, Hermes never stored it): « Pas envoyé », not « being sent »
     let page = if running { page } else { page.with_lost() };
     (page, open)
+}
+
+/// The layout of the items `want` asks for, put on them; what the page says of it (`layout.open`).
+pub(crate) fn lay_out(items: &mut [Item], want: &Want, running: bool) -> Option<String> {
+    let shown = timeline::range(items, want);
+    let decided = layout::layout(items, shown.clone(), running);
+    let open = open_on_page(items, decided.open, &shown);
+    for (n, fields) in decided.fields {
+        items[n].body.insert("layout".into(), Value::Object(fields));
+    }
+    open
 }
 
 /// The page's `layout.open`: the first item of the turn going on, named among the page's items (the page's first when
