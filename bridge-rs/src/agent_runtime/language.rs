@@ -48,15 +48,20 @@ impl Said {
     }
 
     /// One more row of theirs: a message, words added during a turn, what they said last in a call (its closing note).
-    /// False: a note of the bridge's, which says nothing.
+    /// False: a note of the bridge's, which says nothing, nor do a routine's own words, written once in any language (Alex
+    /// 31/12: one in English reported and asked him its question in English).
     pub fn hear(&mut self, raw: &str) -> bool {
+        if crate::loop_brake::background_prompt(raw) {
+            return false;
+        }
         let words = if raw.contains("<!--bip:after-call") {
             raw.lines().rev().find_map(|l| l.strip_prefix("- The person: ")).unwrap_or_default().to_string()
         } else {
             let own = person_text(raw).map(|own| message_parts(&own, "s", 0).0).unwrap_or_default();
             crate::family_thread::unframe(&own).map_or(own.clone(), |(_, rest)| rest)
         };
-        if words.trim().is_empty() {
+        // (nor do another agent's words)
+        if words.trim().is_empty() || crate::threads::timeline::peer_of(&words).is_some() {
             return false;
         }
         self.lang = language_after(self.lang, &words);
@@ -66,13 +71,20 @@ impl Said {
         true
     }
 
+    /// No word of theirs here (a routine, a card's « Oui »): the language of their last message to this agent.
+    pub fn or_last_written(&mut self, db: &StateDb) {
+        if self.words.is_empty() {
+            self.lang = self.lang.or_else(|| last_written(db));
+        }
+    }
+
     /// The clock's line with the language; the agent's own (`first`) while no words of theirs tell it (a starter tapped, a
     /// new agent's launch): left to guess, GLM greeted and noted in French on an English phone (Alex 30/12).
     pub fn stamp(&self, line: &str, first: &str) -> String {
         let lang = language_name(self.lang.unwrap_or(first));
         let said = match self.lang {
             Some(_) => format!("your person writes in {lang}: write to them in it unless asked otherwise.{}", familiar_rule(lang)),
-            None if first == "fr" => return line.to_string(), // what they write left to guess
+            None if first == "fr" && !self.words.is_empty() => return line.to_string(), // what they write left to guess
             None => format!("write in {lang} unless your person writes in another language."),
         };
         line.replace("-->", &format!(", {said}-->"))
@@ -128,6 +140,15 @@ language (a translation, a text to write in it, to be answered in it), reply onl
         }
         call.arguments = args.to_string();
     }
+}
+
+/// The language the person last wrote to this agent in, whatever the conversation.
+pub(super) fn last_written(db: &StateDb) -> Option<&'static str> {
+    db.last_user_rows(60).unwrap_or_default().iter().find_map(|raw| {
+        let mut said = Said::default();
+        said.hear(raw);
+        said.lang
+    })
 }
 
 fn find_shown<'a>(args: &'a mut Value, out: &mut Vec<&'a mut Value>) {

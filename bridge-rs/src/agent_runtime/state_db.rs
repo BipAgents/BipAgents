@@ -1675,6 +1675,17 @@ impl StateDb {
         Ok(())
     }
 
+    /// The newest user rows of every conversation, the latest first (summaries and routines, up to one an hour, left out).
+    pub fn last_user_rows(&self, limit: usize) -> rusqlite::Result<Vec<String>> {
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT content FROM messages WHERE role = 'user' AND content IS NOT NULL AND COALESCE(_compressed_summary, 0) = 0
+               AND instr(content, '<!--bip:routine') = 0 ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| row.get(0))?.collect();
+        rows
+    }
+
     pub fn load_active_messages(&self, session_id: &str) -> rusqlite::Result<Vec<StoredMessage>> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare(&format!(

@@ -1977,7 +1977,7 @@ fn may_ask(config: &Config, r: &Routine) -> bool {
 
 /// The one message more that `r`'s run reads after its report (agent_runtime `one_question`), when it `may_ask`: does the
 /// routine leave its person something to work out alone? Judged by its words, with what their Carnet says around them.
-pub(crate) fn question_turn(config: &Config, r: &Routine) -> Option<String> {
+pub(crate) fn question_turn(config: &Config, r: &Routine, lang: &str) -> Option<String> {
     let r = get(config, &r.id).filter(|x| x.prompt == r.prompt && may_ask(config, x))?;
     let carnet = crate::notebook::tools::near(config, &r.agent, &format!("{} {}", r.name, r.prompt), 400);
     let named = crate::names::notebook_of(config, &r.agent);
@@ -1988,10 +1988,11 @@ asked: <the verbs of those words, copied>
 kind: <B if they only collect, count, sort or give; A as soon as one of them is to warn, choose or advise>
 After A, stop: what they asked to be warned of is all they want. After B, two more lines:
 question: <what they still work out alone each time (how it compares with the times before, with a goal or limit of \
-theirs, which ones suit them, a date to keep), offered in their language, short, as you would say it to them: « Would you \
-like me to… »>
+theirs, which ones suit them, a date to keep), offered in {}, short, as you would say it to them: « {} »>
 add: <the sentence to add to the routine, in its language; no figure that isn't written above>\n-->",
-        r.prompt
+        r.prompt,
+        crate::souls::language_name(lang),
+        crate::approval_text::pick(lang, "Veux-tu que je…", "Would you like me to…", "Soll ich…", "¿Quieres que…"),
     ))
 }
 
@@ -5130,7 +5131,7 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
     }
 
     fn offered(config: &Config, r: &Routine) -> Option<String> {
-        question_turn(config, r)
+        question_turn(config, r, "fr")
     }
 
     const ANSWER: &str = "demandé : relève, range\ntype : B\nquestion : « Veux-tu que je les compare ? »\nadd: Compare-les aux précédentes.";
@@ -5151,6 +5152,16 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn the_question_is_asked_in_the_persons_language_whatever_the_routines() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = agent_config(&dir);
+        let r = create(&config, "vie", "rebuild", "every 6h", "Rebuild the wellness data.", None, Maker::Person { muted: false }).unwrap();
+        let ask = question_turn(&config, &r, "fr").unwrap();
+        assert!(ask.contains("offered in French") && ask.contains("Veux-tu que je…") && !ask.contains("Would you"), "{ask}");
+        assert!(question_turn(&config, &r, "en").unwrap().contains("offered in English, short, as you would say it to them: « Would you like me to… »"));
     }
 
     #[test]
