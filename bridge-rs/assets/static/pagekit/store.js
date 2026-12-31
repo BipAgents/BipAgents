@@ -958,14 +958,17 @@
       } finally { telling = prev; }
     };
     var storedOf = (f, e) => e && !e.items && isObj(e.value) && e.value.f === f.id ? { v: e.value.v } : null;
-    // what was kept, put back while the field is still as the page's HTML wrote it
+    // still being read by the parser (the page cut between two chunks): nothing after it yet, nor after what holds it
+    var unread = el => { while (el && !el.nextSibling) el = el.parentNode; return !el; };
+    // what was kept, put back while the field is still as the page's HTML wrote it; a list whose options aren't all
+    // there yet (still read, or filled by the page's script), once the page is whole
     var restore = (f, tell) => {
       if (!ok(f) || f.u) return;
-      var got = storedOf(f, kit.entry(f.key)), now = read(f);
-      if (got && canon(now) !== canon(got.v) && (canon(now) === canon(plain(f)) || (f.part && canon(now) === canon(f.last)))) {
+      var got = storedOf(f, kit.entry(f.key)), now = read(f), early = !opened && f.el.tagName === "SELECT";
+      f.part = early && unread(f.el);
+      if (!f.part && got && canon(now) === canon(plain(f)) && canon(now) !== canon(got.v)) {
         put(f, got.v);
-        // a list whose options aren't all there yet (cut between two chunks, filled by the page's script): again at the end
-        f.part = !!f.el.options && canon(read(f)) !== canon(got.v);
+        f.part = early && canon(read(f)) !== canon(got.v);
       }
       f.last = read(f);
       if (tell && canon(f.last) !== canon(now)) told(f);
