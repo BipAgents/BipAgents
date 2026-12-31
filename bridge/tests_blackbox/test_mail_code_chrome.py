@@ -16,7 +16,7 @@ import pytest
 
 from bbkit.mcp import call, text_of
 from bbkit.servers import wait_until
-from test_mailbox import TOKEN, add_mailbox, mail_bridge
+from test_mailbox import PASSWORD, TOKEN, add_mailbox, mail_bridge
 from test_vault_no_readback_chrome import Session, Site, pytestmark  # noqa: F401 (the same needs)
 
 PAGE = """<!doctype html><meta charset=utf-8><title>Essai</title><h1>Saisis le code envoyé par e-mail</h1>
@@ -34,10 +34,10 @@ def browser():
     session.close()
 
 
-def deliver(fakes, uid, sender, subject, words, minutes_ago=0.0):
+def deliver(fakes, uid, sender, subject, words, minutes_ago=0.0, mid=None):
     at = format_datetime(datetime.now(timezone.utc) - timedelta(minutes=minutes_ago))
     fakes.imap.add("INBOX", uid, (f"From: {sender}\r\nTo: alex@proton.me\r\nSubject: {subject}\r\nDate: {at}\r\n"
-                                  f"Message-ID: <{uid}@test>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{words}\r\n").encode())
+                                  f"Message-ID: <{mid or uid}@test>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{words}\r\n").encode())
 
 
 def newest(bridge):
@@ -67,10 +67,23 @@ def test_the_agent_waits_for_the_code_and_types_it(bridges, fakes, browser):
     browser.open("/real.html")
     assert "never type a password" in browser.tool("type_text", selector="#c", text="482913")
     assert browser.page("document.getElementById('c').value") == ""
-    # the site sends another: the first is not given again
-    deliver(fakes, 112, "Essai <no-reply@essai.example>", "Ton code", "Ton code : 730264")
+    # the first one filed away, the site sends another, which takes its number (hydroxide numbers the mails anew at each
+    # connection): given, the first never again
+    fakes.imap.folders["INBOX"] = [(uid, raw) for uid, raw in fakes.imap.folders["INBOX"] if uid != 111]
+    deliver(fakes, 111, "Essai <no-reply@essai.example>", "Ton code", "Ton code : 730264", mid="second")
     again = newest(bridge)
     assert "730264" in again and "482913" not in again
+
+
+def test_every_mailbox_is_looked_at_one_out_of_reach_left_out(bridges, fakes):
+    # the code goes to whichever address the account on the site has, not always the first mailbox
+    bridge, _ = mail_bridge(bridges, fakes)
+    fakes.imap.users["pro@proton.me"] = PASSWORD
+    assert add_mailbox(bridge, fakes, username="pro@proton.me", label="Pro").status_code == 201
+    assert add_mailbox(bridge, fakes, label="Perso").status_code == 201
+    del fakes.imap.users["pro@proton.me"]
+    deliver(fakes, 111, "Essai <no-reply@essai.example>", "Ton code", "Ton code : 482913")
+    assert "482913" in newest(bridge)
 
 
 def test_nothing_comes_said_after_a_minute(bridges, fakes):
