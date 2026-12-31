@@ -155,7 +155,7 @@ def test_a_banks_login_is_never_asked_on_a_card(bridges, fakes):
     # 31/12, real models: Mistral Flash asked for it 10 times in 12
     bridge = setup(bridges, fakes)
     said = tool(bridge, "ask_secret", {**LOGIN, "site": "www.labanquepostale.fr"})
-    assert not_done(said) and "Prendre la main" in text_of(said), said
+    assert not_done(said) and "take it over" in text_of(said), said
     assert not cards(bridge, "bip-secret-")
 
 
