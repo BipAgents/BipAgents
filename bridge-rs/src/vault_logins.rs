@@ -835,8 +835,10 @@ pub const TAKE_OVER: &str = "tell your person, in one sentence, to open your bro
 /// A bank's own site (the page's host), and a payment's confirmation (any frame's): their codes are never asked nor typed.
 static BANK: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r"(?x) banque|bank|banco|banca|sparkasse|credit-?(agricole|mutuel)|(^|\.)(cic|lcl|sg|n26|wise|ing|bbva|caixa\w*)\.
-          |bnpparibas|societegenerale|caisse-?epargne|bourso|fortuneo|revolut|paypal|santander",
+        r"(?x) banque|bank|banco|banca|sparkasse|monabanq|credit-?(agricole|mutuel|cooperatif|du-?nord)|caisse-?epargne
+          |bourso|bnpparibas|societegenerale|fortuneo|revolut|paypal|santander|americanexpress|qonto|traderepublic|comdirect
+          |belfius|postfinance|abnamro|unicredit|intesasanpaolo|lloyds|barclays|natwest|monzo|starling|sabadell
+          |(^|[.-])(cic|lcl|sg|n26|wise|ing|ing-diba|bbva|caixa\w*|bred|ccf|hsbc|cmb|cmso|nickel|dkb|kbc)\.",
     )
     .expect("valid regex")
 });
@@ -1024,7 +1026,13 @@ mod tests {
 
     #[test]
     fn a_banks_site_is_told_from_the_others() {
-        for host in ["www.labanquepostale.fr", "secure.lcl.fr", "clients.boursobank.com", "app.n26.com", "www.creditmutuel.fr"] {
+        for host in ["www.labanquepostale.fr", "secure.lcl.fr", "clients.boursobank.com", "app.n26.com", "www.creditmutuel.fr",
+            "www.monabanq.com", "www.bred.fr", "mabanque.ccf.fr", "www.hsbc.co.uk", "www.credit-cooperatif.coop", "www.credit-du-nord.fr",
+            "www.cmb.fr", "www.cmso.com", "www.americanexpress.com", "app.qonto.com", "compte-nickel.fr", "app.traderepublic.com",
+            "www.dkb.de", "www.comdirect.de", "www.ing-diba.de", "www.belfius.be", "www.kbc.be", "www.postfinance.ch", "www.abnamro.nl",
+            "www.unicredit.it", "www.intesasanpaolo.com", "www.rabobank.nl", "www.commerzbank.de", "www.deutsche-bank.de",
+            "www.lloydsbank.com", "www.barclays.co.uk", "www.natwest.com", "monzo.com", "www.starlingbank.com", "www.caixabank.es",
+            "www.bankinter.com", "www.bancsabadell.com"] {
             assert!(BANK.is_match(host), "{host}");
         }
         for host in ["cfspart.impots.gouv.fr", "connect.caf.fr", "www.ameli.fr", "accounts.google.com", "www.amazon.fr", "www.leclerc.fr"] {
