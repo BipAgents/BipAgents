@@ -935,10 +935,11 @@ async fn turn_in(
 /// A turn that did something (`RunSubscription::acted`): `turn`'s cause with an answer.
 const ACTED: &str = "acted";
 /// What the target is asked then (`tell_person`).
-const TELL_ASK: &str = "<!--bip:tell\nThe app asks, not the other agent. Did you do, start or prepare something for your \
-person in the turn just now? Then answer with one or two sentences to them, shown in your own conversation with them: what \
-you did, and what waits for them. If nothing changed for them (you only answered or looked something up), answer exactly \
-[SILENT]. Call no tool.\n-->";
+const TELL_ASK: &str = "<!--bip:tell\nThe app asks, not the other agent. Your person doesn't see this exchange: what you \
+added, changed, noted, made, planned or started in the turn just now, tell them in one or two sentences, shown in your own \
+conversation with them, with what waits for them if anything does. Even a small thing (a line noted), even if the other agent \
+tells them too. Only if nothing at all changed (you just answered or looked something up), answer exactly [SILENT]. Call no \
+tool.\n-->";
 /// The pair's conversation is held meanwhile: past this, stopped, nothing told.
 const TELL_SECONDS: f64 = 60.0;
 
