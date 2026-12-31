@@ -119,7 +119,7 @@ class FakeChrome:
             password = field["type"] == "password"
             if "activeElement" in function:
                 value = password and self.focused == index and arg == self.origin()
-            elif "this.value === v" in function:
+            elif "__bipLogin.holds(" in function:
                 value = password and field["value"] == arg
             elif "p.set(" in function:
                 value = password and args[1:] == [self.origin()]

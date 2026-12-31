@@ -443,8 +443,11 @@ meter's word) is outside it. The site still receives the password, as with any p
 
 **Verification codes.** When a login carries an authenticator setup key, the engine’s `enter_code` computes the 6-digit
 code and fills it, without the model seeing the key; this keeps both factors of that account in the same vault, which
-the person chooses by adding the key. Otherwise the person types the code in the agent's browser (take-over). A code
-asked for a connector is kept in memory for that run only.
+the person chooses by adding the key. For a code the site sends (SMS, e-mail), the person
+gives it on a card and the bridge types it once, only while the agent's page is on the very origin the card names, one
+the person keeps a login for; its field then shows dots, and the value stays in memory ten minutes at most, only to
+blank a page that repeats it. A bank's or a payment's code is never asked: the person takes over. A code asked for a
+connector is kept in memory for that run only.
 
 ### The split-key vault (offer)
 

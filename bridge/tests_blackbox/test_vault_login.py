@@ -130,12 +130,12 @@ class FakeChrome:
                 if value:
                     frame.values[field] = arg
             elif "activeElement" in function:
-                kind_ok = password if "=== 'password'" in function else not password
+                kind_ok = password if "__bipLogin.fits(" in function else not password
                 value = kind_ok and self.focused == (context, field) and arg == self.origin_of(frame.url)
-            elif "this.value === v" in function:
-                kind_ok = password if "'password'" in function else True
+            elif "this.value === v" in function or "__bipLogin.holds(" in function:
+                kind_ok = password if "__bipLogin.holds(" in function else True
                 value = kind_ok and frame.values[field] == arg
-            elif "=== 'password'" in function:
+            elif "__bipLogin.fits(" in function:
                 value = password
             else:
                 value = not password    # the identifier's kind: a text field

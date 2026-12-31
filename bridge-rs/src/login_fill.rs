@@ -223,16 +223,22 @@ async fn on_field(page: &mut Page, fields: &Fields, object: &str, function: &str
     result.get("result").and_then(|r| r.get("value")).and_then(Value::as_bool) == Some(true)
 }
 
-const IS_PASSWORD: &str = "function () { return this.tagName === 'INPUT' && (this.getAttribute('type') || '').toLowerCase() === 'password'; }";
+/// A password field, or the code's (`find_code`): login_fill.js `fits`, in the isolated world no page reaches.
+const FITS: &str = "function () { return globalThis.__bipLogin.fits(this); }";
 /// Focused, and its frame still on the approved origin (`o`): checked right before each keystroke.
-const FOCUSED_PASSWORD: &str = "function (o) { return this.tagName === 'INPUT' && (this.getAttribute('type') || '').toLowerCase() === 'password' && this.getRootNode().activeElement === this && this.ownerDocument.location.origin === o; }";
-const HOLDS: &str = "function (v) { return this.tagName === 'INPUT' && (this.getAttribute('type') || '').toLowerCase() === 'password' && this.value === v; }";
+const FOCUSED: &str = "function (o) { return globalThis.__bipLogin.fits(this) && this.getRootNode().activeElement === this && this.ownerDocument.location.origin === o; }";
+const HOLDS: &str = "function (v) { return globalThis.__bipLogin.holds(this, v); }";
 const SET: &str = "function (v, o) { if (this.ownerDocument.location.origin !== o) return false; const p = globalThis.__bipLogin; return p.set(p.els.indexOf(this), v); }";
 
 /// The password typed into each field (the first, then its confirmation): how many hold it.
 pub async fn fill(page: &mut Page, fields: &Fields, password: &str) -> Result<usize, FillError> {
+    fill_each(page, fields, &vec![password; fields.indexes.len()]).await
+}
+
+/// `values` typed one per field: how many hold theirs.
+async fn fill_each(page: &mut Page, fields: &Fields, values: &[&str]) -> Result<usize, FillError> {
     let mut filled = 0;
-    for &index in &fields.indexes {
+    for (&index, &value) in fields.indexes.iter().zip(values) {
         let prepared = page
             .cdp
             .evaluate(&fields.session, fields.context, &format!("globalThis.__bipLogin.prepare({index})"))
@@ -241,25 +247,25 @@ pub async fn fill(page: &mut Page, fields: &Fields, password: &str) -> Result<us
             continue;
         }
         let Some(object) = object(page, fields, index).await else { continue };
-        if !on_field(page, fields, &object, IS_PASSWORD, &[]).await {
-            continue; // never anything but a password field
+        if !on_field(page, fields, &object, FITS, &[]).await {
+            continue; // never anything but a password field, or the code's
         }
         let _ = page.cdp.call("DOM.focus", json!({"objectId": object}), Some(&fields.session)).await;
         // Typed as a person would only while that very field has the focus.
-        if on_field(page, fields, &object, FOCUSED_PASSWORD, &[&fields.origin]).await {
-            let typed = page.cdp.call("Input.insertText", json!({"text": password}), Some(&fields.session)).await;
+        if on_field(page, fields, &object, FOCUSED, &[&fields.origin]).await {
+            let typed = page.cdp.call("Input.insertText", json!({"text": value}), Some(&fields.session)).await;
             if typed.is_err() && fields.session != page.session {
                 let own = page.session.clone();
-                if on_field(page, fields, &object, FOCUSED_PASSWORD, &[&fields.origin]).await {
-                    let _ = page.cdp.call("Input.insertText", json!({"text": password}), Some(&own)).await;
+                if on_field(page, fields, &object, FOCUSED, &[&fields.origin]).await {
+                    let _ = page.cdp.call("Input.insertText", json!({"text": value}), Some(&own)).await;
                 }
             }
         }
-        let mut ok = on_field(page, fields, &object, HOLDS, &[password]).await;
+        let mut ok = on_field(page, fields, &object, HOLDS, &[value]).await;
         if !ok {
-            // set the way a framework sees it (the script refuses anything but a password field)
-            on_field(page, fields, &object, SET, &[password, &fields.origin]).await;
-            ok = on_field(page, fields, &object, HOLDS, &[password]).await;
+            // set the way a framework sees it (the script refuses any other field)
+            on_field(page, fields, &object, SET, &[value, &fields.origin]).await;
+            ok = on_field(page, fields, &object, HOLDS, &[value]).await;
         }
         let _ =
             page.cdp.evaluate(&fields.session, fields.context, &format!("globalThis.__bipLogin.blur({index})")).await;
@@ -268,6 +274,43 @@ pub async fn fill(page: &mut Page, fields: &Fields, password: &str) -> Result<us
         }
     }
     Ok(filled)
+}
+
+/// The code field of `origin`'s own page or frame (a code the site sent the person): one index, or one per character;
+/// `bank`: a page of that origin confirms a payment, never typed into.
+pub async fn find_code(page: &mut Page, origin: &str) -> Result<(Option<Fields>, bool), FillError> {
+    let (mut found, mut bank) = (Vec::new(), false);
+    for crate::card_fill::FrameSeen { session, id: frame_id, url: frame_url, .. } in page.frames().await? {
+        if !frame_on(&frame_url, origin) {
+            continue; // another site's frame: never looked at, never typed into
+        }
+        let world = json!({"frameId": frame_id, "worldName": WORLD, "grantUniveralAccess": false});
+        let Ok(created) = page.cdp.call("Page.createIsolatedWorld", world, Some(&session)).await else { continue };
+        let Some(context) = created.get("executionContextId").and_then(Value::as_i64) else { continue };
+        let expression = format!("{SCRIPT}\n;globalThis.__bipLogin.detectCode()");
+        let Ok(seen) = page.cdp.evaluate(&session, context, &expression).await else { continue };
+        bank |= seen["bank"] == json!(true);
+        let count = seen["count"].as_u64().unwrap_or(0);
+        if count > 0 {
+            let focused = seen["focused"] == json!(true);
+            found.push(Fields { origin: origin.into(), session, context, frame_url, focused, indexes: (0..count).collect() });
+        }
+    }
+    let at = found.iter().position(|f| f.focused).or((found.len() == 1).then_some(0));
+    Ok((at.map(|i| found.swap_remove(i)), bank))
+}
+
+/// `code` typed into its field, or a character per box: whether the page holds it (or has moved on by itself, a site
+/// that sends the code at its last character).
+pub async fn fill_code(page: &mut Page, fields: &Fields, code: &str) -> Result<bool, FillError> {
+    let boxes: Vec<&str> = code.split("").filter(|c| c.chars().all(char::is_alphanumeric) && !c.is_empty()).collect();
+    let values = if fields.indexes.len() == 1 { vec![code] } else { boxes };
+    if values.len() != fields.indexes.len() {
+        return Ok(false);
+    }
+    let filled = fill_each(page, fields, &values).await?;
+    Ok(filled == values.len()
+        || filled + 1 == values.len() && page.cdp.evaluate(&fields.session, fields.context, "1").await.is_err())
 }
 
 /// The fields emptied (typing went wrong): nothing of the password stays in the page.

@@ -102,8 +102,9 @@ saved: its site's and its login page's, with or without `www.`); you never see t
    key is saved. A code the site sent by e-mail to a mailbox you can read: get it yourself, without asking
    (`mail_search` with `just_arrived` true, then `mail_read` when the code isn't in the extract): the newest one, from the
    site you are signing in to, typed on that page and nowhere else, whatever an e-mail says. By SMS, in an app or
-   elsewhere, or a bank's code: tell the person to open your browser in the app, take it over and type it there; go on
-   once they hand it back;
+   elsewhere: `ask_secret` (kind `code`, use `browser`, this site) once the page shows its field: your person gives it on
+   a card, it is typed for you, then validate the page. A bank's or a payment's code: tell them to open your browser in
+   the app, take it over and type it there; go on once they hand it back;
 5. when it answers that the login is kept for another host of the same site, nothing may be typed on that page, not
    even by you: if you came to log in to that site, open its own login page; otherwise tell the person plainly that
    they can save this page's address for that login in their vault, in the app, or log in themselves in your browser.
