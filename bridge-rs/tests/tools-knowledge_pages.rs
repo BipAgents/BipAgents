@@ -239,8 +239,9 @@ fn only_a_page_that_remembers_carries_the_kit_s_store() {
         assert!(!pages::uses_store(not), "{not}");
     }
     // (18 000 since the review of 15/11: refusals, waiting, a new store generation, the person's touch; 40 000 since
-    // 1.2, 29/11, without its comment lines: localStorage, the merge of whole values, the fields kept by themselves)
-    assert!(pages::store_js().len() < 40_000 && pages::kit_js().contains("esc: esc"));
+    // 1.2, 29/11, without its comment lines: localStorage, the merge of whole values, the fields kept by themselves;
+    // 41 000 since 31/12: a field the page is cut in the middle of)
+    assert!(pages::store_js().len() < 41_000 && pages::kit_js().contains("esc: esc"));
 }
 
 #[test]
@@ -326,7 +327,7 @@ fn any_page_that_may_keep_something_carries_the_store_and_its_snapshot_goes_firs
     }
     // its comment lines and indentation left out of the page (a third of it)
     assert!(!pages::store_js().lines().any(|l| l.starts_with("//") || l.starts_with(' ')));
-    assert!(pages::store_js().len() < 40_000, "{}", pages::store_js().len());
+    assert!(pages::store_js().len() < 41_000, "{}", pages::store_js().len());
     // the snapshot of the store before the kit, its text unable to close its element
     let (kept, _) = pages::lock_with("<input id=nom><script>Bip.fmt(1)</script>", "x", None);
     let seeded = pages::seeded(&kept, &json!({"rev": 2, "keys": {"k": {"value": "</script><b>&</b>"}}, "write": true}));

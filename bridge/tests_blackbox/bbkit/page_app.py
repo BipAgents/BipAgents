@@ -302,7 +302,7 @@ class Tab:
         time.sleep(0.1)
 
     def key(self, key: str = "Enter") -> None:
-        code = {"Enter": 13}.get(key, 0)
+        code = {"Enter": 13, "ArrowDown": 40}.get(key, 0)
         self.door.touched()
         for kind in ("rawKeyDown", "keyUp"):
             self.send("Input.dispatchKeyEvent", {"type": kind, "key": key, "code": key, "windowsVirtualKeyCode": code,
