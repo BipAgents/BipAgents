@@ -140,7 +140,9 @@ async fn a_member_asks_the_family_agent_and_it_asks_the_creators_agent_the_links
         mcp(&app, "famille-token", "tools/call", json!({"name": asks, "arguments": {"target": "bip/vie", "message": message}}))
             .await;
     assert_eq!(answered["isError"], json!(false), "{answered}");
-    assert_eq!(text_of(&answered), "Vie (bip/vie) answered:\nLundi : piscine à 18 h. Mercredi : dentiste.");
+    // (and told that nothing was done there: something to do goes with `act`, family_cards.rs)
+    let told = text_of(&answered);
+    assert!(told.starts_with("Vie (bip/vie) answered:\nLundi : piscine à 18 h. Mercredi : dentiste.\n(It only answered"), "{told}");
 
     // Vie read it in its own conversation of the pair, told it is the family's agent, for Marie, read by the family
     let runs = runs_of(&fake, "vie");
