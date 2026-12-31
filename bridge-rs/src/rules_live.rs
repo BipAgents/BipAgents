@@ -737,7 +737,7 @@ async fn set_asked(State(state): State<AppState>, JsonObject(body): JsonObject) 
     Ok(web::ok(json!({"ok": true})))
 }
 
-/// « Parle à tes agents »: the family's agent may ask this person's own agents (rules.rs `family_talks`).
+/// « Parle à tes agents »: messages between this person's agents and the family's, both ways.
 async fn set_family_talks(State(state): State<AppState>, JsonObject(body): JsonObject) -> ApiResult<Response> {
     let on = flag(&body, "on")?;
     // the person's own choice: every one of their agents from now on (the 1.1 list the migration kept goes)

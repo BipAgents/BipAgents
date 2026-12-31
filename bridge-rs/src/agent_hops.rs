@@ -265,6 +265,14 @@ pub fn follow(run_id: &str, chain: &str) {
     }
 }
 
+/// A family message can wait behind another member. Transfer its hop count when its turn actually starts.
+pub(crate) fn start_message(client_id: &str, run_id: &str) {
+    let mut book = book();
+    if let Some(chain) = book.runs.remove(&format!("send:{client_id}")) {
+        book.runs.insert(run_id.into(), chain);
+    }
+}
+
 /// Run `run_id` is over: what it writes next can't be its chain's any more.
 pub fn forget_run(run_id: &str) {
     book().runs.remove(run_id);
@@ -558,6 +566,18 @@ pub fn answer(config: &Config, agent: &str, card_id: &str, allow: bool) -> Optio
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_queued_family_message_keeps_its_chain_once() {
+        let (root, client) = fresh("family");
+        let (first, next) = fresh("reply");
+        let Step::Go { chain, .. } = step("bip", Some(&root), "famille", 5.0) else { panic!() };
+        follow(&format!("send:{client}"), &chain);
+        start_message(&client, &first);
+        start_message(&client, &next);
+        assert!(matches!(step("famille", Some(&first), "vie", 6.0), Step::Go { hop: 2, .. }));
+        assert!(!is_followed(&next));
+    }
 
     fn fresh(tag: &str) -> (String, String) {
         (format!("a-{tag}-{}", py::uuid4_hex()), format!("b-{tag}-{}", py::uuid4_hex()))

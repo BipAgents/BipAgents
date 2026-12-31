@@ -1401,11 +1401,10 @@ pub fn receive_offer(config: &Config, household: &str, body: &Dict) -> ApiResult
     };
     let entry_name = cut("name", 60);
     let (category, color) = (cut("category", 30), cut("color", 30));
-    update(&mine_path(config), |data| {
+    let changed = update(&mine_path(config), |data| {
         let agents = object_mut(data, "agents");
         if !shared {
-            agents.shift_remove(&id);
-            return;
+            return agents.shift_remove(&id).is_some_and(|a| a["family"] == true);
         }
         // several family agents per household since 12/11 (one per topic, family_agent.rs): each kept
         let before = agents.get(&id).cloned();
@@ -1424,8 +1423,13 @@ pub fn receive_offer(config: &Config, household: &str, body: &Dict) -> ApiResult
             // for the whole family, or for the members its creator chose (the apps' one-time sentence)
             entry["everyone"] = json!(body.get("everyone").is_none_or(py::truthy));
         }
+        let changed = before.as_ref() != Some(&entry) && (family || before.is_some_and(|a| a["family"] == true));
         agents.insert(id.clone(), entry);
+        changed
     })?;
+    if changed {
+        family_contacts_changed(config);
+    }
     tracing::info!(household = %household, agent = %agent, shared = shared, family = family, "shared agent: offer received");
     Ok(())
 }
@@ -1449,9 +1453,17 @@ pub fn drop_family_offers(config: &Config, household: &str, kept: &[String]) {
         gone
     })
     .unwrap_or_default();
+    if !gone.is_empty() {
+        family_contacts_changed(config);
+    }
     for id in gone {
         crate::calendar::forget(config, &id);
     }
+}
+
+fn family_contacts_changed(config: &Config) {
+    crate::peers::write_contacts(config, &crate::rules::links_of(config), Some(&households(config)));
+    crate::mcp_sessions::poke();
 }
 
 /// The person opened the family's agent: no « Nouveau » card any more.

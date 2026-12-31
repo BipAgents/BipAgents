@@ -14,7 +14,7 @@
 //! - **Agents others talk to as their own stay apart**, both ways: the family's agent, a project agent (Alex 05/12:
 //!   always, no switch) and one another household's agents may write to (`RECEIVERS_FACE_OTHERS`): they are not
 //!   « tes agents » for these rules.
-//! - **« Parle à tes agents »** (`family_talks`): the family's agent may ask the person's own agents, each person for
+//! - **« Parle à tes agents »** (`family_talks`): the family's agent and the person's own agents may exchange messages, each person for
 //!   their own (rules_live.rs; household_asks.rs for a family's agent living on a relative's place). Off by default.
 //!   Made from 1.1, only for the agents its list « Peut demander à » held (`family_only`), until the person sets it.
 //! - **A linked household** (`households`, by id): « ses agents écrivent aux tiens » (`in`: which of YOUR agents
@@ -585,6 +585,9 @@ pub fn may_write(world: &World, rules: &Rules, from: &str, to: &str) -> bool {
             if rules.is_isolated(&a.id) || rules.is_isolated(&b.id) {
                 return false;
             }
+            if b.family {
+                return rules.family_reaches(from) && in_circle(world, rules, a);
+            }
             if a.family {
                 // « Parle à tes agents »: the person's own agents only (those of its 1.1 list after the migration)
                 return rules.family_reaches(&b.id) && in_circle(world, rules, b);
@@ -593,6 +596,9 @@ pub fn may_write(world: &World, rules: &Rules, from: &str, to: &str) -> bool {
         }
         (Some(a), None) => {
             let Some((agent, household)) = world.remote(to) else { return false };
+            if world.family_elsewhere.contains(to) {
+                return world.linked.contains(&household) && rules.family_reaches(from) && in_circle(world, rules, a);
+            }
             !a.apart()
                 && !rules.is_isolated(&a.id)
                 && world.linked.contains(&household)
@@ -660,6 +666,13 @@ pub fn effective_links(world: &World, rules: &Rules) -> Vec<(String, String)> {
         for b in &world.agents {
             if may_write(world, rules, &a.id, &b.id) {
                 out.insert((a.id.clone(), b.id.clone()));
+            }
+        }
+    }
+    for remote in &world.family_elsewhere {
+        for mine in &world.agents {
+            if may_write(world, rules, &mine.id, remote) {
+                out.insert((mine.id.clone(), remote.clone()));
             }
         }
     }
@@ -1545,7 +1558,7 @@ mod tests {
 
     /// « Parle à tes agents » (1.2): off, the family's agent asks no one; on, only the person's own agents (never an
     /// isolated one nor a project agent; the health agent and one shared with a relative as any other since 05/12);
-    /// no one writes to it.
+    /// the same switch governs messages to the common conversation.
     #[test]
     fn the_familys_agent_talks_to_your_agents_only_when_you_say_so() {
         let w = world(&["vie", "wellness", "sante", "cuisine", "projet", "famille"], &[]);
@@ -1557,25 +1570,33 @@ mod tests {
         assert!(!may_write(&w, &r, "famille", "projet"));
         r.isolated.push("wellness".into());
         assert!(!may_write(&w, &r, "famille", "wellness"));
-        assert!(!may_write(&w, &r, "vie", "famille") && !may_read(&w, &r, "famille", "vie"));
+        assert!(may_write(&w, &r, "vie", "famille"));
+        assert!(!may_read(&w, &r, "famille", "vie") && !may_read(&w, &r, "vie", "famille"));
+        assert!(!may_write(&w, &r, "wellness", "famille") && !may_write(&w, &r, "projet", "famille"));
+        r.family_only = Some(vec!["sante".into()]);
+        assert!(!may_write(&w, &r, "vie", "famille") && may_write(&w, &r, "sante", "famille"));
     }
 
     /// « Parle à tes agents » decides for the family's agent of another household too (its messages come through the
     /// household link): never by the household's rules alone, never an isolated one.
     #[test]
     fn the_familys_agent_elsewhere_follows_your_switch_not_the_households_rules() {
-        let mut w = world(&["vie", "sante", "kerfy"], &["alex"]);
-        w.family_elsewhere.insert("famille__alex".into());
+        let mut w = world(&["vie", "sante", "kerfy"], &["nord"]);
+        w.family_elsewhere.insert("famille__nord".into());
         let mut r = Rules { isolated: vec!["kerfy".into(), "sante".into()], ..Rules::default() };
-        r.households.insert("alex".into(), chi(Rule::all(), Rule::none(), Some((Rule::all(), Rule::none()))));
-        assert!(may_write(&w, &r, "bip__alex", "vie"), "the household's rules for its other agents");
-        assert!(!may_write(&w, &r, "famille__alex", "vie"), "its family's agent: the switch off");
+        r.households.insert("nord".into(), chi(Rule::all(), Rule::none(), Some((Rule::all(), Rule::none()))));
+        assert!(may_write(&w, &r, "bip__nord", "vie"), "the household's rules for its other agents");
+        assert!(!may_write(&w, &r, "famille__nord", "vie"), "its family's agent: the switch off");
+        r.households.insert("nord".into(), chi(Rule::none(), Rule::all(), Some((Rule::all(), Rule::all()))));
+        assert!(!may_write(&w, &r, "vie", "famille__nord"));
         r.family_talks = true;
         r.households.clear();
-        assert!(may_write(&w, &r, "famille__alex", "vie"));
-        assert!(!may_write(&w, &r, "famille__alex", "sante") && !may_write(&w, &r, "famille__alex", "kerfy"));
+        assert!(effective_links(&w, &r).contains(&("vie".into(), "famille__nord".into())));
+        assert!(!may_write(&w, &r, "kerfy", "famille__nord"));
+        assert!(may_write(&w, &r, "famille__nord", "vie"));
+        assert!(!may_write(&w, &r, "famille__nord", "sante") && !may_write(&w, &r, "famille__nord", "kerfy"));
         w.linked.clear();
-        assert!(!may_write(&w, &r, "famille__alex", "vie"), "unlinked: nothing");
+        assert!(!may_write(&w, &r, "famille__nord", "vie"), "unlinked: nothing");
     }
 
     /// Obligatory (1.2): what protected stays after the migration (« on garde ce qui protège »): « à l'écart », the
@@ -1796,11 +1817,19 @@ mod tests {
             let pairs = |v: &Value| -> Vec<(String, String)> {
                 v.as_array().unwrap().iter().map(|x| (x[0].as_str().unwrap().into(), x[1].as_str().unwrap().into())).collect()
             };
-            assert_eq!(effective_links(&w, &r), pairs(&case["links"]), "{name}: links");
+            // The apps' 1.2 fixtures describe one-way family links. The server now mirrors each of those links.
+            let mut links = pairs(&case["links"]);
+            let replies: Vec<_> = links.iter().filter(|(a, _)| w.agent(a).is_some_and(|x| x.family))
+                .map(|(a, b)| (b.clone(), a.clone())).collect();
+            links.extend(replies.clone());
+            links.sort();
+            links.dedup();
+            assert_eq!(effective_links(&w, &r), links, "{name}: links");
             assert_eq!(effective_reads(&w, &r), pairs(&case["reads"]), "{name}: reads");
             for check in case.get("may_write").and_then(Value::as_array).into_iter().flatten() {
                 let (from, to, want) = (check[0].as_str().unwrap(), check[1].as_str().unwrap(), check[2].as_bool().unwrap());
-                assert_eq!(may_write(&w, &r, from, to), want, "{name}: {from} → {to}");
+                let mirrored = replies.iter().any(|(a, b)| a == from && b == to);
+                assert_eq!(may_write(&w, &r, from, to), want || mirrored, "{name}: {from} → {to}");
             }
             for (id, ways) in case.get("ways").and_then(Value::as_object).into_iter().flatten() {
                 for (way, want) in ways.as_object().unwrap() {
