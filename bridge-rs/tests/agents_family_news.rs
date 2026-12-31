@@ -1,5 +1,4 @@
-//! Family news between agents (family_news.rs): an agent's `tell_family` is only a proposal; the person's « Envoyer »
-//! delivers it to the linked household's bridge, which keeps it, notes it for its agent and refuses a wrong key.
+//! Agents can only list the directory. Test delivery, history and expiry with pending cards from 1.3.2.
 
 mod common;
 
@@ -74,6 +73,18 @@ fn text_of(result: &Value) -> String {
     result["content"][0]["text"].as_str().unwrap_or("").to_string()
 }
 
+/// A card already on disk at upgrade, leaving any earlier history and notes intact.
+fn pending(app: &TestApp, to: Value, text: &str, created: f64) -> Value {
+    let path = Path::new(&app.app.state.config().data_dir()).join("family-news.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut data: Value = std::fs::read(&path).ok().map(|b| serde_json::from_slice(&b).unwrap())
+        .unwrap_or_else(|| json!({"proposals": []}));
+    let card = json!({"id": bipbridge::py::token_hex(6), "agent": "vie", "to": [to], "text": text, "created": created});
+    data["proposals"].as_array_mut().unwrap().push(card.clone());
+    std::fs::write(path, data.to_string()).unwrap();
+    card
+}
+
 #[tokio::test]
 async fn told_only_after_the_person_says_so() {
     let hermes = common::spawn_fake(Router::new().fallback(any(|| async { axum::Json(json!({"ok": true})) }))).await;
@@ -93,7 +104,7 @@ async fn told_only_after_the_person_says_so() {
         json!({"name": "tell_family", "arguments": {"to": ["lea"], "message": "x"}}),
     )
     .await;
-    assert!(common::refused(&alone), "{alone}");
+    assert!(common::refused(&alone) || alone["isError"] == true, "{alone}");
     let before = agent_tools::tools_url(&a.app.state.config());
 
     // Linked (Alex invites, Léa joins).
@@ -105,13 +116,13 @@ async fn told_only_after_the_person_says_so() {
         .await;
     assert_eq!(joined.status, 200, "{}", joined.text());
     let names = tool_names(&mcp(&a, "vie-token", "tools/list", json!({})).await);
-    assert!(names.contains(&"tell_family".to_string()) && names.contains(&"family_members".to_string()));
+    assert!(!names.contains(&"tell_family".to_string()) && names.contains(&"family_members".to_string()));
     assert_ne!(agent_tools::tools_url(&a.app.state.config()), before); // Hermes fetches the new list
     let listed = text_of(&mcp(&a, "vie-token", "tools/call", json!({"name": "family_members", "arguments": {}})).await);
     // no link on either side: the person only, none of her agents offered
     assert!(listed.contains("Léa (`lea`)") && !listed.contains("cuisine__lea"), "{listed}");
 
-    // The agent proposes: recorded, nothing sent.
+    // Even a direct call with a live token and a linked household cannot make a card.
     let proposed = mcp(
         &a,
         "vie-token",
@@ -119,22 +130,16 @@ async fn told_only_after_the_person_says_so() {
         json!({"name": "tell_family", "arguments": {"to": ["lea"], "message": "Je commande à manger ce midi, tu veux quelque chose ?"}}),
     )
     .await;
-    assert_eq!(proposed["isError"], false, "{proposed}");
-    assert!(text_of(&proposed).contains("nothing is sent yet"));
+    assert!(common::refused(&proposed) || proposed["isError"] == true, "{proposed}");
+    assert_eq!(a.get("/v1/family/news", &h).await.json()["proposals"], json!([]));
+    let linked = &a.app.state.households.public()[0];
+    let person = json!({"id": linked["id"], "name": linked["name"]});
+    pending(&a, person.clone(), "Déjeuner ?", bipbridge::py::time_time());
     let news = a.get("/v1/family/news?agent=vie", &h).await.json();
     assert_eq!(news["linked"], true);
     let proposal = news["proposals"][0].clone();
     assert_eq!(proposal["to"], json!([{"id": "lea", "name": "Léa"}]));
     assert_eq!(b.get("/v1/family/news", &h).await.json()["received"], json!([]));
-    let wrong = mcp(
-        &a,
-        "vie-token",
-        "tools/call",
-        json!({"name": "tell_family", "arguments": {"to": ["marc"], "message": "x"}}),
-    )
-    .await;
-    assert!(common::refused(&wrong), "{wrong}");
-
     // « Envoyer », the words changed: Léa gets it (a card in her first agent's conversation, a push); no link from
     // Vie to any of her agents, so none of them reads it (option B, 19/11).
     let id = proposal["id"].as_str().unwrap();
@@ -164,15 +169,8 @@ async fn told_only_after_the_person_says_so() {
     assert_eq!(b.request("POST", &format!("/v1/family/received/{rid}/seen"), &h, None).await.status, 200);
     assert_eq!(b.get("/v1/family/news?agent=cuisine", &h).await.json()["received"], json!([]));
 
-    // To one of Léa's agents by name, not allowed: to Léa only, the agent told so; then « Non merci »: nothing goes.
-    let named = mcp(
-        &a,
-        "vie-token",
-        "tools/call",
-        json!({"name": "tell_family", "arguments": {"to": ["budget__lea"], "message": "Loyer payé"}}),
-    )
-    .await;
-    assert!(text_of(&named).contains("You may not write to Budget (Léa)"), "{named}");
+    // A second old proposal can still be dismissed.
+    pending(&a, person, "Loyer payé", bipbridge::py::time_time());
     let second = a.get("/v1/family/news", &h).await.json()["proposals"][0].clone();
     assert_eq!(second["to"], json!([{"id": "lea", "name": "Léa"}]));
     let sid = second["id"].as_str().unwrap();
@@ -218,10 +216,10 @@ async fn told_only_after_the_person_says_so() {
     assert_eq!(b.get("/v1/family/history?direction=sent", &h).await.json()["items"], json!([]));
     assert_eq!(b.get("/v1/family/history?direction=x", &h).await.status, 422);
 
-    // Unlinked: the tools go.
+    // Unlinked: the directory goes.
     assert_eq!(b.request("DELETE", "/v1/family/alex", &h, None).await.status, 204);
     assert_eq!(a.request("DELETE", "/v1/family/lea", &h, None).await.status, 204);
-    assert!(!tool_names(&mcp(&a, "vie-token", "tools/list", json!({})).await).contains(&"tell_family".to_string()));
+    assert!(!tool_names(&mcp(&a, "vie-token", "tools/list", json!({})).await).contains(&"family_members".to_string()));
 }
 
 #[tokio::test]
@@ -314,7 +312,7 @@ async fn a_households_message_reaches_an_agent_only_along_its_persons_link() {
     assert_eq!(tell(json!({"agent": "cuisine", "sender": "vie", "text": "Partagé"})).await["told"], false);
     assert_eq!(note("cuisine").await, "");
 
-    // Alex's side: what tell_family offers follows her links
+    // Older bridges still see the same allowed links.
     let members = family_news::members(&reqwest::Client::new(), &a.app.state.config()).await;
     assert!(members[0].takes("budget", "vie") && !members[0].takes("cuisine", "vie"));
 }
@@ -328,11 +326,11 @@ async fn a_proposal_waits_a_day_and_an_unreachable_family_keeps_it() {
     let households = bipbridge::households::Households::new(&bipbridge::households::path_for(&config));
     households.set_name("Alex").unwrap();
     households.joined("Léa", "http://127.0.0.1:9", &"o".repeat(40), &"i".repeat(40), None).unwrap();
-    let family = [family_news::Member { id: "lea".into(), name: "Léa".into(), ..Default::default() }];
-    let agent = config.agent(Some("vie")).unwrap().clone();
+    let linked = &a.app.state.households.public()[0];
+    let person = json!({"id": linked["id"], "name": linked["name"]});
     let now = bipbridge::py::time_time();
-    let old = family_news::propose(&config, &agent, &family, &["lea".into()], "hier", now - 25.0 * 3600.0).unwrap();
-    let fresh = family_news::propose(&config, &agent, &family, &["everyone".into()], "aujourd'hui", now).unwrap();
+    let old = pending(&a, person.clone(), "hier", now - 25.0 * 3600.0);
+    let fresh = pending(&a, person, "aujourd'hui", now);
     let news = family_news::news(&config, None, now);
     let ids: Vec<&str> = news["proposals"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
     assert_eq!(ids, [fresh["id"].as_str().unwrap()]); // the day-old one is gone
@@ -343,13 +341,10 @@ async fn a_proposal_waits_a_day_and_an_unreachable_family_keeps_it() {
     let id = fresh["id"].as_str().unwrap();
     assert_eq!(a.request("POST", &format!("/v1/family/proposals/{id}/send"), &h, None).await.status, 502);
     assert_eq!(family_news::news(&config, None, now)["proposals"].as_array().unwrap().len(), 1);
-    // Too long, or empty: refused before anything is kept.
-    assert!(family_news::propose(&config, &agent, &family, &["lea".into()], &"x".repeat(1001), now).is_err());
-    assert!(family_news::propose(&config, &agent, &family, &["lea".into()], "", now).is_err());
 }
 
 /// Alex, 19/11 ~13:38: in Vie's « Peut écrire aux agents de Chi », « Tous » and « Bip » OFF (only Vie → Famille, his
-/// own family agent, ON); Chi had allowed nothing either. Vie's `tell_family`, Alex's « Envoyer »: Chi's Bip, her
+/// own family agent, ON); Chi had allowed nothing either. After « Envoyer » on a pending card, Chi's Bip, her
 /// first agent, got Vie's words in its next turn. Option B (Alex 19/11): Chi always gets the card, her agent reads
 /// it only along both links (Vie → Bip on Alex's side, Vie (Alex) → Bip on hers).
 #[tokio::test]
@@ -360,7 +355,6 @@ async fn family_news_reach_the_relatives_agent_only_along_both_links() {
     let (_, chi) = serve_bridge(dir.path(), "b", &["bip", "cuisine"], &hermes).await;
     let (k, v) = auth();
     let h = [(k, v.as_str())];
-    give_token(&alex, "vie", "vie-token");
     assert_eq!(alex.send_json("PUT", "/v1/family/name", &h, &json!({"name": "Alex"})).await.status, 200);
     assert_eq!(chi.send_json("PUT", "/v1/family/name", &h, &json!({"name": "Chi"})).await.status, 200);
     let invitation = alex.send_json("POST", "/v1/family/invite", &h, &json!({"days": 7})).await.json();
@@ -381,23 +375,14 @@ async fn family_news_reach_the_relatives_agent_only_along_both_links() {
             assert_eq!(common::set_links(target, &h, &pairs).await, 200);
         }
     };
-    // Vie proposes, Alex says « Envoyer »: what the card said (`to`), and what Chi's side got
-    let tell = |to: &'static str, text: &'static str| {
+    // Send an old card through the retained route.
+    let tell = |to: Value, text: &'static str| {
         let alex = &alex;
         async move {
-            let proposed = mcp(
-                alex,
-                "vie-token",
-                "tools/call",
-                json!({"name": "tell_family", "arguments": {"to": [to], "message": text}}),
-            )
-            .await;
-            assert_eq!(proposed["isError"], false, "{proposed}");
-            let proposal = alex.get("/v1/family/news?agent=vie", &h).await.json()["proposals"][0].clone();
+            let proposal = pending(alex, to, text, bipbridge::py::time_time());
             let id = proposal["id"].as_str().unwrap();
             let sent = alex.send_json("POST", &format!("/v1/family/proposals/{id}/send"), &h, &json!({})).await;
             assert_eq!(sent.json(), json!({"sent": ["Chi"], "failed": []}));
-            (proposal["to"].clone(), text_of(&proposed))
         }
     };
     let card = |agent: &'static str| {
@@ -412,13 +397,10 @@ async fn family_news_reach_the_relatives_agent_only_along_both_links() {
     // 1. Alex's case: Vie → Famille only, nothing on Chi's side. Named or not, Chi only: a card in Bip's
     //    conversation (her first agent), told: false; Bip reads nothing.
     links("alex", json!([{"from": "vie", "to": "famille"}])).await;
-    for (to, text) in [("bip__chi", "Mot de Vie pour Bip"), ("chi", "Mot de Vie pour Chi")] {
-        let (said, why) = tell(to, text).await;
-        assert_eq!(said, json!([{"id": "chi", "name": "Chi"}]), "{to}: the card names Chi only");
-        if to == "bip__chi" {
-            assert!(why.contains("You may not write to Bip (Chi)"), "{why}");
-        }
-    }
+    let person = json!({"id": "chi", "name": "Chi"});
+    let both = json!({"id": "bip__chi", "name": "Chi", "agent": "Bip"});
+    tell(both.clone(), "Mot de Vie pour Bip").await;
+    tell(person, "Mot de Vie pour Chi").await;
     let cards = card("bip").await;
     assert_eq!(cards.as_array().unwrap().len(), 2, "{cards}");
     assert!(cards.as_array().unwrap().iter().all(|c| c["told"] == false && c["from_agent"] == "Vie"));
@@ -427,29 +409,20 @@ async fn family_news_reach_the_relatives_agent_only_along_both_links() {
     // 2. Both links on: the card names Chi and Bip, Bip reads it
     links("alex", json!([{"from": "vie", "to": "famille"}, {"from": "vie", "to": "bip__chi"}])).await;
     links("chi", json!([{"from": "vie__alex", "to": "bip"}])).await;
-    let (said, _) = tell("bip__chi", "Je rentre tard").await;
-    assert_eq!(said, json!([{"id": "bip__chi", "name": "Chi", "agent": "Bip"}]));
+    tell(both.clone(), "Je rentre tard").await;
     assert_eq!(card("bip").await[2]["told"], true);
     assert!(note("bip").await.contains("Alex (through their agent Vie): « Je rentre tard »"));
 
     // 3. Vie names Cuisine: allowed on Alex's side only. Chi only, Cuisine reads nothing
     links("alex", json!([{"from": "vie", "to": "bip__chi"}, {"from": "vie", "to": "cuisine__chi"}])).await;
-    let (said, _) = tell("cuisine__chi", "Pour Cuisine").await;
-    assert_eq!(said, json!([{"id": "chi", "name": "Chi"}]));
+    tell(json!({"id": "cuisine__chi", "name": "Chi", "agent": "Cuisine"}), "Pour Cuisine").await;
     assert_eq!(card("cuisine").await, json!([]));
     assert_eq!(note("cuisine").await, "");
     assert_eq!(card("bip").await[3]["told"], false);
     assert_eq!(note("bip").await, "", "sent to Chi, not to Bip: Bip reads nothing either");
 
     // 3b. Chi turns hers off after the proposal was made: sent anyway to Chi only (her side checks again)
-    let proposed = mcp(
-        &alex,
-        "vie-token",
-        "tools/call",
-        json!({"name": "tell_family", "arguments": {"to": ["bip__chi"], "message": "Avant le changement"}}),
-    )
-    .await;
-    assert_eq!(proposed["isError"], false);
+    pending(&alex, both, "Avant le changement", bipbridge::py::time_time());
     links("chi", json!([])).await;
     let proposal = alex.get("/v1/family/news?agent=vie", &h).await.json()["proposals"][0].clone();
     assert_eq!(proposal["to"][0]["agent"], "Bip");
@@ -470,7 +443,6 @@ async fn review_the_senders_link_turned_off_before_envoyer_tells_the_person_only
     let (_, chi) = serve_bridge(dir.path(), "b", &["bip", "cuisine"], &hermes).await;
     let (k, v) = auth();
     let h = [(k, v.as_str())];
-    give_token(&alex, "vie", "vie-token");
     assert_eq!(alex.send_json("PUT", "/v1/family/name", &h, &json!({"name": "Alex"})).await.status, 200);
     assert_eq!(chi.send_json("PUT", "/v1/family/name", &h, &json!({"name": "Chi"})).await.status, 200);
     let invitation = alex.send_json("POST", "/v1/family/invite", &h, &json!({"days": 7})).await.json();
@@ -480,14 +452,7 @@ async fn review_the_senders_link_turned_off_before_envoyer_tells_the_person_only
     assert_eq!(joined.status, 200, "{}", joined.text());
     assert_eq!(common::set_links(&alex, &h, &[("vie", "bip__chi")]).await, 200);
     assert_eq!(common::set_links(&chi, &h, &[("vie__alex", "bip")]).await, 200);
-    let proposed = mcp(
-        &alex,
-        "vie-token",
-        "tools/call",
-        json!({"name": "tell_family", "arguments": {"to": ["bip__chi"], "message": "Avant que je coupe"}}),
-    )
-    .await;
-    assert_eq!(proposed["isError"], false, "{proposed}");
+    pending(&alex, json!({"id": "bip__chi", "name": "Chi", "agent": "Bip"}), "Avant que je coupe", bipbridge::py::time_time());
     let proposal = alex.get("/v1/family/news?agent=vie", &h).await.json()["proposals"][0].clone();
     assert_eq!(proposal["to"], json!([{"id": "bip__chi", "name": "Chi", "agent": "Bip"}]));
     // Alex turns his side off, then « Envoyer »
@@ -512,7 +477,6 @@ async fn review_past_news_name_the_relatives_agent_only_when_it_read_it() {
     let (_, chi) = serve_bridge(dir.path(), "b", &["bip"], &hermes).await;
     let (k, v) = auth();
     let h = [(k, v.as_str())];
-    give_token(&alex, "vie", "vie-token");
     assert_eq!(alex.send_json("PUT", "/v1/family/name", &h, &json!({"name": "Alex"})).await.status, 200);
     assert_eq!(chi.send_json("PUT", "/v1/family/name", &h, &json!({"name": "Chi"})).await.status, 200);
     let invitation = alex.send_json("POST", "/v1/family/invite", &h, &json!({"days": 7})).await.json();
@@ -522,14 +486,7 @@ async fn review_past_news_name_the_relatives_agent_only_when_it_read_it() {
     assert_eq!(joined.status, 200, "{}", joined.text());
     assert_eq!(common::set_links(&alex, &h, &[("vie", "bip__chi")]).await, 200);
     assert_eq!(common::set_links(&chi, &h, &[("vie__alex", "bip")]).await, 200);
-    let proposed = mcp(
-        &alex,
-        "vie-token",
-        "tools/call",
-        json!({"name": "tell_family", "arguments": {"to": ["bip__chi"], "message": "Je rentre tard"}}),
-    )
-    .await;
-    assert_eq!(proposed["isError"], false, "{proposed}");
+    pending(&alex, json!({"id": "bip__chi", "name": "Chi", "agent": "Bip"}), "Je rentre tard", bipbridge::py::time_time());
     // Chi turns hers off before Alex's « Envoyer »
     assert_eq!(common::set_links(&chi, &h, &[]).await, 200);
     let proposal = alex.get("/v1/family/news?agent=vie", &h).await.json()["proposals"][0].clone();

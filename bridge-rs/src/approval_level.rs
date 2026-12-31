@@ -108,7 +108,6 @@ pub const TABLE: &[Rule] = &[
     rule("press", true, "bip-ok- press (second_look.rs)", "Alex 26/12: a button of the agent's browser that orders, books, subscribes or pays with no card to type (none for a table or an appointment they asked for, day and hour given, nothing to pay now: Alex 24/12)"),
     rule("notes_delete", true, "bip-ok- notes_delete (obsidian.rs)", "review of fix-cards-rule-1012: a change that removes most of one of the person's notes: a delete (a copy is kept)"),
     rule("held_mail", true, "agent_email held", "sends an e-mail in the person's name to a new address"),
-    rule("family_send", true, "tell_family", "sends a message to the family"),
     rule("meet", true, "bip-meet-", "shares the person's free time with another household"),
     rule("files_delete", true, "Hermes: bipagents_files shared_files_delete", "deletes files for good (a shared folder others read)"),
     rule("service_send", true, "Hermes: any MCP tool but PLAIN_WRITES' (GitHub, a server set up in the person's own Hermes…)", "sends, deletes, pays, reaches other people or runs code in an outside service in the person's name"),
@@ -1019,7 +1018,7 @@ mod tests {
         // the owner's rule of 10/12: a card to pay, write in his name, publish, delete; the phone exit; the calendars;
         // a secret; Hermes' card before a command; his choices and questions
         // (a routine's, a trigger's card: made outside the person's own turn, owner 10/12; in it there is no card)
-        for kind in ["payment", "secret", "held_mail", "family_send", "mail_trash", "mail_rule_trash", "files_delete",
+        for kind in ["payment", "secret", "held_mail", "mail_trash", "mail_rule_trash", "files_delete",
                      "calendar_delete", "calendar_write", "service_send", "connector", "meet", "command", "phone_exit",
                      "agent_hops", "guide_proposal", "plan", "offer", "task_fix", "question", "elicitation", "notes_delete",
                      "trigger", "routine_way", "routine_change", "press"] {

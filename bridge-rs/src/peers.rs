@@ -279,7 +279,7 @@ pub fn write_contacts(config: &Config, links: &[(String, String)], households: O
         for target in targets {
             if let Some((_, name)) = common.iter().find(|(id, _)| id == target) {
                 let name = crate::tools_knowledge::in_note_line(name);
-                lines.push(format!("- `bip/{target}`: {name}, family agent. Use message_agent for text in the shared chat. It replies there."));
+                lines.push(format!("- `bip/{target}`: {name}, family agent. Use message_agent for text in the shared chat."));
                 continue;
             }
             match split(target) {
@@ -535,7 +535,7 @@ async fn family_agents(State(state): State<AppState>, headers: HeaderMap) -> Api
     let household = household_caller(&state, &headers)?;
     let config = state.config();
     // every agent (the pairing screen lists those not paired yet); `told_by`: that household's agents whose family
-    // news it reads (the rules, family_news::told_by), so their tell_family names it only along them
+    // news it reads (the rules, family_news::told_by), for older bridges
     let (world, rules) = (crate::rules::World::of(&config, false), crate::rules::load(&config));
     let agents: Vec<Value> = config
         .agents

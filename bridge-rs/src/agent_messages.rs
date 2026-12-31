@@ -15,7 +15,7 @@
 //! peers.rs `drop_bot_mode`: no agent leaves the shared hub for it). During a relative's turn or in a shared
 //! conversation the tool is closed like the person's other data (agent_shares.rs `RELATIVE_TOOLS`).
 //! In the person's own chat, « Parle à tes agents » also lets their agents post to a family agent's common
-//! conversation (family_thread.rs). It replies there, including when a message waits behind another member's turn.
+//! conversation (family_thread.rs). A turn started there can answer the caller here too.
 //! Since 6/11 (Hermes 0.23 study §4.4-3): at most `agent_hops::MAX_HOPS` messages between agents since the person
 //! last spoke, counted by the bridge, not the model (agent_hops.rs); past them the call is refused at once (`capped_label`)
 //! and the person gets a « Continuer » card. A message to an agent waiting for this very exchange is answered at once
@@ -666,7 +666,8 @@ async fn to_household(
     common: bool,
     card: &mut Option<CapCard>,
 ) -> Dict {
-    let shown = crate::household_asks::shown_remote(config, remote);
+    let shown = config.agent(Some(remote)).map(|a| crate::agent_files::shown(a).to_string())
+        .unwrap_or_else(|| crate::household_asks::shown_remote(config, remote));
     if !crate::rules::allows(config, &agent.name, remote) {
         if common {
             return tool_text(crate::family_news::family_closed(config, &agent.name), true);
@@ -708,18 +709,20 @@ household's agents get no files): write what it needs in the message itself."),
             return capped(crate::names::person_lang(config, Some(&agent.name)));
         }
     };
+    let answered = |reply: &str| {
+        tool_text(&format!("{} (bip/{remote}) answered:\n{}", speaker_name(&shown), agent_words(reply.trim())), false)
+    };
     if common {
         let by = speaker_name(crate::agent_files::shown(agent));
         return match crate::family_thread::from_agent(state, remote, &by, &agent_words(message), &chain).await {
-            Ok(()) => tool_text("Written in the family's conversation. The family agent answers there.", false),
+            Ok(Some(reply)) => answered(&reply),
+            Ok(None) => tool_text("Written in the family's conversation. The family agent answers there.", false),
             Err(_) => tool_text("Delivery to the family conversation unconfirmed. Tell your person.", true),
         };
     }
     let kept = format!("its answer will be in your conversation with {shown}, which your person can open");
     match crate::household_asks::ask(&state.http, config, agent, remote, message).await {
-        crate::household_asks::Outcome::Answered(crate::agent_pairs::Answer::Text(reply)) => {
-            tool_text(&format!("{} (bip/{remote}) answered:\n{}", speaker_name(&shown), agent_words(reply.trim())), false)
-        }
+        crate::household_asks::Outcome::Answered(crate::agent_pairs::Answer::Text(reply)) => answered(&reply),
         crate::household_asks::Outcome::Answered(crate::agent_pairs::Answer::Empty) => answered_nothing(&shown),
         crate::household_asks::Outcome::Answered(
             crate::agent_pairs::Answer::Waiting | crate::agent_pairs::Answer::Queued,

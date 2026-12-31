@@ -14,7 +14,7 @@ from bbkit import displayable, displayable_people as shown
 from bbkit.common import AUTH, set_links, agents_listed, links_listed
 from bbkit.journeys import journey_bridge
 from bbkit.model import PeopleModel
-from bbkit.people import (Friend, Guichet, household_token, households, mcp_as, project_sheet, project_share, reply_in,
+from bbkit.people import (Friend, Guichet, households, project_sheet, project_share, reply_in,
                           send, share_view, thread_page)
 from bbkit.servers import wait_until
 
@@ -190,18 +190,12 @@ def test_j35_an_agent_shared_with_a_relative_she_reads_it(homes):
 
 
 def test_j36_telling_the_family_waits_for_the_persons_send(homes):
-    """« Prévenir Marie ? »: the agent only proposes (`tell_family`), the card shows the words and to whom; nothing
-    leaves before « Envoyer » (still asked under « Seulement le critique »: `family_send` is critical). Marie then
-    reads « Alex · … Transmis par Vie » and is told (her Boîte)."""
+    """An old card stays editable and sends only on the person's command."""
+    from test_family_history import propose
+
     a, b = homes.alex, homes.marie
     assert a.put("/v1/approval-level", headers=AUTH, json={"level": "critical"}).status_code == 200
-    token = household_token(homes, a, "vie")
-    homes.model.calls["family"] = lambda run: mcp_as(a, token, "/v1/agent-tools/mcp", "tell_family", {
-        "to": ["marie"], "message": "Je commande des pizzas ce midi, tu en veux une ?"})
-    main = a.get("/v1/threads/main", headers=AUTH, params={"agent": "vie"}).json()["id"]
-    assert send(a, main, "vie", "Préviens Marie pour le déjeuner #famille").status_code == 200
-    page = reply_in(a, main, "vie", "rien ne part sans toi")
-    displayable.check(a, page, "vie")
+    propose(a, "old", [{"id": b.name, "name": b.name.title()}], "Je commande des pizzas ce midi, tu en veux une ?")
     news = a.get("/v1/family/news", headers=AUTH, params={"agent": "vie"}).json()
     assert not shown.family_news_problems(news, proposals=1), shown.family_news_problems(news, proposals=1)
     [proposal] = news["proposals"]
