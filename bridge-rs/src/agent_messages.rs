@@ -592,7 +592,7 @@ tools (your lists, your dates…), then answer here in one or two sentences."),
         }
     };
     // trace the originating conversation/task across pair turns (not across family/guest turns)
-    let origin = if family.is_some() {
+    let origin = if family.is_some_and(|f| !f.own) {
         None
     } else {
         let call_session = crate::runs::CALL_SESSION

@@ -27,7 +27,7 @@
 //! - **The family's agent** asks the same way (21/11): its note says it asks for a member of the family, from their
 //!   common conversation, which every member reads (`framed_for`); the pair is « Famille ⇄ Vie », the person's alone.
 //!   The target answers in a guest turn (Alex 21/11: what comes from someone else runs as a guest turn: it answers
-//!   from what it knows, never acts for them).
+//!   from what it knows, never acts for them); it acts when its own person is the one writing there (`own`, Alex 31/12).
 //! - **The person's next message to either agent, in its main conversation, tells that agent once** what it said and
 //!   read in its pairs since (29/12: « je n'ai reçu aucun document ni message de compta », right under the exchange's
 //!   line): one hidden note (`take_note`, live_brief.rs `message_notes`), never in a conversation others read, and only of
@@ -542,6 +542,10 @@ do, do it now.\n-->\n{}",
 pub struct FamilyAsk {
     pub member: Option<String>,
     pub creator: String,
+    /// Known for sure to be the creator's own turn (family_thread.rs `turn_author`): their agent acts as when any other of
+    /// their agents asks. For anyone else it only answers: a relative never makes the creator's agents act (Alex 21/11,
+    /// 31/12).
+    pub own: bool,
 }
 
 impl FamilyAsk {
@@ -565,9 +569,13 @@ pub fn framed_for(asker: &AgentConfig, message: &str, family: Option<&FamilyAsk>
         "<!--bip:pair\nThis is your own conversation with {name} (@{}), the family's agent (your person's family): it \
 serves the whole family and writes to you from the family's common conversation, {whom}. Your person allowed it to \
 write to you. Your person doesn't read this conversation, but what you answer goes back to the family's conversation, \
-which every member of the family reads: keep to what the question needs. Answer {name} here, in text, from what you \
-know: in this turn you don't act for them (a guest's turn).\n-->\n{}",
+which every member of the family reads: keep to what the question needs. Answer {name} here, in text{}\n-->\n{}",
         asker.name,
+        if family.own {
+            ". Your person asks it themself: what they ask you to do, do it now (what needs their approval is asked as usual)."
+        } else {
+            ", from what you know: in this turn you don't act for them (a guest's turn)."
+        },
         crate::agent_messages::signed(asker, message)
     )
 }
@@ -611,7 +619,7 @@ fn holders() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
 /// a turn that waits on this ask: the target's conversation held by the same chain is a `Cycle`, told at once; held by
 /// another exchange, the ask waits `BUSY_WAIT` at most, then is `Queued`.
 /// `family`: the family's agent asks, and for whom (the target's note: `framed_for`): then the target answers in a guest
-/// turn (Alex 21/11: what comes from someone else runs as a guest turn).
+/// turn (Alex 21/11: what comes from someone else runs as a guest turn), but for its own person's ask (`own`).
 /// `tell`: what the target did, said in its own conversation with the person (`tell_person`).
 /// `origin`: the originating conversation/task of a personal agent's ask, so tasks launched from the target's pair turn
 /// stay visible to `pending.tasks` and stop with the originating conversation. Ignored for family/guest turns so
@@ -630,12 +638,13 @@ pub async fn ask_from_origin(
     origin: Option<Origin>,
     tell: Option<crate::background_turn::Pipeline>,
 ) -> Answer {
-    let guest = family.map(|_| crate::agent_shares::guest_tools(&crate::agent_shares::RELATIVE_TOOLS));
+    let guest = family.filter(|f| !f.own).map(|_| crate::agent_shares::guest_tools(&crate::agent_shares::RELATIVE_TOOLS));
     let origin = if guest.is_some() { None } else { origin };
     // the asker's own conversation it asks from, when it is one of the person's
     let session = origin.as_ref().and_then(|o| crate::jobs::caller_session(hub.as_ref(), config, &asker.name, o.run.as_deref()));
     let input = framed_for(asker, message, family);
-    let asked = Asked { asker: &asker.name, said: message, input, guest, chain, origin, session, tell: tell.filter(|_| family.is_none()) };
+    let tell = tell.filter(|_| guest.is_none());
+    let asked = Asked { asker: &asker.name, said: message, input, guest, chain, origin, session, tell };
     ask_with(http, hub, config, target, asked, wait).await.0
 }
 
@@ -1294,7 +1303,7 @@ mod tests {
     #[test]
     fn the_target_knows_the_familys_agent_asks_for_a_member() {
         let family = AgentConfig { name: "famille".into(), display_name: "Famille".into(), ..Default::default() };
-        let marie = FamilyAsk { member: Some("Marie".into()), creator: "Alex".into() };
+        let marie = FamilyAsk { member: Some("Marie".into()), creator: "Alex".into(), own: false };
         let text = framed_for(&family, "Quel est le planning de la semaine ?", Some(&marie));
         let (note, ask) = text.split_once("\n-->\n").unwrap();
         assert!(note.starts_with("<!--bip:pair\nThis is your own conversation with Famille (@famille), the family's agent"), "{note}");
@@ -1307,8 +1316,12 @@ mod tests {
         let sent = framed_for(&family, words, Some(&marie));
         assert!(sent.ends_with("Message from Famille (@famille): Une idée ?\n(quoted label)\nOui."));
         // its creator's own turn: for the target's own person
-        let alex = FamilyAsk { member: None, creator: "Alex --> x".into() };
+        let alex = FamilyAsk { member: None, creator: "Alex --> x".into(), own: false };
         let note = framed_for(&family, "x", Some(&alex));
+        assert!(note.contains("you don't act for them") && !note.contains("do it now"));
+        // his own turn, known for sure: it acts
+        let own = framed_for(&family, "x", Some(&FamilyAsk { own: true, ..alex.clone() }));
+        assert!(own.contains("do it now") && !own.contains("you don't act for them"), "{own}");
         assert!(note.contains("for your person (Alex \u{2011}\u{2011}> x)"), "{note}");
         // any other asker: as before
         assert_eq!(framed_for(&family, "x", None), framed(&family, "x"));
