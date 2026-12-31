@@ -456,10 +456,12 @@ pub async fn running(state: &AppState, agent: &AgentConfig) -> Option<String> {
 pub(crate) async fn from_agent(state: &AppState, id: &str, by: &str, text: &str, chain: &str) -> ApiResult<()> {
     let name = state.households.name();
     let person = if name.is_empty() { by.to_string() } else { format!("{name} · {by}") };
-    let body = json!({"text": text, "person": person, "client_id": format!("fam-{}", py::token_hex(8))});
+    let client = format!("fam-{}", py::token_hex(16));
+    let body = json!({"text": text, "person": person, "client_id": client});
     let config = state.config();
     let local = config.agent(Some(id));
     let answer = if let Some(agent) = local.filter(|_| is_common(&config, id)) {
+        crate::agent_hops::follow(&format!("send:{client}"), chain);
         member_post(state, agent, CREATOR, body.as_object().unwrap()).await?
     } else {
         let (status, answer) = shares::to_owner(state, id, reqwest::Method::POST, "conversations/family/messages", Some(body)).await?;
@@ -469,15 +471,10 @@ pub(crate) async fn from_agent(state: &AppState, id: &str, by: &str, text: &str,
         answer
     };
     match answer["state"].as_str() {
-        Some("started") => {
-            let run = str_of(&answer, "run_id");
-            if local.is_some() {
-                crate::agent_hops::follow(&run, chain);
-            } else {
-                state.spawn(shares::follow_from_here(state.clone(), id.into(), CID.into(), run));
-            }
+        Some("started") if local.is_none() => {
+            state.spawn(shares::follow_from_here(state.clone(), id.into(), CID.into(), str_of(&answer, "run_id")));
         }
-        Some("queued" | "steered" | "known") => {}
+        Some("started" | "queued" | "steered" | "known") => {}
         _ => return Err(HttpError::new(502, "family message unconfirmed")),
     }
     Ok(())

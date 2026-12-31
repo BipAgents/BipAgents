@@ -1448,6 +1448,7 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     crate::welcome::done(&state.config(), &agent.name, Some(tip));
     if let Some(a) = &author {
         // whose turn it is, noted before the hub reads it (a member's cards are hers, family_thread.rs)
+        crate::agent_hops::start_message(&body.client_id, &run);
         crate::family_thread::started(state, agent, &run, a, tip, false);
     }
     // followed by the hub whoever looks (the brake, « reply ready »), and the queue waits for it

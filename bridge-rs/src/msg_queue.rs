@@ -1028,6 +1028,9 @@ impl Queues {
             crate::welcome::done(&config, &agent.name, Some(&item.session_id));
         }
         // whose turn it is in a family agent's common conversation, noted before the hub reads it (family_thread.rs)
+        if let Some(client) = item.client_id.as_deref().filter(|_| item.by.is_some()) {
+            crate::agent_hops::start_message(client, &run_id);
+        }
         crate::family_thread::started_queued(agent, &run_id, item.by.as_ref(), &item.session_id);
         // watched: kept across a restart, « reply ready » pushed at the end if nobody looks (and nothing follows)
         self.hub.watch(agent, &run_id, Some(&item.session_id), true);

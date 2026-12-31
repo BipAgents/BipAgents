@@ -271,10 +271,14 @@ pub fn write_contacts(config: &Config, links: &[(String, String)], households: O
             continue;
         }
         let mut lines = Vec::new();
+        if !family && !common.is_empty() && !crate::rules::load(config).family_reaches(&agent.name) {
+            let lang = crate::handback::language_of(config, agent);
+            lines.push(crate::names::localize("Family agent: « Parle à tes agents » is off on its page.", &lang));
+        }
         for target in targets {
             if let Some((_, name)) = common.iter().find(|(id, _)| id == target) {
                 let name = crate::tools_knowledge::in_note_line(name);
-                lines.push(format!("- `bip/{target}`: {name}, family agent. Messages and replies in the shared chat, text only."));
+                lines.push(format!("- `bip/{target}`: {name}, family agent. Use message_agent for text in the shared chat. It replies there."));
                 continue;
             }
             match split(target) {

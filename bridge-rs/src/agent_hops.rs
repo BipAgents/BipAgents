@@ -265,6 +265,14 @@ pub fn follow(run_id: &str, chain: &str) {
     }
 }
 
+/// A family message can wait behind another member. Transfer its hop count when its turn actually starts.
+pub(crate) fn start_message(client_id: &str, run_id: &str) {
+    let mut book = book();
+    if let Some(chain) = book.runs.remove(&format!("send:{client_id}")) {
+        book.runs.insert(run_id.into(), chain);
+    }
+}
+
 /// Run `run_id` is over: what it writes next can't be its chain's any more.
 pub fn forget_run(run_id: &str) {
     book().runs.remove(run_id);

@@ -119,3 +119,14 @@ def test_family_ask_cannot_loop_back(bridges, fakes):
         gate.set()
         thread.join(timeout=10)
     assert result and not not_done(result[0])
+
+
+def test_family_messages_count_towards_the_same_cap(bridges, fakes):
+    host, _ = homes(bridges, fakes)
+    switch(host, True)
+    sender = chat(host, fakes, "bip")
+    for n in range(4):
+        assert "family's conversation" in text_of(post(host, sender, "famille", f"Étape {n} au lac."))
+    capped = post(host, sender, "vacances", "Dernière étape.")
+    assert not_done(capped) and "4 messages" in text_of(capped)
+    assert not any(run["agent"] == "vacances" for run in fakes.hermes.started.values())

@@ -478,13 +478,9 @@ fn listing(members: &[Member], sender: &str, links: &[(String, String)]) -> Opti
 pub fn tell_family_tool() -> Value {
     json!({
         "name": TELL_FAMILY,
-        "description": "Propose a message to a person in the family (family agent: message_agent): when \
-    what your person tells you concerns them (home late tonight, a dentist's appointment made for one of them, lunch \
-ordered). Nothing is sent: your person sees the proposal in the app, may \
-    change the words or the recipients, and sends it or not. It reaches the person; one of their agents reads it too \
-    only where both persons allowed it (family_members lists those). Write the message for the other person, short, in your \
-    person's words and language, with nothing private they did not say could be shared. Then tell your person in \
-    your reply that it waits for their « Envoyer ».",
+        "description": "Propose a message to a person in the family (family agent: message_agent). Use your person's \
+words and language, only what they agreed to share. The recipient always gets it, their agent too if both sides \
+allow it (family_members). Your person can edit it. Tell them it awaits their « Envoyer ».",
         "inputSchema": {"type": "object", "properties": {
             "to": {"type": "array", "items": {"type": "string"},
                    "description": "who to tell: ids from family_members (a person, one of their agents) or « everyone »"},

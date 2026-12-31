@@ -437,7 +437,12 @@ pub fn call(config: &Config, agent: &AgentConfig, arguments: &Dict) -> Dict {
         return tool_text("That is you: name another agent.", true);
     }
     if crate::family_agent::is_family(config, &target.name) {
-        return tool_text("Nothing was given: the family's agent takes messages only.", true);
+        let how = if may_write(config, &agent.name, &target.name) {
+            "Use message_agent for text in the family conversation."
+        } else {
+            crate::family_news::family_closed(config, &agent.name)
+        };
+        return tool_text(how, true);
     }
     if !may_write(config, &agent.name, &target.name) {
         return refused(config, agent, &target, "Nothing was given");
