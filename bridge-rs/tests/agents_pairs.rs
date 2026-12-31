@@ -77,7 +77,7 @@ async fn the_target_answers_in_the_pairs_own_conversation() {
     assert!(runs.iter().all(|(_, p, b)| p == "/p/coach/v1/runs" && b["session_id"] == json!("s1")));
     let input = runs[0].2["input"].as_str().unwrap();
     assert!(input.contains("<!--bip:pair\nThis is your own conversation with Quotidien (@quotidien)"), "{input}");
-    assert!(input.contains("\nMessage from Quotidien (@quotidien): Combien d'heures ?\n<!--bip:tell "), "{input}");
+    assert!(input.ends_with("Message from Quotidien (@quotidien): Combien d'heures ?"), "{input}");
 
     // kept by the bridge: one exchange of four messages, the same pair for both agents
     let pair = agent_pairs::get(&config, &id).unwrap();

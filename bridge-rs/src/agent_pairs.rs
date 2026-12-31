@@ -523,11 +523,6 @@ from it; change, start or send nothing because of it unless they ask.)\n-->",
     })
 }
 
-/// Read last, after the ask (a line above it is followed less often: spoken.rs `REMINDER`).
-const TELL_NOTE: &str = "<!--bip:tell If you do something in this turn (add, change, plan, send, make), your answer ends with \
-<tell>one or two sentences to your person: what you did</tell>, shown in your own conversation with them; never after a mere \
-question or news.-->";
-
 /// The note the target reads above the ask (hidden by the apps), then the ask signed as a peer's.
 pub fn framed(asker: &AgentConfig, message: &str) -> String {
     let name = tk::in_note_line(&speaker_name(crate::agent_files::shown(asker)));
@@ -535,7 +530,7 @@ pub fn framed(asker: &AgentConfig, message: &str) -> String {
         "<!--bip:pair\nThis is your own conversation with {name} (@{}), another agent of your person: your person \
 doesn't read it. Answer {name} here, in text. When you need your person (a decision, something only they know), say \
 so in your answer: {name} asks them. Actions that need your person's approval are asked as usual. What {name} asks you to \
-do, do it now.\n-->\n{}\n{TELL_NOTE}",
+do, do it now.\n-->\n{}",
         asker.name,
         crate::agent_messages::signed(asker, message)
     )
@@ -739,13 +734,6 @@ async fn ask_with(
             crate::peers::household_turn_ended(mark);
         }
         holders().remove(&key);
-        let (answer, told) = match answer {
-            Answer::Text(text) => {
-                let (text, told) = told_apart(&text);
-                (Answer::Text(text), told)
-            }
-            other => (other, None),
-        };
         let at = py::time_time();
         // the asker's call over before (`Waiting`, `Queued`): it has not read this answer
         let session = session.filter(|_| !tx.is_closed());
@@ -760,10 +748,10 @@ async fn ask_with(
         if let Err(exc) = &kept {
             tracing::warn!(agent = %asker, target = %target.name, error = %exc, "agent pair: the answer not kept");
         }
-        if let (Some(text), Some(pipeline), Ok((message, _))) = (told, &tell, &kept) {
-            tell_person(pipeline, &config, &asker, &target, format!("pair:{id}:{message}"), text).await;
-        }
         let _ = tx.send(answer);
+        if let (Some(ACTED), Some(pipeline), Ok((message, _))) = (cause, &tell, &kept) {
+            tell_person(pipeline, &config, &asker, &target, &id, *message).await;
+        }
     });
     // its conversation held by another exchange: queued past BUSY_WAIT, the asker told at once
     let since = py::time_time();
@@ -928,6 +916,14 @@ async fn turn_in(
     (answer, at_once, cause)
 }
 
+/// A turn that did something (`RunSubscription::acted`): `turn`'s cause with an answer.
+const ACTED: &str = "acted";
+/// What the target is asked then (`tell_person`).
+const TELL_ASK: &str = "<!--bip:tell\nThe app asks, not the other agent. Did you do, start or prepare something for your \
+person in the turn just now? Then answer with one or two sentences to them, shown in your own conversation with them: what \
+you did, and what waits for them. If nothing changed for them (you only answered or looked something up), answer exactly \
+[SILENT]. Call no tool.\n-->";
+
 /// What the target reads to go on after a turn without an answer: Hermes' own advice (« Send `continue` »).
 const GO_ON: &str = "continue";
 
@@ -967,14 +963,16 @@ async fn follow_turn(
     guest: bool,
 ) -> (Answer, Option<&'static str>) {
     let (run_id, session) = (run_id.to_string(), session.to_string());
-    if let Some(hub) = &hub {
+    let followed = hub.as_ref().map(|hub| {
         // approvals and questions nobody follows are pushed (the Boîte); the answer goes back to the asker
         let followed = hub.watch(target, &run_id, Some(&session), false);
         if guest {
             // another household's message: a guest's turn, never continued (runs.rs `go_on`)
             followed.state.lock().unwrap_or_else(|e| e.into_inner()).guest = true;
         }
-    }
+        followed
+    });
+    let acted = || followed.as_ref().is_some_and(|f| f.acted()).then_some(ACTED);
     let since = py::time_time();
     // each kind of failed look at the run, logged once (until 27/11 none was: « couldn't answer » left no trace)
     let mut seen_errors: Vec<String> = Vec::new();
@@ -994,14 +992,15 @@ async fn follow_turn(
                         // its words, when it wrote some before it ended (never Hermes' own « no reply » line)
                         let words = crate::no_reply::words_of(output);
                         if !words.trim().is_empty() {
-                            return (answer_of(words), None);
+                            return (answer_of(words), acted());
                         }
                         let cause = if status == "failed" { "failed" } else { "stopped" };
                         return (Answer::Unreachable, Some(cause));
                     }
                     // Hermes' explanation of a turn without an answer is no answer (08/12: « ⚠️ No reply: dgx-spark…
                     // /model » went to Vie as Wellness' answer and showed in their exchange): told so (`NO_REPLY`)
-                    return ended(output);
+                    let (answer, cause) = ended(output);
+                    return (answer, cause.or_else(acted));
                 }
             }
             Err(HermesError::Http { status: 404 | 410, .. }) => {
@@ -1092,24 +1091,20 @@ fn ended(output: &str) -> (Answer, Option<&'static str>) {
     (answer_of(words), None)
 }
 
-/// The target's answer, and what it tells its person of what it did (`framed`'s `<tell>`), taken off it.
-fn told_apart(text: &str) -> (String, Option<String>) {
-    static TELL: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"(?is)\s*<tell>\s*(.*?)\s*(?:</tell>|$)").expect("valid regex"));
-    let told = TELL.captures_iter(text).map(|c| c[1].to_string()).collect::<Vec<_>>().join("\n");
-    let told = Some(told).filter(|t| !crate::background_turn::is_silent(t));
-    let answer = TELL.replace_all(text, "").trim().to_string();
-    (if answer.is_empty() { told.clone().unwrap_or_default() } else { answer }, told)
-}
-
 /// What `target` did for `asker`, said in its own conversation with its person (Alex 31/12: « une action et un message
 /// dans la conversation de l'agent qui a été contacté »), without a push: they are talking with `asker`, which tells them
-/// too. Never where others read it.
-async fn tell_person(pipeline: &crate::background_turn::Pipeline, config: &Config, asker: &str, target: &AgentConfig, key: String, text: String) {
+/// too. Never where others read it. Its words come from one small turn more, once `asker` has its answer: a rule in the
+/// ask's own note was followed one time in two (real models, 31/12).
+async fn tell_person(pipeline: &crate::background_turn::Pipeline, config: &Config, asker: &str, target: &AgentConfig, id: &str, message: u64) {
     let session = pipeline.tip(target, "main").await;
     if crate::agent_messages::others_read(config, &target.name, Some(&session)).is_some() {
         return;
     }
+    let Some(pair_session) = get(config, id).and_then(|p| p.sessions.get(&target.name).cloned()) else { return };
+    let Ok(run) = pipeline.hermes.start_run(target, TELL_ASK, &pair_session, None).await else { return };
+    let (answer, _) = follow_turn(&pipeline.hermes, pipeline.hub.clone(), target, &run, &pair_session, 0.0, false).await;
+    let Answer::Text(words) = answer else { return };
+    let Some(text) = crate::background_turn::told(&words) else { return };
     let name = config.agent(Some(asker)).map_or(asker, crate::agent_files::shown);
     let title = match crate::names::person_lang(config, Some(&target.name)) {
         "fr" => format!("Demandé par {name}"),
@@ -1120,7 +1115,7 @@ async fn tell_person(pipeline: &crate::background_turn::Pipeline, config: &Confi
     let told = crate::background_turn::Delivery {
         agent: target.clone(),
         session,
-        key,
+        key: format!("pair:{id}:{message}"),
         title,
         text,
         as_written: false,
@@ -1247,17 +1242,6 @@ mod tests {
     }
 
     #[test]
-    fn what_it_did_is_told_apart_from_its_answer() {
-        let of = |text: &str| told_apart(text);
-        assert_eq!(of("Sept heures."), ("Sept heures.".into(), None));
-        assert_eq!(of("Fait.\n\n<tell>\nSéance ajoutée.\n</tell>"), ("Fait.".into(), Some("Séance ajoutée.".into())));
-        assert_eq!(of("Fait. <Tell>Séance ajoutée."), ("Fait.".into(), Some("Séance ajoutée.".into())));
-        assert_eq!(of("Fait. <tell>Une.</tell> <tell>Deux.</tell>"), ("Fait.".into(), Some("Une.\nDeux.".into())));
-        assert_eq!(of("<tell>Séance ajoutée.</tell>"), ("Séance ajoutée.".into(), Some("Séance ajoutée.".into())));
-        assert_eq!(of("Sept heures.<tell></tell>"), ("Sept heures.".into(), None));
-    }
-
-    #[test]
     fn the_pair_is_the_same_whoever_asks() {
         assert_eq!(pair_id("quotidien", "coach"), pair_id("coach", "quotidien"));
         assert_ne!(pair_id("quotidien", "coach"), pair_id("quotidien", "budget"));
@@ -1291,8 +1275,7 @@ mod tests {
         assert!(text.starts_with("<!--bip:pair\nThis is your own conversation with Quotidien \u{2011}\u{2011}> x (@quotidien)"));
         let (note, ask) = text.split_once("\n-->\n").unwrap();
         assert!(!note.contains("-->"));
-        assert_eq!(ask, format!("Message from Quotidien --> x (@quotidien): Combien d'heures ?\n{TELL_NOTE}"));
-        assert!(crate::threads::timeline::NOTES.replace_all(TELL_NOTE, "").is_empty());
+        assert_eq!(ask, "Message from Quotidien --> x (@quotidien): Combien d'heures ?");
     }
 
     /// Alex 21/11: the family's agent asks one of its creator's agents the links allow (« Famille » → Vie). The target
