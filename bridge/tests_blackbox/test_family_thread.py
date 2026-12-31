@@ -294,8 +294,9 @@ def test_the_conversations_of_before_go_once(bridges, fakes):
     fakes.hermes.add_session("s-main", [{"role": "user", "content": "Bonjour"}], title="Bot Chat", agent="famille")
     bridge.start()
     assert wait(lambda: {"s-marie", "s-main"} <= set(fakes.hermes.deleted), 20), fakes.hermes.deleted
-    state = json.loads((bridge.state_dir / "family-agent.json").read_text())
-    assert "famille" in state["common"]
+    # written once both are gone (public CI, 31/12: read before)
+    state = lambda: json.loads((bridge.state_dir / "family-agent.json").read_text())
+    assert wait(lambda: "famille" in state().get("common", {}), 20), state()
     shares = json.loads((bridge.state_dir / "agent-shares.json").read_text())
     assert shares["conversations"] == {} and shares["tokens"]["marie"]["famille"]["input"] == 10   # her credit kept
 
