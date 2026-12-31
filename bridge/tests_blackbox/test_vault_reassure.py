@@ -16,7 +16,6 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 
 from bbkit import displayable
 from bbkit.common import AUTH, answered, sse
@@ -24,7 +23,7 @@ from bbkit.mcp import call as mcp_call, give_token, not_done, text_of
 from bbkit.servers import free_port, wait_until
 from conftest import wait_registered
 from test_cards_resume import follow, none_for_a_while, once
-from test_connectors import IMAGE, TOKEN, cards, text, tool, wait_card
+from test_connectors import IMAGE, TOKEN, cards, rpc, text, tool, wait_card
 from test_cards_inline import waiting_in
 from test_mail_cards import thread_of
 from test_notebook_v2 import in_french, tool_call
@@ -114,17 +113,42 @@ def test_an_access_the_vault_has_is_never_asked_for_again_unless_its_site_just_r
         card = wait_card(bridge, "bip-secret-")
         assert answer(bridge, card, {"allow": True, "identifier": "camille", "value": "S3cret-essai"}).status_code == 200
         assert "Saved" in text_of(pending.result(timeout=60))
-        for site in ("www.fournisseur-essai.fr", "fournisseur-essai.fr", "client.fournisseur-essai.fr"):
-            said = text_of(tool(bridge, "ask_secret", {**asked, "name": "autre", "site": site}))
+        for more in ({}, {"site": "fournisseur-essai.fr"}, {"identifier": "Camille"}):
+            said = text_of(tool(bridge, "ask_secret", {**asked, "name": "autre", **more}))
             assert "Their vault has it already" in said and "vault_login types it" in said and "S3cret" not in said, said
-        # typed a moment ago (vault_login), and asked for again: its site refused it, the person types it anew
-        [login] = [i for i in bridge.get("/v1/vault", headers=AUTH).json()["items"] if i["kind"] == "login"]
-        used = bridge.state_dir / "vault" / "vault_used.json"
-        used.write_text(json.dumps({login["id"]: {"at": datetime.now(timezone.utc).isoformat(), "by": "vie"}}))
-        pending = pool.submit(tool, bridge, "ask_secret", asked)
-        again = wait_card(bridge, "bip-secret-", seen=[card["request_id"]])
-        assert answer(bridge, again, {"allow": False}).status_code == 200
-        assert not_done(pending.result(timeout=60))
+        # another host of the site, where vault_login never types it, and another account there: a card, as before
+        seen = [card["request_id"]]
+        for more in ({"site": "client.fournisseur-essai.fr"}, {"identifier": "paul"}):
+            pending = pool.submit(tool, bridge, "ask_secret", {**asked, "name": "autre", **more})
+            other = wait_card(bridge, "bip-secret-", seen=seen)
+            seen.append(other["request_id"])
+            typed = {"allow": True, "identifier": more.get("identifier", "camille"), "value": "Autre-essai"}
+            assert answer(bridge, other, typed).status_code == 200
+            assert "Saved" in text_of(pending.result(timeout=60))
+
+
+def test_an_access_the_vault_just_typed_is_asked_for_again_with_a_card(bridges, fakes):
+    # its site may have refused it, at the identifier's step too: the person types it anew
+    from test_vault_login import FakeChrome, VAULT
+    chrome, bridge = FakeChrome("https://www.fournisseur-essai.fr/connexion"), setup(bridges, fakes)
+    (bridge.data / "browsers" / "vie" / "ports.json").write_text(json.dumps({"cdp": chrome.port, "vnc": chrome.port + 1}))
+    asked = {**LOGIN, "site": "www.fournisseur-essai.fr"}
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(tool, bridge, "ask_secret", asked)
+            card = wait_card(bridge, "bip-secret-")
+            assert answer(bridge, card, {"allow": True, "identifier": "camille", "value": "S3cret-essai"}).status_code == 200
+            assert "Saved" in text_of(pending.result(timeout=60))
+            assert "Their vault has it already" in text_of(tool(bridge, "ask_secret", asked))
+            chrome.frames[0].password = False
+            typed = text_of(rpc(bridge, VAULT, "tools/call", {"name": "vault_login", "arguments": {}}))
+            assert typed.startswith("Typed the identifier"), typed
+            pending = pool.submit(tool, bridge, "ask_secret", asked)
+            again = wait_card(bridge, "bip-secret-", seen=[card["request_id"]])
+            assert answer(bridge, again, {"allow": False}).status_code == 200
+            assert not_done(pending.result(timeout=60))
+    finally:
+        chrome.stop()
 
 
 def test_the_card_says_what_it_is_for_and_an_older_app_answers_it_as_before(bridges, fakes):

@@ -1514,7 +1514,7 @@ async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict
         return Ok(refusal(&secrets::refused_again_text(&refused_site)));
     }
     if kind == "password" && arg(arguments, "use") == "browser" {
-        if let Some(said) = crate::vault_logins::kept_already(state, &config, agent, &origin)? {
+        if let Some(said) = crate::vault_logins::kept_already(state, &config, agent, &origin, &arg(arguments, "identifier"))? {
             return Ok(text(&said));
         }
     }

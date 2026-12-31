@@ -877,6 +877,8 @@ pub async fn give(
         let mut numbers = value.split(|c: char| !c.is_ascii_digit()).filter(|n| (4..=8).contains(&n.len()));
         let code: Zeroizing<String> = Zeroizing::new(match (value.split_whitespace().nth(2), numbers.next(), numbers.next()) {
             (Some(_), Some(only), None) => only.into(),
+            // « Code : 123 456 »
+            (Some(_), None, _) if value.chars().filter(char::is_ascii_digit).count() == 6 => value.chars().filter(char::is_ascii_digit).collect(),
             _ => value.split_whitespace().collect(),
         });
         if code.is_empty() || code.len() > 32 {

@@ -658,16 +658,32 @@ fn other_host_text(items: &[&crate::vault::Item], host: &str) -> String {
     )
 }
 
+/// The logins `vault_login` typed (their identifier alone at a first step too), and when: their site may have refused them.
+static TRIED: LazyLock<Mutex<HashMap<String, std::time::Instant>>> = LazyLock::new(Default::default);
+
 /// What an agent asking for an access to `origin` is told when its vault has one already (31/12, the lab: GLM asked its
-/// person again 4 times in 9). None: it has none, or it was just typed, and the site refused it.
-pub fn kept_already(state: &AppState, config: &Config, agent: &AgentConfig, origin: &str) -> anyhow::Result<Option<String>> {
+/// person again 4 times in 9). None: it has none for that very host (`vault_login` types nowhere else) or for the account the
+/// agent names (`identifier`), or it was just typed, and the site refused it.
+pub fn kept_already(
+    state: &AppState,
+    config: &Config,
+    agent: &AgentConfig,
+    origin: &str,
+    identifier: &str,
+) -> anyhow::Result<Option<String>> {
     let logins = state.vault.logins_of(config, &agent.name)?;
     let kept = match crate::vault_match::choose(&logins, origin, None) {
         crate::vault_match::Choice::One(item) => vec![item],
-        crate::vault_match::Choice::Several(items) | crate::vault_match::Choice::OtherHost(items) => items,
+        crate::vault_match::Choice::Several(items) => items,
         _ => return Ok(None),
     };
-    if kept.iter().any(|i| crate::vault_used::just_typed(&state.vault.folder, &i.id)) {
+    let theirs = |i: &&crate::vault::Item| i.identifier.as_deref().is_some_and(|kept| kept.eq_ignore_ascii_case(identifier));
+    if !identifier.is_empty() && !kept.iter().any(theirs) {
+        return Ok(None);
+    }
+    let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
+    tried.retain(|_, at| at.elapsed().as_secs() < 900);
+    if kept.iter().any(|i| tried.contains_key(&i.id)) {
         return Ok(None);
     }
     let pages: Vec<String> = kept
@@ -831,6 +847,7 @@ async fn login(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> anyho
     };
     // the password typed: recorded for the conversation's vault line (vault_line.rs) and the vault list's « Récents »
     // (vault_used.rs), le coffre rassure 17/11
+    TRIED.lock().unwrap_or_else(|e| e.into_inner()).insert(item.id.clone(), std::time::Instant::now());
     if typed_password {
         crate::vault_used::note(&state.vault.folder, &item.id, &agent.name);
         crate::vault_line::note(state, &agent.name, LOGIN, &item.id, &host, crate::vault_line::How::Login);
