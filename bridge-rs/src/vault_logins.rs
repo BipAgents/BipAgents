@@ -877,8 +877,8 @@ static BANK: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
         r"(?x) banque|bank|banco|banca|sparkasse|monabanq|credit-?(agricole|mutuel|cooperatif|du-?nord)|caisse-?epargne
           |bourso|bnpparibas|societegenerale|fortuneo|revolut|paypal|santander|americanexpress|qonto|traderepublic|comdirect
-          |belfius|postfinance|abnamro|unicredit|intesasanpaolo|lloyds|barclays|natwest|monzo|starling|sabadell
-          |(^|[.-])(cic|lcl|sg|n26|wise|ing|ing-diba|bbva|caixa\w*|bred|ccf|hsbc|cmb|cmso|nickel|dkb|kbc)\.",
+          |belfius|postfinance|abnamro|unicredit|intesasanpaolo|lloyds|barclays|natwest|monzo|starling|sabadell|raiffeisen|wellsfargo|capitalone
+          |(^|[.-])(cic|lcl|sg|n26|wise|ing|ing-diba|bbva|caixa\w*|bred|ccf|hsbc|cmb|cmso|nickel|dkb|kbc|chase|ubs|bunq|halifax|nationwide|palatine)\.",
     )
     .expect("valid regex")
 });
@@ -887,7 +887,7 @@ static BANK: LazyLock<regex::Regex> = LazyLock::new(|| {
 pub fn no_bank_login(origin: &str) -> Option<&'static str> {
     BANK.is_match(&host_of(origin)).then_some(
         "Their bank's login is never asked on a card: tell your person, in one sentence, to open your browser in the BipAgents \
-         app, take it over (« Prendre la main ») and sign in to their bank themselves; go on once they hand it back.",
+         app, take it over (« Prendre la main »), sign in to their bank themselves, and tell you once it's done; go on then.",
     )
 }
 static PAYMENT_CHECK: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -1080,7 +1080,7 @@ mod tests {
             "www.dkb.de", "www.comdirect.de", "www.ing-diba.de", "www.belfius.be", "www.kbc.be", "www.postfinance.ch", "www.abnamro.nl",
             "www.unicredit.it", "www.intesasanpaolo.com", "www.rabobank.nl", "www.commerzbank.de", "www.deutsche-bank.de",
             "www.lloydsbank.com", "www.barclays.co.uk", "www.natwest.com", "monzo.com", "www.starlingbank.com", "www.caixabank.es",
-            "www.bankinter.com", "www.bancsabadell.com"] {
+            "www.bankinter.com", "www.bancsabadell.com", "secure.chase.com", "www.ubs.com", "www.raiffeisen.at"] {
             assert!(BANK.is_match(host), "{host}");
         }
         for host in ["cfspart.impots.gouv.fr", "connect.caf.fr", "www.ameli.fr", "accounts.google.com", "www.amazon.fr", "www.leclerc.fr"] {

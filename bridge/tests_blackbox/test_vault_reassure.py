@@ -154,8 +154,9 @@ def test_an_access_the_vault_just_typed_is_asked_for_again_with_a_card(bridges, 
 def test_a_banks_login_is_never_asked_on_a_card(bridges, fakes):
     # 31/12, real models: Mistral Flash asked for it 10 times in 12
     bridge = setup(bridges, fakes)
-    said = tool(bridge, "ask_secret", {**LOGIN, "site": "www.labanquepostale.fr"})
-    assert not_done(said) and "take it over" in text_of(said), said
+    for use in ("browser", "connector"):
+        said = tool(bridge, "ask_secret", {**LOGIN, "site": "www.labanquepostale.fr", "use": use})
+        assert not_done(said) and "take it over" in text_of(said), said
     assert not cards(bridge, "bip-secret-")
 
 

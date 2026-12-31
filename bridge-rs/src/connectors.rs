@@ -1517,9 +1517,10 @@ async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict
         if let Some(said) = crate::vault_logins::kept_already(state, &config, agent, &origin, &arg(arguments, "identifier"))? {
             return Ok(text(&said));
         }
-        if let Some(why) = crate::vault_logins::no_bank_login(&origin) {
-            return Ok(refusal(why));
-        }
+    }
+    // for a connector too: its script would read it (a bank's API key stays possible, kind token)
+    if let Some(why) = (kind == "password").then(|| crate::vault_logins::no_bank_login(&origin)).flatten() {
+        return Ok(refusal(why));
     }
     let page_code = kind == "code" && arg(arguments, "use") == "browser";
     if page_code {
