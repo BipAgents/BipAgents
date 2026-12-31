@@ -317,8 +317,10 @@ async fn search(config: &Config, agent: &str, account: AccountId, api: &Api, arg
         Err(Err(fault)) => return outlook::fault_result(&fault, "I can't reach your Outlook mail just now."),
     };
     let limit = tk::as_py_int(arguments.get("limit")).unwrap_or(10).clamp(1, crate::mailbox::SEARCH_MAX as i64);
-    let (query, sender) = (tk::strip(&arg("query")).to_string(), tk::strip(&arg("sender")).to_string());
-    let since = since_day(tk::as_py_int(arguments.get("days")));
+    let new = crate::mailbox::just_arrived(arguments);
+    let looked = |k: &str| if new { String::new() } else { tk::strip(&arg(k)).to_string() };
+    let (query, sender) = (looked("query"), looked("sender"));
+    let since = since_day(if new { Some(1) } else { tk::as_py_int(arguments.get("days")) });
     let mut params: Vec<(&str, String)> = vec![
         ("$top", limit.to_string()),
         ("$select", "id,subject,from,receivedDateTime,bodyPreview,internetMessageId".to_string()),
@@ -336,7 +338,13 @@ async fn search(config: &Config, agent: &str, account: AccountId, api: &Api, arg
         Ok(page) => page,
         Err(fault) => return outlook::fault_result(&fault, "I can't search your Outlook mail just now."),
     };
-    let items = page.get("value").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut items = page.get("value").and_then(Value::as_array).cloned().unwrap_or_default();
+    if new {
+        items.retain(|v| crate::mailbox::newly_in(agent, &text(v, "id"), &text(v, "receivedDateTime")));
+        if items.is_empty() {
+            return crate::mailbox::nothing_arrived();
+        }
+    }
     if items.is_empty() {
         let said = if query.is_empty() && sender.is_empty() && since.is_none() {
             format!("No e-mail in {label} › « {} ».", folder.name)
@@ -364,7 +372,8 @@ async fn search(config: &Config, agent: &str, account: AccountId, api: &Api, arg
         })
         .collect();
     let owner = crate::mailbox::owner_line(&own(config, account));
-    tool_text(&format!("{owner}{}\n<<<\n{label} › {}:\n{}\n>>>", crate::mailbox::UNTRUSTED, folder.name, lines.join("\n")), false)
+    let note = if new { crate::mailbox::ARRIVED_NOTE } else { "" };
+    tool_text(&format!("{owner}{}\n<<<\n{label} › {}:\n{}\n>>>{note}", crate::mailbox::UNTRUSTED, folder.name, lines.join("\n")), false)
 }
 
 /// One mail as mail_read gives it (`from`, `reply_to`, `to`, `cc`, … as header lines), for `reply_address` too.
@@ -1290,7 +1299,10 @@ pub async fn call(state: &AppState, agent: &AgentConfig, name: &str, arguments: 
         Err(fault) => return outlook::fault_result(&fault, "I can't reach your Outlook mail just now."),
     };
     let mut result = match name {
-        "mail_search" => search(&config, &agent.name, account, &api, arguments).await,
+        "mail_search" => {
+            let nothing = crate::mailbox::nothing_arrived();
+            crate::mailbox::until_it_comes(|| search(&config, &agent.name, account, &api, arguments), |r| *r == nothing).await
+        }
         "mail_read" => read(&config, account, &api, &tk::str_or_empty(arguments.get("id"))).await,
         "mail_attachment" => save_attachment(&config, account, agent, &api, arguments).await,
         "mail_draft" => draft(&config, account, agent, &api, arguments).await,

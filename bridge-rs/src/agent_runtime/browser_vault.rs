@@ -366,8 +366,8 @@ pub async fn exec_browser_vault(
         .or_else(|| item.get("otp_secret"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .ok_or("No authenticator key is saved for this login. If the site sent its code by SMS or e-mail, your person \
-takes over your browser and types it on the page themselves.")?;
+        .ok_or("No authenticator key is saved for this login. A code the site sent by e-mail: get it yourself \
+(mail_search with just_arrived true) and type it on the page; by SMS or in an app: your person takes over your browser and types it.")?;
     let site = item
         .get("origin")
         .and_then(Value::as_str)

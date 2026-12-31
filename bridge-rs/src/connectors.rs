@@ -1052,8 +1052,8 @@ happens): BipAgents \
             "description": format!("Get the person's access to a site or service: a password, an access token, or a \
         one-time code a connector needs; several missing: all in one response. ONE card in the app asks for the identifier (for a password) and the secret together; it goes to the \
         vault, never to you nor the conversation. You get back only « saved as <name> ». A code (MFA) is used once by \
-        the connector's next run and never kept; a sign-in code for your browser is not asked here: the person takes it \
-        over (« Prendre la main ») and types it on the page. {SECRET_RULE}"),
+        the connector's next run and never kept; a sign-in code for your browser is not asked here: sent by e-mail, \
+        read it yourself (mail_search with just_arrived); else the person takes your browser over and types it. {SECRET_RULE}"),
             "inputSchema": {"type": "object", "properties": {
                 "name": {"type": "string", "description": "its name: lower-case letters, digits, _ (e.g. garmin); the connector reads GARMIN_USERNAME / GARMIN_PASSWORD"},
                 "site": {"type": "string", "description": "the service's site, e.g. connect.garmin.com"},
@@ -1493,8 +1493,9 @@ async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict
     }
     if kind == "code" && arg(arguments, "use") == "browser" {
         return Ok(refusal(
-            "A code kept here never reaches your browser. Tell your person, in one sentence, to open your browser in the \
-             BipAgents app, take it over (« Prendre la main ») and type the code on the page; go on once they hand it back.",
+            "A code kept here never reaches your browser. Sent by e-mail to a mailbox you can read: get it yourself \
+             (mail_search with just_arrived true) and type it on the page. Else tell your person, in one sentence, to open \
+             your browser in the BipAgents app, take it over (« Prendre la main ») and type it there; go on once they hand it back.",
         ));
     }
     let site = arg(arguments, "site");

@@ -1675,7 +1675,8 @@ const link = el.closest && el.closest('a, button'); \
 if (el.tagName !== 'INPUT' && !link && holder && holder.control) el = holder.control; \
 if (el.tagName !== 'INPUT' && el.shadowRoot) {{ const inner = el.shadowRoot.querySelectorAll('input'); if (inner.length === 1) el = inner[0]; }} \
 const attr = (n) => ((el.getAttribute && el.getAttribute(n)) || '').toLowerCase(); \
-const password = el.tagName === 'INPUT' && attr('type') === 'password'; \
+const password = el.tagName === 'INPUT' && attr('type') === 'password' && !(/one-time-code/.test(attr('autocomplete')) \
+&& !/pass(?!code)|mdp|pwd|kennwort|contrase/.test(attr('name') + ' ' + attr('id'))); \
 const frame = el.tagName === 'IFRAME' || el.tagName === 'FRAME'; \
 let card = frame ? (payFrame(el) ? 'frame' : '') : cardOf(el); \
 const other = !frame && !card && !!el.attributes && otherOf(el); \
@@ -1704,7 +1705,8 @@ const roots = []; const walk = (r) => { roots.push(r); for (const e of r.querySe
 if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { let d = null; try { d = e.contentDocument; } catch (x) {} if (d) walk(d); } } }; walk(document); \
 const inputs = []; roots.forEach((r, ri) => { const own = [...r.querySelectorAll('input')]; own.forEach((e, i) => inputs.push({e: e, \
 k: (ri ? 'r' + ri + ':' : '') + (e.id ? '#' + e.id : (e.name ? e.tagName + '|' + e.name + '|' + own.filter((x) => x.name === e.name).indexOf(e) : 'input@' + i))})); }); \
-const kind = (e) => (e.getAttribute('type') || '').toLowerCase(); ";
+const isCode = (e) => /one-time-code/i.test(e.getAttribute('autocomplete') || '') && !/pass(?!code)|mdp|pwd|kennwort|contrase/i.test(e.name + ' ' + e.id); \
+const kind = (e) => isCode(e) ? 'code' : (e.getAttribute('type') || '').toLowerCase(); ";
 
 /// Before a guarded call: a fingerprint of what each password field holds,
 /// returned to the proxy, which keeps them for that call only (third review 13/11: nothing is left in the page, which a
@@ -10819,7 +10821,7 @@ out of your reach";
     fn the_skill_gives_the_same_script() {
         let skill = crate::browsers::skill();
         assert!(skill.contains(&format!("`{AROUND_A_WORD}`")), "visible-browser/SKILL.md § 2 and AROUND_A_WORD");
-        assert!(skill.contains("version: 1.22.0"));
+        assert!(skill.contains("version: 1.23.0"));
         assert!(skill.contains("`actions` on navigate or click_element"));
         // optional (Hermes patch 0037), so its description names every case its rules are for (review 08/12: « Logins,
         // pay, captchas only » left out orders and sendings, sign-ups, blocked sites, Chrome's warnings, downloads)

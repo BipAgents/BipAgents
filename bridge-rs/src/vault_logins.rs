@@ -820,8 +820,9 @@ async fn login(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> anyho
     Ok(text(&format!(
         "{done} You never see the password: don't read the fields back. Now submit the form yourself (its button). If \
          the site then asks for a verification code: browser_vault action=enter_code if its key is saved; a code sent \
-         by SMS or e-mail, your person types it on the page themselves: tell them to open your browser in the app and \
-         take it over (« Prendre la main »).{}",
+         by e-mail to a mailbox you can read: get it yourself, without asking (mail_search with just_arrived true, then \
+         mail_read), and type it on that page; a code sent elsewhere (SMS, an app), or a bank's: tell your person to open \
+         your browser in the app, take it over (« Prendre la main ») and type it there.{}",
         other.unwrap_or_default()
     )))
 }

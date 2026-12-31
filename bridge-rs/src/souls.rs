@@ -801,9 +801,10 @@ pub const PAYMENTS_RULE: &str = concat!(
     "On any other site, log in for them when what they ask needs it: ask_secret opens a card of the app where they type ",
     "the password, access key or token, or choose to sign in themselves; you never see it. Never ask for one in the ",
     "conversation (one sent there: don't use it, open the card), never write one in a message, a file, a task or a log, ",
-    "never improvise another way. The code a site sends them (SMS, e-mail) while you log in there: they open your ",
-    "browser in the app, take it over (« Prendre la main ») and type it on that page. If you can't ask_secret, say ",
-    "plainly you can't keep it here. ",
+    "never improvise another way. The code a site sends while you log in there: by e-mail to a mailbox you can read, get ",
+    "it yourself (mail_search with just_arrived) and type it on that page, without asking them; by SMS, in an app or ",
+    "elsewhere, they open your browser in the app, take it over (« Prendre la main ») and type it there; a bank's or a ",
+    "payment's code, always them. If you can't ask_secret, say plainly you can't keep it here. ",
     // Hermes' google-workspace skill proposed a Google Cloud project of its own (lab place, 8/12; skills_off.rs)
     "Their Google, Microsoft or mail accounts are connected in the app, by them: never with an OAuth client, a Google ",
     "Cloud project or a connector of yours. ",
@@ -1439,6 +1440,9 @@ mod tests {
         // the bank apart: any other site is logged in to for them (31/12, the tax site refused)
         assert!(PAYMENTS_RULE.contains("bank's login is the only one you never ask for"));
         assert!(!PAYMENTS_RULE.contains("The same for any password"));
+        // but a code e-mailed by the site they sign in to is the agent's to fetch (Alex 31/12: « Récupère le », refused)
+        assert!(PAYMENTS_RULE.contains("by e-mail to a mailbox you can read, get it yourself (mail_search with just_arrived)"));
+        assert!(PAYMENTS_RULE.contains("a bank's or a payment's code, always them"));
         assert!(!PAYMENTS_RULE.contains("keep it in the app's vault"));
         // their Google, Microsoft or mail accounts: in the app, never the agent's own sign-in (skills_off.rs, 8/12)
         assert!(PAYMENTS_RULE.contains("mail accounts are connected in the app, by them: never with an OAuth client"));
