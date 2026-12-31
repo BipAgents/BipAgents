@@ -882,6 +882,14 @@ static BANK: LazyLock<regex::Regex> = LazyLock::new(|| {
     )
     .expect("valid regex")
 });
+/// What an agent asking for a bank's login is told (31/12, the lab's real models: a card for it 10 times in 12, whatever
+/// the rule says). None: any other site.
+pub fn no_bank_login(origin: &str) -> Option<&'static str> {
+    BANK.is_match(&host_of(origin)).then_some(
+        "Their bank's login is never asked on a card: tell your person, in one sentence, to open your browser in the BipAgents \
+         app, take it over (« Prendre la main ») and sign in to their bank themselves; go on once they hand it back.",
+    )
+}
 static PAYMENT_CHECK: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"3ds|3-?d-?secure|threeds|securecode|verifiedbyvisa|cardinalcommerce|(^|\.)acs\d*[.-]").expect("valid regex")
 });
