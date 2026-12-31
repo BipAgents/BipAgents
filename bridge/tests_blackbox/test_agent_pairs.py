@@ -53,7 +53,7 @@ def test_a_message_between_two_agents_lands_in_their_own_conversation(bridges, f
     run = [r for r in fakes.hermes.started.values() if r["agent"] == "coach"][-1]
     assert run["session_id"] == pair_session and run["session_id"] != "botchat-coach"
     assert run["input"].startswith("<!--bip:pair\nThis is your own conversation with Quotidien (@quotidien)")
-    assert run["input"].endswith("\n-->\nMessage from Quotidien (@quotidien): Combien d'heures a-t-il dormi ?")
+    assert "\n-->\nMessage from Quotidien (@quotidien): Combien d'heures a-t-il dormi ?\n<!--bip:tell " in run["input"]
     assert not fakes.hermes.chats
 
     # both agents list the pair (their « Historique »), with its exchange: the line of their main conversations
@@ -107,7 +107,7 @@ def test_what_an_agent_did_for_another_is_told_in_its_own_conversation(bridges, 
     fakes.hermes.run_output = "Sept heures."
     ask(bridge, "quotidien", target="bip/coach", message="Combien d'heures a-t-il dormi ?")
     run = [r for r in fakes.hermes.started.values() if r["agent"] == "coach"][-1]
-    assert "do it now" in run["input"].split("-->")[0] and told() == []
+    assert "do it now" in run["input"] and told() == []
     fakes.hermes.run_output = "C'est fait, séance à 18 h.\n\n<tell>J'ai ajouté ta séance de jeudi à 18 h.</tell>"
     text, failed = ask(bridge, "quotidien", target="bip/coach", message="Ajoute une séance jeudi.")
     assert not failed and "C'est fait, séance à 18 h." in text and "tell>" not in text and "J'ai ajouté" not in text

@@ -308,7 +308,8 @@ pub fn former_label(lang: &str) -> &'static str {
 /// as between any two agents, and the family agent's answer stays in sight (`answer_shown`: Alex 31/12, « un message dans
 /// la conversation de l'agent qui a été contacté »); another household's is « Vie (Alex) », under an id no agent of the
 /// viewer's has.
-pub fn with_by(items: &mut [Item], viewer: &str, creator: &str, former: &Former) {
+/// One waiting behind a turn shows once its own begins: the answer being written would fold with it on the phones.
+pub fn with_by(items: &mut Vec<Item>, viewer: &str, creator: &str, former: &Former) {
     for item in items.iter_mut() {
         if item.kind() != "message" || item.body.get("role") != Some(&json!("person")) {
             continue;
@@ -330,6 +331,7 @@ pub fn with_by(items: &mut [Item], viewer: &str, creator: &str, former: &Former)
         item.body.insert("text".into(), json!(words.trim()));
         item.body.insert("by".into(), author.by_of(viewer));
     }
+    items.retain(|i| !(i.body.contains_key("answer_shown") && i.body.contains_key("queued")));
 }
 
 /// The attachments a member gets: the agent's pages (every one is the family's: her bridge asks for them by
@@ -537,9 +539,10 @@ async fn wait_for_reply(
 /// What the family's agent reads above a Bip's message (hidden by the apps): it does what is asked, and its answer is
 /// everyone's (Alex 31/12).
 fn bip_note(bip: &str, person: &str) -> String {
-    let (bip, person) = (tk::in_note_line(bip), tk::in_note_line(&first_name(person)));
+    let person = if person.trim().is_empty() { "a member of the family".into() } else { tk::in_note_line(&first_name(person)) };
+    let bip = tk::in_note_line(bip);
     format!(
-        "<!--bip:peer\n{bip}, {person}'s own agent, writes here for {person}. What it asks for, do it now. Your answer goes \
+        "<!--bip:peer\n{bip}, the own agent of {person}, writes here for them. What it asks for, do it now. Your answer goes \
 back to {bip} and stays in this conversation, which the whole family reads while {bip}'s message is folded away: write it \
 for them, one or two sentences with what is new for them or what you did.\n-->"
     )

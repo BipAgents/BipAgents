@@ -1319,7 +1319,8 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     };
     let notes = [waited, body.notes.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
     // a message that waits behind a turn going on: answered at once too (« right after »), its turn told so
-    let instant = running.is_some() && !eyes && !preference
+    // (never for a Bip: the line would stay alone in the family's conversation, its message folded away)
+    let instant = running.is_some() && !eyes && !preference && !from_bip
         && (instant || crate::instant_reply::reserve(&agent.name, &cap_key, crate::py::time_time()));
     // behind a turn, or behind what waits for one
     let eyes = eyes && (running.is_some() || !queues.get(&agent.name).waiting_with_eyes(tip).is_empty());

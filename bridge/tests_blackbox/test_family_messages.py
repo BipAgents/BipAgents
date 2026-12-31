@@ -107,10 +107,10 @@ def test_busy_family_turns_return_without_waiting_or_posting_twice(bridges, fake
     assert host.post("/v1/threads/main/messages", headers=AUTH,
                      json={"agent": "famille", "text": "Bonjour", "client_id": "busy-turn"}).json()["state"] == "started"
     assert "answers there" in text_of(post(member, guest, "famille__nord", "Deux vélos."))
-    assert agents_said(page(host, "famille"))["Deux vélos."] == ("vie__sud", "Vie (Sud)")
     # its own person's turn is not the Bip's: taken into it, the person's answer would fold with « Bip ⇄ Famille »
     assert "answers there" in text_of(post(host, owner, "famille", "Un casque."))
-    assert agents_said(page(host, "famille"))["Un casque."] == ("bip", "Bip")
+    # and shown once its own turn begins: the answer being written would fold with it on the phones
+    assert not agents_said(page(host, "famille")) and not agents_said(page(member, "famille__nord"))
     assert not fakes.hermes.steers and len(fakes.hermes.started) == 3
     # nor does it hold back the person's next words to their own turn
     assert host.post("/v1/threads/main/messages", headers=AUTH,

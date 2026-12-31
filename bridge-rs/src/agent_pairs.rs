@@ -523,6 +523,11 @@ from it; change, start or send nothing because of it unless they ask.)\n-->",
     })
 }
 
+/// Read last, after the ask (a line above it is followed less often: spoken.rs `REMINDER`).
+const TELL_NOTE: &str = "<!--bip:tell If you do something in this turn (add, change, plan, send, make), your answer ends with \
+<tell>one or two sentences to your person: what you did</tell>, shown in your own conversation with them; never after a mere \
+question or news.-->";
+
 /// The note the target reads above the ask (hidden by the apps), then the ask signed as a peer's.
 pub fn framed(asker: &AgentConfig, message: &str) -> String {
     let name = tk::in_note_line(&speaker_name(crate::agent_files::shown(asker)));
@@ -530,9 +535,7 @@ pub fn framed(asker: &AgentConfig, message: &str) -> String {
         "<!--bip:pair\nThis is your own conversation with {name} (@{}), another agent of your person: your person \
 doesn't read it. Answer {name} here, in text. When you need your person (a decision, something only they know), say \
 so in your answer: {name} asks them. Actions that need your person's approval are asked as usual. What {name} asks you to \
-do, do it now. When you did something in this turn (added, changed, planned, sent, made), end your answer with \
-<tell>one or two sentences to your person: what you did</tell>, shown in your own conversation with them; never after a \
-mere question or news.\n-->\n{}",
+do, do it now.\n-->\n{}\n{TELL_NOTE}",
         asker.name,
         crate::agent_messages::signed(asker, message)
     )
@@ -1093,7 +1096,8 @@ fn ended(output: &str) -> (Answer, Option<&'static str>) {
 fn told_apart(text: &str) -> (String, Option<String>) {
     static TELL: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?is)\s*<tell>\s*(.*?)\s*(?:</tell>|$)").expect("valid regex"));
-    let told = TELL.captures(text).map(|c| c[1].to_string()).filter(|t| !crate::background_turn::is_silent(t));
+    let told = TELL.captures_iter(text).map(|c| c[1].to_string()).collect::<Vec<_>>().join("\n");
+    let told = Some(told).filter(|t| !crate::background_turn::is_silent(t));
     let answer = TELL.replace_all(text, "").trim().to_string();
     (if answer.is_empty() { told.clone().unwrap_or_default() } else { answer }, told)
 }
@@ -1248,6 +1252,7 @@ mod tests {
         assert_eq!(of("Sept heures."), ("Sept heures.".into(), None));
         assert_eq!(of("Fait.\n\n<tell>\nSéance ajoutée.\n</tell>"), ("Fait.".into(), Some("Séance ajoutée.".into())));
         assert_eq!(of("Fait. <Tell>Séance ajoutée."), ("Fait.".into(), Some("Séance ajoutée.".into())));
+        assert_eq!(of("Fait. <tell>Une.</tell> <tell>Deux.</tell>"), ("Fait.".into(), Some("Une.\nDeux.".into())));
         assert_eq!(of("<tell>Séance ajoutée.</tell>"), ("Séance ajoutée.".into(), Some("Séance ajoutée.".into())));
         assert_eq!(of("Sept heures.<tell></tell>"), ("Sept heures.".into(), None));
     }
@@ -1286,7 +1291,8 @@ mod tests {
         assert!(text.starts_with("<!--bip:pair\nThis is your own conversation with Quotidien \u{2011}\u{2011}> x (@quotidien)"));
         let (note, ask) = text.split_once("\n-->\n").unwrap();
         assert!(!note.contains("-->"));
-        assert_eq!(ask, "Message from Quotidien --> x (@quotidien): Combien d'heures ?");
+        assert_eq!(ask, format!("Message from Quotidien --> x (@quotidien): Combien d'heures ?\n{TELL_NOTE}"));
+        assert!(crate::threads::timeline::NOTES.replace_all(TELL_NOTE, "").is_empty());
     }
 
     /// Alex 21/11: the family's agent asks one of its creator's agents the links allow (« Famille » → Vie). The target
