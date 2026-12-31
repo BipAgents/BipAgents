@@ -76,10 +76,14 @@ class Phone:
         return self.get(limit=WHOLE)["items"]
 
 
-def tail_problem(phone):
-    """What is wrong with the phone's window (None: it is the conversation's last items, in order)."""
-    whole = [i["id"] for i in phone.whole()]
+def tail_problem(phone, there=None):
+    """What is wrong with the phone's window (None: it is the conversation's last items, in order). `there`: what the
+    conversation held just before the phone's read; an item written since then is for its next read (CI 31/12: the line
+    said at once, 2 ms after the words, came between the phone's read and this one)."""
     held = [i["id"] for i in phone.items]
+    whole = [i["id"] for i in phone.whole()]
+    if there is not None:
+        whole = [i for i in whole if i in there or i in held]
     if held == whole[len(whole) - len(held):] if held else not whole:
         return None
     missing = [i for i in whole[-max(len(held), 1):] if i not in held]
@@ -111,8 +115,9 @@ class Steps:
 
     def read(self, label, how="catch_up"):
         for phone, wrong in ((self.phone, self.wrong), (self.old, self.old_wrong)):
+            there = {i["id"] for i in phone.whole()}
             getattr(phone, how)()
-            problem = tail_problem(phone)
+            problem = tail_problem(phone, there)
             if problem:
                 wrong.append(f"{label}: {problem}\n    reads: {phone.reads[-2:]}")
 
