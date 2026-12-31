@@ -21,7 +21,7 @@ from bbkit.common import AUTH, answered
 from bbkit.mcp import not_done
 from bbkit.servers import wait_until
 from test_connectors import cards, text, tool, wait_card
-from test_vault_no_readback_chrome import Session, Site, pytestmark  # noqa: F401 (the same needs)
+from test_vault_no_readback_chrome import LOGIN_FILL, Cdp, Session, Site, pytestmark  # noqa: F401 (the same needs)
 from test_vault_reassure import answer, setup, take
 from test_vault_reassure_review import shared_setup
 
@@ -198,11 +198,55 @@ def test_never_a_banks_or_a_payments_code(bridge, browser):
     assert "No code field found" in no_card(bridge, asking(browser))
 
 
-def test_i_ll_type_it_myself_and_a_whole_message_pasted(bridge, browser):
+SMS = '<p>Un code t’a été envoyé par SMS.</p>' + FIELD + '<button>Valider</button>'
+PAYMENTS = [
+    "<p>Virement de 500 € vers Paul</p><p>Saisissez le code reçu par SMS pour valider</p>" + FIELD,
+    FIELD + "<button>Confirmer<br>le virement</button>",
+    "<h1>Ajout d'un bénéficiaire</h1><p>Un code vous a été envoyé.</p>" + FIELD,
+    "<p>Paiement de 45 € chez X. Saisissez le code reçu pour confirmer</p>" + FIELD,
+    "<p>Entrez le code reçu</p>" + FIELD + "<div>Montant<br><b>1 200,00 €</b></div>",
+    FIELD + '<input type="submit" value="Payer">',
+    "<p>Enter the code we sent you</p>" + FIELD + "<p>New payee: Paul</p>",
+    "<p>You are about to send $45.00 to X</p><p>Enter the code to confirm</p>" + FIELD,
+    "<p>Überweisung an Paul</p><p>Geben Sie den Code ein</p>" + FIELD,
+    "<p>Transferencia a Paul</p><p>Introduce el código</p>" + FIELD,
+    '<div id="h"></div>' + FIELD + "<script>document.getElementById('h').attachShadow({mode: 'open'}).innerHTML = '<p>Virement vers Paul</p>'</script>",
+]
+ORDINARY = [
+    "<title>impots.gouv.fr</title><nav><a href=#>Paiement en ligne</a><button>Payer</button></nav><h1>Votre espace particulier</h1>" + SMS,
+    "<title>Caf</title><ul><li><a href=#>Mes paiements</a></li><li><a href=#>Paiement</a></li></ul><h1>Mon compte</h1>"
+    "<p>Suivez vos paiements et vos démarches.</p>" + SMS,
+    "<title>ameli</title><h1>Connexion</h1>" + SMS + "<footer>Remboursements, paiement des indemnités</footer>",
+    "<title>Boutique</title><h1>Se connecter</h1>" + SMS + "<div role=contentinfo>Paiement sécurisé, 45 € d’achat minimum</div>",
+    "<title>Shop</title><h1>Sign in</h1><p>Enter the code we sent you</p>" + FIELD + "<footer>Payment methods</footer>"
+    '<div style="display:none">Virement de 500 €</div>',
+]
+
+
+@pytest.mark.parametrize("page,bank", [(p, True) for p in PAYMENTS] + [(p, False) for p in ORDINARY],
+                         ids=[f"payment{i}" for i in range(len(PAYMENTS))] + [f"ordinary{i}" for i in range(len(ORDINARY))])
+def test_a_payments_page_is_told_from_a_sign_in(browser, page, bank):
+    name = f"told-{(PAYMENTS + ORDINARY).index(page)}.html"     # its own address: never the page before, kept by Chrome
+    (browser.dir / "site" / name).write_text("<!doctype html><meta charset=utf-8>" + page)
+    browser.open("/" + name)
+    with Cdp(browser.page_ws) as cdp:
+        frame = cdp.call("Page.getFrameTree")["frameTree"]["frame"]["id"]
+        world = cdp.call("Page.createIsolatedWorld", {"frameId": frame, "worldName": "bipagents-login"})["executionContextId"]
+        seen = cdp.value(f"{LOGIN_FILL}\n;globalThis.__bipLogin.detectCode()", world)
+    assert (seen["bank"], seen["count"]) == (bank, 1), page
+
+
+def test_a_whole_message_pasted_gives_its_only_number(bridge, browser):
+    browser.open("/code.html")
+    result, _, _ = given(bridge, asking(browser), {"allow": True, "value": f"Votre code de connexion est le {CODE}, ne le partagez pas"})
+    assert result["isError"] is False and held(browser) == CODE
+
+
+def test_i_ll_type_it_myself_and_a_message_with_two_numbers(bridge, browser):
     browser.open("/code.html")
 
     def pasted(card):
-        said = answer(bridge, card, {"allow": True, "value": f"Votre code de connexion est le {CODE}, ne le partagez pas"})
+        said = answer(bridge, card, {"allow": True, "value": f"Votre code de connexion est le {CODE}, valable le 31/12/2026"})
         assert said.status_code == 400 and held(browser) == ""
 
     with ThreadPoolExecutor(1) as pool:

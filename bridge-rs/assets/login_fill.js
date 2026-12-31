@@ -140,7 +140,12 @@
   const CODE = /code|otp|2fa|\bmfa\b|\bsms\b|\btan\b|codigo|verif|usage unique|one.?time|einmal/;
   const NOT_CODE = /\bcc-|card|carte|cvc|cvv|iban|captcha|search|recherche|promo|coupon|gutschein|cadeau|gift|parrain|referral|zip|posta|postcode|plz|country|\bpays\b|indicatif|\bdial\b|client/;
   const OTHER = /password|passe|passwort|mail|courriel|login|user|ident|phone|telephone|mobile/;
-  const BANK = /3-?d ?-?secure|verified by visa|securecode|mastercard id|\b(valid|confirm|autori[sz]|authori[sz]|authenti|bestatig|freigeb)\w*\b.{0,60}\b(paiement|achat|virement|payment|purchase|transfer|zahlung|uberweisung|pago|compra|transferencia|betaling)\b/;
+  // Money (fr, en, de, es, nl) near what asks to confirm or to type a code, before or after it, line breaks included.
+  const MONEY = String.raw`virement|beneficiaire|paiement|payer|payez|achat|prelevement|transaction|transfer|payee|beneficiary|payment|pay|purchase|uberweisung|empfanger|zahlung|bezahlen|kauf|lastschrift|transferencia|beneficiario|pago|pagar|compra|betaling|overschrijving`;
+  const SUM = String.raw`[€£$] ?\d|\d ?(€|£|\$|eur\b|euros?\b|chf\b)`;
+  const ASKS = String.raw`\b(code|codigo|valid|confirm|autori[sz]|authori[sz]|authenti|saisi|entrez|enter|bestatig|freigeb|eingeb|introdu|ingres)`;
+  const PAYS = String.raw`(\b(${MONEY})\b|${SUM})`;
+  const BANK = new RegExp(String.raw`3-?d ?-?secure|verified by visa|securecode|mastercard id|${PAYS}.{0,200}${ASKS}|${ASKS}.{0,200}${PAYS}`);
   const isCode = (el) => !!el && el.tagName === "INPUT" && [...TEXTISH, "number", "password"].includes((el.getAttribute("type") || "").toLowerCase());
   const codeShown = (el) => isCode(el) && !el.disabled && !el.readOnly && el.getClientRects().length > 0 &&
     getComputedStyle(el).visibility !== "hidden" && !fresh(el) && !current(el) && (oneTime(el) || (!NOT_CODE.test(words(el)) && (CODE.test(words(el)) || !OTHER.test(words(el)))));
@@ -152,10 +157,21 @@
     }
     return out;
   };
+  // What the page itself says: its visible words and buttons, not its menu, footer nor links (a shop's « Paiement »).
+  const shownText = (root, out) => {
+    for (const el of root.querySelectorAll("*")) {
+      if (el.shadowRoot) shownText(el.shadowRoot, out);
+      if (el.closest("nav, footer, a:not([role=button]), [role=navigation], [role=contentinfo]") || !el.getClientRects().length) continue;
+      for (const n of el.childNodes) if (n.nodeType === 3) out.push(n.data);
+      if (el.tagName === "INPUT") out.push(el.placeholder, ["submit", "button"].includes(el.type) ? el.value : "");
+    }
+    return out;
+  };
   P.detectCode = () => {
     const all = inputs(document, []);
     const focused = focusedIn(document);
-    const said = (document.body ? document.body.innerText : "").slice(0, 20000).normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+    const said = [document.title, ...shownText(document, [])].join(" ").replace(/\s+/g, " ").slice(0, 40000)
+      .normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
     const named = all.filter((e) => oneTime(e) || CODE.test(words(e)));
     const boxes = [all.filter((e) => e.maxLength === 1), named].find((l) => l.length >= 4 && l.length <= 10);
     if (boxes) P.els = boxes;

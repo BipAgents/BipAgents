@@ -872,8 +872,13 @@ pub async fn give(
     let mut outcome = Outcome::Saved { identifier: identifier.clone() };
     if request.page_code() {
         let Some(holder) = config.agent(Some(&agent)).cloned() else { return Err(GiveError::NoCard) };
-        // spaces of a copied « 123 456 » left out; a whole message pasted: said, the card stays
-        let code: Zeroizing<String> = Zeroizing::new(value.split_whitespace().collect());
+        // spaces of a copied « 123 456 » left out; a whole message pasted: its only number of 4 to 8 digits, else said
+        // and the card stays
+        let mut numbers = value.split(|c: char| !c.is_ascii_digit()).filter(|n| (4..=8).contains(&n.len()));
+        let code: Zeroizing<String> = Zeroizing::new(match (value.split_whitespace().nth(2), numbers.next(), numbers.next()) {
+            (Some(_), Some(only), None) => only.into(),
+            _ => value.split_whitespace().collect(),
+        });
         if code.is_empty() || code.len() > 32 {
             return Err(GiveError::Invalid("the code alone, 32 characters at most".into()));
         }
