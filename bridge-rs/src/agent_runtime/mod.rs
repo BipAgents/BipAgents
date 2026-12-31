@@ -2087,9 +2087,10 @@ impl RustAgentRuntime {
         if !task && !rescue {
             heard.hear(&format_user_input(&input, &[]).0);
         }
-        let lang = heard.lang.is_none().then(|| language::last_written(&db)).flatten().filter(|_| !guest_turn);
-        let first = lang.map_or_else(|| profile.language.clone(), str::to_string);
-        let stamped = heard.stamp(&anchor, &first);
+        if !guest_turn {
+            heard.or_last_written(&db);
+        }
+        let stamped = heard.stamp(&anchor, &profile.language);
         local_time::stamp(&mut input, &stamped);
         let external_hermes_session = profile.coexist_hermes && db.has_external_hermes_rows(&session_id);
         let build_context = || {
@@ -2512,7 +2513,7 @@ impl RustAgentRuntime {
                     Some(stream_interrupt),
                     || {
                         // (the last line of the request says the language too: what comes last weighs the most)
-                        let clock = self.clock_update(&profile, &anchor).map(|line| heard.stamp(&line, &first));
+                        let clock = self.clock_update(&profile, &anchor).map(|line| heard.stamp(&line, &profile.language));
                         let clock = match heard.tail().filter(|_| fresh) {
                             Some(tail) => Some(format!("{}\n{tail}", clock.as_deref().unwrap_or(&stamped))),
                             None => clock,

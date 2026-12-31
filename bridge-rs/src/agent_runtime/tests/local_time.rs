@@ -104,6 +104,16 @@ fn a_routine_speaks_as_its_person_last_wrote() {
     add("Task", &format!("{rebuild}\n\n<!--bip:task-rules\nWork alone.\n-->"));
     add("Bip", &format!("{}\nMessage from Bip (@agent): {rebuild}", crate::launch::note("Bip")));
     assert_eq!(last(), Some("fr"));
+    // said as in a conversation: a routine that asks for English keeps it
+    let mut said = Said::default();
+    said.hear("Every morning, send me a short text in English.\n\n<!--bip:routine\nThis is your routine « English ».\n-->");
+    said.or_last_written(&db);
+    assert!(said.stamp("<!--bip:now 08:40-->", "en").ends_with(", your person writes in French: write to them in it unless asked otherwise. Say \"tu\" to them, never \"vous\".-->"));
+    // words of theirs that tell nothing leave it to guess, as before
+    let mut unclear = Said::default();
+    unclear.hear("OK");
+    unclear.or_last_written(&db);
+    assert_eq!(unclear.lang, None);
 }
 
 /// Alex 27/12: « Je relance la réservation sur le site… » under « You can try again ». The model's French is given again in

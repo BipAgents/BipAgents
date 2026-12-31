@@ -71,6 +71,13 @@ impl Said {
         true
     }
 
+    /// No word of theirs here (a routine, a card's « Oui »): the language of their last message to this agent.
+    pub fn or_last_written(&mut self, db: &StateDb) {
+        if self.words.is_empty() {
+            self.lang = self.lang.or_else(|| last_written(db));
+        }
+    }
+
     /// The clock's line with the language; the agent's own (`first`) while no words of theirs tell it (a starter tapped, a
     /// new agent's launch): left to guess, GLM greeted and noted in French on an English phone (Alex 30/12).
     pub fn stamp(&self, line: &str, first: &str) -> String {
@@ -135,7 +142,7 @@ language (a translation, a text to write in it, to be answered in it), reply onl
     }
 }
 
-/// The language the person last wrote to this agent in, whatever the conversation: a run no words of theirs started has it.
+/// The language the person last wrote to this agent in, whatever the conversation.
 pub(super) fn last_written(db: &StateDb) -> Option<&'static str> {
     db.last_user_rows(60).unwrap_or_default().iter().find_map(|raw| {
         let mut said = Said::default();
