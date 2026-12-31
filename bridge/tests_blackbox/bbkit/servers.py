@@ -20,8 +20,8 @@ from urllib.parse import parse_qs
 import uvicorn
 
 
-# Under pytest-xdist (`-n N`, PYTEST_XDIST_WORKER=gw<i>), each worker hands out ports from a block of its own, below
-# Linux's ephemeral range (32768+, where the kernel puts every `bind(0)` and the local end of every outgoing
+# Each process (a pytest-xdist worker, PYTEST_XDIST_WORKER=gw<i>, a serial run) hands out ports from a block of its own,
+# below Linux's ephemeral range (32768+, where the kernel puts every `bind(0)` and the local end of every outgoing
 # connection): a port probed free here, then bound by a bridge a moment later, is never taken in between by another
 # worker's probe or by a connection of any process. The worker claims its block for its whole life with a lock file
 # (BB_PORT_LOCKS, default <tmp>/bipagents-blackbox-ports/block-<n>.lock, flock): the first free one from the run's id
@@ -29,7 +29,7 @@ import uvicorn
 # server) never share a block. Before (20/11), the block came from the id alone: two runs met in a block most of the
 # time, a port probed free by both was bound by one bridge, the other exited on `[Errno 98]` while `/health` on that
 # port answered 200 from the first, and a test talked to another run's bridge until it stopped (an httpx error).
-# Serial runs (no xdist) keep `bind(0)`, as before.
+# Serial runs too since 31/12: `bind(0)`'s port went to someone else (public CI, « the route proxy did not start »).
 _PORT_LOW, _PORT_HIGH, _PORT_BLOCK = 12000, 32000, 500
 _port_next: Dict[str, int] = {}
 _port_lock = threading.Lock()
@@ -52,15 +52,14 @@ def _claim(index: int) -> bool:
     return True
 
 
-def _worker_block() -> Optional[range]:
-    worker = os.environ.get("PYTEST_XDIST_WORKER", "")
-    if not worker.startswith("gw") or not worker[2:].isdigit():
-        return None
+def _worker_block() -> range:
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "gw0")
+    number = int(worker[2:]) if worker[2:].isdigit() else 0
     with _port_lock:
         if "block" not in _claimed:
             blocks = (_PORT_HIGH - _PORT_LOW) // _PORT_BLOCK
             run = int(hashlib.sha256(os.environ.get("PYTEST_XDIST_TESTRUNUID", "").encode()).hexdigest()[:8], 16)
-            first = (run + int(worker[2:])) % blocks
+            first = (run + number) % blocks
             # every block held (more than 40 workers on the machine): the run's own one, shared, as before
             index = next((i % blocks for i in range(first, first + blocks) if _claim(i % blocks)), first)
             _claimed["block"] = range(_PORT_LOW + index * _PORT_BLOCK, _PORT_LOW + (index + 1) * _PORT_BLOCK)
@@ -78,10 +77,6 @@ def _bindable(port: int) -> bool:
 
 def free_port() -> int:
     block = _worker_block()
-    if block is None:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.bind(("127.0.0.1", 0))
-            return probe.getsockname()[1]
     with _port_lock:   # in turn through the block: a port comes back only after the block's others
         at = _port_next.get("at", block.start)
         for step in range(len(block)):
