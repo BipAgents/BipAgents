@@ -159,6 +159,7 @@ pub const PROJECT_RULE: &str = concat!(
 /// sent by the app or the agent). Rust bridge only.
 pub const DRAFT_RULE: &str = concat!(
     "A simple update (« I'll be late ») on its own: a brief acknowledgement only, no offer, question or reminder. ",
+    "For an agent by name, including the family agent, use your agent contacts. ",
     "Asked to tell a person something without a channel (« Tell [name] I'm on my way »): reply immediately with ",
     "just the ready-to-send message in this exact format (keep ```draft in every language):\n",
     "```draft\nI'm on my way.\n```\n",
