@@ -1,5 +1,5 @@
 """The page view (`/desktop/<ticket>/page/…`) against a real Chromium: its screencast reaches the phone as JPEG, taking
-over renders the tab as on a phone (its width, a mobile user agent, touch), and handing back renders it as before.
+over lays the tab out at the phone's size, and handing back at its own: the same page all along, never loaded again.
 
 Needs a Chromium on this machine (`BIP_CHROME`, else Chrome, Chromium or Brave where they usually are): skipped
 without one. Here the bridge talks to Chromium's DevTools directly (no container, no relay)."""
@@ -19,7 +19,7 @@ from test_card_payments_chrome import CHROME, tab as is_tab
 from test_desktop_page import browser_bridge, recv_until
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="no Chromium on this machine")
-PAGE = "data:text/html,<meta name=viewport content='width=device-width'><h1>Mairie</h1>"
+PAGE = "data:text/html,<meta name=viewport content='width=device-width'><h1>Mairie</h1><form method=post><input></form>"
 
 
 @pytest.fixture
@@ -42,23 +42,30 @@ def chromium():
     proc.wait(timeout=10)
 
 
-def looks(port):
-    """The page as its scripts see it: width, user agent, touch."""
+def evaluate(port, expression):
     tab = next(t for t in httpx.get(f"http://127.0.0.1:{port}/json/list").json() if is_tab(t))
     with connect(tab["webSocketDebuggerUrl"], max_size=None) as ws:
         ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {
-            "expression": "[innerWidth, navigator.userAgent, 'ontouchstart' in window]", "returnByValue": True}}))
+            "expression": expression, "returnByValue": True}}))
         while True:
             answer = json.loads(ws.recv(timeout=10))
             if answer.get("id") == 1:
                 return answer["result"]["result"]["value"]
 
 
+def looks(port):
+    """The page as its scripts see it: width, user agent, what was typed in it, its script's own mark (gone if it was loaded again)."""
+    return evaluate(port, "[innerWidth, navigator.userAgent, document.querySelector('input').value, window.mark || 0]")
+
+
 def test_a_real_chromium_watched_then_taken_over_as_a_phone(bridges, fakes, chromium):
     bridge, folder = browser_bridge(bridges, fakes, chromium)
     assert bridge.get("/v1/agents/vie/desktop/state", headers=AUTH).json()["state"] == "active"   # a data: page
-    width, agent, touch = looks(chromium)
-    assert width > 1000 and "Android" not in agent and touch is False
+    width, agent, typed, mark = looks(chromium)
+    assert width > 1000 and (typed, mark) == ("", 0)
+    # a sign-in waiting for its code: loaded again on the way to the phone or back, it starts over with an error (caf.fr,
+    # Alex 31/12)
+    evaluate(chromium, "window.mark = 1; document.querySelector('input').value = 'code'")
     data = bridge.post("/v1/agents/vie/desktop", headers=AUTH).json()
     with open_ws(bridge.ws_url("/" + data["page_path"] + "ws?mobile=1&w=390&h=700&dpr=2")) as ws:
         seen = recv_until(ws, lambda m: isinstance(m, bytes))
@@ -68,12 +75,11 @@ def test_a_real_chromium_watched_then_taken_over_as_a_phone(bridges, fakes, chro
         bridge.post("/v1/agents/vie/desktop/control", headers=AUTH, json={"take": True})
         recv_until(ws, lambda m: isinstance(m, dict) and m.get("mobile") is True)
         assert wait_until(lambda: looks(chromium)[0] == 390)
-        width, agent, touch = looks(chromium)
-        assert "Android" in agent and "Mobile" in agent and touch is True
+        assert looks(chromium)[1:] == [agent, "code", 1]
         seen = recv_until(ws, lambda m: isinstance(m, dict) and m.get("type") == "frame" and m["w"] == 390)
         bridge.post("/v1/agents/vie/desktop/control", headers=AUTH, json={"take": False})
-        width, agent, touch = looks(chromium)
-        assert width > 1000 and "Android" not in agent and touch is False   # as the agent left it
+        width, *same = looks(chromium)
+        assert width > 1000 and same == [agent, "code", 1]
 
 
 def frame_of(ws, wide, what, limit=400, deadline=40.0):
@@ -101,9 +107,8 @@ def frame_of(ws, wide, what, limit=400, deadline=40.0):
 
 
 def test_review_each_take_over_and_hand_back_of_a_still_page_sends_its_frame(bridges, fakes, chromium):
-    # Review of fix-flaky-tests (15/11): the take-over now reloads the tab once its screencast runs, so a still page's
-    # first paint as a phone is a frame. Handing back still reloads the tab (restore, on a connection of its own) BEFORE
-    # the desktop view starts its screencast: the order the take-over had. Each round must bring its frame: 390 wide
+    # Review of fix-flaky-tests (15/11): a still page may paint at its new size before the screencast that shows it
+    # starts, which then sends nothing. Each round must bring its frame: 390 wide
     # once taken over, desktop wide once handed back. On f4b946992, 3 runs of 3 (alone, aibox): every take-over sent its
     # frame; a hand-back (round 0 or 1) sent « live, mobile: false » and its page, then nothing for 10 s: the phone kept
     # the phone's last picture.
