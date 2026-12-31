@@ -75,10 +75,14 @@ class Browser:
         deadline = time.time() + 20
         while time.time() < deadline:
             try:
-                self.ws_url = httpx.get(f"http://127.0.0.1:{self.port}/json/version").json()["webSocketDebuggerUrl"]
-                break
+                devtools = f"http://127.0.0.1:{self.port}/json"
+                self.ws_url = httpx.get(f"{devtools}/version").json()["webSocketDebuggerUrl"]
+                # its page too, not the blank one before it (public CI, 31/12: « Your browser can't be reached »)
+                if any(t["type"] == "page" and t["url"].startswith(url[:4]) for t in httpx.get(devtools).json()):
+                    break
             except (httpx.HTTPError, ValueError, KeyError):
-                time.sleep(0.2)
+                pass
+            time.sleep(0.2)
         time.sleep(wait)   # the page and its frames loaded
 
     def values(self):
