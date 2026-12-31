@@ -1896,10 +1896,13 @@ BipAgents app (Applis et outils › « Santé »).",
         let also = (name == "mail_search" && crate::outlook::mail_for(&config, &agent.name))
             .then(|| crate::outlook_mail::also_line(&config, &agent.name, None))
             .filter(|line| !line.is_empty());
-        let mut result = blocking(move || {
-            mailbox::call(&config, &agent_c.name, &name_c, &arguments_c, &mailbox::default_connect())
-        })
-        .await?;
+        let new = name == "mail_search" && mailbox::just_arrived(arguments);
+        let look = || {
+            let (config, agent, name, arguments) = (config.clone(), agent_c.name.clone(), name_c.clone(), arguments_c.clone());
+            blocking(move || mailbox::call(&config, &agent, &name, &arguments, &mailbox::default_connect()))
+        };
+        let nothing = mailbox::nothing_arrived();
+        let mut result = mailbox::until_it_comes(look, |r| new && r.as_ref().is_ok_and(|r| *r == nothing)).await?;
         if let Some(also) = also {
             // the person's Outlook mailboxes too (outlook_mail.rs): named, or the agent would not know they are there
             if let Some(Value::String(said)) = result.get_mut("content").and_then(|c| c.get_mut(0)).and_then(|c| c.get_mut("text")) {
