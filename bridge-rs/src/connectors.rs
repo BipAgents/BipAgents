@@ -1518,6 +1518,10 @@ async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict
             return Ok(text(&said));
         }
     }
+    // for a connector too: its script would read it (a bank's API key stays possible, kind token)
+    if let Some(why) = (kind == "password").then(|| crate::vault_logins::no_bank_login(&origin)).flatten() {
+        return Ok(refusal(why));
+    }
     let page_code = kind == "code" && arg(arguments, "use") == "browser";
     if page_code {
         // the page itself first: no card for a page that isn't that site's, has no code field, or is a bank's

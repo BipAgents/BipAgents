@@ -151,6 +151,15 @@ def test_an_access_the_vault_just_typed_is_asked_for_again_with_a_card(bridges, 
         chrome.stop()
 
 
+def test_a_banks_login_is_never_asked_on_a_card(bridges, fakes):
+    # 31/12, real models: Mistral Flash asked for it 10 times in 12
+    bridge = setup(bridges, fakes)
+    for use in ("browser", "connector"):
+        said = tool(bridge, "ask_secret", {**LOGIN, "site": "www.labanquepostale.fr", "use": use})
+        assert not_done(said) and "take it over" in text_of(said), said
+    assert not cards(bridge, "bip-secret-")
+
+
 def test_the_card_says_what_it_is_for_and_an_older_app_answers_it_as_before(bridges, fakes):
     bridge = setup(bridges, fakes)
     with ThreadPoolExecutor(2) as pool:
