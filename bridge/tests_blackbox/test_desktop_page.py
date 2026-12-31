@@ -243,8 +243,8 @@ def recv_until(ws, predicate, limit=40):
 
 
 def test_a_still_page_gets_a_picture_when_its_screencast_sends_nothing(bridges, fakes, chrome):
-    # Review F1 (15/11): Chrome's screencast sends changes only. A still page that painted before it began (the
-    # take-over's reload, the hand-back's on a connection of its own) sent nothing, and the phone kept the other
+    # Review F1 (15/11): Chrome's screencast sends changes only. A still page that painted before it began (at
+    # the phone's size, or back at its own) sent nothing, and the phone kept the other
     # rendering's last picture. No frame within a second of the screencast's start: a picture of the tab instead, in
     # the screencast's quality. Review F2: at the size it shows, never a guessed one: as a phone, the size it renders
     # at; otherwise the page's visual viewport as it is (here a wide window scrolled down), scaled down as the
@@ -309,14 +309,7 @@ def test_a_phone_watches_the_page_then_takes_it_over_as_a_phone(bridges, fakes, 
         assert metrics[3] == token                       # through the relay with the hold's token
         assert metrics[2] == {"width": 390, "height": 600, "deviceScaleFactor": 2.0, "mobile": True,
                               "screenWidth": 390, "screenHeight": 600}
-        agent = chrome.methods("Emulation.setUserAgentOverride")[-1][2]
-        assert "Android" in agent["userAgent"] and "Chrome/131.0.0.0 Mobile" in agent["userAgent"]
-        assert agent["userAgentMetadata"]["mobile"] is True
         assert chrome.methods("Emulation.setTouchEmulationEnabled")[-1][2] == {"enabled": True, "maxTouchPoints": 5}
-        # reloaded once its screencast runs, so the page's first paint as a phone is a frame (15/11: reloaded before,
-        # a still page painted before the screencast began, and the phone kept the desktop's last frame)
-        calls = [c[1] for c in chrome.methods() if c[3] == token]
-        assert "Page.reload" in calls[calls.index("Page.startScreencast"):], calls
         # The person's finger and keys, on the page as on a phone.
         ws.send(json.dumps({"type": "touch", "phase": "start", "points": [[0.5, 0.25]]}))
         ws.send(json.dumps({"type": "touch", "phase": "end"}))
@@ -336,13 +329,14 @@ def test_a_phone_watches_the_page_then_takes_it_over_as_a_phone(bridges, fakes, 
         assert chrome.methods("Page.navigate")[-1][2] == {"url": "https://service-public.fr/"}
         assert chrome.methods("Page.navigateToHistoryEntry")[-1][2] == {"entryId": 7}
 
-        # Handing back: the tab back to desktop rendering and reloaded before the hold is released.
-        reloads = len(chrome.methods("Page.reload"))
+        # Handing back: the tab back at its own size before the hold is released.
         back = bridge.post("/v1/agents/vie/desktop/control", headers=AUTH, json={"take": False})
         assert back.json() == {"holder": "agent", "you_hold": False}
         assert chrome.methods("Emulation.clearDeviceMetricsOverride")
         assert chrome.methods("Emulation.setTouchEmulationEnabled")[-1][2] == {"enabled": False}
-        assert len(chrome.methods("Page.reload")) == reloads + 1
+        # the page they took over and gave back is one and the same: never loaded again, nor told it is on a phone (a
+        # sign-in waiting for its code started over with an error: caf.fr, Alex 31/12)
+        assert not chrome.methods("Page.reload") and not chrome.methods("Emulation.setUserAgentOverride")
         assert bridge.commands.of("podman")[-1] == ["exec", "bipagents-browser-vie", "sh", "-c",
                                                     '[ -e /tmp/bipagents-hold ] || exit 0; '
                                                     '[ "$(head -c 4 /tmp/bipagents-hold 2>/dev/null)" = card ] || rm -f '

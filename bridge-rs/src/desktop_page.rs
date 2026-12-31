@@ -11,8 +11,8 @@
 //!   as JPEG frames from Chrome's own screencast (CDP `Page.startScreencast`, through the container's DevTools relay),
 //!   a few per second and only when the page changes (a picture of the tab when nothing came in its first second).
 //!   While the person holds the browser (« Prendre la main », whose hold lets the bridge's connections through with
-//!   its token), that tab renders as on a phone (device metrics, a mobile user agent, touch) and their taps, scrolls
-//!   and keys go to it; handing it back clears the overrides and reloads the page before the agent's tools resume.
+//!   its token), that tab is laid out at the phone's size (device metrics, touch; the page is never reloaded) and their
+//!   taps, scrolls and keys go to it; handing it back clears the overrides before the agent's tools resume.
 //!   Watching, the phone may ask to follow the agent (`{"type": "follow", "on": true}`): where it acts comes as
 //!   `{"type": "focus", …}` when it moves, read without touching the page (desktop_read.rs, which also makes the
 //!   « Lecture » view). A state « update »: the person holds the browser and its relay, too old, lets the bridge
@@ -469,54 +469,26 @@ impl Phone {
     }
 }
 
-/// A user agent of Chrome on Android, of the same version as this Chrome (`Chrome/131.0.6778.85` → 131).
-pub fn mobile_user_agent(product: &str) -> (String, String) {
-    let major = product.split('/').nth(1).and_then(|v| v.split('.').next()).filter(|m| !m.is_empty()).unwrap_or("130");
-    (
-        format!(
-            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Mobile \
-             Safari/537.36"
-        ),
-        major.to_string(),
-    )
-}
-
-/// The tab renders as on the person's phone (until `restore`): its size, a mobile user agent, touch. The caller
-/// reloads it once its screencast runs (`session`), so that the page's first paint as a phone is a frame.
+/// The tab laid out at the person's phone's size, with touch, until `restore`: the page as it stands, never another one.
+/// Reloaded with a phone's user agent as it was until 1.3.3, a sign-in waiting for its code started over with an error
+/// (caf.fr, Alex 31/12).
 pub async fn make_mobile(cdp: &mut Cdp, phone: &Phone, desktop_height: f64) -> Result<(), String> {
     let (width, height, ratio) = phone.metrics(desktop_height);
-    let version = cdp.call("Browser.getVersion", json!({})).await.unwrap_or(Value::Null);
-    let (agent, major) = mobile_user_agent(version.get("product").and_then(Value::as_str).unwrap_or(""));
     cdp.call(
         "Emulation.setDeviceMetricsOverride",
         json!({"width": width, "height": height, "deviceScaleFactor": ratio, "mobile": true,
                "screenWidth": width, "screenHeight": height}),
     )
     .await?;
-    let metadata = json!({"brands": [{"brand": "Chromium", "version": major}, {"brand": "Not?A_Brand", "version": "99"}],
-                          "platform": "Android", "platformVersion": "10.0.0", "architecture": "", "model": "K",
-                          "mobile": true});
-    if cdp
-        .call("Emulation.setUserAgentOverride", json!({"userAgent": agent, "userAgentMetadata": metadata}))
-        .await
-        .is_err()
-    {
-        cdp.call("Emulation.setUserAgentOverride", json!({"userAgent": agent})).await?;
-    }
     cdp.call("Emulation.setTouchEmulationEnabled", json!({"enabled": true, "maxTouchPoints": 5})).await?;
     Ok(())
 }
 
-/// The tab back as the agent left it: its size and touch cleared here, its user agent by closing this connection
-/// (Chrome then goes back to the one the agent's tools set), then reloaded from a fresh connection.
-pub async fn restore(mut cdp: Cdp, port: u16, tab: &str, token: Option<&str>) {
+/// The tab back at the agent's size, the page as the person left it.
+pub async fn restore(mut cdp: Cdp) {
     let _ = cdp.call("Emulation.clearDeviceMetricsOverride", json!({})).await;
     let _ = cdp.call("Emulation.setTouchEmulationEnabled", json!({"enabled": false})).await;
     cdp.close().await;
-    if let Ok(mut fresh) = Cdp::connect(port, tab, token).await {
-        let _ = fresh.call("Page.reload", json!({})).await;
-        fresh.close().await;
-    }
 }
 
 // -- the person's taps and keys --------------------------------------------------------------------------------------
@@ -673,8 +645,7 @@ type Restorers = HashMap<String, Vec<(u64, mpsc::Sender<oneshot::Sender<()>>)>>;
 static RESTORERS: LazyLock<Mutex<Restorers>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static SESSION_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Before the person's hold is released: every tab shown on a phone back to desktop rendering, reloaded (5 s at most
-/// each), so the agent finds the page as it renders for it.
+/// Before the person's hold is released: every tab shown on a phone back at the agent's size (5 s at most each).
 pub async fn give_back(agent: &str) {
     let senders: Vec<_> = {
         let items = RESTORERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -767,8 +738,7 @@ async fn session(state: AppState, agent: String, phone: Phone, socket: WebSocket
         };
         let holding = holds(&state, &agent);
         let token = if holding { view_token(&config, &agent) } else { None };
-        // Taken over during a card payment: the page as it is (rendering it as a phone reloads it, which would lose
-        // the bank's step and the card typed for it).
+        // Taken over during a card payment: the page as it is, the bank's step untouched.
         let paying = crate::card_pay::holding(&agent);
         let list = tabs(port, token.as_deref()).await;
         let Some(tab) = list.as_ref().ok().and_then(|l| l.first().cloned()) else {
@@ -828,28 +798,20 @@ async fn session(state: AppState, agent: String, phone: Phone, socket: WebSocket
         if cdp.send("Page.startScreencast", cast.clone()).await.is_err() {
             continue;
         }
-        // Rendered as a phone: reloaded now that the screencast runs, so the page's first paint at the phone's size
-        // is a frame. Reloaded before it, a still page could paint before the screencast began and send nothing more:
-        // the phone kept the desktop's last frame (15/11, test_desktop_page_chrome under load: 6 of 12).
-        if mobile {
-            if let Err(error) = cdp.call("Page.reload", json!({})).await {
-                tracing::info!(agent = %agent, error = %error, "page view: not reloaded as a phone");
-            }
-        }
         let said = json!({"type": "state", "state": "live", "mobile": mobile, "holding": holding});
         if !send_json(&mut app_tx, said.clone()).await {
-            restore_or_close(cdp, mobile, port, &tab.id, token.as_deref()).await;
+            restore_or_close(cdp, mobile).await;
             break;
         }
         last_said = said;
         let mut shown = tab.clone();
         if !send_json(&mut app_tx, page_info(&shown)).await {
-            restore_or_close(cdp, mobile, port, &tab.id, token.as_deref()).await;
+            restore_or_close(cdp, mobile).await;
             break;
         }
         let mut view = Viewport { width: 1366.0, height: desktop_height };
-        // Chrome's screencast sends changes only: a still page that painted before it began (the take-over's reload,
-        // or the hand-back's, made on a connection of its own) sends nothing, and the phone kept the other rendering's
+        // Chrome's screencast sends changes only: a still page that painted before it began (at the phone's size,
+        // or back at its own) sends nothing, and the phone kept the other rendering's
         // last picture (review F1, 15/11). No frame within FIRST_FRAME_WAIT: a picture of the tab instead.
         let mut first_by = Some(Instant::now() + FIRST_FRAME_WAIT);
         let mut pending: Option<Value> = None;
@@ -885,7 +847,7 @@ async fn session(state: AppState, agent: String, phone: Phone, socket: WebSocket
                     if !send_json(&mut app_tx, head).await
                         || app_tx.send(Message::Binary(Bytes::from(jpeg))).await.is_err()
                     {
-                        restore_or_close(cdp, mobile, port, &tab.id, token.as_deref()).await;
+                        restore_or_close(cdp, mobile).await;
                         break 'outer;
                     }
                     pending = params.get("sessionId").cloned();
@@ -906,7 +868,7 @@ async fn session(state: AppState, agent: String, phone: Phone, socket: WebSocket
                             if !send_json(&mut app_tx, head).await
                                 || app_tx.send(Message::Binary(Bytes::from(jpeg))).await.is_err()
                             {
-                                restore_or_close(cdp, mobile, port, &tab.id, token.as_deref()).await;
+                                restore_or_close(cdp, mobile).await;
                                 break 'outer;
                             }
                             changed = true;
@@ -934,7 +896,7 @@ async fn session(state: AppState, agent: String, phone: Phone, socket: WebSocket
                             tracing::info!(agent = %agent, "page view: typing into a card field refused (offer)");
                             card_field = true;
                             if !send_json(&mut app_tx, json!({"type": "card_field", "on": true})).await {
-                                restore_or_close(cdp, mobile, port, &tab.id, token.as_deref()).await;
+                                restore_or_close(cdp, mobile).await;
                                 break 'outer;
                             }
                             continue;
@@ -945,13 +907,13 @@ async fn session(state: AppState, agent: String, phone: Phone, socket: WebSocket
                     }
                     Some(Ok(_)) => {}
                     None | Some(Err(_)) => {
-                        restore_or_close(cdp, mobile, port, &tab.id, token.as_deref()).await;
+                        restore_or_close(cdp, mobile).await;
                         break 'outer;
                     }
                 },
                 Some(done) = restore_rx.recv() => {
                     if mobile {
-                        restore(cdp, port, &tab.id, token.as_deref()).await;
+                        restore(cdp).await;
                     } else {
                         cdp.close().await;
                     }
@@ -964,7 +926,7 @@ async fn session(state: AppState, agent: String, phone: Phone, socket: WebSocket
                         if now != card_field {
                             card_field = now;
                             if !send_json(&mut app_tx, json!({"type": "card_field", "on": now})).await {
-                                restore_or_close(cdp, mobile, port, &tab.id, token.as_deref()).await;
+                                restore_or_close(cdp, mobile).await;
                                 break 'outer;
                             }
                         }
@@ -976,7 +938,7 @@ async fn session(state: AppState, agent: String, phone: Phone, socket: WebSocket
                             said["type"] = json!("focus");
                             if said != last_focus {
                                 if !send_json(&mut app_tx, said.clone()).await {
-                                    restore_or_close(cdp, mobile, port, &tab.id, token.as_deref()).await;
+                                    restore_or_close(cdp, mobile).await;
                                     break 'outer;
                                 }
                                 last_focus = said;
@@ -985,19 +947,19 @@ async fn session(state: AppState, agent: String, phone: Phone, socket: WebSocket
                     }
                     if holds(&state, &agent) != holding {
                         // taken over or handed back: connected again, with or without the hold's token
-                        restore_or_close(cdp, mobile, port, &tab.id, token.as_deref()).await;
+                        restore_or_close(cdp, mobile).await;
                         continue 'outer;
                     }
                     match tabs(port, token.as_deref()).await.ok().and_then(|l| l.into_iter().next()) {
                         Some(now) if now.id != shown.id => {
                             // another tab in front: shown instead
-                            restore_or_close(cdp, mobile, port, &tab.id, token.as_deref()).await;
+                            restore_or_close(cdp, mobile).await;
                             continue 'outer;
                         }
                         Some(now) if now != shown => {
                             shown = now;
                             if !send_json(&mut app_tx, page_info(&shown)).await {
-                                restore_or_close(cdp, mobile, port, &tab.id, token.as_deref()).await;
+                                restore_or_close(cdp, mobile).await;
                                 break 'outer;
                             }
                         }
@@ -1029,9 +991,9 @@ async fn outdated_or(port: u16, fallback: &'static str) -> &'static str {
     }
 }
 
-async fn restore_or_close(cdp: Cdp, mobile: bool, port: u16, tab: &str, token: Option<&str>) {
+async fn restore_or_close(cdp: Cdp, mobile: bool) {
     if mobile {
-        restore(cdp, port, tab, token).await;
+        restore(cdp).await;
     } else {
         cdp.close().await;
     }
@@ -1206,10 +1168,6 @@ mod tests {
             Phone { mobile: Some(1), w: Some(9999.0), h: Some(1.0), dpr: Some(0.5), ..Phone::default() }.metrics(900.0),
             (600, 400, 1.0)
         );
-        let (agent, major) = mobile_user_agent("Chrome/131.0.6778.85");
-        assert_eq!(major, "131");
-        assert!(agent.contains("Android") && agent.contains("Chrome/131.0.0.0 Mobile Safari"));
-        assert_eq!(mobile_user_agent("").1, "130");
     }
 
     #[test]
