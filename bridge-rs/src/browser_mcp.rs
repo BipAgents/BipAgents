@@ -1986,7 +1986,7 @@ the password.";
 // « new-password » on an address field to keep Chrome's suggestions off (review 13/11).
 
 /// What a page's protected fields are (`secMM`: what the proxy remembers, `Secrets::all`): `secS` what they hold,
-/// `secGuarded` the fields (copies included), `secF` what they hold (4 characters at least) and, from 6, its usual
+/// `secGuarded` the fields (copies included; a code's one-character box, itself only: never each « 1 » of the page), `secF` what they hold (4 characters at least) and, from 6, its usual
 /// codings (a short code's reversed form would turn up in ordinary text),
 /// `secSeen()` the keys and fingerprints for the proxy (`Secrets::learn`). After `GUARD_JS`.
 const SECRET_JS: &str = "const secM = secMM[location.origin] || {k: [], h: []}; \
@@ -2000,7 +2000,7 @@ const secNamedSo = (e) => secNamed.test(secNameOf(e)) && !secNotNamed.test(secNa
 const secField = (e) => e.tagName === 'INPUT' && (secTexty.includes(e.type) && (e.type === 'password' || secMasked(e) \
 || e.type === 'text' && secNamedSo(e) || (secM.k || []).includes(secKey.get(e))) || e.type === 'hidden' && secNamedSo(e)); \
 const secTexts = []; roots.forEach((r) => secTexts.push(...r.querySelectorAll('input, textarea'))); \
-const secS = new Set(); secTexts.forEach((e) => { const v = e.value; if (v && (secField(e) || (secM.h || []).includes(h(v)))) secS.add(v); }); \
+const secS = new Set(); secTexts.forEach((e) => { const v = e.value; if (v && v.length > 1 && (secField(e) || (secM.h || []).includes(h(v)))) secS.add(v); }); \
 const secGuarded = new Set(secTexts.filter((e) => (e.tagName === 'TEXTAREA' || secTexty.includes(e.type)) && (secField(e) || (e.value && secS.has(e.value))))); \
 const secForms = (s) => { const f = [s, [...s].reverse().join('')]; try { f.push(btoa(unescape(encodeURIComponent(s)))); } catch (x) {} \
 f.push(encodeURIComponent(s)); f.push([...s].map((c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('')); return f; }; \
@@ -2051,7 +2051,7 @@ pub fn hide_script(secrets: &Value) -> String {
     let secrets = serde_json::to_string(secrets).unwrap_or_else(|_| "{}".into());
     format!(
         "/* bipagents guard: hide */ (() => {{ const st = (globalThis.__bipHidden = []); const secMM = {secrets}; {GUARD_JS}{OPENERS_JS}{SECRET_JS}\
-if (secS.size) {{ \
+if (secS.size || [...secGuarded].some((e) => e.value)) {{ \
 secTexts.forEach((e) => {{ const v = e.value; if (v && (secGuarded.has(e) || secHolds(v))) {{ st.push([e, 0, '', v]); secQuiet(e, ''); }} }}); \
 roots.forEach((r) => {{ for (const el of r.querySelectorAll('*')) for (const a of [...el.attributes]) {{ if (secLoads.includes(a.name.toLowerCase())) continue; \
 if (a.value && (secHolds(a.value) || secGuarded.has(el) && secS.has(a.value))) {{ st.push([el, 1, a.name, a.value]); el.setAttribute(a.name, ''); }} }} }}); \

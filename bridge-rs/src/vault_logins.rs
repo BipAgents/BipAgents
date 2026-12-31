@@ -333,7 +333,7 @@ pub fn generate(rules: &Rules) -> Result<Zeroizing<String>, String> {
 /// One account at a time per agent.
 static CREATING: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
-fn lock_of(agent: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn lock_of(agent: &str) -> Arc<tokio::sync::Mutex<()>> {
     CREATING.lock().unwrap_or_else(|e| e.into_inner()).entry(agent.to_string()).or_default().clone()
 }
 
@@ -821,10 +821,91 @@ async fn login(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> anyho
         "{done} You never see the password: don't read the fields back. Now submit the form yourself (its button). If \
          the site then asks for a verification code: browser_vault action=enter_code if its key is saved; a code sent \
          by e-mail to a mailbox you can read: get it yourself, without asking (mail_search with just_arrived true, then \
-         mail_read), and type it on that page; a code sent elsewhere (SMS, an app), or a bank's: tell your person to open \
-         your browser in the app, take it over (« Prendre la main ») and type it there.{}",
+         mail_read), and type it on that page; a code sent elsewhere (SMS, an app): ask_secret (kind code, use browser, \
+         this site) from that page.{}",
         other.unwrap_or_default()
     )))
+}
+
+// --- a code the site sent the person (`ask_secret` kind code, use browser) ----------------------------------------
+
+/// How the person gives a code the bridge can't type.
+pub const TAKE_OVER: &str = "tell your person, in one sentence, to open your browser in the BipAgents app, take it over \
+(« Prendre la main ») and type the code on the page; go on once they hand it back.";
+/// A bank's own site (the page's host), and a payment's confirmation (any frame's): their codes are never asked nor typed.
+static BANK: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?x) banque|bank|banco|banca|sparkasse|credit-?(agricole|mutuel)|(^|\.)(cic|lcl|sg|n26|wise|ing|bbva|caixa\w*)\.
+          |bnpparibas|societegenerale|caisse-?epargne|bourso|fortuneo|revolut|paypal|santander",
+    )
+    .expect("valid regex")
+});
+static PAYMENT_CHECK: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"3ds|3-?d-?secure|threeds|securecode|verifiedbyvisa|cardinalcommerce|(^|\.)acs\d*[.-]").expect("valid regex")
+});
+
+/// The agent's page and its code field, when a code may be typed there now: the page on `origin` (the card's; `asking`:
+/// the site the agent named, « impots.gouv.fr » on cfspart.impots.gouv.fr, the card then shows the page's own), one the
+/// person keeps a login for (a page asking for another site's code gets nothing), no payment, no bank. Else what to say.
+pub async fn code_page(
+    state: &AppState,
+    agent: &AgentConfig,
+    origin: &str,
+    asking: bool,
+) -> Result<(Page, crate::login_fill::Fields), String> {
+    let config = state.config();
+    let by_hand = |why: &str| format!("{why} Nothing was typed: {TAKE_OVER}");
+    let host = host_of(origin);
+    if crate::browsers::task_of_call(&config, &agent.name).is_some() {
+        return Err("A background task never signs in, in a browser of its own: end your task saying what is needed.".into());
+    }
+    if person_holds(&config, agent) {
+        return Err(WAIT.into());
+    }
+    let port = crate::browsers::ports_of(&config, &agent.name).and_then(|p| p.get("cdp").copied()).ok_or(NO_BROWSER)?;
+    crate::browsers::busy(&config, &agent.name);
+    let mut page = Page::open(port, None).await.map_err(|e| unreachable_text(&e))?;
+    let url = page.url().await.map_err(|e| unreachable_text(&e))?;
+    let shown = crate::vault::normalize_origin(&url).unwrap_or_default();
+    let site = |u: &str| crate::vault_match::site_of(u).map(|s| s.domain.unwrap_or(s.host));
+    if shown != origin && !(asking && site(&url).is_some() && site(&url) == site(origin)) {
+        return Err(by_hand(&format!("Your browser shows {}, not {host}: a code is only typed on the page that asks for it.", host_of(&url))));
+    }
+    let logins = match crate::agent_shared_memory::isolated_now(&config, agent) || crate::vault::holder(&config, agent).is_some() {
+        true => Vec::new(),
+        false => state.vault.logins_of(&config, &agent.name).unwrap_or_default(),
+    };
+    use crate::vault_match::Choice;
+    let known = matches!(
+        crate::vault_match::choose(&logins, &url, None),
+        Choice::One(_) | Choice::Several(_) | Choice::OtherHost(_)
+    );
+    let secure = card_fill::origin_of(&url).is_some_and(|(scheme, host)| card_fill::secure(&scheme, &host));
+    if !known || !secure {
+        return Err(by_hand(&format!("The vault keeps no login of yours for {host}: its code isn't asked on a card.")));
+    }
+    let frames = page.frames().await.map_err(|e| unreachable_text(&e))?;
+    let (field, bank) = crate::login_fill::find_code(&mut page, &shown).await.map_err(|e| unreachable_text(&e))?;
+    if bank
+        || crate::card_pay::holding(&agent.name)
+        || BANK.is_match(&host_of(&url))
+        || frames.iter().any(|f| PAYMENT_CHECK.is_match(&host_of(&f.url)))
+    {
+        return Err(by_hand("A bank's or a payment's code is never asked on a card."));
+    }
+    let field = field.ok_or_else(|| by_hand(&format!("No code field found on this page of {host} (click into it, then ask once more).")))?;
+    Ok((page, field))
+}
+
+/// The code of the person's card typed once into `origin`'s page as it is now, or what to tell the agent.
+pub async fn type_code(state: &AppState, agent: &AgentConfig, origin: &str, code: &str) -> Result<(), String> {
+    let (mut page, field) = code_page(state, agent, origin, false).await?;
+    if crate::login_fill::fill_code(&mut page, &field, code).await.unwrap_or(false) {
+        tracing::info!(agent = %agent.name, site = %host_of(origin), "the person's code typed into the agent's page");
+        return Ok(());
+    }
+    crate::login_fill::clear(&mut page, &field).await;
+    Err(format!("The code didn't fit the page's field ({} to fill): nothing of it stays there: {TAKE_OVER}", field.indexes.len()))
 }
 
 async fn confirm(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> anyhow::Result<Dict> {
@@ -939,6 +1020,17 @@ mod tests {
 
     fn rules(value: Value) -> Rules {
         parse_rules(Some(&value)).unwrap()
+    }
+
+    #[test]
+    fn a_banks_site_is_told_from_the_others() {
+        for host in ["www.labanquepostale.fr", "secure.lcl.fr", "clients.boursobank.com", "app.n26.com", "www.creditmutuel.fr"] {
+            assert!(BANK.is_match(host), "{host}");
+        }
+        for host in ["cfspart.impots.gouv.fr", "connect.caf.fr", "www.ameli.fr", "accounts.google.com", "www.amazon.fr", "www.leclerc.fr"] {
+            assert!(!BANK.is_match(host) && !PAYMENT_CHECK.is_match(host), "{host}");
+        }
+        assert!(PAYMENT_CHECK.is_match("acs2.wlp-acs.com") && PAYMENT_CHECK.is_match("3ds.example.com"));
     }
 
     #[test]

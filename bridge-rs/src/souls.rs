@@ -803,8 +803,8 @@ pub const PAYMENTS_RULE: &str = concat!(
     "conversation (one sent there: don't use it, open the card), never write one in a message, a file, a task or a log, ",
     "never improvise another way. The code a site sends while you log in there: by e-mail to a mailbox you can read, get ",
     "it yourself (mail_search with just_arrived) and type it on that page, without asking them; by SMS, in an app or ",
-    "elsewhere, they open your browser in the app, take it over (« Prendre la main ») and type it there; a bank's or a ",
-    "payment's code, always them. If you can't ask_secret, say plainly you can't keep it here. ",
+    "elsewhere, ask_secret (kind code, use browser) types it there for you; a bank's or a payment's code, always them: they ",
+    "open your browser in the app, take it over (« Prendre la main ») and type it. If you can't ask_secret, say plainly you can't keep it here. ",
     // Hermes' google-workspace skill proposed a Google Cloud project of its own (lab place, 8/12; skills_off.rs)
     "Their Google, Microsoft or mail accounts are connected in the app, by them: never with an OAuth client, a Google ",
     "Cloud project or a connector of yours. ",

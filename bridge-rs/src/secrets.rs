@@ -24,6 +24,11 @@
 //! - **No second card after a « Refuser »** (22/11, enquete-antibot: GLM asked again under other names, card after
 //!   card): within the turn, a new ask for the same site gets no card (`refused_in_turn`), and an `ask_secret` that
 //!   carries connector_register's fields is run as connector_register (connectors.rs `register_meant`).
+//! - **A code for a site's page** (`kind: code`, `use: browser`; Alex, 31/12): the agent signs in, the site sends the
+//!   person a code: the same card, and `give` types the code at once into the page's code field (vault_logins.rs
+//!   `type_code`: the card's origin only, checked again right then), once. Never in the vault, a log or an answer; its
+//!   value is only kept in memory for `CODE_TTL` so that a page repeating it is blanked, then wiped. The card goes when
+//!   the agent stops waiting (a code expires); `CODES_PER_LOGIN` cards per site, then the person takes over.
 //! - **Blanking** (`Blanker`): every value of the agent's secrets, raw, URL-encoded, JSON-escaped, hex and base64
 //!   (padded, unpadded, URL-safe, and the aligned cores of a value inside a longer base64 stream, as in a Basic
 //!   header), is replaced by « [secret] » in whatever a connector sends back before it reaches Hermes, the model, the
@@ -65,6 +70,9 @@ pub const ASK_TIMEOUT: Duration = Duration::from_secs(330);
 pub const EDIT_TTL: f64 = 3600.0;
 /// A one-time code waits so long for the run that uses it.
 pub const CODE_TTL: Duration = Duration::from_secs(600);
+/// Cards for a site's sign-in code within `LOGIN_SPAN`: the first, and one more if the site refused it.
+const CODES_PER_LOGIN: usize = 2;
+const LOGIN_SPAN: Duration = Duration::from_secs(1800);
 /// Cards waiting at once, per agent.
 pub const MAX_WAITING: usize = 4;
 /// Cards an agent may raise per hour.
@@ -265,7 +273,7 @@ pub struct Request {
     pub edit: bool,
     pub connector: Option<String>,
     /// A login for the agent's visible browser on `origin` (a supplier's portal): kept as a vault login the agent
-    /// logs in with (`vault_login`), not as a connector's secret. Same card.
+    /// logs in with (`vault_login`), not as a connector's secret; or the code that site sent (`page_code`). Same card.
     pub browser_login: bool,
     /// Such a login's own login page, when the site the agent gave says more than its origin (vault.rs `login_url_of`).
     pub login_url: Option<String>,
@@ -279,6 +287,11 @@ impl Request {
             .unwrap_or_default()
     }
 
+    /// A code typed at once into the page the agent has open, never kept.
+    pub fn page_code(&self) -> bool {
+        self.browser_login && self.kind == "code"
+    }
+
     /// For a password the identifier is asked too (always); for the others when the agent gave one.
     pub fn identifier_required(&self) -> bool {
         self.kind == "password"
@@ -290,6 +303,8 @@ impl Request {
 pub enum Outcome {
     /// Kept (a code: held for the next run), with the identifier the person confirmed.
     Saved { identifier: String },
+    /// A site's code: typed into its page, or why not (what the agent is told).
+    Typed(Result<(), String>),
     Refused,
     /// « Je le taperai moi-même »: nothing kept, the person signs in themselves in the agent's browser.
     TypedByPerson,
@@ -501,7 +516,6 @@ pub fn self_hand(state: &AppState, card: &str, agent: &str, choice: &str, held: 
 /// by the agent (not opened from the app), and a browser they can take over.
 pub fn may_type_self(config: &Config, agent: &str, request: &Request) -> bool {
     request.browser_login
-        && request.kind == "password"
         && !request.edit
         && !request.origin.is_empty()
         && crate::browsers::ports_of(config, agent).is_some()
@@ -619,8 +633,9 @@ pub fn sentence(lang: &str, shown: &str, request: &Request) -> String {
         };
         return format!("{warning} · {host}");
     }
-    let service = service_of(request);
-    let site = if host.is_empty() { String::new() } else { format!(" ({host})") };
+    // a site's code: its exact address, once (what the person checks before they give it)
+    let service = if request.page_code() { host.clone() } else { service_of(request) };
+    let site = if host.is_empty() || request.page_code() { String::new() } else { format!(" ({host})") };
     match (lang, request.kind.as_str()) {
         ("fr", "code") => format!("{shown} a besoin du code reçu pour {service}{site}"),
         ("fr", "token") => format!("{shown} a besoin de ta clé d'accès {service}{site}"),
@@ -669,6 +684,21 @@ pub fn open(agent: &str, request: Request) -> Result<String, String> {
     Ok(id)
 }
 
+/// Whether one more code of `site`'s may be asked in the same login; counted.
+pub fn another_code(agent: &str, site: &str) -> bool {
+    type Asked = HashMap<(String, String), Vec<Instant>>;
+    static ASKED: LazyLock<Mutex<Asked>> = LazyLock::new(Default::default);
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked.retain(|_, at| at.last().is_some_and(|t| t.elapsed() < LOGIN_SPAN));
+    let mine = asked.entry((agent.to_string(), site.to_string())).or_default();
+    mine.retain(|t| t.elapsed() < LOGIN_SPAN);
+    let more = mine.len() < CODES_PER_LOGIN;
+    if more {
+        mine.push(Instant::now());
+    }
+    more
+}
+
 /// The person's answer to card `id` (None: no answer in time). The card goes either way.
 pub async fn wait(id: &str) -> Option<Outcome> {
     let Some(notify) = cards().get(id).map(|c| c.notify.clone()) else { return Some(Outcome::Refused) };
@@ -686,8 +716,9 @@ pub async fn wait(id: &str) -> Option<Outcome> {
     };
     let mut table = cards();
     match (&outcome, table.get_mut(id)) {
-        // not answered in time: left for the person (Alex 5/11: answered late, the agent goes on)
-        (None, Some(card)) => card.left = true,
+        // not answered in time: left for the person (Alex 5/11: answered late, the agent goes on), but a site's code,
+        // expired by then
+        (None, Some(card)) if !card.request.page_code() => card.left = true,
         _ => {
             table.shift_remove(id);
         }
@@ -717,7 +748,8 @@ fn item_of(config: &Config, id: &str, card: &Card) -> Dict {
         "bip_secret_edit": r.edit,
         "bip_secret_connector": r.connector,
         // le coffre rassure (17/11): a site's login or a connector's secret, and « Je le taperai moi-même »
-        "bip_secret_use": if r.browser_login { "browser" } else { "connector" },
+        // (a site's code: a word of its own, so an app that doesn't know it says neither « Enregistrer » nor the vault)
+        "bip_secret_use": if r.page_code() { "code" } else if r.browser_login { "browser" } else { "connector" },
         "bip_secret_self": may_type_self(config, &card.agent, r),
     });
     let mut item = item.as_object().cloned().unwrap_or_default();
@@ -837,7 +869,27 @@ pub async fn give(
         tracing::info!(agent = %agent, secret = %request.name, "secret not kept: other people talk to the agent, not confirmed");
         return Err(GiveError::ConfirmOthers);
     }
-    if request.kind == "code" {
+    let mut outcome = Outcome::Saved { identifier: identifier.clone() };
+    if request.page_code() {
+        let Some(holder) = config.agent(Some(&agent)).cloned() else { return Err(GiveError::NoCard) };
+        // spaces of a copied « 123 456 » left out; a whole message pasted: said, the card stays
+        let code: Zeroizing<String> = Zeroizing::new(value.split_whitespace().collect());
+        if code.is_empty() || code.len() > 32 {
+            return Err(GiveError::Invalid("the code alone, 32 characters at most".into()));
+        }
+        // one answer at a time, typed once (a second tap finds the card answered)
+        let _one_at_a_time = crate::vault_logins::lock_of(&agent).lock_owned().await;
+        if cards().get(id).is_none_or(|c| c.answer.is_some()) {
+            return Err(GiveError::NoCard);
+        }
+        // blanked from now on, under a name no connector can have (`valid_name`)
+        codes().insert((agent.clone(), format!("page:{id}")), (code.clone(), Instant::now()));
+        tokio::spawn(async {
+            tokio::time::sleep(CODE_TTL).await;
+            drop(codes()); // wiped even if nothing reads the table
+        });
+        outcome = Outcome::Typed(crate::vault_logins::type_code(state, &holder, &request.origin, &code).await);
+    } else if request.kind == "code" {
         codes().insert((agent.clone(), request.name.clone()), (value, Instant::now()));
         // the code's name is known (its connector lists it), never its value
         let Some(holder) = config.agent(Some(&agent)).cloned() else { return Err(GiveError::NoCard) };
@@ -890,7 +942,7 @@ pub async fn give(
     {
         let mut table = cards();
         if let Some(card) = table.get_mut(id) {
-            card.answer = Some(Outcome::Saved { identifier: identifier.clone() });
+            card.answer = Some(outcome);
             card.notify.notify_waiters();
             if card.request.edit || card.left {
                 table.shift_remove(id);
@@ -1031,6 +1083,26 @@ mod tests {
         let json = b.value(json!({"ok": [SECRET, {"k": format!("x{SECRET}")}], SECRET: 1}));
         assert!(!json.to_string().contains(SECRET));
         assert_eq!(Blanker::new(&["ab"]).text("ab cd"), "ab cd"); // too short to blank
+    }
+
+    /// Answered after the agent stopped waiting: the card is gone, nothing is typed nor kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_site_code_answered_late_finds_no_card() {
+        let request = Request { name: "late".into(), kind: "code".into(), browser_login: true, ..Default::default() };
+        let id = open("late-code-test", request).unwrap();
+        assert_eq!(wait(&id).await, None);
+        assert!(cards().get(&id).is_none() && codes_of("late-code-test").is_empty());
+    }
+
+    /// A site's code: blanked wherever it is repeated, never a connector's; two cards a login.
+    #[test]
+    fn a_site_code_is_blanked_never_handed_out() {
+        codes().insert(("page-code-test".into(), "page:0a1b".into()), (Zeroizing::new("739154".into()), Instant::now()));
+        assert_eq!(codes_of("page-code-test").len(), 1);
+        assert!(!valid_name("page:0a1b"), "no connector can name it");
+        assert!(another_code("page-code-test", "https://a.example") && another_code("page-code-test", "https://a.example"));
+        assert!(!another_code("page-code-test", "https://a.example"));
+        assert!(another_code("page-code-test", "https://b.example"));
     }
 
     #[test]

@@ -1052,8 +1052,10 @@ happens): BipAgents \
             "description": format!("Get the person's access to a site or service: a password, an access token, or a \
         one-time code a connector needs; several missing: all in one response. ONE card in the app asks for the identifier (for a password) and the secret together; it goes to the \
         vault, never to you nor the conversation. You get back only « saved as <name> ». A code (MFA) is used once by \
-        the connector's next run and never kept; a sign-in code for your browser is not asked here: sent by e-mail, \
-        read it yourself (mail_search with just_arrived); else the person takes your browser over and types it. {SECRET_RULE}"),
+        the connector's next run and never kept. A site you sign in to in your browser sent a code: by e-mail, read it \
+        yourself (mail_search with just_arrived); by SMS, in an app or elsewhere, kind code, use browser, once its page \
+        shows the code's field: it is typed there for you. Never a bank's or a payment's code: they take your browser over \
+        (« Prendre la main »). {SECRET_RULE}"),
             "inputSchema": {"type": "object", "properties": {
                 "name": {"type": "string", "description": "its name: lower-case letters, digits, _ (e.g. garmin); the connector reads GARMIN_USERNAME / GARMIN_PASSWORD"},
                 "site": {"type": "string", "description": "the service's site, e.g. connect.garmin.com"},
@@ -1062,7 +1064,7 @@ happens): BipAgents \
                 "identifier": {"type": "string", "description": "the identifier, only if the person already gave it (prefilled; they can change it)"},
                 "reason": {"type": "string", "description": "why, in a few words the person understands"},
                 "connector": {"type": "string", "description": "the connector's name, if it exists already"},
-                "use": {"type": "string", "enum": ["connector", "browser"], "description": "browser: to log in to a site for them, with vault_login (from a conversation: in the task you start next). In a task, ask from the site's login page: they may sign in themselves there instead, and the call then waits until they hand your browser back; connector: for a connector you build"},
+                "use": {"type": "string", "enum": ["connector", "browser"], "description": "browser: to log in to a site for them, with vault_login (from a conversation: in the task you start next), or, kind code, the code that site just sent them. In a task, ask from the site's login page: they may sign in themselves there instead, and the call then waits until they hand your browser back; connector: for a connector you build"},
             }, "required": ["name", "site", "kind", "reason", "use"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         }),
@@ -1491,15 +1493,8 @@ async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict
     if !secrets::KINDS.contains(&kind.as_str()) {
         return Ok(refusal("kind: password, token or code."));
     }
-    if kind == "code" && arg(arguments, "use") == "browser" {
-        return Ok(refusal(
-            "A code kept here never reaches your browser. Sent by e-mail to a mailbox you can read: get it yourself \
-             (mail_search with just_arrived true) and type it on the page. Else tell your person, in one sentence, to open \
-             your browser in the BipAgents app, take it over (« Prendre la main ») and type it there; go on once they hand it back.",
-        ));
-    }
     let site = arg(arguments, "site");
-    let origin = if site.is_empty() {
+    let mut origin = if site.is_empty() {
         String::new()
     } else {
         match crate::vault::normalize_origin(&site) {
@@ -1517,6 +1512,17 @@ async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict
     if !refused_site.is_empty() && secrets::refused_in_turn(&agent.name, &refused_site, turn.as_deref()) {
         tracing::info!(agent = %agent.name, site = %refused_site, "secret card not made: refused for this site in this turn");
         return Ok(refusal(&secrets::refused_again_text(&refused_site)));
+    }
+    let page_code = kind == "code" && arg(arguments, "use") == "browser";
+    if page_code {
+        // the page itself first: no card for a page that isn't that site's, has no code field, or is a bank's
+        origin = match crate::vault_logins::code_page(state, agent, &origin, true).await {
+            Ok((_, field)) => field.origin,
+            Err(why) => return Ok(refusal(&why)),
+        };
+        if !secrets::another_code(&agent.name, &origin) {
+            return Ok(refusal(&format!("Two codes were already asked for this site: {}", crate::vault_logins::TAKE_OVER)));
+        }
     }
     // a name already kept, asked again: a card to type it anew (27/11, Alex's aibox: chasseur-mac's watcher told « if a
     // password is refused, ask for it again with ask_secret » was refused « already in the vault » again and again,
@@ -1578,7 +1584,7 @@ async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict
         reason,
         edit: false,
         connector,
-        browser_login: kind == "password" && arg(arguments, "use") == "browser",
+        browser_login: kind != "token" && arg(arguments, "use") == "browser",
         login_url,
     };
     let lang = crate::names::agent_language(&config, &agent.name);
@@ -1598,7 +1604,7 @@ for them in the app, and go on with what you can do without it."
     state.push.notify_bridge_card(&agent.name, &line, "secret_request", &id).await;
     let answer = secrets::wait(&id).await;
     let run_id = format!("{}{id}", secrets::RUN_PREFIX);
-    if answer.is_some() && answer != Some(secrets::Outcome::TypedByPerson) {
+    if (answer.is_some() || page_code) && answer != Some(secrets::Outcome::TypedByPerson) {
         // told in this call: no other turn for it (card_place.rs)
         crate::card_place::taken(&config, &run_id);
     }
@@ -1618,14 +1624,21 @@ for them in the app, and go on with what you can do without it."
             };
             text(&format!("Saved as « {name} »{with}: {what}. You never see it; your connector reads it from its environment."))
         }
+        Some(secrets::Outcome::Typed(Ok(()))) => text(&format!(
+            "The code was typed on {site}'s page; you never see it: don't read the field. Validate the page now (its \
+             button, unless it went on by itself) and check you are signed in. If it says the code is wrong or expired: \
+             have it send a new one and call ask_secret once more, no further."
+        )),
+        Some(secrets::Outcome::Typed(Err(why))) => refusal(&why),
         Some(secrets::Outcome::Refused) => {
             if !refused_site.is_empty() {
                 secrets::refuse_in_turn(&agent.name, &refused_site, turn.as_deref());
             }
             refusal(&format!(
                 "The person refused to give « {name} »: don't ask again, under this name or another, unless they tell \
-                 you to. If no secret is needed (a public API), register the connector without `secrets` \
-                 (connector_register)."
+                 you to.{}",
+                if page_code { "" } else { " If no secret is needed (a public API), register the connector without \
+                 `secrets` (connector_register)." }
             ))
         }
         // « Je le taperai moi-même »: told here once the person hands the browser back, else in a later turn when they
@@ -1650,6 +1663,10 @@ for them in the app, and go on with what you can do without it."
                 }
             }
         }
+        None if page_code => text(
+            "Nobody gave the code in time and its card is gone (it has expired by now): tell your person in one sentence \
+             to say when they are there, then have the site send a new one.",
+        ),
         // not a failure: the card waits for them (the brake never counts it, 27/11)
         None => text(&format!(
             "The card for « {name} » waits for your person in the app: nothing is kept so far. Tell them it waits there; \

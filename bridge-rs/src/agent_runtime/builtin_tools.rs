@@ -382,7 +382,7 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
     if allowed("browser") && profile.browser_vault_only {
         tools.push(ToolDef {
             name: "browser_vault".into(),
-            description: "What your person's vault holds for you, and the 2FA code of a saved login. Secrets never enter the conversation. Actions: list (their logins as handles, with when to use each); enter_code (after the password, on that login's own site: types the code made from its saved authenticator key; no_code_field: approve on their device). To log in, use `vault_login`. A code the site sent by e-mail: get it yourself (`mail_search` with `just_arrived`) and type it; by SMS or in an app: your person takes over your browser and types it. For payment cards, use `pay_with_card`.".into(),
+            description: "What your person's vault holds for you, and the 2FA code of a saved login. Secrets never enter the conversation. Actions: list (their logins as handles, with when to use each); enter_code (after the password, on that login's own site: types the code made from its saved authenticator key; no_code_field: approve on their device). To log in, use `vault_login`. A code the site sent by e-mail: get it yourself (`mail_search` with `just_arrived`) and type it; by SMS or in an app: ask_secret (kind code, use browser). For payment cards, use `pay_with_card`.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
