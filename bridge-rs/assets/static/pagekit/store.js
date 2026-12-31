@@ -907,7 +907,7 @@
       if (tag === "TEXTAREA") return ctrl || sensitive(el) ? null : "text";
       return !ctrl && el.isContentEditable && !sensitive(el) ? "editable" : null;
     };
-    var ok = f => !made.has(f.el) && kindOf(f.el) === f.kind && (f.kind === "radio" || (!f.el.disabled && !f.el.readOnly));
+    var ok = f => !f.part && !made.has(f.el) && kindOf(f.el) === f.kind && (f.kind === "radio" || (!f.el.disabled && !f.el.readOnly));
     var labelOf = el => {
       var t = ga(el, "placeholder") || ga(el, "aria-label") || "";
       if (!t && el.labels && el.labels[0]) t = el.labels[0].textContent;
@@ -958,21 +958,23 @@
       } finally { telling = prev; }
     };
     var storedOf = (f, e) => e && !e.items && isObj(e.value) && e.value.f === f.id ? { v: e.value.v } : null;
-    // still being read by the parser (the page cut between two chunks): nothing after it yet, nor after what holds it
-    var unread = el => { while (el && !el.nextSibling) el = el.parentNode; return !el; };
-    // what was kept, put back while the field is still as the page's HTML wrote it; a list whose options aren't all
-    // there yet (still read, or filled by the page's script), once the page is whole
+    // what was kept, put back while the field is still as the page's HTML wrote it
     var restore = (f, tell) => {
       if (!ok(f) || f.u) return;
-      var got = storedOf(f, kit.entry(f.key)), now = read(f), early = !opened && f.el.tagName === "SELECT";
-      f.part = early && unread(f.el);
-      if (!f.part && got && canon(now) === canon(plain(f)) && canon(now) !== canon(got.v)) {
-        put(f, got.v);
-        f.part = early && canon(read(f)) !== canon(got.v);
-      }
+      var got = storedOf(f, kit.entry(f.key)), now = read(f);
+      if (got && canon(now) === canon(plain(f)) && canon(now) !== canon(got.v)) put(f, got.v);
       f.last = read(f);
       if (tell && canon(f.last) !== canon(now)) told(f);
     };
+    // a list or a text the parser is still reading (the page cut between two chunks: nothing after it yet, nor after
+    // what holds it) is left alone, then put back as soon as it is whole, before the page's next script reads it
+    var unread = el => { while (el && !el.nextSibling) el = el.parentNode; return !el; };
+    var whole = () => list.forEach(f => {
+      if (!f.part || (!opened && unread(f.el))) return;
+      f.part = false;
+      if (f.u) save(f);
+      else restore(f, opened);
+    });
     var add = (el, id, name, fixed) => {
       var kind = kindOf(el);
       if (!kind || (fixed && kind !== fixed)) return;
@@ -987,6 +989,7 @@
       if (list.length >= MAX) return;
       var f = { el: el, id: id, name: name, kind: kind, key: "bip.f." + kit.hash(id) };
       f.initial = kind === "editable" || kind === "range" ? read(f) : null;
+      f.part = !opened && el.tagName !== "INPUT" && unread(el);
       list.push(f);
       byId[id] = f;
       byKey[f.key] = f;
@@ -1015,7 +1018,7 @@
         qsa(n).forEach(look);
       }
     };
-    var watch = new MutationObserver(recs => recs.forEach(r => arr(r.addedNodes).forEach(scan)));
+    var watch = new MutationObserver(recs => { recs.forEach(r => arr(r.addedNodes).forEach(scan)); whole(); });
     watch.observe(root, { childList: true, subtree: true });
     var opening = () => {
       if (opened) return;
@@ -1024,7 +1027,7 @@
       if (doc.body) scan(doc.body);
       // those put back now: the page's own script ran already, it hears a box, a choice or a list change
       opened = true;
-      list.forEach(f => { if (f.part) restore(f, true); });
+      whole();
       later.forEach(x => {
         if (!ok(x)) return;
         var el = x.el;

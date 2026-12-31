@@ -224,47 +224,91 @@ def test_d12_2_chunk_split_seeded_radio_restores_and_respects_user_choice(bridge
         assert state_u["picked"] == want, f"unexpected change events ({label}): {state_u}"
 
 
-# A list cut between two chunks (31/12, seen once in the public CI: the parser stopped inside a <select>, « L » came
-# back as « S »): what was kept is put back once its options are there, also over one the HTML chooses (`default`) that
-# comes in the second chunk, and a tap elsewhere never erases it.
-@pytest.mark.parametrize("cut_at", ["S", "M", "L"])
-@pytest.mark.parametrize("want, default", [("L", ""), ("L", "M"), ("S", "M"), (["S", "L"], ""), (["S", "L"], "M"), (["S"], "M")])
-def test_a_list_cut_between_two_chunks_gets_its_choice_back(bridge, chrome, want, default, cut_at):
-    many = isinstance(want, list)
-    options = {size: f"<option{' selected' if size == default else ''}>{size}</option>" for size in "SML"}
-    html = f"""<html lang="fr"><h1>Tailles</h1><script>window.__told = [];
-      document.addEventListener("change", (e) => {{ window.__told.push(e.target.id); }});</script>
-    <p>{"Choisis ta taille. " * 60}</p>
-    <label>Taille <select id="taille"{" multiple" if many else ""}>{"".join(options.values())}</select></label>
-    <button id="autre">Autre</button>"""
-    read = "[...document.getElementById('taille').options].filter(o => o.selected).map(o => o.value)"
-    path = made(bridge, html, f"Tailles {''.join(want)} {default or 'rien'} {cut_at}")
-    first = chrome.tab(Door(bridge.url, AUTH, path))
-    first.open()
-    assert first.tap("#autre")  # the door takes a write just after a real touch
-    first.eval(f"""(() => {{ const s = document.getElementById('taille'); const want = {list(want)};
-      [...s.options].forEach(o => {{ o.selected = want.includes(o.value); }});
-      s.dispatchEvent(new Event('change', {{bubbles: true}})); }})()""")
-    value = {"f": "#taille", "v": want}
-    assert wait_until(lambda: any(v.get("value") == value for v in kept(bridge, path).values())), kept(bridge, path)
+# A field cut between two chunks (31/12, seen once in the public CI: the parser stopped inside a <select>, « L » came
+# back as « S »): what was kept is put back once the field is whole, before the page's next script reads it, as on a page
+# that came in one piece; a tap elsewhere never erases it, and what the person chose meanwhile wins.
+TOLD = """<script>window.__told = []; document.addEventListener("change", (e) => { window.__told.push(e.target.id); });</script>"""
+READ = "[...document.getElementById('taille').options].filter(o => o.selected).map(o => o.value)"
 
-    door = Door(bridge.url, AUTH, path)
-    tab = chrome.tab(door)
-    whole = door.html()
-    cut = whole.index(options[cut_at], whole.index('<select id="taille"'))
+
+def sizes(default="", many=False, kept_too=""):
+    options = "".join(f"<option{' selected' if size == default else ''}>{size}</option>" for size in "SML")
+    return f"""<html lang="fr"><h1>Tailles</h1>{TOLD}<p>{"Choisis ta taille. " * 60}</p>
+    <label>Taille <select id="taille"{" multiple" if many else ""}>{options}</select></label>{kept_too}
+    <script>window.__read = {READ};</script><button id="autre">Autre</button>"""
+
+
+def opened_cut(chrome, door, before, meanwhile=None):
+    """The page opened with a first chunk that stops at `before` (after the fields begin), `meanwhile` then the rest."""
+    tab, whole = chrome.tab(door), door.html()
+    cut = whole.index(before, whole.index('<label>Taille <select id="taille"'))
     with two_parts(tab, whole[:cut], whole[cut:]) as rest:
         assert wait_until(lambda: tab.eval("!!document.getElementById('taille')"), 10), "the first part never came"
         assert not tab.eval("!!document.getElementById('autre')"), "the page came whole"
         time.sleep(0.5)
+        if meanwhile:
+            meanwhile(tab)
         rest.set()
         assert wait_until(lambda: tab.eval("document.readyState === 'complete' && !!document.getElementById('autre')"), 10)
     time.sleep(0.6)
-    assert tab.eval(read) == list(want)
-    assert tab.eval("window.__told") == ["taille"], "the page hears the list change, once"
+    return tab
+
+
+def choose(bridge, chrome, path, script, value):
+    """`script` run as the page's own just after a real touch (the app's door takes a write only then), and kept."""
+    tab = chrome.tab(Door(bridge.url, AUTH, path))
+    tab.open()
+    assert tab.tap("#autre")
+    tab.eval(script)
+    assert wait_until(lambda: any(v.get("value") == value for v in kept(bridge, path).values())), kept(bridge, path)
+
+
+@pytest.mark.parametrize("cut_at", ["S", "M", "L"])
+@pytest.mark.parametrize("want, default", [("L", ""), ("L", "M"), ("S", "M"), (["S", "L"], ""), (["S", "L"], "M"), (["S"], "M")])
+def test_a_list_cut_between_two_chunks_gets_its_choice_back(bridge, chrome, want, default, cut_at):
+    path = made(bridge, sizes(default, isinstance(want, list)), f"Tailles {''.join(want)} {default or 'rien'} {cut_at}")
+    value = {"f": "#taille", "v": want}
+    choose(bridge, chrome, path, f"""(() => {{ const s = document.getElementById('taille'); const want = {list(want)};
+      [...s.options].forEach(o => {{ o.selected = want.includes(o.value); }});
+      s.dispatchEvent(new Event('change', {{bubbles: true}})); }})()""", value)
+    door = Door(bridge.url, AUTH, path)
+    tab = opened_cut(chrome, door, f"<option{' selected' if cut_at == default else ''}>{cut_at}</option>")
+    assert tab.eval(READ) == list(want)
+    assert tab.eval("window.__read") == list(want), "the page's next script reads the kept choice"
+    assert tab.eval("window.__told") == []
     assert tab.tap("#autre")
     time.sleep(1.0)
-    assert tab.eval(read) == list(want)
+    assert tab.eval(READ) == list(want)
     assert door.writes() == [] and any(v.get("value") == value for v in kept(bridge, path).values()), door.writes()
+
+
+@pytest.mark.parametrize("cut_at", ["Texte d", "par d"])
+def test_a_text_emptied_stays_empty_on_a_page_cut_in_the_middle_of_it(bridge, chrome, cut_at):
+    path = made(bridge, sizes(kept_too='<textarea id="mot">Texte de base par défaut</textarea>'), f"Mot {len(cut_at)}")
+    value = {"f": "#mot", "v": ""}
+    choose(bridge, chrome, path, """(() => { const t = document.getElementById('mot'); t.value = '';
+      t.dispatchEvent(new Event('input', {bubbles: true})); })()""", value)
+    door = Door(bridge.url, AUTH, path)
+    tab = opened_cut(chrome, door, cut_at)
+    assert tab.eval("document.getElementById('mot').value") == ""
+    assert tab.tap("#autre")
+    time.sleep(1.0)
+    assert tab.eval("document.getElementById('mot').value") == "" and door.writes() == [], door.writes()
+
+
+def test_the_choice_made_while_the_list_was_still_coming_wins(bridge, chrome):
+    path = made(bridge, sizes(), "Tailles pendant")
+    choose(bridge, chrome, path, """(() => { const s = document.getElementById('taille'); s.value = 'L';
+      s.dispatchEvent(new Event('change', {bubbles: true})); })()""", {"f": "#taille", "v": "L"})
+
+    def down(tab):
+        tab.eval("document.getElementById('taille').focus()")
+        tab.key("ArrowDown")
+        assert wait_until(lambda: tab.eval(READ) == ["M"], 3), tab.eval(READ)
+
+    tab = opened_cut(chrome, Door(bridge.url, AUTH, path), "<option>L</option>", down)
+    assert tab.eval(READ) == ["M"]
+    assert wait_until(lambda: {"f": "#taille", "v": "M"} in [v.get("value") for v in kept(bridge, path).values()]), kept(bridge, path)
 
 
 @contextlib.contextmanager
