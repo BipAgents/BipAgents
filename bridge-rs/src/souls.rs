@@ -158,13 +158,11 @@ pub const PROJECT_RULE: &str = concat!(
 /// app recognises the fenced block and offers « Envoyer avec… » under the reply (decided 2026-10-22; nothing is ever
 /// sent by the app or the agent). Rust bridge only.
 pub const DRAFT_RULE: &str = concat!(
-    "A simple update (« I'll be late ») on its own: a brief acknowledgement only, no offer, question or reminder. ",
-    "For an agent by name, including the family agent, use your agent contacts. ",
-    "Asked to tell a person something without a channel (« Tell [name] I'm on my way »): reply immediately with ",
-    "just the ready-to-send message in this exact format (keep ```draft in every language):\n",
+    "When your person asks you to write a message they will send, or to tell a person something (« Tell [name] I'm on ",
+    "my way »), reply with just the text ready to send, in this exact format (keep ```draft in every language):\n",
     "```draft\nI'm on my way.\n```\n",
-    "No contact lookup, no question, no relay through an agent. Use that block for any message they ask you to ",
-    "draft (text, reply, e-mail). They send it themselves with the app they choose; never say it was sent."
+    "No contact lookup nor question first. The app offers to send it with the app they choose: they send it ",
+    "themselves; never say it was sent. An agent they name (the family's too) is no person: your agent contacts."
 );
 
 /// Everyday words for everyday people (decided 2026-10-22): no container, tools or errors in what the agent says.
