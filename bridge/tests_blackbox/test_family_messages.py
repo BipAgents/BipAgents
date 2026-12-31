@@ -115,6 +115,11 @@ def test_busy_family_turns_return_without_waiting_or_posting_twice(bridges, fake
     # nor does it hold back the person's next words to their own turn
     assert host.post("/v1/threads/main/messages", headers=AUTH,
                      json={"agent": "famille", "text": "Et demain ?", "client_id": "busy-more"}).json()["state"] == "steered"
+    # and it goes even when that turn is stopped: nobody sees it wait, a pause would hold the conversation behind it
+    fakes.hermes.rounds = 1
+    assert host.post("/v1/threads/main/stop", headers=AUTH, json={"agent": "famille"}).status_code == 200
+    assert wait_until(lambda: "Deux vélos." in agents_said(page(host, "famille")), timeout=20)
+    assert wait_until(lambda: "Un casque." in agents_said(page(host, "famille")), timeout=20)
 
 
 def test_closed_switch_never_substitutes_a_person(bridges, fakes):
@@ -179,7 +184,7 @@ def test_the_family_agent_answers_a_bip_in_place(bridges, fakes):
         assert wait_until(lambda: "r2" in fakes.hermes.started, timeout=10)
         hers = agent_token(host, "famille"), fakes.hermes.started["r2"]["session_id"]
         back = post(host, hers, "bip", "Bien reçu !")
-        assert "Nothing was sent: Bip wrote to you here" in text_of(back), back
+        assert "Nothing to send: Bip reads you here" in text_of(back), back
         assert len(fakes.hermes.started) == 2
     finally:
         gate.set()

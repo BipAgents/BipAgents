@@ -750,7 +750,7 @@ async fn ask_with(
         }
         let _ = tx.send(answer);
         if let (Some(ACTED), Some(pipeline), Ok((message, _))) = (cause, &tell, &kept) {
-            tell_person(pipeline, &config, &asker, &target, &id, *message).await;
+            tell_person(pipeline, &config, &asker, &target, &id, *message, chain.as_deref()).await;
         }
     });
     // its conversation held by another exchange: queued past BUSY_WAIT, the asker told at once
@@ -892,7 +892,8 @@ async fn turn_in(
     };
     let since = py::time_time();
     let (mut answer, mut cause) = followed(&hermes, hub.clone(), target, &run_id, &session, wait, guest, chain, origin).await;
-    if cause == Some(NO_REPLY) {
+    if let Some(NO_REPLY | NO_REPLY_ACTED) = cause {
+        let did = (cause == Some(NO_REPLY_ACTED)).then_some(ACTED);
         // its turn ended on Hermes' « no reply » (its model gave nothing, even after Hermes' retries): once more, as
         // Hermes says, `GO_ON` in the same conversation, whose history holds the ask and what the turn did (nothing
         // done twice); still nothing: `Empty`, the asker told it couldn't answer this time
@@ -908,8 +909,8 @@ async fn turn_in(
                 (Answer::Empty, None)
             }
         };
-        if cause == Some(NO_REPLY) {
-            cause = None;
+        if let None | Some(NO_REPLY | NO_REPLY_ACTED) = cause {
+            cause = did;
         }
     }
     let at_once = answer == Answer::Unreachable && py::time_time() - since < FAILED_AT_ONCE;
@@ -923,6 +924,8 @@ const TELL_ASK: &str = "<!--bip:tell\nThe app asks, not the other agent. Did you
 person in the turn just now? Then answer with one or two sentences to them, shown in your own conversation with them: what \
 you did, and what waits for them. If nothing changed for them (you only answered or looked something up), answer exactly \
 [SILENT]. Call no tool.\n-->";
+/// The pair's conversation is held meanwhile: past this, stopped, nothing told.
+const TELL_SECONDS: f64 = 60.0;
 
 /// What the target reads to go on after a turn without an answer: Hermes' own advice (« Send `continue` »).
 const GO_ON: &str = "continue";
@@ -1000,7 +1003,7 @@ async fn follow_turn(
                     // Hermes' explanation of a turn without an answer is no answer (08/12: « ⚠️ No reply: dgx-spark…
                     // /model » went to Vie as Wellness' answer and showed in their exchange): told so (`NO_REPLY`)
                     let (answer, cause) = ended(output);
-                    return (answer, cause.or_else(acted));
+                    return (answer, if cause.is_some() && acted().is_some() { Some(NO_REPLY_ACTED) } else { cause.or_else(acted) });
                 }
             }
             Err(HermesError::Http { status: 404 | 410, .. }) => {
@@ -1079,6 +1082,8 @@ fn answer_to(exc: &HermesError) -> Answer {
 /// Why a completed turn has no answer: it ended on Hermes' explanation of a turn without one (no_reply.rs). Only
 /// between `follow_turn` and `turn_in`, which asks once more (`go_on`); never a notice's cause.
 const NO_REPLY: &str = "no reply";
+/// The same, of a turn that did something (`ACTED`).
+const NO_REPLY_ACTED: &str = "no reply, acted";
 
 /// A completed turn's answer: its words without Hermes' explanation of a turn without an answer; that alone is
 /// `Empty`, marked `NO_REPLY`.
@@ -1095,16 +1100,22 @@ fn ended(output: &str) -> (Answer, Option<&'static str>) {
 /// dans la conversation de l'agent qui a été contacté »), without a push: they are talking with `asker`, which tells them
 /// too. Never where others read it. Its words come from one small turn more, once `asker` has its answer: a rule in the
 /// ask's own note was followed one time in two (real models, 31/12).
-async fn tell_person(pipeline: &crate::background_turn::Pipeline, config: &Config, asker: &str, target: &AgentConfig, id: &str, message: u64) {
+async fn tell_person(pipeline: &crate::background_turn::Pipeline, config: &Config, asker: &str, target: &AgentConfig, id: &str, message: u64, chain: Option<&str>) {
     let session = pipeline.tip(target, "main").await;
-    if crate::agent_messages::others_read(config, &target.name, Some(&session)).is_some() {
+    let others_read = || crate::agent_messages::others_read(config, &target.name, Some(&session)).is_some();
+    if others_read() {
         return;
     }
     let Some(pair_session) = get(config, id).and_then(|p| p.sessions.get(&target.name).cloned()) else { return };
     let Ok(run) = pipeline.hermes.start_run(target, TELL_ASK, &pair_session, None).await else { return };
-    let (answer, _) = follow_turn(&pipeline.hermes, pipeline.hub.clone(), target, &run, &pair_session, 0.0, false).await;
+    // (of the same chain: what it would still write to an agent counts there)
+    let turn = followed(&pipeline.hermes, pipeline.hub.clone(), target, &run, &pair_session, 0.0, None, chain, None);
+    let Ok((answer, _)) = tokio::time::timeout(Duration::from_secs_f64(TELL_SECONDS), turn).await else {
+        let _ = pipeline.hermes.stop_run(target, &run).await;
+        return;
+    };
     let Answer::Text(words) = answer else { return };
-    let Some(text) = crate::background_turn::told(&words) else { return };
+    let Some(text) = crate::background_turn::told(&words).filter(|_| !others_read()) else { return };
     let name = config.agent(Some(asker)).map_or(asker, crate::agent_files::shown);
     let title = match crate::names::person_lang(config, Some(&target.name)) {
         "fr" => format!("Demandé par {name}"),

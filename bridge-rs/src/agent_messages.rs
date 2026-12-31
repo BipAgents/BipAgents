@@ -560,9 +560,9 @@ with {} first (it tells you the path {shown} reads it at), then write again with
     // cap, the asked thing undone (GLM, 31/12: 3 times in 6)
     if family.is_some() && run.as_deref().and_then(crate::agent_hops::root_of).is_some_and(|asker| asker == target.name) {
         return tool_text(
-            &format!("Nothing was sent: {shown} wrote to you here and gets what you answer here. Do what it asks, then answer \
-in this conversation."),
-            true,
+            &format!("Nothing to send: {shown} reads you here, it needs no message apart. Now do what it asked, with your other \
+tools (your lists, your dates…), then answer here in one or two sentences."),
+            false,
         );
     }
     let first = crate::agent_hops::take_first(config, &agent.name, &target.name);

@@ -540,8 +540,8 @@ fn bip_note(bip: &str, person: &str) -> String {
     let person = if person.trim().is_empty() { "a member of the family".into() } else { tk::in_note_line(&first_name(person)) };
     let bip = tk::in_note_line(bip);
     format!(
-        "<!--bip:peer\n{bip}, the own agent of {person}, writes here for them. What it asks for, do it now. Your answer goes \
-back to {bip} and stays in this conversation, which the whole family reads while {bip}'s message is folded away: write it \
+        "<!--bip:peer\n{bip}, the own agent of {person}, writes here for them. What it asks for, do it now, with your tools. Never \
+write to {bip} apart (message_agent): your answer here goes back to it, and stays in this conversation, which the whole family reads while {bip}'s message is folded away: write it \
 for them, one or two sentences with what is new for them or what you did.\n-->"
     )
 }
