@@ -104,6 +104,8 @@ def test_busy_family_turns_return_without_waiting_or_posting_twice(bridges, fake
     switch(member, True)
     owner = chat(host, fakes, "bip")
     guest = chat(member, fakes, "vie")
+    gate = threading.Event()
+    fakes.hermes.runs["r3"] = [sse("run.started", run_id="r3"), gate, sse("run.cancelled", run_id="r3")]
     assert host.post("/v1/threads/main/messages", headers=AUTH,
                      json={"agent": "famille", "text": "Bonjour", "client_id": "busy-turn"}).json()["state"] == "started"
     assert "answers there" in text_of(post(member, guest, "famille__nord", "Deux vélos."))
@@ -116,9 +118,10 @@ def test_busy_family_turns_return_without_waiting_or_posting_twice(bridges, fake
     assert host.post("/v1/threads/main/messages", headers=AUTH,
                      json={"agent": "famille", "text": "Et demain ?", "client_id": "busy-more"}).json()["state"] == "steered"
     # and it goes even when that turn is stopped: nobody sees it wait, a pause would hold the conversation behind it
-    fakes.hermes.rounds = 1
-    assert host.post("/v1/threads/main/stop", headers=AUTH, json={"agent": "famille"}).status_code == 200
-    assert wait_until(lambda: "Deux vélos." in agents_said(page(host, "famille")), timeout=20)
+    fakes.hermes.runs["r4"] = [sse("run.started", run_id="r4"), sse("run.completed", run_id="r4", output="Vélos notés.")]
+    gate.set()
+    assert wait_until(lambda: {"r4", "r5"} <= set(fakes.hermes.started), timeout=20), list(fakes.hermes.started)
+    assert "Deux vélos." in fakes.hermes.started["r4"]["input"] and "Un casque." in fakes.hermes.started["r5"]["input"]
     assert wait_until(lambda: "Un casque." in agents_said(page(host, "famille")), timeout=20)
 
 
