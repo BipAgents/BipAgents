@@ -54,18 +54,18 @@ def evaluate(port, expression):
 
 
 def looks(port):
-    """The page as its scripts see it: width, user agent, and what was typed in it (gone if it was loaded again)."""
-    return evaluate(port, "[innerWidth, navigator.userAgent, document.querySelector('input').value]")
+    """The page as its scripts see it: width, user agent, what was typed in it, its script's own mark (gone if it was loaded again)."""
+    return evaluate(port, "[innerWidth, navigator.userAgent, document.querySelector('input').value, window.mark || 0]")
 
 
 def test_a_real_chromium_watched_then_taken_over_as_a_phone(bridges, fakes, chromium):
     bridge, folder = browser_bridge(bridges, fakes, chromium)
     assert bridge.get("/v1/agents/vie/desktop/state", headers=AUTH).json()["state"] == "active"   # a data: page
-    width, agent, typed = looks(chromium)
-    assert width > 1000 and typed == ""
+    width, agent, typed, mark = looks(chromium)
+    assert width > 1000 and (typed, mark) == ("", 0)
     # a sign-in waiting for its code: loaded again on the way to the phone or back, it starts over with an error (caf.fr,
     # Alex 31/12)
-    evaluate(chromium, "document.querySelector('input').value = 'code'")
+    evaluate(chromium, "window.mark = 1; document.querySelector('input').value = 'code'")
     data = bridge.post("/v1/agents/vie/desktop", headers=AUTH).json()
     with open_ws(bridge.ws_url("/" + data["page_path"] + "ws?mobile=1&w=390&h=700&dpr=2")) as ws:
         seen = recv_until(ws, lambda m: isinstance(m, bytes))
@@ -75,11 +75,11 @@ def test_a_real_chromium_watched_then_taken_over_as_a_phone(bridges, fakes, chro
         bridge.post("/v1/agents/vie/desktop/control", headers=AUTH, json={"take": True})
         recv_until(ws, lambda m: isinstance(m, dict) and m.get("mobile") is True)
         assert wait_until(lambda: looks(chromium)[0] == 390)
-        assert looks(chromium)[1:] == [agent, "code"]
+        assert looks(chromium)[1:] == [agent, "code", 1]
         seen = recv_until(ws, lambda m: isinstance(m, dict) and m.get("type") == "frame" and m["w"] == 390)
         bridge.post("/v1/agents/vie/desktop/control", headers=AUTH, json={"take": False})
         width, *same = looks(chromium)
-        assert width > 1000 and same == [agent, "code"]
+        assert width > 1000 and same == [agent, "code", 1]
 
 
 def frame_of(ws, wide, what, limit=400, deadline=40.0):
