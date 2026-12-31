@@ -941,6 +941,19 @@ mod tests {
         assert!(card["aps"].get("interruption-level").is_none() && card.get("urgent").is_none());
     }
 
+    /// 31/12: « Approuver une fois » on the lock screen did nothing for a card of the bridge's own.
+    #[test]
+    fn only_hermes_approvals_have_their_buttons() {
+        let context = Context { title: "Vie".into(), lang: "fr".into() };
+        for (run, category) in [("run_1", "APPROVAL"), ("bip-famask-1", BRIDGE_CARD), ("bip-held-1", BRIDGE_CARD)] {
+            let asked = Notice::Approval {
+                run_id: run.into(), request_id: Some("1".into()), choices: None, command: None, session_id: None, room_id: None,
+            };
+            let push = notices::build("vie", &context, &asked, &Pointer::default()).payload;
+            assert_eq!((&push["aps"]["category"], &push["run_id"]), (&json!(category), &json!(run)));
+        }
+    }
+
     #[test]
     fn pointer_and_silent_payloads() {
         let extra = Map::new();

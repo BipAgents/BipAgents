@@ -57,12 +57,13 @@ const FRESH_SECONDS: f64 = 120.0;
 const STALE_DAYS: f64 = 3.0;
 /// The cards of the place itself, asked by no conversation: placed in their agent's main conversation (1.2: they were
 /// the Boîte's only), never in a turn of theirs.
-const MAIN_ONLY: [&str; 5] = [
+const MAIN_ONLY: [&str; 6] = [
     crate::storage_watch::RUN_PREFIX,
     crate::feature_tips::RUN_PREFIX,
     crate::rules_live::RUN_PREFIX,
     crate::dates::RUN_PREFIX,
     crate::meet::RUN_PREFIX,
+    crate::family_cards::RUN_PREFIX,
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -228,6 +229,7 @@ pub fn bridge_cards(state: &AppState, config: &Config, agent: Option<&str>) -> V
     items.extend(crate::rules_live::pending_items(config, agent));
     items.extend(crate::dates::pending_items(config, agent));
     items.extend(crate::meet::pending_items(config, agent));
+    items.extend(crate::family_cards::pending_items(config, agent));
     // the kinds a « Toujours » may cover offer it (approval_level.rs)
     items.into_iter().map(|item| crate::approval_level::with_always(config, item)).collect()
 }
@@ -908,7 +910,8 @@ fn decide(state: &AppState, run_id: &str, place: &Place, choice: &str) {
     }
     if place.agent.is_empty() || run_id.starts_with(crate::plans::offers::RUN_PREFIX) || main_only(run_id) {
         // an offer's card never resumes its agent: its « Oui » does what it must itself (plans/offers.rs; review R1);
-        // nor does one of the place's own (a space, a tip, the time zone: their route did it, no turn asked them)
+        // nor does one of the place's own (a space, a tip, the time zone, what the family asks: their route did it, no
+        // turn asked them)
         return;
     }
     let followed = place.run.as_deref().and_then(|r| state.hub.subscription(&place.agent, r)).map(|sub| {
@@ -1328,7 +1331,7 @@ fn resume(state: &AppState, card: &str, place: &Place, decision: &Decision) {
 
 // A card can already have taken effect (e.g. moving mail) even though
 // the next turn never produced a receipt. A notice is not a new task.
-fn missing_followup(lang: &str) -> &'static str {
+pub(crate) fn missing_followup(lang: &str) -> &'static str {
     match lang {
         "fr" => "Ta réponse à la carte est enregistrée. Je n’ai pas pu confirmer la suite. Vérifie le résultat avant de répéter l’action.",
         "de" => "Deine Antwort auf die Karte ist gespeichert. Ich konnte die Fortsetzung nicht bestätigen. Prüfe das Ergebnis, bevor du die Aktion wiederholst.",

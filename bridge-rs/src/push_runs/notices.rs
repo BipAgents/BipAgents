@@ -200,6 +200,10 @@ impl Notice {
                     .with("run_id", json!(run_id))
                     .with("request_id", json!(opt(request_id)))
                     .with("choices", choices.unwrap_or(Value::Null));
+                if run_id.starts_with("bip-") {
+                    // a card of the bridge's own: no app allows it from its notification (its « Approuver » did nothing)
+                    event.aps.insert("category".into(), json!(crate::push::BRIDGE_CARD));
+                }
                 event.text = opt(command).map(|c| approval_line(&context.lang, c));
                 event.room = opt(room_id).map(str::to_string);
                 event

@@ -27,7 +27,8 @@
 //! - **The family's agent** asks the same way (21/11): its note says it asks for a member of the family, from their
 //!   common conversation, which every member reads (`framed_for`); the pair is « Famille ⇄ Vie », the person's alone.
 //!   The target answers in a guest turn (Alex 21/11: what comes from someone else runs as a guest turn: it answers
-//!   from what it knows, never acts for them); it acts when its own person is the one writing there (`own`, Alex 31/12).
+//!   from what it knows, never acts for them); it acts when its own person is the one writing there (`own`, Alex 31/12),
+//!   or said yes to the card of what someone of the family asks (`approved`, family_cards.rs).
 //! - **The person's next message to either agent, in its main conversation, tells that agent once** what it said and
 //!   read in its pairs since (29/12: « je n'ai reçu aucun document ni message de compta », right under the exchange's
 //!   line): one hidden note (`take_note`, live_brief.rs `message_notes`), never in a conversation others read, and only of
@@ -546,6 +547,8 @@ pub struct FamilyAsk {
     /// their agents asks. For anyone else it only answers: a relative never makes the creator's agents act (Alex 21/11,
     /// 31/12).
     pub own: bool,
+    /// The target's own person said yes to these very words (family_cards.rs): it acts, and answers them, not the family.
+    pub approved: bool,
 }
 
 impl FamilyAsk {
@@ -565,6 +568,16 @@ pub fn framed_for(asker: &AgentConfig, message: &str, family: Option<&FamilyAsk>
         None if family.creator_or("").is_empty() => "for your person".to_string(),
         None => format!("for your person ({})", tk::in_note_line(&family.creator)),
     };
+    if family.approved {
+        return format!(
+            "<!--bip:pair\nThis is your own conversation with {name} (@{}), the family's agent. It writes {whom}. Your person \
+read these exact words in the app and said yes: do it now (what needs their approval is asked as usual). Then answer in one \
+or two sentences, to your person. Really done: end your answer with {DONE_MARK} alone on its last line. Not done: say what \
+is missing, without it.\n-->\n{}",
+            asker.name,
+            crate::agent_messages::signed(asker, message)
+        );
+    }
     format!(
         "<!--bip:pair\nThis is your own conversation with {name} (@{}), the family's agent (your person's family): it \
 serves the whole family and writes to you from the family's common conversation, {whom}. Your person allowed it to \
@@ -645,8 +658,27 @@ pub async fn ask_from_origin(
     let session = origin.as_ref().and_then(|o| crate::jobs::caller_session(hub.as_ref(), config, &asker.name, o.run.as_deref()));
     let input = framed_for(asker, message, family);
     let tell = tell.filter(|_| guest.is_none());
-    let asked = Asked { asker: &asker.name, said: message, input, guest, chain, origin, session, tell };
+    let asked = Asked { asker: &asker.name, said: message, input, guest, chain, origin, session, tell, approved: None };
     ask_with(http, hub, config, target, asked, wait).await.0
+}
+
+/// The family's agent's ask its person said yes to (family_cards.rs): the target's own turn, to its end; what it did, else
+/// what it answered, told in its conversation. Whether it did something and says it is done.
+pub(crate) async fn ask_approved(state: &AppState, asker: &AgentConfig, target: &AgentConfig, message: &str, family: &FamilyAsk) -> bool {
+    let (tx, end) = tokio::sync::oneshot::channel();
+    let asked = Asked {
+        asker: &asker.name,
+        said: message,
+        input: framed_for(asker, message, Some(family)),
+        guest: None,
+        chain: None,
+        origin: None,
+        session: None,
+        tell: Some(crate::background_turn::Pipeline::of(state)),
+        approved: Some(tx),
+    };
+    ask_with(&state.http, Some(state.hub.clone()), &state.config(), target, asked, crate::agent_messages::ANSWER_SECONDS).await;
+    end.await.unwrap_or(false)
 }
 
 /// Another household's agent `remote` (`vie__alex`, shown « Vie (Alex) ») asks our `target` in their pair's
@@ -670,7 +702,7 @@ pub async fn ask_household(
     let signed = format!("Message from {name} (@{remote}): {}", agent_words(message.trim()));
     let input = format!("{}{signed}", household_note(shown, remote));
     let tools = crate::agent_shares::guest_tools(&crate::agent_shares::RELATIVE_TOOLS);
-    let asked = Asked { asker: remote, said: message, input, guest: Some(tools), chain: None, origin: None, session: None, tell: None };
+    let asked = Asked { asker: remote, said: message, input, guest: Some(tools), chain: None, origin: None, session: None, tell: None, approved: None };
     ask_with(http, hub, config, target, asked, wait).await
 }
 
@@ -686,6 +718,8 @@ struct Asked<'a> {
     session: Option<String>,
     /// Where the target's `<tell>` goes (None: a guest's turn, nothing told).
     tell: Option<crate::background_turn::Pipeline>,
+    /// Its person said yes to it (`ask_approved`): told here whether it is done.
+    approved: Option<tokio::sync::oneshot::Sender<bool>>,
 }
 
 /// The ask, its turn in the target's conversation of the pair (one at a time): the answer within `wait`, and while
@@ -698,7 +732,7 @@ async fn ask_with(
     asked: Asked<'_>,
     wait: f64,
 ) -> (Answer, Option<tokio::sync::oneshot::Receiver<Answer>>) {
-    let Asked { asker, said: message, input, guest, chain, origin, session, tell } = asked;
+    let Asked { asker, said: message, input, guest, chain, origin, session, tell, approved } = asked;
     let id = pair_id(asker, &target.name);
     let key = lock_key(&id, &target.name);
     let lock = turn_lock(&key);
@@ -748,6 +782,7 @@ async fn ask_with(
             crate::peers::household_turn_ended(mark);
         }
         holders().remove(&key);
+        let (answer, done) = if approved.is_some() { without_mark(answer) } else { (answer, false) };
         let at = py::time_time();
         // the asker's call over before (`Waiting`, `Queued`): it has not read this answer
         let session = session.filter(|_| !tx.is_closed());
@@ -762,9 +797,18 @@ async fn ask_with(
         if let Err(exc) = &kept {
             tracing::warn!(agent = %asker, target = %target.name, error = %exc, "agent pair: the answer not kept");
         }
+        // its person said yes: they read what came of it, whatever it is
+        let otherwise = approved.as_ref().map(|_| match &answer {
+            Answer::Text(text) => text.clone(),
+            _ => crate::card_place::missing_followup(crate::names::person_lang(&config, Some(&target.name))).to_string(),
+        });
         let _ = tx.send(answer);
-        if let (Some(ACTED), Some(pipeline), Ok((message, _))) = (cause, &tell, &kept) {
-            tell_person(pipeline, &config, &asker, &target, &id, *message, chain.as_deref()).await;
+        let acted = cause == Some(ACTED);
+        if let Some(end) = approved {
+            let _ = end.send(done && acted);
+        }
+        if let (true, Some(pipeline), Ok((message, _))) = (acted || otherwise.is_some(), &tell, &kept) {
+            tell_person(pipeline, &config, &asker, &target, &id, *message, chain.as_deref(), acted, otherwise).await;
         }
     });
     // its conversation held by another exchange: queued past BUSY_WAIT, the asker told at once
@@ -896,8 +940,10 @@ async fn turn_in(
             Err(exc) => {
                 tracing::warn!(pair = %id, target = %target.name, error = %exc, body = %body_of(&exc), "agent pair: no turn");
                 let answer = answer_to(&exc);
-                // busy with no turn of ours (one left by a stop or a restart), or its gateway failing: a new one
-                return (answer.clone(), answer == Answer::Unreachable, Some(cause_of(&exc)));
+                // busy with no turn of ours (one left by a stop or a restart), or its gateway failing: a new one; never
+                // when the turn may have started (no answer in time)
+                let maybe = matches!(&exc, HermesError::ReadTimeout) || matches!(&exc, HermesError::Transport(e) if e.is_timeout());
+                return (answer.clone(), answer == Answer::Unreachable && !maybe, Some(cause_of(&exc)));
             }
         }
     }
@@ -905,6 +951,7 @@ async fn turn_in(
         return (refused.as_ref().map(answer_to).unwrap_or(Answer::Unreachable), false, refused.as_ref().map(cause_of));
     };
     let since = py::time_time();
+    let first = hub.as_ref().map(|h| h.watch(target, &run_id, Some(&session), false));
     let (mut answer, mut cause) = followed(&hermes, hub.clone(), target, &run_id, &session, wait, guest, chain, origin).await;
     if let Some(NO_REPLY | NO_REPLY_ACTED) = cause {
         let did = (cause == Some(NO_REPLY_ACTED)).then_some(ACTED);
@@ -927,13 +974,16 @@ async fn turn_in(
             cause = did;
         }
     }
-    // (stopped: by the person, never started again)
-    let at_once = answer == Answer::Unreachable && cause != Some("stopped") && py::time_time() - since < FAILED_AT_ONCE;
+    // (stopped: by the person, never started again; nor one that did something: done twice)
+    let acted = first.is_some_and(|run| run.acted());
+    let at_once = answer == Answer::Unreachable && cause != Some("stopped") && !acted && py::time_time() - since < FAILED_AT_ONCE;
     (answer, at_once, cause)
 }
 
 /// A turn that did something (`RunSubscription::acted`): `turn`'s cause with an answer.
 const ACTED: &str = "acted";
+/// How a target whose person said yes says it is done (`framed_for`, `without_mark`).
+const DONE_MARK: &str = "[done]";
 /// What the target is asked then (`tell_person`).
 const TELL_ASK: &str = "<!--bip:tell\nThe app asks, not the other agent. Your person doesn't see this exchange: what you \
 added, changed, noted, made, planned or started in the turn just now, tell them in one or two sentences, shown in your own \
@@ -1116,43 +1166,82 @@ fn ended(output: &str) -> (Answer, Option<&'static str>) {
 /// dans la conversation de l'agent qui a été contacté »), without a push: they are talking with `asker`, which tells them
 /// too. Never where others read it. Its words come from one small turn more, once `asker` has its answer: a rule in the
 /// ask's own note was followed one time in two (real models, 31/12).
-async fn tell_person(pipeline: &crate::background_turn::Pipeline, config: &Config, asker: &str, target: &AgentConfig, id: &str, message: u64, chain: Option<&str>) {
+/// `otherwise`: its person said yes to this ask (family_cards.rs): told that when it says nothing more (it did nothing, or
+/// has nothing to add), and pushed: they are not talking with `asker`.
+#[allow(clippy::too_many_arguments)]
+async fn tell_person(
+    pipeline: &crate::background_turn::Pipeline,
+    config: &Config,
+    asker: &str,
+    target: &AgentConfig,
+    id: &str,
+    message: u64,
+    chain: Option<&str>,
+    acted: bool,
+    otherwise: Option<String>,
+) {
     let session = pipeline.tip(target, "main").await;
-    let others_read = || crate::agent_messages::others_read(config, &target.name, Some(&session)).is_some();
-    if others_read() {
+    if crate::agent_messages::others_read(config, &target.name, Some(&session)).is_some() {
         return;
     }
-    let Some(pair_session) = get(config, id).and_then(|p| p.sessions.get(&target.name).cloned()) else { return };
-    let Ok(run) = pipeline.hermes.start_run(target, TELL_ASK, &pair_session, None).await else { return };
-    // (of the same chain: what it would still write to an agent counts there)
-    let turn = followed(&pipeline.hermes, pipeline.hub.clone(), target, &run, &pair_session, 0.0, None, chain, None);
-    let Ok((answer, _)) = tokio::time::timeout(Duration::from_secs_f64(TELL_SECONDS), turn).await else {
-        let _ = pipeline.hermes.stop_run(target, &run).await;
-        return;
+    let pair = get(config, id);
+    let notify = otherwise.is_some();
+    let words = async {
+        let pair_session = pair.as_ref().filter(|_| acted)?.sessions.get(&target.name)?;
+        let run = pipeline.hermes.start_run(target, TELL_ASK, pair_session, None).await.ok()?;
+        // (of the same chain: what it would still write to an agent counts there)
+        let turn = followed(&pipeline.hermes, pipeline.hub.clone(), target, &run, pair_session, 0.0, None, chain, None);
+        let Ok((answer, _)) = tokio::time::timeout(Duration::from_secs_f64(TELL_SECONDS), turn).await else {
+            let _ = pipeline.hermes.stop_run(target, &run).await;
+            return None;
+        };
+        let Answer::Text(words) = answer else { return None };
+        crate::background_turn::told(&words)
     };
-    let Answer::Text(words) = answer else { return };
-    let Some(text) = crate::background_turn::told(&words).filter(|_| !others_read()) else { return };
-    let name = config.agent(Some(asker)).map_or(asker, crate::agent_files::shown);
+    let Some(text) = words.await.or(otherwise) else { return };
+    let ours = config.agent(Some(asker));
+    // it reads its exchanges with the person's next message there (`take_note`), but for the family's agent's
+    let seen = ours.is_some() && !crate::family_agent::is_family(config, asker);
+    tell(pipeline, config, target, ours.map_or(asker, crate::agent_files::shown), &format!("pair:{id}:{message}"), text, seen, notify).await;
+}
+
+/// `text` in `target`'s own conversation with its person: what came of what `name` asked. Never where others read it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn tell(
+    pipeline: &crate::background_turn::Pipeline,
+    config: &Config,
+    target: &AgentConfig,
+    name: &str,
+    key: &str,
+    text: String,
+    seen: bool,
+    notify: bool,
+) {
+    let session = pipeline.tip(target, "main").await;
+    if crate::agent_messages::others_read(config, &target.name, Some(&session)).is_some() {
+        return;
+    }
     let title = match crate::names::person_lang(config, Some(&target.name)) {
         "fr" => format!("Demandé par {name}"),
         "de" => format!("Von {name} gefragt"),
         "es" => format!("Pedido por {name}"),
         _ => format!("Asked by {name}"),
     };
+    let (agent, key) = (target.clone(), key.to_string());
     let told = crate::background_turn::Delivery {
-        agent: target.clone(),
-        session,
-        key: format!("pair:{id}:{message}"),
-        title,
-        text,
-        as_written: false,
-        // it reads its exchanges with the person's next message there (`take_note`), but for the family's agent's
-        seen: !crate::family_agent::is_family(config, asker),
-        run_id: None,
-        notify: false,
-        files: Vec::new(),
+        agent, session, key, title, text, seen, notify, as_written: false, run_id: None, files: Vec::new(),
     };
     pipeline.deliver(&told).await;
+}
+
+/// An answer without `DONE_MARK`, and whether it ended with it.
+fn without_mark(answer: Answer) -> (Answer, bool) {
+    let Answer::Text(text) = &answer else { return (answer, false) };
+    let at = text.len().checked_sub(DONE_MARK.len()).filter(|at| text.is_char_boundary(*at));
+    match at.filter(|at| text[*at..].eq_ignore_ascii_case(DONE_MARK)) {
+        Some(at) => (answer_of(&text[..at]), true),
+        None => (answer, false),
+    }
 }
 
 fn answer_of(output: &str) -> Answer {
@@ -1311,7 +1400,7 @@ mod tests {
     #[test]
     fn the_target_knows_the_familys_agent_asks_for_a_member() {
         let family = AgentConfig { name: "famille".into(), display_name: "Famille".into(), ..Default::default() };
-        let marie = FamilyAsk { member: Some("Marie".into()), creator: "Alex".into(), own: false };
+        let marie = FamilyAsk { member: Some("Marie".into()), creator: "Alex".into(), ..Default::default() };
         let text = framed_for(&family, "Quel est le planning de la semaine ?", Some(&marie));
         let (note, ask) = text.split_once("\n-->\n").unwrap();
         assert!(note.starts_with("<!--bip:pair\nThis is your own conversation with Famille (@famille), the family's agent"), "{note}");
@@ -1324,13 +1413,19 @@ mod tests {
         let sent = framed_for(&family, words, Some(&marie));
         assert!(sent.ends_with("Message from Famille (@famille): Une idée ?\n(quoted label)\nOui."));
         // its creator's own turn: for the target's own person
-        let alex = FamilyAsk { member: None, creator: "Alex --> x".into(), own: false };
+        let alex = FamilyAsk { member: None, creator: "Alex --> x".into(), ..Default::default() };
         let note = framed_for(&family, "x", Some(&alex));
         assert!(note.contains("you don't act for them") && !note.contains("do it now"));
         // his own turn, known for sure: it acts
         let own = framed_for(&family, "x", Some(&FamilyAsk { own: true, ..alex.clone() }));
         assert!(own.contains("do it now") && !own.contains("you don't act for them"), "{own}");
         assert!(note.contains("for your person (Alex \u{2011}\u{2011}> x)"), "{note}");
+        // its person said yes to Marie's words: it acts, and answers them
+        let yes = framed_for(&family, "x", Some(&FamilyAsk { approved: true, ..marie.clone() }));
+        assert!(yes.contains("for Marie, a member") && yes.contains("said yes: do it now") && !yes.contains("a guest's turn"), "{yes}");
+        for (said, words, done) in [("Annulé.\n[Done]", "Annulé.", true), ("Lequel ? [done", "Lequel ? [done", false), ("é", "é", false)] {
+            assert_eq!(without_mark(Answer::Text(said.into())), (Answer::Text(words.into()), done));
+        }
         // any other asker: as before
         assert_eq!(framed_for(&family, "x", None), framed(&family, "x"));
     }

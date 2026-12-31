@@ -230,6 +230,7 @@ fn fill_agent(data: &Data, a: &str) {
     data.store("agent-pairs.json", json!({"pairs": {format!("p-{a}"): {"agents": [a, "loin__ailleurs"],
         "sessions": {a: format!("pair-{a}")}, "messages": [{"text": w("agent-pairs")}]}}}));
     data.store("agent-hops.json", json!({"cards": [entry("agent-hops")]}));
+    data.store("family-asks.json", json!({"cards": [entry("family-asks")]}));
     data.store("tips.json", json!({"cards": [entry("tips")], "notes": by_name("tip-notes"), "talks": by_name("talks")}));
     if a == "rose" {
         data.store("heavy_work.json", json!({"lease": entry("heavy")}));

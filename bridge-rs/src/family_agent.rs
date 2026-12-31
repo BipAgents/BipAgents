@@ -2279,6 +2279,7 @@ mod tests {
         let tool = tools(&config, "famille").into_iter().find(|t| t["name"] == json!(asks)).unwrap();
         let description = tool["description"].as_str().unwrap();
         assert!(description.contains("member of the family who made you"), "{description}");
+        assert!(tool["inputSchema"]["properties"]["act"].is_object() && description.contains("act: true"), "{description}");
         assert!(description.contains("every member of the family reads"), "{description}");
         assert!(!names.iter().any(|n| n == crate::agent_files::TOOL_NAME), "no files given from the family's agent");
         assert!(closed_call(&config, "famille", "mail_search").is_some());

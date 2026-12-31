@@ -124,6 +124,7 @@ pub const TABLE: &[Rule] = &[
     rule("task_fix", true, "bip-fix-", "Alex 22/11 (§4, Q8 A): « Réparer » a routine or a watcher that keeps failing starts a paid turn of its agent; « Garder » keeps one running 3 months more"),
     rule("phone_exit", true, "bip-exit-", "uses the person's phone and home connection"),
     rule("agent_hops", true, "bip-hops-", "agents went on writing to each other past the cap (their card asks whether to go on): more model calls, no person in the loop"),
+    rule("family_ask", true, "bip-famask-", "someone of the family has the agent act (family_cards.rs, Alex 31/12): only its own person says yes"),
     rule("guide_proposal", true, "propose_agent, propose_team, propose_room, suggest_switch, propose_profile", "creates new agents or rooms (new voices that cost credit, named by the person) or rewrites an agent's role"),
     rule("space", true, "bip-space-", "the place is full: which files to delete or send"),
     rule("tip", true, "bip-tip-", "not a validation: a tip the person reads"),
@@ -172,7 +173,7 @@ pub fn classify_card(item: &Dict) -> &'static str {
     if run.starts_with(crate::routines::RUN_PREFIX) && item.get("bip_routine").is_none() {
         return "routine_change"; // an agent's proposal for a routine (routines.rs): asked at every level
     }
-    const PREFIXES: [(&str, &str); 12] = [
+    const PREFIXES: [(&str, &str); 13] = [
         (crate::routines::RUN_PREFIX, "routine_way"),
         (crate::plans::RUN_PREFIX, "plan"),
         (crate::task_frame::RUN_PREFIX, crate::task_frame::KIND),
@@ -184,6 +185,7 @@ pub fn classify_card(item: &Dict) -> &'static str {
         (crate::phone_exit::store::RUN_PREFIX, "phone_exit"),
         (crate::agent_hops::RUN_PREFIX, "agent_hops"),
         (crate::meet::RUN_PREFIX, "meet"),
+        (crate::family_cards::RUN_PREFIX, "family_ask"),
         ("bip-", "unknown"),
     ];
     PREFIXES.iter().find(|(p, _)| run.starts_with(p)).map(|(_, k)| *k).unwrap_or("unknown")

@@ -712,6 +712,22 @@ pub fn routine_reported(state: &AppState, agent: &AgentConfig, name: &str, text:
     state.spawn(async move { tell_members(&state_c, &agent_c, None, &told).await });
 }
 
+/// A sentence of the bridge's own in the family's conversation, as a routine's report (family_cards.rs): for everyone, once
+/// per `key`; `push`: the creator's devices too. False: not there.
+pub(crate) async fn say(state: &AppState, agent: &AgentConfig, key: &str, title: &str, text: &str, push: bool) -> bool {
+    let pipeline = crate::background_turn::Pipeline::of(state);
+    let session = pipeline.tip(agent, "main").await;
+    let told = crate::background_turn::Delivery {
+        agent: agent.clone(), session, key: key.into(), title: title.into(), text: text.into(), seen: false, notify: push,
+        as_written: false, run_id: None, files: Vec::new(),
+    };
+    let there = pipeline.deliver(&told).await;
+    if there {
+        routine_reported(state, agent, title, text, key);
+    }
+    there
+}
+
 /// A family member's routine ran (routines.rs `fire`): its tokens counted to her household, as her turns are (and
 /// left out of the creator's figure, family_agent.rs `usage_of`).
 pub async fn routine_counted(state: &AppState, agent: &AgentConfig, household: &str, run_id: &str, tokens: i64) {
