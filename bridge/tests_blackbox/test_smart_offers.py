@@ -142,7 +142,7 @@ def test_a_smart_offer_shows_only_if_every_use_is_present_and_says_what_is_missi
 
 def test_paying_or_sending_is_never_the_offer_only_a_later_step_said_on_the_card(bridges, fakes):
     bridge = smart_place(bridges, fakes)
-    for t in ("pay_with_card", "mail_send", "calendar_delete", "tell_family", "terminal"):
+    for t in ("pay_with_card", "mail_send", "calendar_delete", "give_file", "terminal"):
         refused = call(bridge, "offer_act", page_offer(uses=[{"tool": t}]), token=TOKEN)
         assert not_done(refused) and "is never the offer itself" in text_of(refused), text_of(refused)
     made = call(bridge, "offer_act", page_offer(later=["pay", "send"]), token=TOKEN)

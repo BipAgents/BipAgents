@@ -615,7 +615,6 @@ class PeopleModel(ScriptedModel):
 |---|---|
 | `#routine` | creates a routine (`routine_schedule`), then says so: the routine's one question comes in this turn |
 | `#tache` | starts a background task (`start_task`, 1.2: the agent's own, nothing to approve, nothing shown) |
-| `#famille` | proposes to tell the family (`tell_family`): nothing leaves before the person's « Envoyer » |
 | `#etapes` | three useful steps (a web search, the weather, the agenda) and a calculation, then its own list (`todo_list` + `todo.updated`); with `#lent`, the list stays 6 s before the reply |
 | `#relais` | writes to another agent (`message_agent`) five times in one turn (the hop cap) |
 | `#carnet` | reads a page of the Carnet, files a fact, asks the question of the day (`notebook_read`, `notebook_write`) |
@@ -630,7 +629,7 @@ class PeopleModel(ScriptedModel):
 
     A run started with `message` instead of `input` (another household's agent through `/peer/…`) is read the same."""
 
-    MARKERS = ("#routine", "#tache", "#famille", "#etapes", "#relais", "#carnet", "#rangement", "#fichiers",
+    MARKERS = ("#routine", "#tache", "#etapes", "#relais", "#carnet", "#rangement", "#fichiers",
                "#demande-outil", "#plan", "#offre", "#ia-muette")
     #: The words of an offer's prompt (bbkit/proactive_journeys.py): its « Oui »'s turn, and what it answers.
     OFFER_WORK = {"liste de bagages": "Voici ta liste de bagages pour Lisbonne.",
@@ -685,10 +684,6 @@ class PeopleModel(ScriptedModel):
             made = step("task", "mcp_bipagents_start_task", {"title": "Dossier location"})
             lines.append("Je m’en occupe en arrière-plan, je te dis quand c’est prêt." if "Started" in made
                          else "Je ne peux pas la lancer maintenant.")
-        if "#famille" in words and "family" in self.calls:
-            opening += self.say(run, "Je prépare un mot pour la famille. ")
-            step("family", "mcp_bipagents_tell_family", {"to": ["marie"]})
-            lines.append("Je te propose de prévenir Marie : rien ne part sans toi.")
         if "#etapes" in words:
             opening += self.say(run, "Je m’organise. ")
             self.tool(run, "web_search", {"query": "météo du week-end"}, lambda: "Beau temps samedi.", calls, results)

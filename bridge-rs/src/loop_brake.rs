@@ -18,7 +18,7 @@
 //!   `browser_calls`. Calls a sub-agent makes while it works don't count (as for the steer);
 //! - the bridge's own tools are counted at its MCP endpoint, per turn: the run the hub follows for the agent then
 //!   (the one that just called this tool when several go on), keyed by its run id, never per agent across
-//!   conversations. Its write tools (calendar, reminders, contacts, Carnet, mail drafts, pages, audio, family news)
+//!   conversations. Its write tools (calendar, reminders, contacts, Carnet, mail drafts, pages, audio)
 //!   are refused past `writes` writes in that turn, and the very same write (same tool, same arguments) twice in it is
 //!   refused at once with a plain answer the model can act on (« already done »). A write that only proposes a card
 //!   the person approves (`PROPOSING_TOOLS`: mail_bulk) is held to neither `writes` nor `same_tool`. A turn no run of the hub carries
@@ -443,7 +443,7 @@ pub fn page_read_tool(tool: &str) -> bool {
 }
 
 /// The bridge's tools that change something for the person.
-pub const WRITE_TOOLS: [&str; 20] = [
+pub const WRITE_TOOLS: [&str; 19] = [
     "calendar_add",
     "calendar_update",
     "calendar_delete",
@@ -460,7 +460,6 @@ pub const WRITE_TOOLS: [&str; 20] = [
     "delete_page",
     "create_audio",
     "create_podcast",
-    "tell_family",
     "send_files_to_agent",
     "give_file",
     // a file saved in the person's online documents (drives_write.rs, review C8)

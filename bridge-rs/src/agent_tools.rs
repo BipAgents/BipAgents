@@ -4,8 +4,7 @@
 //! it reads, else Bips); `list_voices` lists the voices the agent may give them; `create_page` and its kin keep the
 //! small web pages the agent makes for the person (pages.py); `mail_search`, `mail_read`, `mail_attachment` and
 //! `mail_draft` reach the mailboxes the person connected for it (mailbox.py); `start_task` starts a background task
-//! (jobs.rs); `tell_family` proposes a message to a person in the family, which the person sends
-//! or not from the app (family_news.rs, only for an install with a linked household).
+//! (jobs.rs). A linked household adds the family directory (family_news.rs).
 //!
 //! The agent's own Hermes calls it (an MCP server entry `bipagents` in its profile, with a token of its own), not its
 //! sandbox: nothing is opened to the containers, and the voice server stays on this machine's loopback. The text is cut
@@ -270,7 +269,7 @@ pub fn tools() -> &'static [Value] {
     &TOOL_LIST
 }
 
-/// The tools with the family's (`tell_family`, `family_members`: only for an install with a linked household).
+/// The tools with the family directory for linked households.
 static FAMILY_TOOL_LIST: LazyLock<Vec<Value>> = LazyLock::new(|| {
     let mut tools = TOOL_LIST.clone();
     tools.extend(crate::family_news::tools());
@@ -2905,8 +2904,8 @@ async fn mcp_call(
             }
         }
     }
-    if crate::family_news::TOOL_NAMES.contains(&name.as_str()) {
-        let mut result = or_failure(&name, crate::family_news::call_tool(&state.http, &state.config(), &agent, &name, &arguments).await);
+    if name == crate::family_news::FAMILY_MEMBERS {
+        let mut result = crate::family_news::directory(&state.config(), &agent.name);
         wrote(&agent.name, &name, &arguments, &mut result);
         return Ok(answer(result));
     }

@@ -399,7 +399,6 @@ pub fn feature_for_tool(tool: &str) -> Option<(&'static str, bool)> {
         "create_podcast" => ("podcast", false),
         "archive_records" => ("archives", false),
         "create_project_agent" => ("project", true),
-        "tell_family" => ("family", false),
         "start_task" => ("jobs", false),
         "routine_schedule" => ("routine", true),
         _ if t.starts_with("notebook_") || t == "notebook_fill" => ("carnet", false),

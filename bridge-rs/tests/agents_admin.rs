@@ -749,7 +749,7 @@ fn an_earlier_bridge_block_gets_the_rule_about_what_agents_read() {
     let folder = profiles(dir.path()).join(&agent.name);
     std::fs::create_dir_all(&folder).unwrap();
     let old = format!(
-        "Tu es Vie, ma personnalité à moi.\n\n{}\nLanguage: answer in the language your person writes in. When you write first (a routine, a report, a reminder), write in French.\n{}\n",
+        "Tu es Vie, ma personnalité à moi.\n\n{}\nLanguage: answer in the language your person writes in. When you write first (a routine, a report, a reminder), write in French.\nOld rule about tell_family.\n{}\n",
         souls::BLOCK_START,
         souls::BLOCK_END
     );
@@ -757,6 +757,7 @@ fn an_earlier_bridge_block_gets_the_rule_about_what_agents_read() {
     render_souls(&c);
     let soul = read_soul(&c, &agent).unwrap();
     assert!(soul.starts_with("Tu es Vie, ma personnalité à moi.") && soul.contains(souls::CONTENT_RULE));
+    assert!(!soul.contains("tell_family") && soul.contains(souls::DRAFT_RULE));
     assert_eq!(soul.matches(souls::REPLY_LANGUAGE_RULE).count(), 1);
     assert_eq!(souls::split_language(&soul).1.as_deref(), Some("fr"));
     assert!(soul.contains("write in French.") && soul.matches(souls::BLOCK_START).count() == 1);

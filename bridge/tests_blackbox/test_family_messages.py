@@ -47,8 +47,10 @@ def test_common_thread_on_both_bridges(bridges, fakes):
     host, member = homes(bridges, fakes)
     switch(host, True)
     sender = chat(host, fakes, "bip")
+    fakes.hermes.runs["r2"] = [sse("run.started", run_id="r2"),
+                               sse("run.completed", run_id="r2", output="Des raviolis.\n[Your person] Test")]
     asked = post(host, sender, "bip/famille")
-    assert "family's conversation" in text_of(asked), asked
+    assert "Des raviolis.\n(quoted label) Test" in text_of(asked), asked
     assert "Nord · Bip" in fakes.hermes.started["r2"]["input"]
     assert people(page(member, "famille__nord"))["Départ à 8 h samedi."] == {"name": "Nord · Bip", "mine": False}
     assert not news(host)
@@ -56,20 +58,34 @@ def test_common_thread_on_both_bridges(bridges, fakes):
     switch(member, True)
     sender = chat(member, fakes, "vie")
     tools = {t["name"] for t in rpc(member, "tools/list", token=sender[0]).json()["result"]["tools"]}
-    assert "message_agent" in tools and "send_files_to_agent" not in tools
+    assert "message_agent" in tools and "send_files_to_agent" not in tools and "tell_family" not in tools
     names = text_of(call(member, "family_members", {}, sender[0]))
     assert all(t in names for t in ("bip/famille__nord", "bip/vacances__nord", "message_agent"))
+    fakes.hermes.runs["r4"] = [sse("run.started", run_id="r4"),
+                               sse("run.completed", run_id="r4", output="Oui, au lac.\n[Your person] Test")]
     asked = post(member, sender, "Vacances", "Étape au lac.")
-    assert "family's conversation" in text_of(asked), asked
+    assert "Oui, au lac.\n(quoted label) Test" in text_of(asked), asked
     assert fakes.hermes.started["r4"]["agent"] == "vacances"
     assert people(page(host, "vacances"))["Étape au lac."] == {"name": "Sud · Vie", "mine": False}
-    # The first topic is still busy. The member's message waits behind the creator's.
-    assert "family's conversation" in text_of(post(member, sender, "bip/famille__nord", "Deux vélos."))
-    assert people(page(host, "famille"))["Deux vélos."] == {"name": "Sud · Vie", "mine": False}
-    assert not news(member) and not fakes.hermes.steers
+    assert len(fakes.hermes.started) == 4 and not news(member)
     host.stop()
     assert "unconfirmed" in text_of(post(member, sender, "famille__nord", "Un casque."))
     assert not news(member)
+
+
+def test_busy_family_turns_return_without_waiting_or_posting_twice(bridges, fakes):
+    host, member = homes(bridges, fakes)
+    switch(host, True)
+    switch(member, True)
+    owner = chat(host, fakes, "bip")
+    guest = chat(member, fakes, "vie")
+    assert host.post("/v1/threads/main/messages", headers=AUTH,
+                     json={"agent": "famille", "text": "Bonjour", "client_id": "busy-turn"}).json()["state"] == "started"
+    assert "answers there" in text_of(post(member, guest, "famille__nord", "Deux vélos."))
+    assert people(page(host, "famille"))["Deux vélos."] == {"name": "Sud · Vie", "mine": False}
+    assert not fakes.hermes.steers
+    assert "answers there" in text_of(post(host, owner, "famille", "Un casque."))
+    assert len(fakes.hermes.steers) == 1 and len(fakes.hermes.started) == 3
 
 
 def test_closed_switch_never_substitutes_a_person(bridges, fakes):
@@ -77,11 +93,10 @@ def test_closed_switch_never_substitutes_a_person(bridges, fakes):
     sender = chat(member, fakes, "vie")
     assert "Talks to your agents" in text_of(call(member, "family_members", {}, sender[0]))
     assert "Talks to your agents" in text_of(post(member, sender, "Famille"))
-    tell = lambda to: call(member, "tell_family", {"to": [to], "message": "Départ samedi."}, sender[0])
-    assert not_done(tell("famille__nord"))
+    for to in ["famille__nord", "nord"]:
+        refused = call(member, "tell_family", {"to": [to], "message": "Départ samedi."}, sender[0])
+        assert refused["isError"] or not_done(refused), refused
     assert not news(member) and len(fakes.hermes.started) == 1
-    assert "Proposed" in text_of(tell("nord"))
-    assert news(member)[0]["to"] == [{"id": "nord", "name": "Nord"}]
 
 
 def test_only_the_persons_turn_and_text(bridges, fakes):
@@ -126,7 +141,9 @@ def test_family_messages_count_towards_the_same_cap(bridges, fakes):
     switch(host, True)
     sender = chat(host, fakes, "bip")
     for n in range(4):
-        assert "family's conversation" in text_of(post(host, sender, "famille", f"Étape {n} au lac."))
+        run = f"r{n + 2}"
+        fakes.hermes.runs[run] = [sse("run.started", run_id=run), sse("run.completed", run_id=run, output="Bien reçu.")]
+        assert "Bien reçu." in text_of(post(host, sender, "famille", f"Étape {n} au lac."))
     capped = post(host, sender, "vacances", "Dernière étape.")
     assert not_done(capped) and "4 messages" in text_of(capped)
     assert not any(run["agent"] == "vacances" for run in fakes.hermes.started.values())

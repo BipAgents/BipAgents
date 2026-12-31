@@ -109,7 +109,7 @@ pub const RUNS_KEPT: usize = 60;
 const DAY: f64 = 86_400.0;
 
 /// The tools that are never the offer itself (§3b.3 « Jamais comme offre elle-même »), with the step they are.
-pub const NEVER: [(&str, &str); 21] = [
+pub const NEVER: [(&str, &str); 20] = [
     ("pay_with_card", "pay"),
     ("pay_with_link", "pay"),
     ("confirm_payment", "pay"),
@@ -118,7 +118,6 @@ pub const NEVER: [(&str, &str); 21] = [
     ("mail_reply", "send"),
     ("send_message", "send"),
     ("send_file_to_service", "send"),
-    ("tell_family", "share"),
     ("give_file", "share"),
     ("friends_card", "share"),
     ("meet", "share"),

@@ -1732,13 +1732,17 @@ pub(crate) fn relayed((status, payload): (u16, Value)) -> Response {
 
 /// Follows the relative's turn from her side: the approvals listed in her Boîte and pushed, its questions and the
 /// reply pushed, while her app isn't looking.
-pub(crate) async fn follow_from_here(state: AppState, id: String, cid: String, run_id: String) {
+/// Drop the optional signal as soon as the caller can no longer expect a live reply.
+pub(crate) async fn follow_from_here(
+    state: AppState, id: String, cid: String, run_id: String, mut following: Option<tokio::sync::oneshot::Sender<()>>,
+) {
     let started = now();
     let mut pushed: HashSet<String> = HashSet::new();
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
         let answer = to_owner(&state, &id, reqwest::Method::GET, &format!("conversations/{cid}/timeline?limit=1"), None).await;
         let Ok((200, page)) = answer else {
+            drop(following.take());
             if now() - started > TURN_MAX_SECONDS {
                 break;
             }
@@ -1881,7 +1885,7 @@ pub async fn relay_send(
             return Ok(relayed((status, answer)));
         };
         crate::shared_files::sent(&files);
-        state.spawn(follow_from_here(state.clone(), id.clone(), cid.clone(), run_id.clone()));
+        state.spawn(follow_from_here(state.clone(), id.clone(), cid.clone(), run_id.clone(), None));
         Ok(web::ok(json!({"client_id": body.client_id, "thread": cid, "tip": cid, "state": "started", "run_id": run_id})))
     }
     .await)

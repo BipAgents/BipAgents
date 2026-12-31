@@ -453,14 +453,16 @@ pub async fn running(state: &AppState, agent: &AgentConfig) -> Option<String> {
 // -- writing --------------------------------------------------------------------------------------------------------
 
 /// A personal agent uses the same common conversation, notifications and queue as its person.
-pub(crate) async fn from_agent(state: &AppState, id: &str, by: &str, text: &str, chain: &str) -> ApiResult<()> {
+pub(crate) async fn from_agent(state: &AppState, id: &str, by: &str, text: &str, chain: &str) -> ApiResult<Option<String>> {
     let name = state.households.name();
     let person = if name.is_empty() { by.to_string() } else { format!("{name} · {by}") };
     let client = format!("fam-{}", py::token_hex(16));
     let body = json!({"text": text, "person": person, "client_id": client});
     let config = state.config();
-    let local = config.agent(Some(id));
-    let answer = if let Some(agent) = local.filter(|_| is_common(&config, id)) {
+    let local = config.agent(Some(id)).filter(|_| is_common(&config, id));
+    // Listen before posting: even a reply that beats the POST response belongs to its exact turn.
+    let replies = state.family_replies.subscribe();
+    let answer = if let Some(agent) = local {
         crate::agent_hops::follow(&format!("send:{client}"), chain);
         member_post(state, agent, CREATOR, body.as_object().unwrap()).await?
     } else {
@@ -470,14 +472,50 @@ pub(crate) async fn from_agent(state: &AppState, id: &str, by: &str, text: &str,
         }
         answer
     };
+    let run = str_of(&answer, "run_id");
     match answer["state"].as_str() {
-        Some("started") if local.is_none() => {
-            state.spawn(shares::follow_from_here(state.clone(), id.into(), CID.into(), str_of(&answer, "run_id")));
-        }
-        Some("started" | "queued" | "steered" | "known") => {}
+        Some("started") if !run.is_empty() => {}
+        Some("started" | "queued" | "steered" | "known") => return Ok(None),
         _ => return Err(HttpError::new(502, "family message unconfirmed")),
     }
-    Ok(())
+    let stopped = local.is_none().then(|| {
+        // Keep following approvals even if the caller times out or the return path stops working.
+        let (end, stopped) = tokio::sync::oneshot::channel();
+        state.spawn(shares::follow_from_here(state.clone(), id.into(), CID.into(), run.clone(), Some(end)));
+        stopped
+    });
+    Ok(wait_for_reply(replies, id, &run, stopped).await)
+}
+
+/// Both the local hub and an owner's reply notification identify the turn. Never take the last line of the
+/// conversation instead: it can already be another member's answer.
+async fn wait_for_reply(
+    mut replies: tokio::sync::broadcast::Receiver<(String, String, String)>,
+    id: &str,
+    run: &str,
+    stopped: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Option<String> {
+    let reply = async {
+        while let Ok((agent, turn, text)) = replies.recv().await {
+            if agent == id && turn == run {
+                let words = crate::rooms::room_text(crate::no_reply::words_of(&text)).0;
+                return (!crate::background_turn::is_silent(&words)).then_some(words);
+            }
+        }
+        None
+    };
+    let lost = async {
+        match stopped {
+            Some(end) => { let _ = end.await; }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        words = reply => words,
+        _ = lost => None,
+        _ = tokio::time::sleep(Duration::from_secs_f64(crate::agent_messages::ANSWER_SECONDS)) => None,
+    }
 }
 
 /// A member's message (`POST /family/s/{agent}/conversations/family/messages`): into the main thread as the creator's
@@ -578,6 +616,9 @@ pub fn started(state: &AppState, agent: &AgentConfig, run_id: &str, author: &Aut
         })
         .await;
         listener.close();
+        if author_c.is_creator() {
+            let _ = state_c.family_replies.send((agent_c.name.clone(), run.clone(), output.clone()));
+        }
         if followed.is_err() {
             let _ = state_c.hermes.stop_run(&agent_c, &run).await;
         }
@@ -723,9 +764,13 @@ async fn told(State(state): State<AppState>, headers: HeaderMap, body: Bytes) ->
     let run: String = tk::str_or_empty(body.get("run_id")).chars().take(80).collect();
     if kind == "turn" {
         if !run.is_empty() {
-            state.spawn(shares::follow_from_here(state.clone(), id, CID.to_string(), run));
+            state.spawn(shares::follow_from_here(state.clone(), id, CID.to_string(), run, None));
         }
         return Ok(web::ok(json!({"ok": true})));
+    }
+    // The calling agent also gets the reply when the member has the conversation open.
+    if kind == "reply" && !run.is_empty() {
+        let _ = state.family_replies.send((id.clone(), run.clone(), tk::str_or_empty(body.get("text"))));
     }
     if state.presence.viewing(&id, CID) {
         return Ok(web::ok(json!({"ok": true, "pushed": false})));
@@ -935,6 +980,21 @@ async fn go_away(state: &AppState, agent: &AgentConfig) -> anyhow::Result<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_started_turn_can_answer_and_only_within_the_call() {
+        let (tx, rx) = tokio::sync::broadcast::channel(4);
+        tx.send(("other".into(), "r1".into(), "Wrong agent".into())).unwrap();
+        tx.send(("family".into(), "r2".into(), "Wrong turn".into())).unwrap();
+        let start = tokio::time::Instant::now();
+        assert_eq!(wait_for_reply(rx, "family", "r1", None).await, None);
+        assert_eq!(start.elapsed(), Duration::from_secs_f64(crate::agent_messages::ANSWER_SECONDS));
+        let (end, stopped) = tokio::sync::oneshot::channel();
+        drop(end);
+        let start = tokio::time::Instant::now();
+        assert_eq!(wait_for_reply(tx.subscribe(), "family", "r1", Some(stopped)).await, None);
+        assert!(start.elapsed().is_zero());
+    }
 
     /// Review of carnet-no-health (a): whose turn a run is, for the health the family's agent files, only when known
     /// for sure. A run no member's entry holds is the creator's only when his own message started it; any other (a

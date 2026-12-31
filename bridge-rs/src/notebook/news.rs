@@ -12,8 +12,8 @@
 //! - the agents that wrote that page before (the history log; a reader is not counted);
 //! - the private health part: only the agents the person gave their health to, whatever the page;
 //! - never an agent other people talk to (vault::others_facing: the family's agent, a project agent, an agent shared
-//!   with relatives or linked to another household): a person's own news never reaches them (family news keep their
-//!   own way, tell_family with the person's approval); and nothing is queued from such an agent's writes either
+//!   with relatives or linked to another household): a person's own news never reaches them;
+//!   nothing is queued from such an agent's writes either
 //!   (what other people told it is not pushed into the person's own agents' turns);
 //! - never an agent with the Carnet off, never the writer itself;
 //! - never a new agent before its first turn (`start`, called by agents_admin::create_agent; the 30/10 bench: a

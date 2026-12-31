@@ -252,7 +252,7 @@ pub const COMMON_FIRST: [&str; 30] = [
     "mcp__bipagents__start_task",
     // the person's words to the right task and a task's key comments (jobs.rs, key_comments.rs, 09/12): in view for
     // every kind — behind the search a call by name ends on the in-view tool of the longest common prefix
-    // (`start_task`, `tell_family`), the words never reaching the task (review of 09/12)
+    // (`start_task`), the words never reaching the task (review of 09/12)
     "mcp__bipagents__stop_task",
     "mcp__bipagents__tell_person",
     "mcp__bipagents__tell_task",
@@ -308,7 +308,6 @@ pub fn kind_diet(kind: &str) -> KindDiet {
                 "start_task",
                 "create_page",
                 "map_image",
-                "tell_family",
                 "mail_search",
             ],
             compact_skills: &[
@@ -328,7 +327,6 @@ pub fn kind_diet(kind: &str) -> KindDiet {
                 "weather",
                 "start_task",
                 "create_page",
-                "tell_family",
             ],
             compact_skills: &[
                 "autonomous-ai-agents",
@@ -348,7 +346,6 @@ pub fn kind_diet(kind: &str) -> KindDiet {
                 "create_page",
                 "start_task",
                 "mail_search",
-                "tell_family",
             ],
             compact_skills: &["autonomous-ai-agents", "software-development", "social-media", "creative", "media"],
         },
@@ -362,7 +359,6 @@ pub fn kind_diet(kind: &str) -> KindDiet {
                 "weather",
                 "start_task",
                 "create_page",
-                "tell_family",
             ],
             compact_skills: &[
                 "autonomous-ai-agents",
@@ -602,7 +598,7 @@ pub fn fits(tool: &Value, arguments: &crate::Dict) -> bool {
 /// Tools that act or propose a card for the person: a call with another tool's arguments is never run as that other
 /// tool when either is one of these (2026-10-30 bench, DeepSeek: a task proposal written with `propose_agent`'s
 /// arguments made an agent card). The call then fails on its own tool's arguments and the model calls the right one.
-pub const NEVER_REROUTED: [&str; 12] = [
+pub const NEVER_REROUTED: [&str; 11] = [
     "propose_agent",
     "propose_team",
     "propose_room",
@@ -611,7 +607,6 @@ pub const NEVER_REROUTED: [&str; 12] = [
     "create_project_agent",
     "rename_yourself",
     "start_task",
-    "tell_family",
     // a plan's card (plans.rs)
     crate::plans::TOOL_NAME,
     // an offer's card (plans/offers.rs)
@@ -1045,7 +1040,6 @@ mod tests {
     fn the_guide_keeps_the_daily_regime_plus_its_cards() {
         // 2026-10-30: the offer's first agent made the guide lost mail, notes, calendar… (real day 11/16)
         let mut tools: Vec<String> = kind_diet("daily").direct.iter().map(|s| s.to_string()).collect();
-        tools.retain(|t| t != "tell_family"); // an install without family: the daily kind's twelve
         tools.push("mail_read".into());
         let daily = diet("daily", &tools, false, false, false);
         tools.extend(names(&["propose_agent", "propose_team", "suggest_switch", "propose_room", "propose_profile"]));
@@ -1104,10 +1098,10 @@ mod tests {
     }
 
     /// Review of 09/12: the tools that route the person's words to a task and a task's key comments are in view for
-    /// every kind: behind the search a call by name lands on `start_task` or `tell_family` (the longest common prefix).
+    /// every kind: behind the search a call by name lands on `start_task` (the longest common prefix).
     #[test]
     fn the_task_words_tools_are_in_view_for_every_kind() {
-        let tools = names(&["start_task", "tell_task", "stop_task", "tell_person", "tell_family"]);
+        let tools = names(&["start_task", "tell_task", "stop_task", "tell_person"]);
         for kind in crate::souls::CATEGORIES.iter().chain(["guide", "custom"].iter()) {
             let d = diet(kind, &tools, false, false, false);
             for tool in ["tell_task", "stop_task", "tell_person"] {

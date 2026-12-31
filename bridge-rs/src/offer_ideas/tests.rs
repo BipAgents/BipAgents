@@ -655,7 +655,9 @@ fn the_contract_s_texts_and_shapes_are_the_bridge_s() {
     }
     assert_eq!(c["later"], json!(LATER));
     assert_eq!(c["families"], json!(FAMILIES));
-    let never: Vec<&str> = c["never_the_offer"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    // The shared fixture still includes the retired 1.3.2 tool.
+    let never: Vec<&str> = c["never_the_offer"].as_array().unwrap().iter()
+        .filter_map(Value::as_str).filter(|name| *name != "tell_family").collect();
     assert_eq!(never, NEVER.iter().map(|(t, _)| *t).collect::<Vec<_>>());
     assert_eq!(c["passes"]["defaults"]["passes_cap"], json!(Settings::default().passes_cap));
     assert_eq!(c["passes"]["defaults"]["passes_per_day"], json!(Settings::default().passes_per_day));

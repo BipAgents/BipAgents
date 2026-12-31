@@ -127,7 +127,7 @@ def test_watching_sends_no_input_and_taking_over_does(hermes_desktop):
         ws.send(UPDATE + KEY + POINTER + ENCODINGS)
         assert wait_until(lambda: bytes(desktop.received).endswith(ENCODINGS))
         assert bytes(desktop.received) == b"RFB 003.008\n\x01\x01" + UPDATE + ENCODINGS            # no input
-        assert recv_bytes(ws, 5) == b"frame"
+        assert recv_bytes(ws, 5).startswith(b"frame")   # (two may come as one: public CI, 31/12)
         assert (folder / "activity").exists()          # watched: Hermes keeps the desktop up
         taken = bridge.post("/v1/agents/coach/desktop/control", headers=AUTH, json={"take": True})
         assert taken.json() == {"holder": "human", "you_hold": True}

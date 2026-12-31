@@ -40,7 +40,7 @@ fn dump_the_bridge_share_of_a_prompt() {
     let blocks = json!({
         "language_block_en": souls::language_block(Some("en")),
         "CONTENT_RULE": souls::CONTENT_RULE, "AI_RULE": souls::AI_RULE, "CARE_RULE": souls::CARE_RULE,
-        "FAMILY_RULE": souls::FAMILY_RULE, "DRAFT_RULE": souls::DRAFT_RULE, "PLAIN_RULE": souls::PLAIN_RULE,
+        "DRAFT_RULE": souls::DRAFT_RULE, "PLAIN_RULE": souls::PLAIN_RULE,
         "FILES_RULE": souls::FILES_RULE, "LONG_WORK_RULE": souls::LONG_WORK_RULE, "VISUAL_RULE": souls::VISUAL_RULE,
         "NOTEBOOK_RULE": souls::NOTEBOOK_RULE, "ARCHIVES_RULE": souls::ARCHIVES_RULE, "HEALTH_RULE": souls::HEALTH_RULE,
         "SHARED_MEMORY_RULE": souls::SHARED_MEMORY_RULE, "SHARED_MEMORY_HEALTH_RULE": souls::SHARED_MEMORY_HEALTH_RULE,

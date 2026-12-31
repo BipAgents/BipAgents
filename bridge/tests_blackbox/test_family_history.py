@@ -16,7 +16,7 @@ def link(a, b):
 
 
 def propose(bridge, pid, to, text):
-    """A proposal as `tell_family` keeps it (the agent's MCP call is covered by the Rust tests)."""
+    """A pending proposal left by an older bridge."""
     path = bridge.state_dir / "family-news.json"
     data = json.loads(path.read_text()) if path.exists() else {}
     data.setdefault("proposals", []).append({"id": pid, "agent": "vie", "text": text, "to": to, "created": time.time()})

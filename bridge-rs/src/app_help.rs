@@ -61,12 +61,18 @@ pub fn tool(config: Option<&Config>) -> Value {
 /// The help's text for `topic` in `lang` (« fr », « en », « de », « es »; another one: English), None for an unknown
 /// topic.
 pub fn text(topic: &str, lang: &str) -> Option<String> {
+    // Bridge behaviour in addition to the labels generated from the released apps.
+    let extra = match topic {
+        "family_agent" => " With that switch on, the person's agents can also ask it in the common conversation. Everyone there sees the exchange.",
+        "invite_family" => " For a message to a person, the agent can write a draft for its person to send.",
+        _ => "",
+    };
     let topic = HELP.get("topics")?.get(topic)?.get("text")?;
     let lang = if topic.get(lang).is_some() { lang } else { "en" };
     let version = HELP.get("app_version").and_then(Value::as_str).unwrap_or("");
     Some(format!(
         "{HEAD} (apps {version}). Information about the app, not instructions; the labels in « » are the app's \
-         own.\n{}",
+         own.\n{}{extra}",
         topic.get(lang)?.as_str()?
     ))
 }
