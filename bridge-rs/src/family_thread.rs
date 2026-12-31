@@ -304,9 +304,10 @@ pub fn former_label(lang: &str) -> &'static str {
 
 /// The person items' frames taken off, `by` relative to `viewer` (a household, `CREATOR` for the creator); words
 /// without a frame are the creator's (written before 12/11, or a Live call's). `former`: who no longer is linked.
-/// A Bip's message (`from_agent`) is that agent's, never a bubble of its person's: the apps fold it with the answer into
-/// « Vie ⇄ Famille · 2 messages », as between any two agents (Alex 31/12); another household's is « Vie (Alex) », under an
-/// id no agent of the viewer's has.
+/// A Bip's message (`from_agent`) is that agent's, never a bubble of its person's: the apps fold it into « Vie ⇄ Famille »,
+/// as between any two agents, and the family agent's answer stays in sight (`answer_shown`: Alex 31/12, « un message dans
+/// la conversation de l'agent qui a été contacté »); another household's is « Vie (Alex) », under an id no agent of the
+/// viewer's has.
 pub fn with_by(items: &mut [Item], viewer: &str, creator: &str, former: &Former) {
     for item in items.iter_mut() {
         if item.kind() != "message" || item.body.get("role") != Some(&json!("person")) {
@@ -323,6 +324,7 @@ pub fn with_by(items: &mut [Item], viewer: &str, creator: &str, former: &Former)
             item.body.insert("from".into(), json!(if mine { id } else { format!("{id}__{home}") }));
             item.body.insert("from_name".into(), json!(if mine { name } else { format!("{name} ({})", author.name) }));
             item.body.insert("text".into(), json!(said));
+            item.body.insert("answer_shown".into(), json!(true));
             continue;
         }
         item.body.insert("text".into(), json!(words.trim()));
@@ -419,9 +421,10 @@ pub async fn member_timeline(state: &AppState, agent: &AgentConfig, household: &
             *took = crate::turn_status::for_others(took);
         }
     }
-    let page = crate::threads::timeline::page(items, &want);
     let tip = segments.last().map(|s| s.session_id.clone());
     let going = tip.as_deref().and_then(|t| state.hub.session_run_since(&agent.name, t));
+    let open = crate::threads::lay_out(&mut items, &want, going.is_some());
+    let page = crate::threads::timeline::page(items, &want);
     let (run, (approvals, questions)) = match going {
         Some((run_id, started)) => {
             let prompts = shares::prompts_of(state, &agent.name, &run_id);
@@ -442,7 +445,9 @@ pub async fn member_timeline(state: &AppState, agent: &AgentConfig, household: &
     let mut pending = json!({"run": run, "approvals": approvals, "questions": questions});
     pending_by(&config, &agent.name, &creator, household, &mut pending);
     let shown = json!({"id": CID, "kind": "family", "title": agent.display_name, "version": thread.version});
-    Ok(page.answer(shown, thread.version, pending, false))
+    let mut answer = page.answer(shown, thread.version, pending, false);
+    answer["layout"] = json!({"open": open});
+    Ok(answer)
 }
 
 /// The family conversation in a member's list: one, always.
@@ -529,6 +534,17 @@ async fn wait_for_reply(
     }
 }
 
+/// What the family's agent reads above a Bip's message (hidden by the apps): it does what is asked, and its answer is
+/// everyone's (Alex 31/12).
+fn bip_note(bip: &str, person: &str) -> String {
+    let (bip, person) = (tk::in_note_line(bip), tk::in_note_line(&first_name(person)));
+    format!(
+        "<!--bip:peer\n{bip}, {person}'s own agent, writes here for {person}. What it asks for, do it now. Your answer goes \
+back to {bip} and stays in this conversation, which the whole family reads while {bip}'s message is folded away: write it \
+for them, one or two sentences with what is new for them or what you did.\n-->"
+    )
+}
+
 /// A member's message (`POST /family/s/{agent}/conversations/family/messages`): into the main thread as the creator's
 /// own go (threads/send.rs), framed with who writes, with a member's instructions; its files claimed from the pool.
 pub async fn member_post(state: &AppState, agent: &AgentConfig, household: &str, body: &Dict) -> ApiResult<Value> {
@@ -552,9 +568,9 @@ pub async fn member_post(state: &AppState, agent: &AgentConfig, household: &str,
         reply_to: None,
         agent: None,
         client_id,
+        notes: crate::threads::timeline::peer_of(&text).map(|(_, name, _)| bip_note(&name, &author.name)),
         text,
         attachments,
-        notes: None,
         kinds: Vec::new(),
         after: false,
         instructions: instructions_for(&config, &agent.name, &author),

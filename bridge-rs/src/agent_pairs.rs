@@ -529,7 +529,10 @@ pub fn framed(asker: &AgentConfig, message: &str) -> String {
     format!(
         "<!--bip:pair\nThis is your own conversation with {name} (@{}), another agent of your person: your person \
 doesn't read it. Answer {name} here, in text. When you need your person (a decision, something only they know), say \
-so in your answer: {name} asks them. Actions that need your person's approval are asked as usual.\n-->\n{}",
+so in your answer: {name} asks them. Actions that need your person's approval are asked as usual. What {name} asks you to \
+do, do it now. When you did something in this turn (added, changed, planned, sent, made), end your answer with \
+<tell>one or two sentences to your person: what you did</tell>, shown in your own conversation with them; never after a \
+mere question or news.\n-->\n{}",
         asker.name,
         crate::agent_messages::signed(asker, message)
     )
@@ -611,6 +614,7 @@ fn holders() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
 /// another exchange, the ask waits `BUSY_WAIT` at most, then is `Queued`.
 /// `family`: the family's agent asks, and for whom (the target's note: `framed_for`): then the target answers in a guest
 /// turn (Alex 21/11: what comes from someone else runs as a guest turn).
+/// `tell`: what the target did, said in its own conversation with the person (`tell_person`).
 /// `origin`: the originating conversation/task of a personal agent's ask, so tasks launched from the target's pair turn
 /// stay visible to `pending.tasks` and stop with the originating conversation. Ignored for family/guest turns so
 /// restricted boundaries are never crossed.
@@ -626,13 +630,14 @@ pub async fn ask_from_origin(
     chain: Option<&str>,
     family: Option<&FamilyAsk>,
     origin: Option<Origin>,
+    tell: Option<crate::background_turn::Pipeline>,
 ) -> Answer {
     let guest = family.map(|_| crate::agent_shares::guest_tools(&crate::agent_shares::RELATIVE_TOOLS));
     let origin = if guest.is_some() { None } else { origin };
     // the asker's own conversation it asks from, when it is one of the person's
     let session = origin.as_ref().and_then(|o| crate::jobs::caller_session(hub.as_ref(), config, &asker.name, o.run.as_deref()));
     let input = framed_for(asker, message, family);
-    let asked = Asked { asker: &asker.name, said: message, input, guest, chain, origin, session };
+    let asked = Asked { asker: &asker.name, said: message, input, guest, chain, origin, session, tell: tell.filter(|_| family.is_none()) };
     ask_with(http, hub, config, target, asked, wait).await.0
 }
 
@@ -657,7 +662,7 @@ pub async fn ask_household(
     let signed = format!("Message from {name} (@{remote}): {}", agent_words(message.trim()));
     let input = format!("{}{signed}", household_note(shown, remote));
     let tools = crate::agent_shares::guest_tools(&crate::agent_shares::RELATIVE_TOOLS);
-    let asked = Asked { asker: remote, said: message, input, guest: Some(tools), chain: None, origin: None, session: None };
+    let asked = Asked { asker: remote, said: message, input, guest: Some(tools), chain: None, origin: None, session: None, tell: None };
     ask_with(http, hub, config, target, asked, wait).await
 }
 
@@ -671,6 +676,8 @@ struct Asked<'a> {
     chain: Option<&'a str>,
     origin: Option<Origin>,
     session: Option<String>,
+    /// Where the target's `<tell>` goes (None: a guest's turn, nothing told).
+    tell: Option<crate::background_turn::Pipeline>,
 }
 
 /// The ask, its turn in the target's conversation of the pair (one at a time): the answer within `wait`, and while
@@ -683,7 +690,7 @@ async fn ask_with(
     asked: Asked<'_>,
     wait: f64,
 ) -> (Answer, Option<tokio::sync::oneshot::Receiver<Answer>>) {
-    let Asked { asker, said: message, input, guest, chain, origin, session } = asked;
+    let Asked { asker, said: message, input, guest, chain, origin, session, tell } = asked;
     let id = pair_id(asker, &target.name);
     let key = lock_key(&id, &target.name);
     let lock = turn_lock(&key);
@@ -729,6 +736,13 @@ async fn ask_with(
             crate::peers::household_turn_ended(mark);
         }
         holders().remove(&key);
+        let (answer, told) = match answer {
+            Answer::Text(text) => {
+                let (text, told) = told_apart(&text);
+                (Answer::Text(text), told)
+            }
+            other => (other, None),
+        };
         let at = py::time_time();
         // the asker's call over before (`Waiting`, `Queued`): it has not read this answer
         let session = session.filter(|_| !tx.is_closed());
@@ -740,8 +754,11 @@ async fn ask_with(
             Answer::NotDelivered => keep("notice", "message not delivered", None),
             Answer::Waiting | Answer::Cycle | Answer::Queued => Ok((0, 0)),
         };
-        if let Err(exc) = kept {
+        if let Err(exc) = &kept {
             tracing::warn!(agent = %asker, target = %target.name, error = %exc, "agent pair: the answer not kept");
+        }
+        if let (Some(text), Some(pipeline), Ok((message, _))) = (told, &tell, &kept) {
+            tell_person(pipeline, &config, &asker, &target, format!("pair:{id}:{message}"), text).await;
         }
         let _ = tx.send(answer);
     });
@@ -1072,6 +1089,45 @@ fn ended(output: &str) -> (Answer, Option<&'static str>) {
     (answer_of(words), None)
 }
 
+/// The target's answer, and what it tells its person of what it did (`framed`'s `<tell>`), taken off it.
+fn told_apart(text: &str) -> (String, Option<String>) {
+    static TELL: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?is)\s*<tell>\s*(.*?)\s*(?:</tell>|$)").expect("valid regex"));
+    let told = TELL.captures(text).map(|c| c[1].to_string()).filter(|t| !crate::background_turn::is_silent(t));
+    let answer = TELL.replace_all(text, "").trim().to_string();
+    (if answer.is_empty() { told.clone().unwrap_or_default() } else { answer }, told)
+}
+
+/// What `target` did for `asker`, said in its own conversation with its person (Alex 31/12: « une action et un message
+/// dans la conversation de l'agent qui a été contacté »), without a push: they are talking with `asker`, which tells them
+/// too. Never where others read it.
+async fn tell_person(pipeline: &crate::background_turn::Pipeline, config: &Config, asker: &str, target: &AgentConfig, key: String, text: String) {
+    let session = pipeline.tip(target, "main").await;
+    if crate::agent_messages::others_read(config, &target.name, Some(&session)).is_some() {
+        return;
+    }
+    let name = config.agent(Some(asker)).map_or(asker, crate::agent_files::shown);
+    let title = match crate::names::person_lang(config, Some(&target.name)) {
+        "fr" => format!("Demandé par {name}"),
+        "de" => format!("Von {name} gefragt"),
+        "es" => format!("Pedido por {name}"),
+        _ => format!("Asked by {name}"),
+    };
+    let told = crate::background_turn::Delivery {
+        agent: target.clone(),
+        session,
+        key,
+        title,
+        text,
+        as_written: false,
+        seen: true, // it reads its exchanges with the person's next message there (`take_note`)
+        run_id: None,
+        notify: false,
+        files: Vec::new(),
+    };
+    pipeline.deliver(&told).await;
+}
+
 fn answer_of(output: &str) -> Answer {
     let output = crate::spoken::strip(output); // the words, never a hidden spoken version (spoken.rs)
     let text = tk::strip(&output);
@@ -1184,6 +1240,16 @@ mod tests {
         assert_eq!(answer_to(&http(409, r#"{"error": {"code": "session_busy"}}"#)), Answer::Unreachable);
         assert_eq!(answer_to(&http(503, "")), Answer::Unreachable);
         assert_eq!(answer_to(&HermesError::ReadTimeout), Answer::Unreachable);
+    }
+
+    #[test]
+    fn what_it_did_is_told_apart_from_its_answer() {
+        let of = |text: &str| told_apart(text);
+        assert_eq!(of("Sept heures."), ("Sept heures.".into(), None));
+        assert_eq!(of("Fait.\n\n<tell>\nSéance ajoutée.\n</tell>"), ("Fait.".into(), Some("Séance ajoutée.".into())));
+        assert_eq!(of("Fait. <Tell>Séance ajoutée."), ("Fait.".into(), Some("Séance ajoutée.".into())));
+        assert_eq!(of("<tell>Séance ajoutée.</tell>"), ("Séance ajoutée.".into(), Some("Séance ajoutée.".into())));
+        assert_eq!(of("Sept heures.<tell></tell>"), ("Sept heures.".into(), None));
     }
 
     #[test]

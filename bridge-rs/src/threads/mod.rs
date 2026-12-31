@@ -2191,16 +2191,22 @@ fn conversation_page(
         items.retain(|i| !gone.contains(&i.id));
         &kept_days
     };
-    let shown = timeline::range(&items, want);
-    let decided = layout::layout(&items, shown.clone(), running);
-    let open = open_on_page(&items, decided.open, &shown);
-    for (n, fields) in decided.fields {
-        items[n].body.insert("layout".into(), Value::Object(fields));
-    }
+    let open = lay_out(&mut items, want, running);
     let page = timeline::page(items, want).with_days(days);
     // a sent message no turn took (nothing runs here now, Hermes never stored it): « Pas envoyé », not « being sent »
     let page = if running { page } else { page.with_lost() };
     (page, open)
+}
+
+/// The layout of the items `want` asks for, put on them; what the page says of it (`layout.open`).
+pub(crate) fn lay_out(items: &mut [Item], want: &Want, running: bool) -> Option<String> {
+    let shown = timeline::range(items, want);
+    let decided = layout::layout(items, shown.clone(), running);
+    let open = open_on_page(items, decided.open, &shown);
+    for (n, fields) in decided.fields {
+        items[n].body.insert("layout".into(), Value::Object(fields));
+    }
+    open
 }
 
 /// The page's `layout.open`: the first item of the turn going on, named among the page's items (the page's first when

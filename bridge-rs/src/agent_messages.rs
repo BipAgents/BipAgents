@@ -612,6 +612,7 @@ with {} first (it tells you the path {shown} reads it at), then write again with
     };
     let asked = crate::agent_pairs::ask_from_origin(
         http, hub, config, agent, &target, &message, ANSWER_SECONDS, Some(&chain), family, origin,
+        Some(crate::background_turn::Pipeline::of(state)),
     )
     .await;
     // where its answer is kept when it comes later: the person opens the pair's conversation, the family can't

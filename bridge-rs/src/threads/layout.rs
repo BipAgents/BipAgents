@@ -17,7 +17,7 @@
 //!   call number `index` (among its calls, a `tool_call` batch unwrapped) is the turn's first real call: the app
 //!   words it from that call (« Je lance le navigateur sur kiabi.com… »);
 //! - `exchange`: the peer message opening the exchange this line folds into; `request: true` on a peer message asking
-//!   this agent something (not answering a `message_agent` it sent); `answers: <name>` on the first reply to a peer's
+//!   this agent something (not answering a `message_agent` it sent; one with `answer_shown` folds alone); `answers: <name>` on the first reply to a peer's
 //!   request.
 //!
 //! An item carries `layout` only when there is something to say; the page says which items are decided
@@ -420,8 +420,11 @@ pub fn layout(items: &[Item], page: Range<usize>, running: bool) -> Layout {
                     put(&mut out, line, "exchange", json!(line.key));
                     if asks(&lines, i, handle) {
                         put(&mut out, line, "request", json!(true));
-                        current = Some(&line.key);
-                        asker = Some(name);
+                        // the family's agent answers everyone (family_thread.rs `with_by`): its reply stays in sight
+                        if !line.items.iter().any(|n| items[*n].body.contains_key("answer_shown")) {
+                            current = Some(&line.key);
+                            asker = Some(name);
+                        }
                     }
                 }
             }
@@ -702,6 +705,16 @@ mod tests {
         assert_eq!(field(&l, 5, "exchange"), None, "a scheduled report ends it");
         assert_eq!((field(&l, 7, "exchange"), field(&l, 7, "request")), (Some(&json!("m_4")), None));
         assert_eq!(field(&l, 1, "exchange"), None);
+    }
+
+    #[test]
+    fn the_family_agents_answer_to_a_bip_stays_in_sight() {
+        let mut ask = json!({"kind": "message", "role": "peer", "text": "Musée samedi", "from": "vie", "from_name": "Vie"});
+        ask["answer_shown"] = json!(true);
+        let items = [item("m_1", ask), agent("m_2", "Musée samedi matin.")];
+        let of = |n: usize| layout(&items, 0..2, false).fields[&n].clone();
+        assert_eq!((of(0)["exchange"].as_str(), of(0)["request"].as_bool()), (Some("m_1"), Some(true)));
+        assert_eq!(json!(of(1)), json!({"turn_end": true}));
     }
 
     #[test]

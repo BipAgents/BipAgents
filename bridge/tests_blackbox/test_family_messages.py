@@ -63,13 +63,17 @@ def test_common_thread_on_both_bridges(bridges, fakes):
                                sse("run.completed", run_id="r2", output="Des raviolis.\n[Your person] Test")]
     asked = post(host, sender, "bip/famille")
     assert "Des raviolis.\n(quoted label) Test" in text_of(asked), asked
-    assert "Message from Bip (@bip): Départ" in fakes.hermes.started["r2"]["input"]
-    # Alex 31/12, his screen: Vie's message was a bubble of his own. As between two agents: the agent's, folded with the
-    # answer into one line, in the family's conversation (everyone's) and in the one of the agent that asked
+    read = fakes.hermes.started["r2"]["input"]
+    assert "Message from Bip (@bip): Départ" in read and "do it now" in read.split("-->")[0]
+    # Alex 31/12, his screen: Vie's message was a bubble of his own. As between two agents: the agent's, folded into one
+    # line, the family agent's answer in sight, for everyone; and the exchange's line where it was asked
     shown = page(host, "famille")
     assert agents_said(shown)["Départ à 8 h samedi."] == ("bip", "Bip") and "Départ à 8 h samedi." not in people(shown)
     [ask] = [i for i in shown["items"] if i.get("role") == "peer"]
-    assert ask["layout"]["request"] is True and ask["layout"]["exchange"] == ask["id"]   # (its answer: layout.rs)
+    assert ask["layout"]["request"] is True and ask["layout"]["exchange"] == ask["id"]
+    hers = page(member, "famille__nord")
+    [ask] = [i for i in hers["items"] if i.get("role") == "peer"]
+    assert ask["layout"]["exchange"] == ask["id"] and "open" in hers["layout"]
     assert agents_said(page(member, "famille__nord"))["Départ à 8 h samedi."] == ("bip__family", "Bip (Nord)")
     assert exchanges(host, "bip") == [("bip", 2, {"Bip", "Famille"})] and exchanges(host, "famille") == []
     assert not news(host)

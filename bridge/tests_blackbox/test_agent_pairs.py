@@ -92,6 +92,30 @@ def test_a_message_between_two_agents_lands_in_their_own_conversation(bridges, f
     assert bridge.get("/v1/agent-pairs/p000000000000", headers=AUTH).status_code == 404
 
 
+def test_what_an_agent_did_for_another_is_told_in_its_own_conversation(bridges, fakes):
+    """Alex 31/12: « quand ça demande quelque chose, un message entre agents déclenche une action et un message dans la
+    conversation de l'agent qui a été contacté »: its own words (`<tell>`), once, no push; a mere answer adds nothing."""
+    bridge = bridges.new()
+    bridge.config["agents"].pop("Wellness", None)
+    linked(bridge, fakes, [{"from": "quotidien", "to": "coach"}])
+    fakes.hermes.add_session("botchat-coach", [], title="Bot Chat", agent="coach", last_active=1.0)
+
+    def told():
+        page = bridge.get("/v1/threads/main/timeline", params={"agent": "coach"}, headers=AUTH).json()
+        return [(i["title"], i["text"]) for i in page["items"] if i["kind"] == "boite"]
+
+    fakes.hermes.run_output = "Sept heures."
+    ask(bridge, "quotidien", target="bip/coach", message="Combien d'heures a-t-il dormi ?")
+    run = [r for r in fakes.hermes.started.values() if r["agent"] == "coach"][-1]
+    assert "do it now" in run["input"].split("-->")[0] and told() == []
+    fakes.hermes.run_output = "C'est fait, séance à 18 h.\n\n<tell>J'ai ajouté ta séance de jeudi à 18 h.</tell>"
+    text, failed = ask(bridge, "quotidien", target="bip/coach", message="Ajoute une séance jeudi.")
+    assert not failed and "C'est fait, séance à 18 h." in text and "tell>" not in text and "J'ai ajouté" not in text
+    assert wait_until(lambda: told() == [("Demandé par Quotidien", "J'ai ajouté ta séance de jeudi à 18 h.")]), told()
+    [pair] = bridge.get("/v1/agent-pairs", params={"agent": "coach"}, headers=AUTH).json()["pairs"]
+    assert pair["last"]["text"] == "C'est fait, séance à 18 h."
+
+
 def test_a_relative_never_sees_the_pair_conversation(bridges, fakes):
     a = household(bridges, fakes, "alex", ["quotidien", "coach"])
     b = household(bridges, fakes, "marie", ["vie"])
