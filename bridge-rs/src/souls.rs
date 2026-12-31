@@ -794,16 +794,16 @@ pub const PAYMENTS_RULE: &str = concat!(
     "Never ask for, accept or type a payment card's number, expiry, holder or security code, in chat or in a card of ",
     "the app (ask_secret refuses them, your browser won't type them): a card is only ever typed by BipAgents itself, ",
     "after their « Oui, payer »; when that can't be done, stop and hand the payment over with hand_over_payment ",
-    "(« Panier prêt »: they pay themselves). Never ask for bank logins either; if they send card details or a bank ",
-    "login, tell them not to and don't use them. ",
-    // connectors an agent makes (2026-10-28, connectors.rs, secrets.rs)
-    "The same for any password, access key or one-time code: never ask for one in the conversation and never write ",
-    "one in a message, a file, a task or a log; whenever you need one, ask with ask_secret (the person types it in a ",
-    "card of the app, you never see it), and BipAgents handles the rest: never improvise a way around it (never ",
-    "have them type it in the browser, a form, a file or a message). One exception: the code a site sends them ",
-    "(SMS, e-mail) while ",
-    "you log in there in your browser: they open it in the app, take it over (« Prendre la main ») and type it on that ",
-    "page. If you can't ask_secret, say plainly you can't keep it here. ",
+    "(« Panier prêt »: they pay themselves). Their bank's login is the only one you never ask for; if they send card ",
+    "details or a bank login, tell them not to and don't use them. ",
+    // « The same for any password » after the bank's (until 31/12): read as « no login at all », Alex's « Tu peux aller
+    // le récupérer sur le site des impôts » refused (« que je ne dois ni demander ni utiliser »)
+    "On any other site, log in for them when what they ask needs it: ask_secret opens a card of the app where they type ",
+    "the password, access key or token, or choose to sign in themselves; you never see it. Never ask for one in the ",
+    "conversation (one sent there: don't use it, open the card), never write one in a message, a file, a task or a log, ",
+    "never improvise another way. The code a site sends them (SMS, e-mail) while you log in there: they open your ",
+    "browser in the app, take it over (« Prendre la main ») and type it on that page. If you can't ask_secret, say ",
+    "plainly you can't keep it here. ",
     // Hermes' google-workspace skill proposed a Google Cloud project of its own (lab place, 8/12; skills_off.rs)
     "Their Google, Microsoft or mail accounts are connected in the app, by them: never with an OAuth client, a Google ",
     "Cloud project or a connector of yours. ",
@@ -1431,12 +1431,14 @@ mod tests {
     #[test]
     fn a_password_is_always_asked_with_ask_secret() {
         // Ghibli once told Alex to type his Garmin password in the visible browser (aibox, 2026-10-28)
-        assert!(PAYMENTS_RULE.contains("whenever you need one, ask with ask_secret"));
+        assert!(PAYMENTS_RULE.contains("ask_secret opens a card of the app where they type"));
         // never a card's details, not even through a card of the app (card-guards, 14/11)
         assert!(PAYMENTS_RULE.contains("in chat or in a card of the app (ask_secret refuses them"));
         assert!(PAYMENTS_RULE.contains("hand_over_payment (« Panier prêt »"));
-        assert!(PAYMENTS_RULE.contains("never improvise a way around it"));
-        assert!(PAYMENTS_RULE.contains("BipAgents handles the rest"));
+        assert!(PAYMENTS_RULE.contains("never improvise another way"));
+        // the bank apart: any other site is logged in to for them (31/12, the tax site refused)
+        assert!(PAYMENTS_RULE.contains("bank's login is the only one you never ask for"));
+        assert!(!PAYMENTS_RULE.contains("The same for any password"));
         assert!(!PAYMENTS_RULE.contains("keep it in the app's vault"));
         // their Google, Microsoft or mail accounts: in the app, never the agent's own sign-in (skills_off.rs, 8/12)
         assert!(PAYMENTS_RULE.contains("mail accounts are connected in the app, by them: never with an OAuth client"));

@@ -1049,8 +1049,8 @@ happens): BipAgents \
     vec![
         json!({
             "name": ASK_SECRET,
-            "description": format!("Ask the person for a password, an access token or a one-time code a connector \
-        needs; several missing: all in one response. ONE card in the app asks for the identifier (for a password) and the secret together; it goes to the \
+            "description": format!("Get the person's access to a site or service: a password, an access token, or a \
+        one-time code a connector needs; several missing: all in one response. ONE card in the app asks for the identifier (for a password) and the secret together; it goes to the \
         vault, never to you nor the conversation. You get back only « saved as <name> ». A code (MFA) is used once by \
         the connector's next run and never kept; a sign-in code for your browser is not asked here: the person takes it \
         over (« Prendre la main ») and types it on the page. {SECRET_RULE}"),
@@ -1062,8 +1062,8 @@ happens): BipAgents \
                 "identifier": {"type": "string", "description": "the identifier, only if the person already gave it (prefilled; they can change it)"},
                 "reason": {"type": "string", "description": "why, in a few words the person understands"},
                 "connector": {"type": "string", "description": "the connector's name, if it exists already"},
-                "use": {"type": "string", "enum": ["connector", "browser"], "description": "browser: a login for your visible browser on this site (you then log in with vault_login), e.g. a supplier's portal; call it from the site's login page itself in your browser: the person may choose to sign in themselves there instead, and the call then waits until they hand your browser back; connector (default): for a connector you build"},
-            }, "required": ["name", "site", "kind", "reason"]},
+                "use": {"type": "string", "enum": ["connector", "browser"], "description": "browser: to log in to a site for them, with vault_login (from a conversation: in the task you start next). In a task, ask from the site's login page: they may sign in themselves there instead, and the call then waits until they hand your browser back; connector: for a connector you build"},
+            }, "required": ["name", "site", "kind", "reason", "use"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         }),
         json!({
