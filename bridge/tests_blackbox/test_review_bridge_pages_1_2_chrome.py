@@ -224,6 +224,47 @@ def test_d12_2_chunk_split_seeded_radio_restores_and_respects_user_choice(bridge
         assert state_u["picked"] == want, f"unexpected change events ({label}): {state_u}"
 
 
+# A list cut between two chunks (31/12, seen once in the public CI: the parser stopped inside a <select>, « L » came
+# back as « S »): what was kept is put back once its options are there, and a tap elsewhere never erases it.
+@pytest.mark.parametrize("cut_at", ["<option>S", "<option>M", "<option>L"])
+@pytest.mark.parametrize("many", [False, True], ids=["one", "many"])
+def test_a_list_cut_between_two_chunks_gets_its_choice_back(bridge, chrome, cut_at, many):
+    html = f"""<html lang="fr"><h1>Tailles</h1><script>window.__told = [];
+      document.addEventListener("change", (e) => {{ window.__told.push(e.target.id); }});</script>
+    <p>{"Choisis ta taille. " * 60}</p>
+    <select id="taille"{" multiple" if many else ""}><option>S</option><option>M</option><option>L</option></select>
+    <button id="autre">Autre</button>"""
+    want = ["S", "L"] if many else ["L"]
+    read = "[...document.getElementById('taille').options].filter(o => o.selected).map(o => o.value)"
+    path = made(bridge, html, f"Tailles {'plusieurs' if many else 'une'} {cut_at[-1]}")
+    first = chrome.tab(Door(bridge.url, AUTH, path))
+    first.open()
+    assert first.tap("#autre")  # the door takes a write just after a real touch
+    first.eval(f"""(() => {{ const s = document.getElementById('taille'); const want = {want};
+      [...s.options].forEach(o => {{ o.selected = want.includes(o.value); }});
+      s.dispatchEvent(new Event('change', {{bubbles: true}})); }})()""")
+    value = {"f": "#taille", "v": want if many else "L"}
+    assert wait_until(lambda: any(v.get("value") == value for v in kept(bridge, path).values())), kept(bridge, path)
+
+    door = Door(bridge.url, AUTH, path)
+    tab = chrome.tab(door)
+    whole = door.html()
+    cut = whole.index(cut_at, whole.index('<select id="taille"'))
+    with two_parts(tab, whole[:cut], whole[cut:]) as rest:
+        assert wait_until(lambda: tab.eval("!!document.getElementById('taille')"), 10), "the first part never came"
+        assert not tab.eval("!!document.getElementById('autre')"), "the page came whole"
+        time.sleep(0.5)
+        rest.set()
+        assert wait_until(lambda: tab.eval("document.readyState === 'complete' && !!document.getElementById('autre')"), 10)
+    time.sleep(0.6)
+    assert tab.eval(read) == want
+    assert tab.eval("window.__told") == ["taille"], "the page hears the list change, once"
+    assert tab.tap("#autre")
+    time.sleep(1.0)
+    assert tab.eval(read) == want
+    assert door.writes() == [] and any(v.get("value") == value for v in kept(bridge, path).values()), door.writes()
+
+
 @contextlib.contextmanager
 def two_parts(tab, first: str, rest: str):
     """The page opened in `tab` from a local server that sends `first`, then `rest` only once the yielded event is set

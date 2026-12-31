@@ -962,7 +962,11 @@
     var restore = (f, tell) => {
       if (!ok(f) || f.u) return;
       var got = storedOf(f, kit.entry(f.key)), now = read(f);
-      if (got && canon(now) === canon(plain(f)) && canon(now) !== canon(got.v)) put(f, got.v);
+      if (got && canon(now) !== canon(got.v) && (canon(now) === canon(plain(f)) || (f.part && canon(now) === canon(f.last)))) {
+        put(f, got.v);
+        // a list whose options aren't all there yet (cut between two chunks, filled by the page's script): again at the end
+        f.part = !!f.el.options && canon(read(f)) !== canon(got.v);
+      }
       f.last = read(f);
       if (tell && canon(f.last) !== canon(now)) told(f);
     };
@@ -1017,6 +1021,7 @@
       if (doc.body) scan(doc.body);
       // those put back now: the page's own script ran already, it hears a box, a choice or a list change
       opened = true;
+      list.forEach(f => { if (f.part) restore(f, true); });
       later.forEach(x => {
         if (!ok(x)) return;
         var el = x.el;
