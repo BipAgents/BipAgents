@@ -165,6 +165,28 @@ def test_family_ask_cannot_loop_back(bridges, fakes):
     assert result and not not_done(result[0])
 
 
+def test_the_family_agent_answers_a_bip_in_place(bridges, fakes):
+    """GLM, 31/12: asked by a Bip, it wrote back to that Bip apart, both thanking each other up to the cap."""
+    host, _ = homes(bridges, fakes)
+    switch(host, True)
+    sender = chat(host, fakes, "bip")
+    gate = threading.Event()
+    fakes.hermes.runs["r2"] = [sse("run.started", run_id="r2"), gate, sse("run.completed", run_id="r2", output="C'est sur la liste.")]
+    result = []
+    thread = threading.Thread(target=lambda: result.append(post(host, sender, "famille", "Ajoute des piles à la liste.")))
+    thread.start()
+    try:
+        assert wait_until(lambda: "r2" in fakes.hermes.started, timeout=10)
+        hers = agent_token(host, "famille"), fakes.hermes.started["r2"]["session_id"]
+        back = post(host, hers, "bip", "Bien reçu !")
+        assert "Nothing was sent: Bip wrote to you here" in text_of(back), back
+        assert len(fakes.hermes.started) == 2
+    finally:
+        gate.set()
+        thread.join(timeout=10)
+    assert "C'est sur la liste." in text_of(result[0])
+
+
 def test_family_messages_count_towards_the_same_cap(bridges, fakes):
     host, _ = homes(bridges, fakes)
     switch(host, True)

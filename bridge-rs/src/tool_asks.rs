@@ -1149,8 +1149,8 @@ without it, and in your report say in one sentence that « {label} » would let 
 const LAUNCH: &str = "Your first step, started by the agent that made you: no card now. Do it with the tools you \
 have; if « {label} » would let you do more, say so in one short sentence, and ask for it later in a turn your person \
 starts.";
-const FOR_AN_AGENT: &str = "Another agent wrote to you here: no card. Say in one sentence that « {label} » would let \
-you do it; the person can ask you in your own conversation.";
+const FOR_AN_AGENT: &str = "Another agent wrote to you here: no card. Do it with a tool you have if one can; else say \
+in one sentence that « {label} » would let you do it, and that the person can ask you in your own conversation.";
 const IN_A_ROOM: &str = "Not in a group discussion: say in one sentence that « {label} » would let you do it; the \
 person can ask you again in your own conversation.";
 

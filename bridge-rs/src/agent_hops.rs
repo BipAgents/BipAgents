@@ -283,6 +283,12 @@ pub fn is_followed(run_id: &str) -> bool {
     !run_id.is_empty() && book().runs.contains_key(run_id)
 }
 
+/// The agent whose turn started the chain run `run_id` answers in.
+pub fn root_of(run_id: &str) -> Option<String> {
+    let book = book();
+    book.runs.get(run_id).and_then(|id| book.chains.get(id)).map(|c| c.root_agent.clone())
+}
+
 /// What a task keeps of the chain it was started in (jobs.rs `chain`): enough to rejoin it, after a restart too.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Link {

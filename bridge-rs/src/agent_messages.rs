@@ -556,6 +556,15 @@ with {} first (it tells you the path {shown} reads it at), then write again with
     }
     // the hop cap (agent_hops.rs): this turn's chain of messages between agents, since the person last spoke
     let run = crate::jobs::chain_run_for(hub.as_ref(), config, &agent.name, TOOL_NAME);
+    // the family's agent answers a Bip where that Bip wrote to it: written to apart, the two thanked each other up to the
+    // cap, the asked thing undone (GLM, 31/12: 3 times in 6)
+    if family.is_some() && run.as_deref().and_then(crate::agent_hops::root_of).is_some_and(|asker| asker == target.name) {
+        return tool_text(
+            &format!("Nothing was sent: {shown} wrote to you here and gets what you answer here. Do what it asks, then answer \
+in this conversation."),
+            true,
+        );
+    }
     let first = crate::agent_hops::take_first(config, &agent.name, &target.name);
     let counted = if first {
         // its creator's first message (Alex 2/12): not counted, never refused
