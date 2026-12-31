@@ -167,6 +167,13 @@ struct Steer {
     client_id: Option<String>,
 }
 
+impl Item {
+    /// Starts even while the queue is paused.
+    fn goes(&self) -> bool {
+        self.pushed || self.by.is_some()
+    }
+}
+
 /// A message a turn took with the Bip's 👀 on it (threads/eyes.rs).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct Taken {
@@ -251,7 +258,7 @@ impl AgentQueue {
         let waiting = self
             .items
             .iter()
-            .filter(|i| i.eyes && i.session_id == session_id && (!live.is_empty() || !self.paused || i.pushed))
+            .filter(|i| i.eyes && i.session_id == session_id && (!live.is_empty() || !self.paused || i.goes()))
             .filter_map(|i| i.client_id.clone());
         taken.chain(running).chain(waiting).collect()
     }
@@ -325,8 +332,11 @@ impl AgentQueue {
         // what the person's Stop holds: what waited in the conversation when they tapped it; a message sent after it
         // (photos chosen right after « stop », 06/12: « Noted, I'll get to it right after », then nothing) is their
         // next one and starts. Failed, or stopped otherwise: everything waiting there.
+        // Never in the family's conversation (`by`): one's Stop, or a turn that failed, would hold everyone's messages
+        // there, and no app has « Reprendre » (31/12).
         let held = |i: &Item| {
             i.session_id == s
+                && i.by.is_none()
                 && stopped_at.is_none_or(|at| {
                     let sent = crate::store::parse_since(&i.created_at).ok();
                     sent.is_none_or(|c| c.timestamp_micros() as f64 / 1e6 <= at)
@@ -344,7 +354,7 @@ impl AgentQueue {
         if changed {
             self.changed();
         }
-        let pushed = self.items.iter().any(|i| i.session_id == s && i.pushed);
+        let pushed = self.items.iter().any(|i| i.session_id == s && i.goes());
         (changed, (!self.paused || pushed) && self.waits_in(&s))
     }
 
@@ -375,9 +385,7 @@ pub(crate) fn new_item(session_id: &str, text: &str, late: bool, sent: Sent) -> 
         voice: sent.voice,
         phone: sent.phone,
         thinking: sent.thinking,
-        // a Bip's message to the family's agent goes however the turn before it ends: nobody sees it wait, so a pause
-        // would hold the family's conversation behind it for good
-        pushed: crate::threads::timeline::peer_of(text).is_some(),
+        pushed: false,
         by: sent.by,
         eyes: sent.eyes,
     }
@@ -923,7 +931,7 @@ impl Queues {
         } else { None };
         let queue = self.get(&agent.name);
         // a pushed message goes even paused (the person asked for it now)
-        let Some(head) = queue.items.first().cloned().filter(|h| !queue.paused || h.pushed) else { return };
+        let Some(head) = queue.items.first().cloned().filter(|h| !queue.paused || h.goes()) else { return };
         if head.session_id == crate::threads::send::MADE_SESSION {
             // its agent still being made: its conversation comes then (threads/send.rs `start_made`)
             return;
@@ -1183,7 +1191,7 @@ impl Queues {
                 let state = lock(&self.state);
                 state
                     .iter()
-                    .filter(|(_, q)| q.items.first().is_some_and(|i| !q.paused || i.pushed))
+                    .filter(|(_, q)| q.items.first().is_some_and(|i| !q.paused || i.goes()))
                     .map(|(a, _)| a.clone())
                     .collect()
             };
@@ -1374,6 +1382,12 @@ mod tests {
         assert!(shown["items"][0].get("pushed").is_none());
         q.push_first("a");
         assert_eq!(q.snapshot("maison")["items"][0]["pushed"], true);
+        // the family's conversation: one's Stop, or a turn that failed, holds nobody's message (review 31/12)
+        for end in ["run.cancelled", "run.failed"] {
+            let mut q = queue_of(&[("marie", "s1")]);
+            q.items[0].by = Some(json!({"household": "marie", "name": "Marie"}));
+            assert!(q.run_ended("r1", Some("s1"), end, None, None).1 && !q.paused, "{end}");
+        }
     }
 
     #[test]

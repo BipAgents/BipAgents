@@ -30,7 +30,8 @@ def script(fakes, *turns):
         run, end = f"r{n}", (end or ["completed"])[0]
         fakes.hermes.run_outputs[run] = said
         fakes.hermes.runs[run] = [sse("run.started", run_id=run),
-                                  *([sse("tool.started", run_id=run, tool="mcp__bipagents__calendar_delete")] if acted else []),
+                                  *([sse(f"tool.{e}", run_id=run, tool="mcp__bipagents__calendar_delete")
+                                     for e in ("started", "completed")] if acted else []),
                                   sse(f"run.{end}", run_id=run, output=said)]
         if end != "completed":
             fakes.hermes.run_info[run] = {"status": end, "output": said}
@@ -86,7 +87,7 @@ def test_yes_does_it_once_and_the_family_is_told(family, fakes):
     assert all(answer(member, card, "once", agent) != 200 for agent in ("famille__nord", "bip", "vie"))
     assert answer(host, card, "once", "famille") == 404 and answer(host, card, "later") == 422
     assert len(cards(host)) == 1 and not runs(fakes)
-    script(fakes, ("Annulé, c'était l'oncologue.\n[done]", True), ("J'ai annulé ton rendez-vous de samedi avec l'oncologue.", False))
+    script(fakes, ("J'ai annulé ton rendez-vous de samedi avec l'oncologue.\n[done]", True))
     assert answer(host, card, "once") == 200 and answer(host, card, "once") == 404 and not cards(host)
     assert wait_until(lambda: told(host, "famille") == ["Nord a dit oui : c'est fait."], timeout=20), told(host, "famille")
     did = runs(fakes)[0]
@@ -95,10 +96,38 @@ def test_yes_does_it_once_and_the_family_is_told(family, fakes):
     assert wait_until(lambda: told(host, "bip") == ["J'ai annulé ton rendez-vous de samedi avec l'oncologue."], timeout=20)
     assert told(member, "famille__nord") == ["Nord a dit oui : c'est fait."]
     assert "oncologue" not in json.dumps([page(host, "famille"), page(member, "famille__nord")])
-    assert len([r for r in runs(fakes) if WORDS in r["input"]]) == 1
+    assert len(runs(fakes)) == 1   # (written to its person already: nothing more is asked of it)
     # its answer in their exchange, without the mark
     [pair] = host.get("/v1/agent-pairs", headers=AUTH, params={"agent": "bip"}).json()["pairs"]
-    assert pair["last"]["text"] == "Annulé, c'était l'oncologue."
+    assert pair["last"]["text"] == "J'ai annulé ton rendez-vous de samedi avec l'oncologue."
+
+
+def test_its_persons_stop_reaches_what_they_said_yes_to(family, fakes):
+    host, member = family
+    famille = sud_writes(host, member, fakes)
+    post(host, famille, "bip", WORDS, act=True)
+    fakes.hermes.rounds = 100000
+    fakes.hermes.runs["r2"] = [sse("run.started", run_id="r2")]
+    assert answer(host, cards(host)[0], "once") == 200
+    assert wait_until(lambda: "r2" in fakes.hermes.started)
+    assert wait_until(lambda: page(host, "bip")["pending"]["tasks"] == 1), "« Arrêter » is offered while it does it"
+    assert host.post("/v1/threads/main/stop", headers=AUTH, json={"agent": "bip"}).status_code == 200
+    assert wait_until(lambda: fakes.hermes.started["r2"]["status"] == "cancelled", timeout=10)
+    assert wait_until(lambda: told(host, "famille"), timeout=20) and "c'est fait" not in told(host, "famille")[0]
+    time.sleep(2)
+    assert len(runs(fakes)) == 1, "never started again"
+
+
+def test_two_people_asking_the_same_make_two_cards(family, fakes):
+    host, member = family
+    famille = sud_writes(host, member, fakes)
+    post(host, famille, "bip", WORDS, act=True)
+    book = host.state_dir / "family-asks.json"
+    kept = json.loads(book.read_text())
+    kept["cards"][0]["who"] = "Est"
+    book.write_text(json.dumps(kept))
+    post(host, famille, "bip", WORDS, act=True)
+    assert sorted(c["family_ask"]["person"] for c in cards(host)) == ["Est", "Sud"]
 
 
 def test_no_and_a_question_do_nothing(family, fakes):

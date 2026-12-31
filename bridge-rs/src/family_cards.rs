@@ -177,7 +177,7 @@ pub async fn ask(state: &AppState, family: &str, family_name: &str, who: &str, t
         ..Card::default()
     };
     let same = |c: &Card| {
-        let key = |c: &Card| (c.family.clone(), c.agent.clone(), tk::squeeze(&c.words).to_lowercase());
+        let key = |c: &Card| (c.family.clone(), c.agent.clone(), c.who.clone(), tk::squeeze(&c.words).to_lowercase());
         c.end.is_none() && (c.doing.is_some() || c.waits()) && key(c) == key(&card)
     };
     let made = change(&config, |cards| {
