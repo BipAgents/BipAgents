@@ -222,7 +222,7 @@ pub async fn approve(state: &AppState, agent: &str, id: &str, choice: &str) -> A
     if !yes && !crate::routines::refuses(choice) {
         return Err(HttpError::new(422, "choice: once or deny"));
     }
-    let config = state.config();
+    let (config, now) = (state.config(), py::time_time());
     let taken = change(&config, |cards| {
         let card = cards.iter_mut().find(|c| c.id == id && c.agent == agent && c.waits() && open(&config, &c.family, agent))?;
         if yes {
@@ -237,7 +237,7 @@ pub async fn approve(state: &AppState, agent: &str, id: &str, choice: &str) -> A
     let me = state.clone();
     state.spawn(async move {
         if yes {
-            act(&me, &card).await;
+            act(&me, &card, now).await;
         }
         tell_family(&me).await;
     });
@@ -245,7 +245,7 @@ pub async fn approve(state: &AppState, agent: &str, id: &str, choice: &str) -> A
 }
 
 /// « Oui »: the agent does it, once.
-async fn act(state: &AppState, card: &Card) {
+async fn act(state: &AppState, card: &Card, since: f64) {
     let config = state.config();
     let Some(target) = config.agent(Some(&card.agent)).cloned() else { return };
     let asker = config.agent(Some(&card.family)).cloned().unwrap_or_default();
@@ -255,7 +255,7 @@ async fn act(state: &AppState, card: &Card) {
         approved: true,
         ..Default::default()
     };
-    let done = crate::agent_pairs::ask_approved(state, &asker, &target, &card.words, &family).await;
+    let done = crate::agent_pairs::ask_approved(state, &asker, &target, &card.words, &family, since).await;
     finish(&config, &card.id, if done { DONE } else { YES });
 }
 

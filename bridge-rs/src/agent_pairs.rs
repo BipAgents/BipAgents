@@ -694,13 +694,21 @@ pub async fn ask_from_origin(
     let session = origin.as_ref().and_then(|o| crate::jobs::caller_session(hub.as_ref(), config, &asker.name, o.run.as_deref()));
     let input = framed_for(asker, message, family);
     let tell = tell.filter(|_| guest.is_none());
-    let asked = Asked { asker: &asker.name, said: message, input, guest, chain, origin, session, tell, approved: None };
+    let asked = Asked { asker: &asker.name, said: message, input, guest, chain, origin, session, tell, approved: None, since: None };
     ask_with(http, hub, config, target, asked, wait).await.0
 }
 
 /// The family's agent's ask its person said yes to (family_cards.rs): the target's own turn, to its end; what it did, else
 /// what it answered, told in its conversation. Whether it did something and says it is done.
-pub(crate) async fn ask_approved(state: &AppState, asker: &AgentConfig, target: &AgentConfig, message: &str, family: &FamilyAsk) -> bool {
+/// `since`: when they said it (a stop after that stops it, wherever it is).
+pub(crate) async fn ask_approved(
+    state: &AppState,
+    asker: &AgentConfig,
+    target: &AgentConfig,
+    message: &str,
+    family: &FamilyAsk,
+    since: f64,
+) -> bool {
     let (tx, end) = tokio::sync::oneshot::channel();
     let asked = Asked {
         asker: &asker.name,
@@ -713,6 +721,7 @@ pub(crate) async fn ask_approved(state: &AppState, asker: &AgentConfig, target: 
         session: None,
         tell: Some(crate::background_turn::Pipeline::of(state)),
         approved: Some(tx),
+        since: Some(since),
     };
     ask_with(&state.http, Some(state.hub.clone()), &state.config(), target, asked, crate::agent_messages::ANSWER_SECONDS).await;
     end.await.unwrap_or(false)
@@ -739,7 +748,7 @@ pub async fn ask_household(
     let signed = format!("Message from {name} (@{remote}): {}", agent_words(message.trim()));
     let input = format!("{}{signed}", household_note(shown, remote));
     let tools = crate::agent_shares::guest_tools(&crate::agent_shares::RELATIVE_TOOLS);
-    let asked = Asked { asker: remote, said: message, input, guest: Some(tools), chain: None, origin: None, session: None, tell: None, approved: None };
+    let asked = Asked { asker: remote, said: message, input, guest: Some(tools), chain: None, origin: None, session: None, tell: None, approved: None, since: None };
     ask_with(http, hub, config, target, asked, wait).await
 }
 
@@ -757,6 +766,8 @@ struct Asked<'a> {
     tell: Option<crate::background_turn::Pipeline>,
     /// Its person said yes to it (`ask_approved`): told here whether it is done.
     approved: Option<tokio::sync::oneshot::Sender<bool>>,
+    /// When it was asked, if not now (`ask_approved`).
+    since: Option<f64>,
 }
 
 /// The ask, its turn in the target's conversation of the pair (one at a time): the answer within `wait`, and while
@@ -769,7 +780,7 @@ async fn ask_with(
     asked: Asked<'_>,
     wait: f64,
 ) -> (Answer, Option<tokio::sync::oneshot::Receiver<Answer>>) {
-    let Asked { asker, said: message, input, guest, chain, origin, session, tell, approved } = asked;
+    let Asked { asker, said: message, input, guest, chain, origin, session, tell, approved, since } = asked;
     let id = pair_id(asker, &target.name);
     let key = lock_key(&id, &target.name);
     let lock = turn_lock(&key);
@@ -790,7 +801,7 @@ async fn ask_with(
     if let Err(exc) = record_with(config, asker, &target.name, "ask", message, py::time_time(), None, session.as_deref()) {
         tracing::warn!(agent = %asker, target = %target.name, error = %exc, "agent pair: the ask not kept");
     }
-    let asked_at = py::time_time();
+    let asked_at = since.unwrap_or_else(py::time_time);
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
     let (tx, mut rx) = tokio::sync::oneshot::channel::<Answer>();
     let (http, config, asker, target, chain) =
@@ -956,6 +967,7 @@ async fn turn_in(
     chain: Option<&str>,
     origin: Option<&Origin>,
 ) -> (Answer, bool, Option<&'static str>) {
+    let began = py::time_time();
     let hermes = hermes.clone();
     let slot = slot(config, id, &target.name, guest.is_some());
     let mut started = None;
@@ -1001,6 +1013,11 @@ async fn turn_in(
         return (refused.as_ref().map(answer_to).unwrap_or(Answer::Unreachable), false, refused.as_ref().map(cause_of));
     };
     let since = py::time_time();
+    // from here on a stop finds it; one that came while it was starting is seen now
+    let _starting = origin.map(|o| OriginGuard::register(&target.name, &run_id, &session, o.clone()));
+    if origin.is_some_and(|o| stopped_since(o, began)) {
+        let _ = hermes.stop_run(target, &run_id).await;
+    }
     let watched = |run: &str| hub.as_ref().map(|h| h.watch(target, run, Some(&session), false));
     let mut runs = vec![watched(&run_id)];
     let (mut answer, mut cause) = followed(&hermes, hub.clone(), target, &run_id, &session, wait, guest, chain, origin).await;
