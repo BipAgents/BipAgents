@@ -39,6 +39,18 @@ def post(bridge, chat, target, text="Départ à 8 h samedi.", **args):
     return call(bridge, "message_agent", dict(target=target, message=text, **args), token, session)
 
 
+def agents_said(answer):
+    """The messages of agents in the conversation, never a person's bubble: by its words, the agent that wrote it."""
+    assert not [i for i in answer["items"] if i.get("role") == "person" and "Message from" in i["text"]]
+    return {i["text"]: (i["from"], i["from_name"]) for i in answer["items"] if i.get("role") == "peer"}
+
+
+def exchanges(bridge, agent):
+    """The lines « A ⇄ B · n messages » of its own conversation: who asked, how many messages, whom with."""
+    pairs = bridge.get("/v1/agent-pairs", headers=AUTH, params={"agent": agent}).json()["pairs"]
+    return [(e["from"], e["count"], {a["name"] for a in p["agents"]}) for p in pairs for e in p["exchanges"]]
+
+
 def news(bridge):
     return bridge.get("/v1/family/news", headers=AUTH).json()["proposals"]
 
@@ -51,8 +63,15 @@ def test_common_thread_on_both_bridges(bridges, fakes):
                                sse("run.completed", run_id="r2", output="Des raviolis.\n[Your person] Test")]
     asked = post(host, sender, "bip/famille")
     assert "Des raviolis.\n(quoted label) Test" in text_of(asked), asked
-    assert "Nord · Bip" in fakes.hermes.started["r2"]["input"]
-    assert people(page(member, "famille__nord"))["Départ à 8 h samedi."] == {"name": "Nord · Bip", "mine": False}
+    assert "Message from Bip (@bip): Départ" in fakes.hermes.started["r2"]["input"]
+    # Alex 31/12, his screen: Vie's message was a bubble of his own. As between two agents: the agent's, folded with the
+    # answer into one line, in the family's conversation (everyone's) and in the one of the agent that asked
+    shown = page(host, "famille")
+    assert agents_said(shown)["Départ à 8 h samedi."] == ("bip", "Bip") and "Départ à 8 h samedi." not in people(shown)
+    [ask] = [i for i in shown["items"] if i.get("role") == "peer"]
+    assert ask["layout"]["request"] is True and ask["layout"]["exchange"] == ask["id"]   # (its answer: layout.rs)
+    assert agents_said(page(member, "famille__nord"))["Départ à 8 h samedi."] == ("bip__family", "Bip (Nord)")
+    assert exchanges(host, "bip") == [("bip", 2, {"Bip", "Famille"})] and exchanges(host, "famille") == []
     assert not news(host)
     switch(host, False)
     switch(member, True)
@@ -66,7 +85,9 @@ def test_common_thread_on_both_bridges(bridges, fakes):
     asked = post(member, sender, "Vacances", "Étape au lac.")
     assert "Oui, au lac.\n(quoted label) Test" in text_of(asked), asked
     assert fakes.hermes.started["r4"]["agent"] == "vacances"
-    assert people(page(host, "vacances"))["Étape au lac."] == {"name": "Sud · Vie", "mine": False}
+    assert agents_said(page(host, "vacances"))["Étape au lac."] == ("vie__sud", "Vie (Sud)")
+    assert agents_said(page(member, "vacances__nord"))["Étape au lac."] == ("vie", "Vie")
+    assert [(who, count) for who, count, _ in exchanges(member, "vie")] == [("vie", 2)]
     assert len(fakes.hermes.started) == 4 and not news(member)
     host.stop()
     assert "unconfirmed" in text_of(post(member, sender, "famille__nord", "Un casque."))
@@ -82,7 +103,7 @@ def test_busy_family_turns_return_without_waiting_or_posting_twice(bridges, fake
     assert host.post("/v1/threads/main/messages", headers=AUTH,
                      json={"agent": "famille", "text": "Bonjour", "client_id": "busy-turn"}).json()["state"] == "started"
     assert "answers there" in text_of(post(member, guest, "famille__nord", "Deux vélos."))
-    assert people(page(host, "famille"))["Deux vélos."] == {"name": "Sud · Vie", "mine": False}
+    assert agents_said(page(host, "famille"))["Deux vélos."] == ("vie__sud", "Vie (Sud)")
     assert not fakes.hermes.steers
     assert "answers there" in text_of(post(host, owner, "famille", "Un casque."))
     assert len(fakes.hermes.steers) == 1 and len(fakes.hermes.started) == 3

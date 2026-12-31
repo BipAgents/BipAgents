@@ -713,11 +713,26 @@ household's agents get no files): write what it needs in the message itself."),
         tool_text(&format!("{} (bip/{remote}) answered:\n{}", speaker_name(&shown), agent_words(reply.trim())), false)
     };
     if common {
-        let by = speaker_name(crate::agent_files::shown(agent));
-        return match crate::family_thread::from_agent(state, remote, &by, &agent_words(message), &chain).await {
-            Ok(Some(reply)) => answered(&reply),
+        // the exchange's line in this agent's own conversation, as with any other (agent_pairs.rs)
+        if config.agent(Some(remote)).is_none() {
+            let _ = crate::agent_pairs::household_pair(config, remote, &shown, &agent.name);
+        }
+        let kept = |from: &str, to: &str, kind: &str, text: &str| {
+            if let Err(exc) = crate::agent_pairs::record(config, from, to, kind, text, crate::py::time_time()) {
+                tracing::warn!(agent = %agent.name, target = %remote, error = %exc, "family pair: not kept");
+            }
+        };
+        kept(&agent.name, remote, "ask", message);
+        return match crate::family_thread::from_agent(state, remote, agent, message, &chain).await {
+            Ok(Some(reply)) => {
+                kept(remote, &agent.name, "answer", &reply);
+                answered(&reply)
+            }
             Ok(None) => tool_text("Written in the family's conversation. The family agent answers there.", false),
-            Err(_) => tool_text("Delivery to the family conversation unconfirmed. Tell your person.", true),
+            Err(_) => {
+                kept(remote, &agent.name, "notice", "message not delivered");
+                tool_text("Delivery to the family conversation unconfirmed. Tell your person.", true)
+            }
         };
     }
     let kept = format!("its answer will be in your conversation with {shown}, which your person can open");
