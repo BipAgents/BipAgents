@@ -828,7 +828,7 @@ async fn ask_with(
         });
         let (answer, cause) = match stopped {
             true => (Answer::Unreachable, Some("stopped")),
-            false => turn(&http, hub, &config, &id, &target, &input, guest.as_deref(), wait, chain.as_deref(), origin.as_ref()).await,
+            false => turn(&http, hub, &config, &id, &target, &input, guest.as_deref(), wait, chain.as_deref(), origin.as_ref(), asked_at).await,
         };
         if let Some(mark) = marked {
             crate::peers::household_turn_ended(mark);
@@ -930,6 +930,7 @@ async fn turn(
     wait: f64,
     chain: Option<&str>,
     origin: Option<&Origin>,
+    asked_at: f64,
 ) -> (Answer, Option<&'static str>) {
     // Reuse the bridge's single shared HermesClient (and its live RustAgentRuntime + MCP routers) whenever a RunHub is present!
     let hermes = match &hub {
@@ -937,7 +938,7 @@ async fn turn(
         None => HermesClient::of_place(http.clone(), crate::config::SharedConfig::new(config.clone())),
     };
     let input = crate::dates::now::stamped(config, target, framed);
-    let (answer, broken, cause) = turn_in(&hermes, hub.clone(), config, id, target, &input, guest, wait, chain, origin).await;
+    let (answer, broken, cause) = turn_in(&hermes, hub.clone(), config, id, target, &input, guest, wait, chain, origin, asked_at).await;
     if !broken {
         return (answer, cause);
     }
@@ -945,7 +946,7 @@ async fn turn(
     // or the model won't take): once more in a new hidden conversation, never the same failure again and again
     tracing::warn!(pair = %id, target = %target.name, "agent pair: its conversation failed the turn, once more in a new one");
     forget_session(config, id, &slot(config, id, &target.name, guest.is_some()));
-    let (answer, _, cause) = turn_in(&hermes, hub, config, id, target, &input, guest, wait, chain, origin).await;
+    let (answer, _, cause) = turn_in(&hermes, hub, config, id, target, &input, guest, wait, chain, origin, asked_at).await;
     (answer, cause)
 }
 
@@ -966,8 +967,8 @@ async fn turn_in(
     wait: f64,
     chain: Option<&str>,
     origin: Option<&Origin>,
+    asked_at: f64,
 ) -> (Answer, bool, Option<&'static str>) {
-    let began = py::time_time();
     let hermes = hermes.clone();
     let slot = slot(config, id, &target.name, guest.is_some());
     let mut started = None;
@@ -1015,7 +1016,7 @@ async fn turn_in(
     let since = py::time_time();
     // from here on a stop finds it; one that came while it was starting is seen now
     let _starting = origin.map(|o| OriginGuard::register(&target.name, &run_id, &session, o.clone()));
-    if origin.is_some_and(|o| stopped_since(o, began)) {
+    if origin.is_some_and(|o| stopped_since(o, asked_at)) {
         let _ = hermes.stop_run(target, &run_id).await;
     }
     let watched = |run: &str| hub.as_ref().map(|h| h.watch(target, run, Some(&session), false));
