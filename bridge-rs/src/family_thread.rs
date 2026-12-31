@@ -308,8 +308,7 @@ pub fn former_label(lang: &str) -> &'static str {
 /// as between any two agents, and the family agent's answer stays in sight (`answer_shown`: Alex 31/12, « un message dans
 /// la conversation de l'agent qui a été contacté »); another household's is « Vie (Alex) », under an id no agent of the
 /// viewer's has.
-/// One waiting behind a turn shows once its own begins: the answer being written would fold with it on the phones.
-pub fn with_by(items: &mut Vec<Item>, viewer: &str, creator: &str, former: &Former) {
+pub fn with_by(items: &mut [Item], viewer: &str, creator: &str, former: &Former) {
     for item in items.iter_mut() {
         if item.kind() != "message" || item.body.get("role") != Some(&json!("person")) {
             continue;
@@ -331,7 +330,6 @@ pub fn with_by(items: &mut Vec<Item>, viewer: &str, creator: &str, former: &Form
         item.body.insert("text".into(), json!(words.trim()));
         item.body.insert("by".into(), author.by_of(viewer));
     }
-    items.retain(|i| !(i.body.contains_key("answer_shown") && i.body.contains_key("queued")));
 }
 
 /// The attachments a member gets: the agent's pages (every one is the family's: her bridge asks for them by

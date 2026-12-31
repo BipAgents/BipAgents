@@ -1172,10 +1172,12 @@ impl Threads {
         extra.retain(|i| i.kind() != "tool" || i.at > last);
         let mut items = timeline::merge(items, extra);
         // a family agent's common conversation shows the messages waiting there among its items too (each with who
-        // wrote it), besides the queue (family_thread.rs)
+        // wrote it), besides the queue (family_thread.rs); never a Bip's before its turn: the phones would fold the answer
+        // being written with it
         let common = crate::family_thread::is_common(&self.config.get(), &agent.name);
-        let queued: Vec<String> = self.queued.get().and_then(Weak::upgrade).filter(|_| !common).map_or_else(Vec::new, |q| {
-            q.get(&agent.name).items.into_iter().filter_map(|i| i.client_id).collect()
+        let queued: Vec<String> = self.queued.get().and_then(Weak::upgrade).map_or_else(Vec::new, |q| {
+            let held = |i: &crate::msg_queue::Item| !common || timeline::peer_of(&i.text).is_some();
+            q.get(&agent.name).items.into_iter().filter(held).filter_map(|i| i.client_id).collect()
         });
         let shown: Vec<String> = match (self.queued.get().and_then(Weak::upgrade), segments.last()) {
             (Some(q), Some(tip)) if waiting => q.get(&agent.name).waiting_with_eyes(&tip.session_id),

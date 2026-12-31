@@ -107,8 +107,7 @@ def test_the_persons_agents_get_message_agent_and_its_call_brings_the_answer(bri
     created = [body for agent, body in fakes.hermes.created if agent == "coach"]
     assert len(created) == 1 and created[0]["title"].startswith("BipAgents · ⇄ p")
     runs = [r for r in fakes.hermes.started.values() if r["agent"] == "coach"]
-    assert runs[-1]["input"].endswith(
-        "Message from Quotidien (@quotidien): Combien d'heures a-t-il dormi cette semaine ?")
+    assert "\nMessage from Quotidien (@quotidien): Combien d'heures a-t-il dormi cette semaine ?\n" in runs[-1]["input"]
     assert not [c for c in fakes.hermes.chats if c["agent"] == "coach"]      # nothing in its Bot Chat
     # A path of Quotidien's own folders: Coach sees none of them, so nothing is sent (no hop counted) and Quotidien is
     # told to give the file first (token lab of 2026-11-07: « dans /envoi/analyses.pdf », four times).
