@@ -53,7 +53,7 @@ fn the_line_says_the_language_the_words_are_in() {
         assert!(said(french).contains(", your person writes in French: "), "{french}");
     }
     let long = "Thank you for the photos, what are you up to? ".repeat(9);
-    for unclear in ["", "OK", "Bordeaux – Da Nang ?",
+    for unclear in ["OK", "Bordeaux – Da Nang ?",
         "Résume ce mail Hi there, thank you, how are you?",
         "Résume\n\nHi there, thank you for the photos, how are you?",
         "regarde https://example.com/how-to-find-your-place", "Find my iPhone marche pas",
@@ -61,7 +61,8 @@ fn the_line_says_the_language_the_words_are_in() {
         assert_eq!(said(unclear), line, "{unclear}");
     }
     // nothing of theirs tells it: the agent's own (Alex 30/12, his phone in English: French under a tapped starter)
-    for (words, lang, named) in [("My family: homework, appointments, groceries.", "en", "English"), ("", "de", "German")] {
+    for (words, lang, named) in [("My family: homework, appointments, groceries.", "en", "English"), ("", "de", "German"), ("", "fr", "French"),
+        ("Rebuild the wellness data, then tell me what you have.\n\n<!--bip:routine\nThis is your routine « rebuild ».\n-->", "fr", "French")] {
         let ends = format!("(UTC+01:00), write in {named} unless your person writes in another language.-->");
         assert!(after(&[], words).stamp(line, lang).ends_with(&ends), "{words}");
     }
@@ -80,6 +81,29 @@ not a new delivery when replayed from conversation history]\nYou can try again a
     }
     assert_eq!((after(&[french], "ok").lang, after(&[french], &long).lang), (Some("fr"), None));
     assert!(after(&[french], "Et les trains, tu les as pour demain ?").tail().is_none());
+}
+
+/// Alex 31/12: a routine whose words are in English reported in English to a person who writes French. Its words, a trigger's,
+/// another agent's are none of theirs: what they last wrote to this agent says it, whatever the conversation.
+#[test]
+fn a_routine_speaks_as_its_person_last_wrote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = StateDb::open(tmp.path()).unwrap();
+    let add = |title: &str, words: &str| {
+        let sid = db.create_session_for(title, "bip", None, false).unwrap();
+        db.append_message(&sid, "user", Some(words), None, None, None, None, None, None, None).unwrap();
+    };
+    let last = || crate::agent_runtime::language::last_written(&db);
+    assert_eq!(last(), None);
+    add("Before", "What is the weather for the weekend, please?");
+    assert_eq!(last(), Some("en"));
+    add("Main", "Tu peux me dire comment j'ai dormi cette nuit ?");
+    add("Other", "ok");
+    let rebuild = "Rebuild the wellness data, then tell me what you have.";
+    add("Routine", &format!("{rebuild}\n\n<!--bip:routine\nThis is your routine « rebuild ».\n-->"));
+    add("Task", &format!("{rebuild}\n\n<!--bip:task-rules\nWork alone.\n-->"));
+    add("Bip", &format!("{}\nMessage from Bip (@agent): {rebuild}", crate::launch::note("Bip")));
+    assert_eq!(last(), Some("fr"));
 }
 
 /// Alex 27/12: « Je relance la réservation sur le site… » under « You can try again ». The model's French is given again in

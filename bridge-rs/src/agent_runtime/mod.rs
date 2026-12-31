@@ -90,7 +90,10 @@ const MAX_FINISHED_RUNS_KEPT: usize = 16;
 /// The language the person wrote last in `session`, for what the bridge says there itself.
 pub fn language_in(config: &Config, agent: &AgentConfig, session: &str) -> String {
     let db = is_enabled(Some(config), &agent.name).then(|| StateDb::open(&profile::resolve_profile_dir(config, agent).0).ok()).flatten();
-    let said = db.and_then(|db| language::Said::of(config, &agent.name, &db, session, &db.load_active_messages(session).ok()?).lang);
+    let said = db.and_then(|db| {
+        let rows = db.load_active_messages(session).unwrap_or_default();
+        language::Said::of(config, &agent.name, &db, session, &rows).lang.or_else(|| language::last_written(&db))
+    });
     said.map_or_else(|| crate::handback::language_of(config, agent), str::to_string)
 }
 
@@ -2084,7 +2087,9 @@ impl RustAgentRuntime {
         if !task && !rescue {
             heard.hear(&format_user_input(&input, &[]).0);
         }
-        let stamped = heard.stamp(&anchor, &profile.language);
+        let lang = heard.lang.is_none().then(|| language::last_written(&db)).flatten().filter(|_| !guest_turn);
+        let first = lang.map_or_else(|| profile.language.clone(), str::to_string);
+        let stamped = heard.stamp(&anchor, &first);
         local_time::stamp(&mut input, &stamped);
         let external_hermes_session = profile.coexist_hermes && db.has_external_hermes_rows(&session_id);
         let build_context = || {
@@ -2507,7 +2512,7 @@ impl RustAgentRuntime {
                     Some(stream_interrupt),
                     || {
                         // (the last line of the request says the language too: what comes last weighs the most)
-                        let clock = self.clock_update(&profile, &anchor).map(|line| heard.stamp(&line, &profile.language));
+                        let clock = self.clock_update(&profile, &anchor).map(|line| heard.stamp(&line, &first));
                         let clock = match heard.tail().filter(|_| fresh) {
                             Some(tail) => Some(format!("{}\n{tail}", clock.as_deref().unwrap_or(&stamped))),
                             None => clock,
@@ -3560,7 +3565,8 @@ impl RustAgentRuntime {
             let Some(bridge) = self.bridge.get().and_then(std::sync::Weak::upgrade).filter(|_| done) else { return };
             let state = crate::app::AppState(bridge);
             let Some(routine) = crate::routines::of_session(&state, &agent, &session).await else { return };
-            let Some(ask) = crate::routines::question_turn(&self.config.get(), &routine) else { return };
+            let lang = language_in(&self.config.get(), &agent, &session);
+            let Some(ask) = crate::routines::question_turn(&self.config.get(), &routine, &lang) else { return };
             messages.push(json!({"role": "user", "content": ask}));
             let options = llm::CallOptions { no_retry: true, reasoning, stream: true, ..Default::default() };
             let none = HashSet::new();
