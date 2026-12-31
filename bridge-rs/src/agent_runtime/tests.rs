@@ -6586,12 +6586,12 @@ fn finishing_goes_to_the_result_and_is_the_persons_own_agents() {
         for rule in ["still be left for them to do", "offer to get yourself in their account", "Ask for everything once", "only if you haven't already", "ready only once nothing in it is empty", "only with evidence"] {
             assert!(own.contains(rule), "{model}: {rule}");
         }
-        // the Carnet by its name in the agent's language (Alex 30/12)
-        for (lang, name) in [("fr", "their Carnet, mails"), ("en", "their Notebook, mails"), ("de", "their Notizbuch, mails")] {
+        // no French name here (Alex 30/12), and the same words once the language is learnt: the cached prefix holds
+        for lang in ["fr", "en", "de"] {
             profile.language = lang.into();
-            let read = build_prompt(&profile, None, false, &HashSet::new()).system_prompt;
-            assert!(read.contains(name) && (lang == "fr" || !read.contains("Carnet")), "{lang} {model}");
+            assert_eq!(build_prompt(&profile, None, false, &HashSet::new()).system_prompt, own, "{lang} {model}");
         }
+        assert!(!own.contains("Carnet"), "{model}");
         let guest = build_prompt(&profile, None, true, &HashSet::new()).system_prompt;
         profile.is_family_or_project = true;
         let shared = build_prompt(&profile, None, false, &HashSet::new()).system_prompt;
