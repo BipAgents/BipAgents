@@ -1,111 +1,78 @@
-<p align="center">English · <a href="README.fr.md">Français</a></p>
-
 <p align="center"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/github/bipagents-en-dark.png">
-    <img src="docs/github/bipagents-en-light.png" width="100%" alt="BipAgents — A table for two?">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/github/bipagents-en-dark.png">
+  <img src="docs/github/bipagents-en-light.png" width="420" alt="BipAgents — A table for two?">
 </picture></p>
 
-<p align="center"><strong>Personal AI agents for iPhone, iPad and Android.</strong><br>Run them on your computer or in a private space in Europe.</p>
+<p align="center"><strong>Personal AI assistants for iPhone, iPad and Android.</strong><br>
+Dinner on Friday? Ask a Bip to find available tables and book the one you choose.<br>
+Run your Bips on your computer or in a private space in the EU.</p>
 
-<p align="center"><a href="https://bipagents.com/demo/">Watch the demo</a> · <a href="#get-started">Get started</a> · <a href="https://bipagents.com/">bipagents.com</a></p>
-
-## What your Bips can do
-
-“Find a table for two on Friday.” Your Bip checks availability and lets you pick a time before booking.
+<p align="center"><a href="#get-started">Get started</a> · <a href="https://bipagents.com/demo/">Watch the demo</a> · <a href="README.fr.md">Français</a></p>
 
 <p align="center">
-  <img src="site/src/bipagents/shots/home-en.jpg" width="31%" alt="Your Bips and group chats">
-  <img src="site/src/bipagents/demo/book_table-en.jpg" width="31%" alt="Choosing a restaurant and a time">
-  <img src="site/src/bipagents/demo/sleep_week-en.jpg" width="31%" alt="A week of sleep in one chart">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/github/table-en-dark.webp">
+    <img src="docs/github/table-en-light.webp" width="260" alt="Daily offers three restaurants for Friday, with times and ratings.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/github/home-en-dark.webp">
+    <img src="docs/github/home-en-light.webp" width="260" alt="Your Bips, their latest messages and a Cooking assistant shared with you.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/github/sleep-en-dark.webp">
+    <img src="docs/github/sleep-en-light.webp" width="260" alt="Coach charts seven nights of sleep and suggests a change to your evening routine.">
+  </picture>
 </p>
 
-- Talk hands-free on a **Live call**. Each Bip has its own voice.
-- Read and edit what your Bips remember in your **Notebook**.
-- Sort your mail and add appointments to your calendar.
-- Watch a Bip browse the web and take over at any time.
-- Get a page with an interactive map for your trip.
-- Listen to two Bips host a podcast about a topic you choose.
-- Schedule routines and get notified when long tasks finish.
-- Share a family Bip while keeping your own space private.
-
-## How it runs
-
-**BipAgents 1.3 runs your agents on its own Rust engine.** It calls your chosen model and checks permissions.
-
-### Starting fresh
-
-The installer sets up BipAgents without Hermes. Your conversations, memory and files live on the machine running your Bips.
-
-```mermaid
-flowchart TB
-    App["Mobile app"] <--> Engine["BipAgents · Rust"]
-    Engine <--> Data["Memory and chats"]
-    Engine <--> Model["AI model"]
-```
-
-### Already using Hermes Agent?
-
-Run the installer there and choose your agents, including your main one if you like. Both engines share their memory and chats. Start a conversation in Hermes and pick it up on your phone.
-
-```mermaid
-flowchart TB
-    App["Mobile app"] <--> Rust["BipAgents · Rust"]
-    CLI["Terminal"] <--> Hermes["Hermes Agent"]
-    Rust <--> Profiles["Selected profiles<br/>Memory and chats"]
-    Hermes <--> Profiles
-```
-
-Your Hermes keeps running with its own settings, keys and external tools. BipAgents doesn't copy its routines.
-If you connected **BipAgents 1.2** to your own Hermes, updating keeps that setup until you choose [`bipagents switch-rust --keep-hermes`](installer/README.md#if-you-already-have-hermes).
-
-## Privacy and security
-
-- **Bips ask for your OK** before critical actions like paying or deleting mail.
-- The vault fills in passwords and card numbers without showing them to your Bips.
-- The model sees the messages it answers and their context, never vault secrets.
-- With isolation enabled, each Bip has its own sandbox.
-
-The vault and live browser require all profiles to be isolated. Alongside Hermes, BipAgents blocks commands and code without a sandbox. Hermes keeps its own rules.
-
-<p align="center"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/security/who-sees-what.en.dark.svg">
-    <img src="docs/security/who-sees-what.en.light.svg" width="480" alt="Who sees what? The model sees messages, sites see visits and the relay carries sealed notifications. The key service holds one key share for each protected place.">
-</picture></p>
-
-Agents can make mistakes, and a server operator could access data on the machine. [Security model](docs/security-model.md) · [App data](docs/app-data.md) · [Report a vulnerability](SECURITY.md)
+Tell one Bip to check your email and calendar every morning. Share another with your family to plan meals. You choose which apps each Bip can use. Talk hands-free or send a message.
 
 ## Get started
 
-**On your computer** · Free to self-host. You cover any model or hosting costs. Install [Tailscale](https://tailscale.com/download) on your phone and a computer that stays on. On Mac or Linux, run
+[Join the free beta](https://bipagents.com/beta/) to get the app and try the built-in demo.
+
+**Hosted by Kerfy Studio.** Places are limited. The [beta](docs/legal/beta.en.md) ends on January 5, 2027. Beta users keep their space free through February 5 without an automatic subscription.
+
+**On your own computer.** Install [Tailscale](https://tailscale.com/download) on your phone and computer. Keep the computer awake and online. On Mac or Linux, run this in a terminal.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.sh | bash
 ```
 
-On **Windows 11**, open PowerShell as administrator to install through WSL2.
+On Windows 11, open PowerShell as administrator to install through WSL2.
 
 ```powershell
 irm https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.ps1 | iex
 ```
 
-Choose your model, then scan the QR code in the [app](https://bipagents.com/beta/). [Self-hosting guide](docs/self-hosting.md) · [Updates and backups](installer/README.md)
+Choose a model, then scan the QR code in the app. [Setup guide](docs/self-hosting.md) · [Updates and backups](installer/README.md)
 
-**Hosted by Kerfy Studio** · [Join the free beta](https://bipagents.com/beta/) for a private space in the EU.
-Places are limited. Paid plans open after the beta.
+## Privacy
 
-- **Weekly AI credit** is shared across the plan. **Solo** includes €1.20, **Plus** €3.60, **Duo** €2.40 and **Famille** €4.80
-  (up to 6 people). The app estimates how many messages that covers. Browser tasks use more than simple messages.
-- Credit renews on Mondays at 4 am in the time zone set for the paying member's space.
-  Unused weekly credit expires then. You keep any credit you bought until you use it.
+Your chats and files live on the computer running your Bips. Whoever manages it could access them. The AI model receives your messages and the context it needs to answer.
 
-## Explore the project
+BipAgents asks before paying or deleting an email. A Bip can make mistakes, so check the details before you agree. [How permissions work](docs/security-model.md) · [App data](docs/app-data.md) · [Report a vulnerability](SECURITY.md)
 
-[Engine](bridge-rs/src/agent_runtime/) · [BipAgents server](bridge/README.md) · [Features](docs/what-the-bridge-adds.md) · [Contribute](CONTRIBUTING.md) · [MIT license](LICENSE) · [Trademarks](TRADEMARKS.md)
+## Pricing
 
-[Kerfy Studio](https://kerfystudio.com/en/) publishes BipAgents. The full apps and subscription service are private.
-Thanks to Nous Research for [Hermes Agent](https://github.com/NousResearch/hermes-agent), the open-source project whose profile format we support. We maintain [patches](hermes/patches/README.md) for older installations that run Hermes.
-The Bips' voices use [Kyutai](https://kyutai.org)'s Pocket TTS.
+**Self-hosting is free.** You pay for any model or hosting services you use.
 
-Check our promises in the published account encryption code ([iOS](App/Features/Account/AccountCrypto.swift) · [Android](android/app/src/main/java/io/github/bipagents/account/AccountCrypto.kt)) and the [demo scenarios](App/Resources/Demo/demo.json).
+**Hosted plans after the beta.** Everyone gets a private space. On Duo (2 people) and Family (up to 6), you share the plan’s AI credit.
 
-[Play with the Bips](https://bipagents.com/play/) · [@Bob_AI_Digger](https://x.com/Bob_AI_Digger) · <support@bipagents.com> · <security@bipagents.com>
+Prices include French VAT. The table shows monthly prices and weekly AI credit.
+
+| Plan | Web | App | AI credit |
+| --- | ---: | ---: | ---: |
+| Solo | €11.99 | €12.99 | €1.20 |
+| Plus | €22.99 | €24.99 | €3.60 |
+| Duo | €17.99 | €19.99 | €2.40 |
+| Family | €26.99 | €29.99 | €4.80 |
+
+Unused weekly credit expires on Monday. Purchased top-ups carry over. [Annual prices and terms](docs/legal/offer.en.md)
+
+## How it works
+
+The [BipAgents Rust engine](docs/what-the-bridge-adds.md) calls the model and checks permissions without requiring Hermes. With [Hermes Agent](https://github.com/NousResearch/hermes-agent) by Nous Research, you can [share memory and chats for selected profiles](installer/README.md#if-you-already-have-hermes) while keeping your Hermes settings, keys, tools and routines in place.
+
+[Kerfy Studio](https://kerfystudio.com/en/) publishes BipAgents. The full apps and subscription service are private. The Bips’ voices use [Pocket TTS](https://kyutai.org/) by Kyutai.
+
+[Engine source](bridge-rs/src/agent_runtime/) · [Demo scripts](App/Resources/Demo/demo.json) · [Contribute](CONTRIBUTING.md) · [MIT license](LICENSE) · [Trademarks](TRADEMARKS.md)
