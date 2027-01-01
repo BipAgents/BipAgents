@@ -150,7 +150,7 @@ def test_a_new_agents_first_questions_and_answers_stay_in_its_own_conversation(b
     reply = next(i for i in items if i.get("text") == REPLY)
     # Bip's brief is the start of the new agent's own conversation, not a request of another agent's: its first turn
     # (the question asked, the answer, its words to the person) lies in that conversation as any turn, never folded
-    # into an « échange avec Bip » (threads/layout.rs `exchange`; Android ChatScreen's ExchangeChip, iPhone likewise)
+    # into an « échange avec Bip » (threads/layout.rs `exchange`, the apps' one line)
     folded = {what: (item.get("layout") or {}) for what, item in
               (("the answered question", asked), ("the agent's first words", reply))
               if "exchange" in (item.get("layout") or {})}
