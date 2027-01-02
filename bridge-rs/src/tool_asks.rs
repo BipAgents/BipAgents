@@ -70,6 +70,8 @@ const FILE: &str = "tool-asks.json";
 pub const REASON_MAX: usize = 140;
 /// Answered asks kept (a « Non » holds for its conversation that long).
 const KEEP_ANSWERED: f64 = 30.0 * 86400.0;
+/// The phone's first copy is waited for, half a second each.
+const FIRST_COPY_LOOKS: u32 = 30;
 /// How often `sweep` looks at the waiting cards.
 const SWEEP_EVERY: Duration = Duration::from_secs(2);
 
@@ -1218,6 +1220,13 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict, run: 
     let answered = wait(state, &config, &ask.id).await;
     match answered {
         Some(done) if done.state == ON => {
+            // the app answers first, then sends the phone's first copy: read before, the agenda is empty
+            for _ in 0..FIRST_COPY_LOOKS {
+                if item.kind != Phone || phone_shares(&state.config(), &item.switch) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
             let others: Vec<String> = done.agents.iter().filter(|a| **a != agent.name).map(|a| shown_name(&config, a)).collect();
             let also = if others.is_empty() { String::new() } else { format!(" (also for {})", others.join(", ")) };
             if item.when == Now {

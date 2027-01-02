@@ -284,6 +284,19 @@ pub struct ResolvedToolset {
 }
 
 impl ResolvedToolset {
+    /// `tools` it did not have, called like the others from now on.
+    pub(super) fn add(&mut self, tools: impl Iterator<Item = ToolDef>) {
+        for tool in tools {
+            if self.by_name.contains_key(&tool.name) {
+                continue;
+            }
+            self.direct_schemas.push(tool.to_openai_schema());
+            self.expanded_schemas.push(tool.to_openai_schema());
+            self.all_names.insert(tool.name.clone());
+            self.by_name.insert(tool.name.clone(), tool);
+        }
+    }
+
     /// The servers' tools with this short name (`confirm_payment`: the card's and Link's).
     pub fn bearers(&self, name: &str) -> Vec<&str> {
         let short = |full: &str| full.strip_prefix("mcp__").and_then(|n| n.split_once("__")).is_some_and(|(_, n)| n == name);
