@@ -2172,9 +2172,11 @@ impl RustAgentRuntime {
 
         // Assemble tool definitions: built-ins + in-process bridge MCP + cached stealth browser + external MCP.
         let mut all_tools = Vec::new();
+        let mut listed = HashSet::new();
         if !rescue {
             all_tools = builtin_tools::builtin_tool_defs(&profile);
             all_tools.extend(self.mcp.list_tools(&self.http, &profile).await);
+            listed.extend(all_tools.iter().map(|tool| tool.name.clone()));
             all_tools.retain(|tool| !apart || !navigation::on_page(&tool.name));
         }
         if !rescue && !guest_turn && !routine {
@@ -3049,6 +3051,13 @@ impl RustAgentRuntime {
             if handle.cancelled.load(Ordering::SeqCst) {
                 handle.set_terminal("cancelled", final_output, None);
                 return;
+            }
+            // « on for you now » (tool_asks.rs), its person's « Oui » to the card: the turn goes on with that tool
+            let asked = crate::tool_asks::TOOL_NAME;
+            if calls.iter().any(|tc| tc.name.ends_with(asked) || tc.name == "tool_call" && tc.arguments.contains(asked)) {
+                let now = self.mcp.list_tools(&self.http, &profile).await;
+                // (only what was off: a tool this turn was refused at its start stays out)
+                toolset.add(now.into_iter().filter(|tool| guest_allow.is_none() && !listed.contains(&tool.name)));
             }
 
             tool_failed |= step_failed;
